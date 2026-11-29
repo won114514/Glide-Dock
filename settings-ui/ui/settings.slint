@@ -319,6 +319,61 @@ component BodyText inherits Text {
     min-width: 0px;
 }
 
+component StatusBadge inherits Rectangle {
+    in property <string> text;
+    in property <string> tone: "neutral";
+    height: 22px;
+    width: label.preferred-width + 18px;
+    border-radius: 4px;
+    background: root.tone == "good"
+        ? (SettingsStyle.dark ? #1c3829 : #e6f4ea)
+        : root.tone == "warn"
+            ? (SettingsStyle.dark ? #3d2e18 : #fef3c7)
+            : (SettingsStyle.dark ? #26303d : #e8eef6);
+    label := Text {
+        text: root.text;
+        font-size: 11.5px;
+        font-weight: 600;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        color: root.tone == "good"
+            ? (SettingsStyle.dark ? #7ce2a5 : #137333)
+            : root.tone == "warn"
+                ? (SettingsStyle.dark ? #fcd34d : #b45309)
+                : (SettingsStyle.dark ? #93c5fd : #1d4ed8);
+    }
+}
+
+component DiagRow inherits VerticalLayout {
+    in property <string> label;
+    in property <string> value;
+    in property <bool> divider: true;
+    spacing: 8px;
+    HorizontalLayout {
+        spacing: 12px;
+        alignment: start;
+        Text {
+            width: 118px;
+            text: root.label;
+            color: SettingsStyle.muted;
+            font-size: 12.5px;
+            vertical-alignment: top;
+        }
+        Text {
+            horizontal-stretch: 1;
+            min-width: 0px;
+            text: root.value;
+            color: SettingsStyle.text;
+            font-size: 12.5px;
+            wrap: word-wrap;
+        }
+    }
+    if root.divider : Rectangle {
+        height: 1px;
+        background: SettingsStyle.line;
+    }
+}
+
 export component SettingsWindow inherits Window {
     title: "Glide-Dock 设置";
     no-frame: true;
@@ -346,6 +401,10 @@ export component SettingsWindow inherits Window {
     in property <string> update-github-status: "尚未检查";
     in property <string> update-last-check: "尚未检查";
     in property <string> update-notes: "";
+    in-out property <bool> update-check-on-startup: true;
+    in-out property <int> update-check-interval-hours: 6;
+    in-out property <bool> update-notify-popup: true;
+    in-out property <string> update-route-mode: "smart";
     property <bool> dark-mode: root.theme == "dark" || (root.theme == "system" && root.system-dark);
     property <bool> short-window: root.height < 600px;
     property <bool> compact: root.width < 820px;
@@ -401,7 +460,22 @@ export component SettingsWindow inherits Window {
     in-out property <bool> startup-enabled: false;
     in-out property <string> startup-mode: "task";
     in-out property <string> status-message: "设置已连接到 Glide-Dock 主程序。";
-    in-out property <string> diagnostics: "选择“刷新诊断”以查看运行信息。";
+    in-out property <string> diagnostics: "";
+    in-out property <string> diag-version: "";
+    in-out property <string> diag-pid: "";
+    in-out property <string> diag-memory: "";
+    in-out property <string> diag-privilege: "";
+    in-out property <string> diag-uac: "";
+    in-out property <string> diag-guard: "";
+    in-out property <string> diag-explorer-pid: "";
+    in-out property <string> diag-startup: "";
+    in-out property <string> diag-dock-zh-font: "";
+    in-out property <string> diag-dock-en-font: "";
+    in-out property <string> diag-compatibility: "";
+    in-out property <string> diag-shortcut: "";
+    in-out property <string> diag-exe-path: "";
+    in-out property <string> diag-config-path: "";
+    in-out property <string> diag-log-dir: "";
 
     callback settings-changed();
     callback action(string);
@@ -411,11 +485,20 @@ export component SettingsWindow inherits Window {
     callback settings-en-selected(int);
     callback font-download(string);
     callback font-remove(string);
+    callback update-config-changed();
 
 
     init => { root.sync-palette(); }
     changed dark-mode => { root.sync-palette(); }
-    changed page => { settings-scroll.content-y = 0px; }
+    changed page => {
+        settings-scroll.content-y = 0px;
+        if (root.page == 4) {
+            root.action("refresh-diagnostics");
+        }
+        if (root.page == 5) {
+            root.action("auto-check-updates");
+        }
+    }
     function sync-palette() {
         SettingsStyle.dark = root.dark-mode;
         Palette.color-scheme = root.dark-mode ? ColorScheme.dark : ColorScheme.light;
@@ -668,69 +751,245 @@ export component SettingsWindow inherits Window {
                             spacing: 8px;
                             SectionLabel { text: "维护工具"; }
                             ContentCard {
-                                BodyText { text: "设置窗口独立按需启动，关闭设置窗口后即自动释放内存与字体资源，Dock 会继续运行。"; }
+                                HorizontalLayout {
+                                    spacing: 12px;
+                                    alignment: space-between;
+                                    Text {
+                                        text: "运行诊断与目录维护";
+                                        color: SettingsStyle.text;
+                                        font-size: 14px;
+                                        font-weight: 600;
+                                        vertical-alignment: center;
+                                    }
+                                    StatusBadge {
+                                        text: "实时自动同步";
+                                        tone: "good";
+                                    }
+                                }
+                                BodyText { text: "进入本页后各项运行指标会自动实时更新。关闭设置窗口后即自动释放界面内存与字体资源，Dock 主程序会继续在后台轻量运行。"; }
                                 HorizontalLayout {
                                     spacing: 8px;
                                     Button { text: "打开配置目录"; height: 34px; clicked => { root.action("open-config"); } }
                                     Button { text: "打开日志目录"; height: 34px; clicked => { root.action("open-logs"); } }
-                                }
-                                HorizontalLayout {
-                                    spacing: 8px;
-                                    Button { text: "刷新诊断"; height: 34px; clicked => { root.action("refresh-diagnostics"); } }
-                                    Button { text: "复制诊断"; height: 34px; clicked => { root.action("copy-diagnostics"); } }
+                                    Button { text: "复制诊断报告"; height: 34px; primary: true; clicked => { root.action("copy-diagnostics"); } }
                                 }
                             }
-                            SectionLabel { text: "诊断报告"; }
+                            SectionLabel { text: "运行状态"; }
                             ContentCard {
-                                Text { text: root.diagnostics; color: SettingsStyle.text; font-size: 12px; wrap: char-wrap; min-width: 0px; }
+                                DiagRow { label: "当前版本"; value: "v" + (root.diag-version != "" ? root.diag-version : root.app-version); }
+                                DiagRow { label: "主进程 / 内存"; value: "PID " + root.diag-pid + "  ·  工作集 " + root.diag-memory; }
+                                DiagRow { label: "守护 / Explorer"; value: "守护进程：" + root.diag-guard + "  ·  Explorer PID：" + root.diag-explorer-pid; }
+                                DiagRow { label: "运行权限"; value: root.diag-privilege; divider: false; }
+                            }
+                            SectionLabel { text: "环境与字体"; }
+                            ContentCard {
+                                DiagRow { label: "UAC 状态"; value: root.diag-uac; }
+                                DiagRow { label: "开机自启"; value: root.diag-startup; }
+                                DiagRow { label: "兼容性标记"; value: root.diag-compatibility; }
+                                DiagRow { label: "Dock 中文字体"; value: root.diag-dock-zh-font; }
+                                DiagRow { label: "Dock 英文字体"; value: root.diag-dock-en-font; divider: false; }
+                            }
+                            SectionLabel { text: "路径与快捷方式"; }
+                            ContentCard {
+                                DiagRow { label: "程序路径"; value: root.diag-exe-path; }
+                                DiagRow { label: "配置文件"; value: root.diag-config-path; }
+                                DiagRow { label: "日志目录"; value: root.diag-log-dir; }
+                                DiagRow { label: "开始菜单快捷方式"; value: root.diag-shortcut; divider: false; }
                             }
                         }
                         if root.page == 5: VerticalLayout {
                             spacing: 8px;
                             SectionLabel { text: "软件更新"; }
                             ContentCard {
+                                HorizontalLayout {
+                                    spacing: 12px;
+                                    alignment: space-between;
+                                    Text {
+                                        text: root.update-ready
+                                            ? ("新版本 v" + root.update-version + " 已就绪")
+                                            : root.update-downloading
+                                                ? ("正在下载更新 v" + root.update-version)
+                                                : root.update-checking
+                                                    ? "正在检查更新"
+                                                    : "版本与更新状态";
+                                        color: SettingsStyle.text;
+                                        font-size: 14px;
+                                        font-weight: 600;
+                                        vertical-alignment: center;
+                                    }
+                                    StatusBadge {
+                                        text: !root.update-managed
+                                            ? "便携模式"
+                                            : root.update-ready
+                                                ? ("可更新至 v" + root.update-version)
+                                                : root.update-downloading
+                                                    ? (round(root.update-progress * 100) + "%")
+                                                    : root.update-checking
+                                                        ? "检查中"
+                                                        : root.update-version != ""
+                                                            ? ("发现 v" + root.update-version)
+                                                            : ("v" + root.app-version + " 最新");
+                                        tone: root.update-ready
+                                            ? "good"
+                                            : (root.update-downloading || root.update-checking)
+                                                ? "neutral"
+                                                : !root.update-managed
+                                                    ? "warn"
+                                                    : "good";
+                                    }
+                                }
                                 BodyText { text: root.update-message; color: SettingsStyle.text; }
-                                if root.update-managed: VerticalLayout {
-                                    spacing: 5px;
-                                    BodyText { text: "当前版本：v" + root.app-version; }
-                                    if root.update-version != "": BodyText { text: "可用版本：v" + root.update-version; }
-                                    if root.update-source != "": BodyText { text: "下载来源：" + root.update-source; }
-                                    BodyText { text: root.update-cnb-status; }
-                                    BodyText { text: root.update-github-status; }
-                                    BodyText { text: "上次检查：" + root.update-last-check; }
-                                    if root.update-downloading: ProgressIndicator {
+                                if root.update-managed && root.update-downloading: VerticalLayout {
+                                    spacing: 6px;
+                                    ProgressIndicator {
                                         progress: root.update-progress;
                                         indeterminate: root.update-progress == 0;
                                         height: 8px;
                                     }
-                                    if root.update-notes != "": Text {
-                                        text: root.update-notes;
-                                        color: SettingsStyle.muted;
-                                        font-size: 12px;
-                                        wrap: word-wrap;
-                                        max-height: 180px;
-                                        overflow: elide;
+                                }
+                                if root.update-managed: VerticalLayout {
+                                    spacing: 8px;
+                                    Rectangle { height: 1px; background: SettingsStyle.line; }
+                                    DiagRow {
+                                        label: "版本信息";
+                                        value: root.update-version != ""
+                                            ? ("当前 v" + root.app-version + "  →  新版 v" + root.update-version + (root.update-source != "" ? ("（来源：" + root.update-source + "）") : ""))
+                                            : ("当前运行 v" + root.app-version);
+                                    }
+                                    DiagRow {
+                                        label: "CNB 国内源";
+                                        value: root.update-cnb-status;
+                                    }
+                                    DiagRow {
+                                        label: "GitHub 国际源";
+                                        value: root.update-github-status;
+                                    }
+                                    DiagRow {
+                                        label: "上次检查";
+                                        value: root.update-last-check;
+                                        divider: root.update-notes != "";
+                                    }
+                                    if root.update-notes != "": VerticalLayout {
+                                        spacing: 6px;
+                                        Text {
+                                            text: "版本更新说明";
+                                            color: SettingsStyle.text;
+                                            font-size: 12.5px;
+                                            font-weight: 600;
+                                        }
+                                        Text {
+                                            text: root.update-notes;
+                                            color: SettingsStyle.muted;
+                                            font-size: 12px;
+                                            wrap: word-wrap;
+                                            max-height: 180px;
+                                            overflow: elide;
+                                        }
                                     }
                                     HorizontalLayout {
                                         spacing: 8px;
-                                        Button {
-                                            text: root.update-checking ? "正在检查…" : (root.update-downloading ? "正在下载…" : "检查更新");
-                                            enabled: !root.update-checking && !root.update-downloading && !root.update-launching;
-                                            height: 34px;
-                                            clicked => { root.action("check-updates"); }
-                                        }
                                         if root.update-ready: Button {
                                             text: root.update-launching ? "正在启动…" : "确认并开始更新";
+                                            primary: true;
                                             enabled: !root.update-launching;
                                             height: 34px;
                                             clicked => { root.action("install-update"); }
                                         }
+                                        Button {
+                                            text: root.update-checking ? "正在检查…" : (root.update-downloading ? "正在下载…" : "重新检查");
+                                            enabled: !root.update-checking && !root.update-downloading && !root.update-launching;
+                                            height: 34px;
+                                            clicked => { root.action("check-updates"); }
+                                        }
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        Button { text: "CNB 发布页"; height: 34px; clicked => { root.action("open-cnb-releases"); } }
+                                        Button { text: "GitHub 发布页"; height: 34px; clicked => { root.action("open-github-releases"); } }
+                                        Rectangle { horizontal-stretch: 1; background: transparent; }
                                     }
                                 }
                                 if !root.update-managed: HorizontalLayout {
                                     spacing: 8px;
+                                    Button { text: "CNB 国内发布页"; height: 34px; primary: true; clicked => { root.action("open-cnb-releases"); } }
                                     Button { text: "GitHub Releases"; height: 34px; clicked => { root.action("open-github-releases"); } }
-                                    Button { text: "CNB Releases"; height: 34px; clicked => { root.action("open-cnb-releases"); } }
+                                }
+                            }
+                            SectionLabel { text: "更新偏好"; }
+                            ContentCard {
+                                VerticalLayout {
+                                    spacing: 10px;
+                                    HorizontalLayout {
+                                        spacing: 12px;
+                                        alignment: space-between;
+                                        Text {
+                                            text: "每次启动时检查";
+                                            color: SettingsStyle.text;
+                                            font-size: 13px;
+                                            vertical-alignment: center;
+                                        }
+                                        Switch {
+                                            checked <=> root.update-check-on-startup;
+                                            toggled => { root.update-config-changed(); }
+                                        }
+                                    }
+                                    Rectangle { height: 1px; background: SettingsStyle.line; }
+                                    HorizontalLayout {
+                                        spacing: 12px;
+                                        alignment: space-between;
+                                        Text {
+                                            text: "固定时间检查";
+                                            color: SettingsStyle.text;
+                                            font-size: 13px;
+                                            vertical-alignment: center;
+                                        }
+                                        ComboBox {
+                                            width: 168px;
+                                            height: 34px;
+                                            model: ["关闭", "每 1 小时", "每 6 小时", "每 12 小时", "每 24 小时"];
+                                            current-index: root.update-check-interval-hours == 0 ? 0 : root.update-check-interval-hours == 1 ? 1 : root.update-check-interval-hours == 12 ? 3 : root.update-check-interval-hours == 24 ? 4 : 2;
+                                            selected => {
+                                                root.update-check-interval-hours = [0, 1, 6, 12, 24][self.current-index];
+                                                root.update-config-changed();
+                                            }
+                                        }
+                                    }
+                                    Rectangle { height: 1px; background: SettingsStyle.line; }
+                                    HorizontalLayout {
+                                        spacing: 12px;
+                                        alignment: space-between;
+                                        Text {
+                                            text: "更新就绪弹窗通知";
+                                            color: SettingsStyle.text;
+                                            font-size: 13px;
+                                            vertical-alignment: center;
+                                        }
+                                        Switch {
+                                            checked <=> root.update-notify-popup;
+                                            toggled => { root.update-config-changed(); }
+                                        }
+                                    }
+                                    Rectangle { height: 1px; background: SettingsStyle.line; }
+                                    HorizontalLayout {
+                                        spacing: 12px;
+                                        alignment: space-between;
+                                        Text {
+                                            text: "下载线路";
+                                            color: SettingsStyle.text;
+                                            font-size: 13px;
+                                            vertical-alignment: center;
+                                        }
+                                        ComboBox {
+                                            width: 168px;
+                                            height: 34px;
+                                            model: ["智能优选", "CNB 国内源", "GitHub 国际源"];
+                                            current-index: root.update-route-mode == "cnb" ? 1 : root.update-route-mode == "github" ? 2 : 0;
+                                            selected => {
+                                                root.update-route-mode = ["smart", "cnb", "github"][self.current-index];
+                                                root.update-config-changed();
+                                            }
+                                        }
+                                    }
                                 }
                             }
                             ContentCard {

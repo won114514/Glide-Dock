@@ -4,6 +4,7 @@ use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{self, Cursor, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -33,6 +34,7 @@ const MAX_MANIFEST_BYTES: usize = 2 * 1024 * 1024;
 const MAX_FONT_ARCHIVE_BYTES: usize = 160 * 1024 * 1024;
 const MAX_FONT_ENTRY_BYTES: u64 = 80 * 1024 * 1024;
 const MAX_WORKER_PAYLOAD_BYTES: usize = 16 * 1024;
+const CNB_PRIORITY_GRACE: Duration = Duration::from_millis(400);
 
 /// Official Release mirror source providing font manifest and archive assets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -106,39 +108,88 @@ impl RemoteFontManifest {
 /// preferring a matching `tag_hint` release (for example `"v0.4.5"`) and falling back
 /// to the latest release that carries the font manifest.
 pub fn fetch_remote_font_manifest(tag_hint: &str) -> Result<RemoteFontManifest, String> {
+    fetch_remote_font_manifest_with_route(tag_hint, "smart")
+}
+
+/// Fetches the font manifest using `"smart"`, `"cnb"`, or `"github"` route preference.
+pub fn fetch_remote_font_manifest_with_route(
+    tag_hint: &str,
+    route_mode: &str,
+) -> Result<RemoteFontManifest, String> {
     let hint = normalize_tag(tag_hint);
     let hint_cnb = hint.clone();
     let hint_gh = hint;
 
-    let cnb = thread::spawn(move || fetch_manifest_from_source(ReleaseSource::Cnb, &hint_cnb));
-    let github = thread::spawn(move || fetch_manifest_from_source(ReleaseSource::Github, &hint_gh));
+    race_font_manifest_sources(
+        route_mode,
+        move || fetch_manifest_from_source(ReleaseSource::Cnb, &hint_cnb),
+        move || fetch_manifest_from_source(ReleaseSource::Github, &hint_gh),
+    )
+}
 
-    let cnb_res = cnb
-        .join()
-        .unwrap_or_else(|_| Err("CNB 检查线程异常".into()));
-    let gh_res = github
-        .join()
-        .unwrap_or_else(|_| Err("GitHub 检查线程异常".into()));
+fn race_font_manifest_sources<F1, F2>(
+    route_mode: &str,
+    cnb_task: F1,
+    github_task: F2,
+) -> Result<RemoteFontManifest, String>
+where
+    F1: FnOnce() -> Result<RemoteFontManifest, String> + Send + 'static,
+    F2: FnOnce() -> Result<RemoteFontManifest, String> + Send + 'static,
+{
+    let prefer_github = route_mode.trim().eq_ignore_ascii_case("github");
+    let (tx, rx) = mpsc::channel();
+    let tx_cnb = tx.clone();
+    thread::spawn(move || {
+        let _ = tx_cnb.send((ReleaseSource::Cnb, cnb_task()));
+    });
+    thread::spawn(move || {
+        let _ = tx.send((ReleaseSource::Github, github_task()));
+    });
 
-    let mut ok_candidates = Vec::new();
     let mut errors = Vec::new();
-    match cnb_res {
-        Ok(found) => ok_candidates.push(found),
-        Err(error) => errors.push(format!("CNB：{error}")),
-    }
-    match gh_res {
-        Ok(found) => ok_candidates.push(found),
-        Err(error) => errors.push(format!("GitHub：{error}")),
-    }
+    let Ok((first_source, first_result)) = rx.recv() else {
+        return Err("无法连接任何字体发布源".into());
+    };
 
-    ok_candidates.sort_by_key(|candidate| candidate.elapsed);
-    ok_candidates.into_iter().next().ok_or_else(|| {
-        if errors.is_empty() {
-            "无法连接任何字体发布源".into()
-        } else {
-            format!("无法获取 Release 字体清单（{}）", errors.join("；"))
+    match (first_source, first_result) {
+        (ReleaseSource::Cnb, Ok(cnb_manifest)) => {
+            if prefer_github
+                && let Ok((ReleaseSource::Github, Ok(gh_manifest))) =
+                    rx.recv_timeout(CNB_PRIORITY_GRACE)
+            {
+                Ok(gh_manifest)
+            } else {
+                Ok(cnb_manifest)
+            }
         }
-    })
+        (ReleaseSource::Github, Ok(gh_manifest)) => {
+            if !prefer_github
+                && let Ok((ReleaseSource::Cnb, Ok(cnb_manifest))) =
+                    rx.recv_timeout(CNB_PRIORITY_GRACE)
+            {
+                Ok(cnb_manifest)
+            } else {
+                Ok(gh_manifest)
+            }
+        }
+        (source, Err(error)) => {
+            errors.push(format!("{}：{error}", source.label()));
+            match rx.recv() {
+                Ok((_, Ok(manifest))) => Ok(manifest),
+                Ok((other_source, Err(other_err))) => {
+                    errors.push(format!("{}：{other_err}", other_source.label()));
+                    Err(format!(
+                        "无法获取 Release 字体清单（{}）",
+                        errors.join("；")
+                    ))
+                }
+                Err(_) => Err(format!(
+                    "无法获取 Release 字体清单（{}）",
+                    errors.join("；")
+                )),
+            }
+        }
+    }
 }
 
 fn normalize_tag(tag: &str) -> String {
@@ -233,50 +284,55 @@ fn find_latest_tag_with_manifest(source: ReleaseSource) -> Result<String, String
         }
         ReleaseSource::Cnb => {
             let html = http_get(CNB_RELEASES_PAGE, MAX_MANIFEST_BYTES)?;
-            let text = String::from_utf8_lossy(&html);
-            let marker = r#"<script id="__NEXT_DATA__" type="application/json">"#;
-            let Some((_, rest)) = text.split_once(marker) else {
-                return Err("CNB 页面缺少发布数据".into());
-            };
-            let Some((json_str, _)) = rest.split_once("</script>") else {
-                return Err("CNB 页面发布数据不完整".into());
-            };
-            let root: serde_json::Value =
-                serde_json::from_str(json_str).map_err(|error| error.to_string())?;
-            let releases = find_cnb_releases(&root)
-                .ok_or_else(|| "CNB 发布页未包含 Release 列表".to_string())?;
-            for release in releases {
-                if release.get("is_draft").and_then(serde_json::Value::as_bool) == Some(true)
-                    || release
-                        .get("is_prerelease")
-                        .and_then(serde_json::Value::as_bool)
-                        == Some(true)
-                {
-                    continue;
-                }
-                let Some(tag_ref) = release.get("tag_ref").and_then(serde_json::Value::as_str)
-                else {
-                    continue;
-                };
-                let Some(tag) = tag_ref.rsplit('/').next() else {
-                    continue;
-                };
-                let has_manifest = release
-                    .get("assets")
-                    .and_then(serde_json::Value::as_array)
-                    .is_some_and(|assets| {
-                        assets.iter().any(|asset| {
-                            asset.get("name").and_then(serde_json::Value::as_str)
-                                == Some(FONT_MANIFEST_ASSET)
-                        })
-                    });
-                if has_manifest {
-                    return Ok(tag.to_string());
-                }
-            }
-            Err("CNB Release 中尚未上传字体清单".into())
+            parse_latest_cnb_tag_with_manifest(&html)
         }
     }
+}
+
+fn parse_latest_cnb_tag_with_manifest(html: &[u8]) -> Result<String, String> {
+    let text = std::str::from_utf8(html).map_err(|error| format!("CNB 页面编码无效：{error}"))?;
+    let marker = "id=\"__NEXT_DATA__\"";
+    let start = text
+        .find(marker)
+        .and_then(|index| text[index..].find('>').map(|end| index + end + 1))
+        .ok_or_else(|| "CNB 页面缺少发布数据".to_string())?;
+    let end = text[start..]
+        .find("</script>")
+        .map(|index| start + index)
+        .ok_or_else(|| "CNB 页面发布数据不完整".to_string())?;
+    let root: serde_json::Value =
+        serde_json::from_str(&text[start..end]).map_err(|error| error.to_string())?;
+    let releases =
+        find_cnb_releases(&root).ok_or_else(|| "CNB 发布页未包含 Release 列表".to_string())?;
+    for release in releases {
+        if release.get("is_draft").and_then(serde_json::Value::as_bool) == Some(true)
+            || release
+                .get("is_prerelease")
+                .and_then(serde_json::Value::as_bool)
+                == Some(true)
+        {
+            continue;
+        }
+        let Some(tag_ref) = release.get("tag_ref").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        let Some(tag) = tag_ref.rsplit('/').next() else {
+            continue;
+        };
+        let has_manifest = release
+            .get("assets")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|assets| {
+                assets.iter().any(|asset| {
+                    asset.get("name").and_then(serde_json::Value::as_str)
+                        == Some(FONT_MANIFEST_ASSET)
+                })
+            });
+        if has_manifest {
+            return Ok(tag.to_string());
+        }
+    }
+    Err("CNB Release 中尚未上传字体清单".into())
 }
 
 fn find_cnb_releases(value: &serde_json::Value) -> Option<&Vec<serde_json::Value>> {
@@ -298,7 +354,18 @@ pub fn download_and_extract_font(
     remote: &RemoteFontManifest,
     entry: &FontCatalogEntry,
     staging_fonts_root: &Path,
-    mut on_progress: impl FnMut(u8),
+    on_progress: impl FnMut(ReleaseSource, u8),
+) -> Result<PathBuf, String> {
+    download_and_extract_font_with_route(remote, entry, staging_fonts_root, "smart", on_progress)
+}
+
+/// Downloads and verifies a font archive with an explicit `"smart"`, `"cnb"`, or `"github"` route.
+pub fn download_and_extract_font_with_route(
+    remote: &RemoteFontManifest,
+    entry: &FontCatalogEntry,
+    staging_fonts_root: &Path,
+    route_mode: &str,
+    mut on_progress: impl FnMut(ReleaseSource, u8),
 ) -> Result<PathBuf, String> {
     let asset = remote
         .find_asset(&entry.id)
@@ -306,21 +373,27 @@ pub fn download_and_extract_font(
     if !safe_archive_name(&asset.archive) || !safe_relative_dir(&entry.dir) {
         return Err("字体资源名称无效".into());
     }
-    let primary_url = remote.source.asset_url(&remote.tag, &asset.archive);
-    let fallback_url = remote.source.other().asset_url(&remote.tag, &asset.archive);
+    let primary_source = match route_mode.trim().to_ascii_lowercase().as_str() {
+        "cnb" => ReleaseSource::Cnb,
+        "github" => ReleaseSource::Github,
+        _ => remote.source,
+    };
+    let fallback_source = primary_source.other();
+    let primary_url = primary_source.asset_url(&remote.tag, &asset.archive);
+    let fallback_url = fallback_source.asset_url(&remote.tag, &asset.archive);
 
     let archive_bytes = match download_verified_archive(
         &primary_url,
         asset.archive_bytes,
         &asset.sha256,
-        &mut on_progress,
+        &mut |pct| on_progress(primary_source, pct),
     ) {
         Ok(bytes) => bytes,
         Err(primary_err) => download_verified_archive(
             &fallback_url,
             asset.archive_bytes,
             &asset.sha256,
-            &mut on_progress,
+            &mut |pct| on_progress(fallback_source, pct),
         )
         .map_err(|fallback_err| format!("{primary_err}；备用源：{fallback_err}"))?,
     };
@@ -715,6 +788,68 @@ mod tests {
     }
 
     #[test]
+    fn cnb_html_parser_handles_nonce_and_crossorigin_attributes() {
+        let html = format!(
+            r#"<html><script id="__NEXT_DATA__" type="application/json" nonce="abc" crossorigin="anonymous">{}</script></html>"#,
+            serde_json::json!({
+                "props": {
+                    "pageProps": {
+                        "initialState": {
+                            "releases": [
+                                {
+                                    "tag_ref": "refs/tags/v0.4.6",
+                                    "is_draft": false,
+                                    "is_prerelease": false,
+                                    "assets": [
+                                        { "name": FONT_MANIFEST_ASSET }
+                                    ]
+                                }
+                            ]
+                        }
+                    }
+                }
+            })
+        );
+        let tag = parse_latest_cnb_tag_with_manifest(html.as_bytes()).unwrap();
+        assert_eq!(tag, "v0.4.6");
+    }
+
+    #[test]
+    fn manifest_race_returns_cnb_immediately_without_waiting_for_slow_github() {
+        let json = serde_json::json!({
+            "version": 1,
+            "tag": "v0.4.6",
+            "fonts": [{
+                "id": "smiley-sans",
+                "dir": "SmileySans",
+                "archive": "Glide-Dock-font-smiley-sans.zip",
+                "archive_bytes": 1024,
+                "sha256": "a".repeat(64)
+            }]
+        });
+        let manifest = parse_font_manifest(json.to_string().as_bytes()).unwrap();
+        let started = Instant::now();
+        let picked = race_font_manifest_sources(
+            "smart",
+            move || {
+                Ok(RemoteFontManifest {
+                    source: ReleaseSource::Cnb,
+                    tag: "v0.4.6".into(),
+                    manifest,
+                    elapsed: Duration::from_millis(5),
+                })
+            },
+            || {
+                thread::sleep(Duration::from_secs(2));
+                Err("GitHub 超时".into())
+            },
+        )
+        .unwrap();
+        assert_eq!(picked.source, ReleaseSource::Cnb);
+        assert!(started.elapsed() < Duration::from_millis(500));
+    }
+
+    #[test]
     fn worker_action_round_trip_validates_payload() {
         let action = FontWorkerAction::Remove {
             target_root: PathBuf::from(r"C:\Program Files\Glide-Dock\assets\fonts"),
@@ -727,7 +862,9 @@ mod tests {
 
     #[test]
     fn zip_extraction_and_install_rejects_unexpected_files() {
-        let temp = std::env::temp_dir().join(format!("glide-font-zip-test-{}", std::process::id()));
+        let temp = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test-data")
+            .join(format!("glide-font-zip-test-{}", unique_token()));
         let _ = fs::remove_dir_all(&temp);
         fs::create_dir_all(&temp).unwrap();
 
@@ -735,9 +872,9 @@ mod tests {
         let mut cursor = Cursor::new(Vec::new());
         {
             let mut zip = zip::ZipWriter::new(&mut cursor);
-            zip.start_file("evil.exe", zip::write::SimpleFileOptions::default())
+            zip.start_file("unexpected.bin", zip::write::SimpleFileOptions::default())
                 .unwrap();
-            zip.write_all(b"MZ").unwrap();
+            zip.write_all(b"test").unwrap();
             zip.finish().unwrap();
         }
         let catalog = builtin_font_catalog();

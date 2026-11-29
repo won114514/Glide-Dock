@@ -57,6 +57,8 @@ pub enum NoticeKind {
     BuiltinAdminApproval,
     /// Non-built-in process running elevated.
     ElevatedWarning,
+    /// A verified new version has been downloaded and is ready to install.
+    UpdateReady,
 }
 
 impl NoticeKind {
@@ -66,6 +68,7 @@ impl NoticeKind {
         match self {
             Self::BuiltinAdminApproval => "builtin-admin",
             Self::ElevatedWarning => "elevated",
+            Self::UpdateReady => "update-ready",
         }
     }
 
@@ -75,6 +78,7 @@ impl NoticeKind {
         match value.trim() {
             "builtin-admin" => Some(Self::BuiltinAdminApproval),
             "elevated" => Some(Self::ElevatedWarning),
+            "update-ready" => Some(Self::UpdateReady),
             _ => None,
         }
     }
@@ -155,6 +159,55 @@ pub struct SettingsUpdateView {
     pub github_status: String,
     /// Human-readable timestamp of the last check.
     pub last_check_text: String,
+    /// Automatically check for updates every time Glide-Dock starts.
+    #[serde(default)]
+    pub check_on_startup: bool,
+    /// Fixed periodic check interval in hours (`0` = off, `1`, `6`, `12`, `24`).
+    #[serde(default)]
+    pub check_interval_hours: u32,
+    /// Show a popup notification dialog when a new update is ready.
+    #[serde(default)]
+    pub notify_popup: bool,
+    /// Route selection policy (`"smart"`, `"cnb"`, `"github"`).
+    #[serde(default)]
+    pub route_mode: String,
+}
+
+/// Structured runtime diagnostics snapshot for the Diagnostics & Maintenance page.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SettingsDiagnosticsView {
+    /// Application version string.
+    pub version: String,
+    /// Current process ID.
+    pub pid: String,
+    /// Working set memory usage string (e.g. `"12.4 MiB"`).
+    pub memory: String,
+    /// Process privilege level description.
+    pub privilege: String,
+    /// Windows UAC configuration status.
+    pub uac: String,
+    /// Crash guard process state (`"运行中"` / `"未运行"`).
+    pub guard: String,
+    /// Explorer shell process ID.
+    pub explorer_pid: String,
+    /// Autostart status and target description.
+    pub startup: String,
+    /// Active Dock Chinese font description.
+    pub dock_zh_font: String,
+    /// Active Dock English font description.
+    pub dock_en_font: String,
+    /// AppCompat registry layer flag status.
+    pub compatibility: String,
+    /// Start menu shortcut path or status.
+    pub shortcut: String,
+    /// Current executable path.
+    pub exe_path: String,
+    /// Configuration file path.
+    pub config_path: String,
+    /// Log directory path.
+    pub log_dir: String,
+    /// Full plain-text report formatted for clipboard copy.
+    pub report: String,
 }
 
 /// Summary of online font catalog download/removal state for Settings UI.
@@ -179,6 +232,9 @@ pub struct SettingsUpdate {
     pub status: Option<String>,
     /// Optional diagnostics dump.
     pub diagnostics: Option<String>,
+    /// Optional structured diagnostics view.
+    #[serde(default)]
+    pub diagnostics_view: Option<SettingsDiagnosticsView>,
     /// Updated configuration values.
     pub values: Option<SettingsValues>,
     /// Startup toggle + mode.
@@ -213,6 +269,15 @@ pub struct NoticeUpdate {
     pub system_dark: Option<bool>,
     /// Status feedback text (e.g. copy confirmation).
     pub feedback: Option<String>,
+    /// Optional current and target update version (`(current, latest)`).
+    #[serde(default)]
+    pub update_versions: Option<(String, String)>,
+    /// Optional update source and latency description.
+    #[serde(default)]
+    pub update_source: Option<String>,
+    /// Optional cleaned release notes for the update notification dialog.
+    #[serde(default)]
+    pub update_notes: Option<String>,
     /// Whether the notice dialog should be shown/focused.
     pub show: bool,
 }
@@ -247,6 +312,9 @@ pub struct UiBootstrap {
     /// Initial online font manager state and UAC hint.
     #[serde(default)]
     pub font_manage: SettingsFontManageView,
+    /// Initial structured diagnostics snapshot so the page renders immediately without manual refresh.
+    #[serde(default)]
+    pub diagnostics_view: SettingsDiagnosticsView,
 }
 
 /// Messages sent from `glide-settings.exe` -> `glide-dock.exe` via `WM_COPYDATA`.
@@ -292,6 +360,19 @@ pub enum SettingsCommand {
     CopyMotionConfig,
     /// Triggers a manual update check.
     CheckForUpdates,
+    /// Triggers an automatic update check if not recently checked or if a prior check failed.
+    CheckForUpdatesIfNeeded,
+    /// Updates automatic update detection, popup notification, and smart route settings.
+    SetUpdateConfig {
+        /// Check for updates every time Glide-Dock launches.
+        check_on_startup: bool,
+        /// Periodic background check interval in hours (`0`, `1`, `6`, `12`, `24`).
+        check_interval_hours: u32,
+        /// Show an update notification popup when a new release is ready.
+        notify_popup: bool,
+        /// Route preference (`"smart"`, `"cnb"`, `"github"`).
+        route_mode: String,
+    },
     /// Downloads/launches the downloaded update installer.
     InstallUpdate,
     /// Opens CNB releases page.

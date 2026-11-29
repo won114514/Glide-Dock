@@ -26,7 +26,8 @@ const GITHUB_REPOSITORY: &str = "won114514/Glide-Dock";
 const CNB_REPOSITORY: &str = "won114514/Glide-Dock";
 const GITHUB_RELEASES: &str = "https://api.github.com/repos/won114514/Glide-Dock/releases";
 const CNB_RELEASES_PAGE: &str = "https://cnb.cool/won114514/Glide-Dock/-/releases";
-const CHECK_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
+const DEFAULT_CHECK_INTERVAL_HOURS: u32 = 6;
+const UI_AUTO_CHECK_COOLDOWN_SECS: u64 = 60;
 const MAX_METADATA_BYTES: usize = 2 * 1024 * 1024;
 const MAX_CHECKSUM_BYTES: usize = 1024;
 const MAX_INSTALLER_BYTES: usize = 128 * 1024 * 1024;
@@ -74,6 +75,36 @@ impl Source {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
+fn default_interval_hours() -> u32 {
+    DEFAULT_CHECK_INTERVAL_HOURS
+}
+
+fn default_route_mode() -> String {
+    "smart".into()
+}
+
+pub(super) fn normalize_interval_hours(hours: u32) -> u32 {
+    match hours {
+        0 | 1 | 6 | 12 | 24 => hours,
+        _ if hours < 3 => 1,
+        _ if hours < 9 => 6,
+        _ if hours < 18 => 12,
+        _ => 24,
+    }
+}
+
+pub(super) fn normalize_route_mode(mode: &str) -> &'static str {
+    match mode.trim().to_ascii_lowercase().as_str() {
+        "cnb" => "cnb",
+        "github" => "github",
+        _ => "smart",
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct UpdateSnapshot {
     pub managed: bool,
@@ -90,9 +121,21 @@ pub(super) struct UpdateSnapshot {
     pub cnb_status: String,
     pub github_status: String,
     pub last_check_text: String,
+    #[serde(default = "default_true")]
+    pub check_on_startup: bool,
+    #[serde(default = "default_interval_hours")]
+    pub check_interval_hours: u32,
+    #[serde(default = "default_true")]
+    pub notify_popup: bool,
+    #[serde(default = "default_route_mode")]
+    pub route_mode: String,
     last_checked: u64,
     release_tag: String,
     sha256: String,
+    #[serde(default)]
+    notified_version: String,
+    #[serde(skip)]
+    popup_pending: bool,
 }
 
 impl Default for UpdateSnapshot {
@@ -112,9 +155,15 @@ impl Default for UpdateSnapshot {
             cnb_status: "尚未检查".into(),
             github_status: "尚未检查".into(),
             last_check_text: "尚未检查".into(),
+            check_on_startup: true,
+            check_interval_hours: DEFAULT_CHECK_INTERVAL_HOURS,
+            notify_popup: true,
+            route_mode: default_route_mode(),
             last_checked: 0,
             release_tag: String::new(),
             sha256: String::new(),
+            notified_version: String::new(),
+            popup_pending: false,
         }
     }
 }
@@ -122,6 +171,7 @@ impl Default for UpdateSnapshot {
 enum WorkerCommand {
     CheckNow,
     LaunchUpdate,
+    ReloadSchedule,
 }
 
 /// A UI-safe handle to the background update worker.
@@ -134,25 +184,16 @@ pub(super) struct UpdateService {
 impl UpdateService {
     pub(super) fn new(enabled: bool, owner: isize) -> Self {
         let managed = enabled && registered_running_install().is_some();
+        let state_path = state_path()
+            .unwrap_or_else(|| std::env::temp_dir().join("Glide-Dock-update-state.json"));
         let mut initial = load_snapshot();
-        initial.managed = managed;
-        initial.current_version = env!("CARGO_PKG_VERSION").into();
-        if !managed {
-            initial.ready = false;
-            initial.checking = false;
-            initial.downloading = false;
-            initial.status = "便携运行模式不会覆盖更新；请从 GitHub 或 CNB 发布页下载新版。".into();
-        } else if initial.ready && verified_cached_setup(&initial).is_err() {
-            initial.ready = false;
-            initial.status = "已缓存的更新文件不可用，请重新检查更新。".into();
-        } else if initial.last_checked == 0 {
-            initial.status = "尚未检查更新；可立即检查 CNB 与 GitHub。".into();
+        if reconcile_loaded_snapshot(&mut initial, managed, env!("CARGO_PKG_VERSION")) {
+            save_snapshot(&state_path, &initial);
         }
+        initial.last_check_text = format_last_checked(initial.last_checked, unix_now());
         let snapshot = Arc::new(Mutex::new(initial));
         let (commands, receiver) = mpsc::channel();
         let worker_snapshot = Arc::clone(&snapshot);
-        let state_path = state_path()
-            .unwrap_or_else(|| std::env::temp_dir().join("Glide-Dock-update-state.json"));
         thread::Builder::new()
             .name("glide-update-worker".into())
             .spawn(move || update_worker(receiver, worker_snapshot, state_path, managed, owner))
@@ -161,11 +202,40 @@ impl UpdateService {
     }
 
     pub(super) fn snapshot(&self) -> UpdateSnapshot {
-        self.snapshot.lock().unwrap().clone()
+        let mut state = self.snapshot.lock().unwrap().clone();
+        state.last_check_text = format_last_checked(state.last_checked, unix_now());
+        state
     }
 
     pub(super) fn check_now(&self) {
         if self.snapshot().managed {
+            let _ = self.commands.send(WorkerCommand::CheckNow);
+        }
+    }
+
+    pub(super) fn check_if_needed(&self) {
+        let should_trigger = {
+            let state = self.snapshot.lock().unwrap();
+            if !state.managed
+                || state.checking
+                || state.downloading
+                || state.launching
+                || state.ready
+            {
+                false
+            } else {
+                let now = unix_now();
+                let failed_before = state.status.contains("失败")
+                    || state.status.contains("不可用")
+                    || state.cnb_status.contains("失败")
+                    || state.github_status.contains("失败");
+                state.last_checked == 0
+                    || failed_before
+                    || now < state.last_checked
+                    || now - state.last_checked >= UI_AUTO_CHECK_COOLDOWN_SECS
+            }
+        };
+        if should_trigger {
             let _ = self.commands.send(WorkerCommand::CheckNow);
         }
     }
@@ -175,6 +245,181 @@ impl UpdateService {
             let _ = self.commands.send(WorkerCommand::LaunchUpdate);
         }
     }
+
+    pub(super) fn set_config(
+        &self,
+        check_on_startup: bool,
+        check_interval_hours: u32,
+        notify_popup: bool,
+        route_mode: &str,
+    ) {
+        let normalized_hours = normalize_interval_hours(check_interval_hours);
+        let normalized_route = normalize_route_mode(route_mode).to_string();
+        {
+            let mut state = self.snapshot.lock().unwrap();
+            state.check_on_startup = check_on_startup;
+            state.check_interval_hours = normalized_hours;
+            state.notify_popup = notify_popup;
+            state.route_mode = normalized_route;
+            if let Some(path) = state_path() {
+                save_snapshot(&path, &state);
+            }
+        }
+        let _ = self.commands.send(WorkerCommand::ReloadSchedule);
+    }
+
+    pub(super) fn take_pending_popup(&self) -> Option<UpdateSnapshot> {
+        let mut state = self.snapshot.lock().unwrap();
+        if !state.popup_pending || !state.ready || !state.notify_popup {
+            state.popup_pending = false;
+            return None;
+        }
+        state.popup_pending = false;
+        state.notified_version = state.latest_version.clone();
+        if let Some(path) = state_path() {
+            save_snapshot(&path, &state);
+        }
+        let mut copy = state.clone();
+        copy.last_check_text = format_last_checked(copy.last_checked, unix_now());
+        Some(copy)
+    }
+}
+
+fn reconcile_loaded_snapshot(
+    initial: &mut UpdateSnapshot,
+    managed: bool,
+    current_version_str: &str,
+) -> bool {
+    let mut dirty = false;
+    let prev_current = initial.current_version.clone();
+    initial.managed = managed;
+    initial.current_version = current_version_str.to_string();
+    let norm_hours = normalize_interval_hours(initial.check_interval_hours);
+    if norm_hours != initial.check_interval_hours {
+        initial.check_interval_hours = norm_hours;
+        dirty = true;
+    }
+    let norm_route = normalize_route_mode(&initial.route_mode);
+    if norm_route != initial.route_mode {
+        initial.route_mode = norm_route.to_string();
+        dirty = true;
+    }
+
+    if initial.checking || initial.downloading || initial.launching {
+        initial.checking = false;
+        initial.downloading = false;
+        initial.launching = false;
+        dirty = true;
+    }
+
+    let current_ver = Version::parse(current_version_str).ok();
+    let latest_ver = Version::parse(initial.latest_version.trim_start_matches('v')).ok();
+    let outdated_target = match (&current_ver, &latest_ver) {
+        (Some(cur), Some(lat)) => lat <= cur,
+        _ => prev_current != current_version_str,
+    };
+
+    if outdated_target {
+        cleanup_cached_installer(&initial.release_tag);
+        initial.ready = false;
+        initial.progress = 0;
+        initial.latest_version.clear();
+        initial.release_tag.clear();
+        initial.sha256.clear();
+        initial.release_notes.clear();
+        initial.source.clear();
+        initial.notified_version.clear();
+        initial.popup_pending = false;
+        if initial.last_checked > 0 {
+            initial.cnb_status = format!("CNB：v{current_version_str} 已是最新");
+            initial.github_status = format!("GitHub：v{current_version_str} 已是最新");
+            initial.status = format!("当前已是最新版本 v{current_version_str}。");
+        }
+        dirty = true;
+    }
+
+    if !managed {
+        initial.ready = false;
+        initial.checking = false;
+        initial.downloading = false;
+        initial.launching = false;
+        initial.status = "便携运行模式不会覆盖更新；请从 GitHub 或 CNB 发布页下载新版。".into();
+    } else if initial.ready && verified_cached_setup(initial).is_err() {
+        initial.ready = false;
+        initial.progress = 0;
+        initial.status = "已缓存的更新文件不可用，正在准备重新检查更新…".into();
+        dirty = true;
+    } else if initial.ready
+        && initial.notify_popup
+        && !initial.latest_version.is_empty()
+        && initial.notified_version != initial.latest_version
+    {
+        initial.popup_pending = true;
+    } else if initial.last_checked == 0 {
+        initial.status = "正在自动检查 CNB 与 GitHub 更新…".into();
+    } else if !initial.ready
+        && initial.latest_version.is_empty()
+        && !initial.status.contains("已是最新版本")
+    {
+        initial.status = format!("当前已是最新版本 v{current_version_str}。");
+        dirty = true;
+    }
+    dirty
+}
+
+fn cleanup_cached_installer(tag: &str) {
+    if tag.is_empty() {
+        return;
+    }
+    let Some(dir) = updates_directory() else {
+        return;
+    };
+    let exe = dir.join(format!("Glide-Dock-{tag}-Setup.exe"));
+    let sha = dir.join(format!("Glide-Dock-{tag}-Setup.exe.sha256"));
+    let _ = fs::remove_file(exe);
+    let _ = fs::remove_file(sha);
+}
+
+fn format_last_checked(last_checked: u64, now: u64) -> String {
+    if last_checked == 0 {
+        return "尚未检查".into();
+    }
+    let elapsed = now.saturating_sub(last_checked);
+    if elapsed < 60 {
+        "刚刚".into()
+    } else if elapsed < 3600 {
+        format!("{} 分钟前", elapsed / 60)
+    } else if elapsed < 86_400 {
+        format!("{} 小时前", elapsed / 3600)
+    } else {
+        format!("{} 天前", elapsed / 86_400)
+    }
+}
+
+fn clean_release_notes(raw: &str) -> String {
+    let mut lines = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let without_heading = trimmed.trim_start_matches('#').trim();
+        let cleaned = without_heading.replace("**", "").replace('`', "");
+        if cleaned.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with('#') {
+            if !lines.is_empty() {
+                lines.push(String::new());
+            }
+            lines.push(format!("【{cleaned}】"));
+        } else if let Some(bullet) = cleaned.strip_prefix("- ") {
+            lines.push(format!("• {}", bullet.trim()));
+        } else {
+            lines.push(cleaned);
+        }
+    }
+    lines.join("\n")
 }
 
 #[derive(Debug, Clone)]
@@ -234,6 +479,28 @@ fn add_origin_fallback(candidates: &mut Vec<ReleaseCandidate>, version: Version,
     }
 }
 
+fn order_candidates_by_route(candidates: &mut [ReleaseCandidate], route_mode: &str) {
+    let mode = normalize_route_mode(route_mode);
+    candidates.sort_by_key(|candidate| match mode {
+        "cnb" => (u8::from(candidate.source != Source::Cnb), candidate.elapsed),
+        "github" => (
+            u8::from(candidate.source != Source::Github),
+            candidate.elapsed,
+        ),
+        _ => {
+            // Smart route: give domestic CNB mirror a 350ms latency advantage because
+            // CNB object CDN (`asset.cnb.cool`) has much higher domestic throughput
+            // than `objects.githubusercontent.com`, while still picking GitHub if CNB
+            // is unreachable or significantly slower.
+            let adjusted = match candidate.source {
+                Source::Cnb => candidate.elapsed.saturating_sub(Duration::from_millis(350)),
+                Source::Github => candidate.elapsed,
+            };
+            (u8::from(candidate.elapsed == Duration::MAX), adjusted)
+        }
+    });
+}
+
 fn download_with_fallback(
     candidates: &[ReleaseCandidate],
     mut download: impl FnMut(&ReleaseCandidate) -> Result<String, String>,
@@ -256,15 +523,32 @@ fn update_worker(
     owner: isize,
 ) {
     if managed {
-        let last_checked = snapshot.lock().unwrap().last_checked;
-        if should_check(last_checked, unix_now()) {
+        let (check_on_startup, last_checked, interval_hours) = {
+            let state = snapshot.lock().unwrap();
+            (
+                state.check_on_startup,
+                state.last_checked,
+                state.check_interval_hours,
+            )
+        };
+        if check_on_startup || should_check_for_interval(last_checked, unix_now(), interval_hours) {
             check_and_download(&snapshot, &path, owner);
+            notify_owner(owner);
+        } else {
             notify_owner(owner);
         }
     }
 
     loop {
-        match receiver.recv_timeout(CHECK_INTERVAL) {
+        let wait_duration = {
+            let hours = normalize_interval_hours(snapshot.lock().unwrap().check_interval_hours);
+            if hours == 0 {
+                Duration::from_secs(24 * 60 * 60)
+            } else {
+                Duration::from_secs(u64::from(hours) * 3600)
+            }
+        };
+        match receiver.recv_timeout(wait_duration) {
             Ok(WorkerCommand::CheckNow) if managed => {
                 check_and_download(&snapshot, &path, owner);
                 notify_owner(owner);
@@ -272,10 +556,17 @@ fn update_worker(
             Ok(WorkerCommand::LaunchUpdate) if managed => {
                 launch_cached_update(&snapshot, owner);
             }
+            Ok(WorkerCommand::ReloadSchedule) => {}
             Ok(_) => {}
             Err(mpsc::RecvTimeoutError::Timeout) if managed => {
-                check_and_download(&snapshot, &path, owner);
-                notify_owner(owner);
+                let (last_checked, hours) = {
+                    let state = snapshot.lock().unwrap();
+                    (state.last_checked, state.check_interval_hours)
+                };
+                if should_check_for_interval(last_checked, unix_now(), hours) {
+                    check_and_download(&snapshot, &path, owner);
+                    notify_owner(owner);
+                }
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -304,7 +595,12 @@ fn check_and_download(snapshot: &Arc<Mutex<UpdateSnapshot>>, state_file: &Path, 
     for (source, result) in [(Source::Cnb, &cnb), (Source::Github, &github)] {
         let message = match result {
             Ok(Some(candidate)) => {
-                format!("{}：v{} 可用", candidate.source.label(), candidate.version)
+                format!(
+                    "{}：v{} 可用（{} ms）",
+                    candidate.source.label(),
+                    candidate.version,
+                    candidate.elapsed.as_millis().max(1)
+                )
             }
             Ok(None) => format!("{}：未发现稳定版本", source.label()),
             Err((_, error)) => format!("{}：检查失败（{error}）", source.label()),
@@ -355,23 +651,40 @@ fn check_and_download(snapshot: &Arc<Mutex<UpdateSnapshot>>, state_file: &Path, 
     // origin even if its metadata endpoint is unavailable; the expected SHA-256
     // asset must still validate the downloaded installer before it is cached.
     add_origin_fallback(&mut candidates, latest.clone(), &tag);
-    candidates.sort_by_key(|candidate| candidate.elapsed);
+    let route_mode = snapshot.lock().unwrap().route_mode.clone();
+    order_candidates_by_route(&mut candidates, &route_mode);
+    let chosen_primary = candidates[0].source;
+    let chosen_latency = candidates[0].elapsed;
 
     {
         let mut state = snapshot.lock().unwrap();
         state.downloading = true;
         state.latest_version = latest.to_string();
         state.release_tag = tag.clone();
-        state.release_notes = candidates
+        let raw_notes = candidates
             .iter()
-            .find(|candidate| candidate.source == candidates[0].source)
+            .find(|candidate| !candidate.notes.trim().is_empty())
             .map_or_else(String::new, |candidate| candidate.notes.clone());
-        state.status = format!("发现 v{latest}，正在下载并验证安装包…");
+        state.release_notes = clean_release_notes(&raw_notes);
+        state.source = if chosen_latency < Duration::MAX {
+            format!(
+                "{}（{} ms）",
+                chosen_primary.label(),
+                chosen_latency.as_millis().max(1)
+            )
+        } else {
+            chosen_primary.label().into()
+        };
+        state.status = format!(
+            "发现新版本 v{latest}，已优选 {} 线路下载并验证安装包…",
+            chosen_primary.label()
+        );
     }
     notify_owner(owner);
 
     let result = download_with_fallback(&candidates, |candidate| {
         set_source_status(snapshot, candidate.source, "正在下载…");
+        notify_owner(owner);
         let mut last_progress = -1;
         let result = download_verified(candidate, snapshot, owner, &mut last_progress);
         if result.is_err() {
@@ -386,10 +699,21 @@ fn check_and_download(snapshot: &Arc<Mutex<UpdateSnapshot>>, state_file: &Path, 
             state.downloading = false;
             state.ready = true;
             state.progress = 100;
-            state.source = candidate.source.label().into();
+            state.source = if candidate.elapsed < Duration::MAX {
+                format!(
+                    "{}（{} ms）",
+                    candidate.source.label(),
+                    candidate.elapsed.as_millis().max(1)
+                )
+            } else {
+                candidate.source.label().into()
+            };
             state.sha256 = hash;
             state.status = format!("v{latest} 已下载并校验完成，确认后即可安装。");
             set_source_status_locked(&mut state, candidate.source, "下载并校验成功");
+            if state.notify_popup && state.notified_version != state.latest_version {
+                state.popup_pending = true;
+            }
             save_snapshot(state_file, &state);
         }
         Err(failures) => {
@@ -683,6 +1007,7 @@ fn launch_cached_update(snapshot: &Arc<Mutex<UpdateSnapshot>>, owner: isize) {
             }
         }
     };
+    notify_owner(owner);
 
     if !file_sha256(&path).is_ok_and(|hash| sha256_matches(&hash, &expected_hash)) {
         let mut state = snapshot.lock().unwrap();
@@ -727,9 +1052,7 @@ fn load_snapshot() -> UpdateSnapshot {
         .and_then(|path| fs::read(path).ok())
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .unwrap_or_default();
-    if snapshot.last_checked > 0 {
-        snapshot.last_check_text = "此前检查完成".into();
-    }
+    snapshot.last_check_text = format_last_checked(snapshot.last_checked, unix_now());
     snapshot
 }
 
@@ -786,8 +1109,18 @@ fn registered_running_install() -> Option<String> {
     None
 }
 
+#[cfg(test)]
 fn should_check(last_checked: u64, now: u64) -> bool {
-    last_checked == 0 || now < last_checked || now - last_checked >= CHECK_INTERVAL.as_secs()
+    should_check_for_interval(last_checked, now, 24)
+}
+
+fn should_check_for_interval(last_checked: u64, now: u64, interval_hours: u32) -> bool {
+    let hours = normalize_interval_hours(interval_hours);
+    if hours == 0 {
+        return false;
+    }
+    let interval_secs = u64::from(hours) * 3600;
+    last_checked == 0 || now < last_checked || now - last_checked >= interval_secs
 }
 
 fn unix_now() -> u64 {
@@ -1025,11 +1358,72 @@ mod tests {
 
     #[test]
     fn auto_check_is_throttled_for_twenty_four_hours() {
-        let interval = CHECK_INTERVAL.as_secs();
+        let interval = 24 * 3600;
         assert!(should_check(0, 500));
         assert!(!should_check(1_000, 1_000 + interval - 1));
         assert!(should_check(1_000, 1_000 + interval));
         assert!(should_check(2_000, 1_000));
+        assert!(!should_check_for_interval(0, 500, 0));
+        assert!(should_check_for_interval(1_000, 1_000 + 6 * 3600, 6));
+        assert!(!should_check_for_interval(1_000, 1_000 + 6 * 3600 - 1, 6));
+    }
+
+    #[test]
+    fn smart_and_explicit_route_modes_order_candidates_and_keep_fallback() {
+        let mut candidates = vec![
+            candidate(Source::Github, "1.3.0", 120),
+            candidate(Source::Cnb, "1.3.0", 280),
+        ];
+        // Smart mode favors CNB when within the 350ms domestic advantage window.
+        order_candidates_by_route(&mut candidates, "smart");
+        assert_eq!(candidates[0].source, Source::Cnb);
+        assert_eq!(candidates[1].source, Source::Github);
+
+        // Explicit GitHub mode puts GitHub first and CNB as fallback.
+        order_candidates_by_route(&mut candidates, "github");
+        assert_eq!(candidates[0].source, Source::Github);
+        assert_eq!(candidates[1].source, Source::Cnb);
+
+        // Explicit CNB mode puts CNB first and GitHub as fallback.
+        order_candidates_by_route(&mut candidates, "cnb");
+        assert_eq!(candidates[0].source, Source::Cnb);
+        assert_eq!(candidates[1].source, Source::Github);
+    }
+
+    #[test]
+    fn reconciles_stale_ready_snapshot_after_updating_to_latest_version() {
+        let mut stale = UpdateSnapshot {
+            managed: true,
+            checking: false,
+            downloading: false,
+            ready: true,
+            launching: false,
+            progress: 100,
+            status: "v0.4.6 已下载并校验完成，确认后即可安装。".into(),
+            current_version: "0.4.5".into(),
+            latest_version: "0.4.6".into(),
+            release_notes: "notes".into(),
+            source: "CNB".into(),
+            cnb_status: "CNB：下载并校验成功".into(),
+            github_status: "GitHub：v0.4.6 可用".into(),
+            last_check_text: "刚刚".into(),
+            check_on_startup: true,
+            check_interval_hours: 6,
+            notify_popup: true,
+            route_mode: "smart".into(),
+            last_checked: 1_000,
+            release_tag: "v0.4.6".into(),
+            sha256: "a".repeat(64),
+            notified_version: "0.4.6".into(),
+            popup_pending: false,
+        };
+        let changed = reconcile_loaded_snapshot(&mut stale, true, "0.4.6");
+        assert!(changed);
+        assert!(!stale.ready);
+        assert_eq!(stale.progress, 0);
+        assert!(stale.latest_version.is_empty());
+        assert!(stale.release_tag.is_empty());
+        assert!(stale.status.contains("当前已是最新版本 v0.4.6"));
     }
 
     #[test]

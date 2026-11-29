@@ -7,8 +7,8 @@ use dock_core::layout::Metrics;
 use dock_core::models::{Appearance, Behavior, DockFont, MonitorConfig, MotionConfig};
 use dock_core::settings_ipc::{
     COPYDATA_UI_MAGIC, DockToUiEvent, NoticeKind, NoticeUpdate, SettingsCommand,
-    SettingsFontManageView, SettingsUpdate, SettingsUpdateView, SettingsValues, StartupChoice,
-    UiBootstrap, UiLaunchMode,
+    SettingsDiagnosticsView, SettingsFontManageView, SettingsUpdate, SettingsUpdateView,
+    SettingsValues, StartupChoice, UiBootstrap, UiLaunchMode,
 };
 use dock_core::{DEFAULT_BUNDLED_FONT_ID, FOLLOW_ZH_FONT_ID, FontCatalogEntry, SYSTEM_FONT_ID};
 use dock_platform_windows::{
@@ -83,6 +83,10 @@ pub(super) fn update_view_from_snapshot(
         cnb_status: snapshot.cnb_status.clone(),
         github_status: snapshot.github_status.clone(),
         last_check_text: snapshot.last_check_text.clone(),
+        check_on_startup: snapshot.check_on_startup,
+        check_interval_hours: snapshot.check_interval_hours,
+        notify_popup: snapshot.notify_popup,
+        route_mode: snapshot.route_mode.clone(),
     }
 }
 
@@ -135,6 +139,7 @@ impl SettingsHost {
         update_snapshot: &crate::update::UpdateSnapshot,
         font_catalog: &[FontCatalogEntry],
         font_manage: &SettingsFontManageView,
+        diagnostics_view: &SettingsDiagnosticsView,
     ) -> Result<(), SettingsLaunchError> {
         let helper = std::env::current_exe()?.with_file_name("glide-settings.exe");
         if !helper.is_file() {
@@ -163,6 +168,7 @@ impl SettingsHost {
             system_dark: !prefers_light_theme(),
             update_view: update_view_from_snapshot(update_snapshot),
             font_manage: font_manage.clone(),
+            diagnostics_view: diagnostics_view.clone(),
         };
         let payload = serde_json::to_vec(&boot).map_err(std::io::Error::other)?;
         let mut child = Command::new(&helper)
@@ -193,6 +199,7 @@ impl SettingsHost {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn open(
         &mut self,
         owner: HWND,
@@ -201,12 +208,15 @@ impl SettingsHost {
         update_snapshot: &crate::update::UpdateSnapshot,
         font_catalog: &[FontCatalogEntry],
         font_manage: &SettingsFontManageView,
+        diagnostics_view: &SettingsDiagnosticsView,
     ) -> Result<(), SettingsLaunchError> {
         let update = SettingsUpdate {
             values: Some(values.clone()),
             available_fonts: Some(font_catalog.to_vec()),
             font_manage: Some(font_manage.clone()),
             update_view: Some(update_view_from_snapshot(update_snapshot)),
+            diagnostics: Some(diagnostics_view.report.clone()),
+            diagnostics_view: Some(diagnostics_view.clone()),
             show: true,
             ..Default::default()
         };
@@ -221,6 +231,7 @@ impl SettingsHost {
             update_snapshot,
             font_catalog,
             font_manage,
+            diagnostics_view,
         )
     }
 
@@ -234,12 +245,35 @@ impl SettingsHost {
         update_snapshot: &crate::update::UpdateSnapshot,
         font_catalog: &[FontCatalogEntry],
         font_manage: &SettingsFontManageView,
+        diagnostics_view: &SettingsDiagnosticsView,
     ) -> Result<(), SettingsLaunchError> {
         let update = NoticeUpdate {
             kind: Some(kind),
             theme: Some(values.appearance.theme),
             system_dark: Some(!prefers_light_theme()),
             feedback: Some(String::new()),
+            update_versions: if kind == NoticeKind::UpdateReady {
+                Some((
+                    update_snapshot.current_version.clone(),
+                    update_snapshot.latest_version.clone(),
+                ))
+            } else {
+                None
+            },
+            update_source: if kind == NoticeKind::UpdateReady {
+                Some(if update_snapshot.source.is_empty() {
+                    "校验完成".into()
+                } else {
+                    format!("线路 {} · 校验完成", update_snapshot.source)
+                })
+            } else {
+                None
+            },
+            update_notes: if kind == NoticeKind::UpdateReady {
+                Some(update_snapshot.release_notes.clone())
+            } else {
+                None
+            },
             show: true,
         };
         if self.send_event(DockToUiEvent::UpdateNotice(update)) {
@@ -253,6 +287,7 @@ impl SettingsHost {
             update_snapshot,
             font_catalog,
             font_manage,
+            diagnostics_view,
         )
     }
 
@@ -528,6 +563,27 @@ impl DockApp {
     pub(super) fn on_update_worker_ready(&mut self) {
         let snapshot = self.updater.snapshot();
         self.settings.update_update_view(&snapshot);
+        let Some(popup_snapshot) = self.updater.take_pending_popup() else {
+            return;
+        };
+        if !popup_snapshot.ready || popup_snapshot.latest_version.is_empty() {
+            return;
+        }
+        let values = SettingsValues::from_config(&self.config);
+        let font_manage = self.font_service.snapshot();
+        let diagnostics_view = self.settings_diagnostics_view();
+        if let Err(error) = self.settings.open_notice(
+            self.hwnd,
+            NoticeKind::UpdateReady,
+            values,
+            self.store.path(),
+            &popup_snapshot,
+            &self.font_catalog,
+            &font_manage,
+            &diagnostics_view,
+        ) {
+            tracing::warn!(%error, "failed to open update-ready notification");
+        }
     }
 
     pub(super) fn on_font_manage_updated(&mut self) {
@@ -559,6 +615,7 @@ impl DockApp {
         let directory = self.store.path().parent().unwrap_or_else(|| Path::new("."));
         let (ui_zh, ui_en) = read_font_preferences(directory, &self.font_catalog);
         let _ = write_font_preferences(directory, &ui_zh, &ui_en);
+        let diagnostics_view = self.settings_diagnostics_view();
         self.settings.update(SettingsUpdate {
             status: Some(view.status.clone()),
             values: Some(SettingsValues::from_config(&self.config)),
@@ -566,6 +623,8 @@ impl DockApp {
             font_en_id: Some(ui_en),
             available_fonts: Some(self.font_catalog.clone()),
             font_manage: Some(view),
+            diagnostics: Some(diagnostics_view.report.clone()),
+            diagnostics_view: Some(diagnostics_view),
             ..Default::default()
         });
     }
@@ -590,7 +649,15 @@ impl DockApp {
     fn handle_settings_command(&mut self, command: SettingsCommand) {
         match command {
             SettingsCommand::RegisterUiWindow(_) => {}
-            SettingsCommand::Apply(values) => self.apply_settings(*values),
+            SettingsCommand::Apply(values) => {
+                self.apply_settings(*values);
+                let diagnostics_view = self.settings_diagnostics_view();
+                self.settings.update(SettingsUpdate {
+                    diagnostics: Some(diagnostics_view.report.clone()),
+                    diagnostics_view: Some(diagnostics_view),
+                    ..Default::default()
+                });
+            }
             SettingsCommand::OpenConfigDirectory => self.open_config_dir(),
             SettingsCommand::OpenLogDirectory => {
                 let directory = dock_storage::log_dir();
@@ -607,16 +674,22 @@ impl DockApp {
                 values.motion = MotionConfig::default();
                 values.monitor = MonitorConfig::default();
                 self.apply_settings(values);
+                let diagnostics_view = self.settings_diagnostics_view();
                 self.settings.update(SettingsUpdate {
                     values: Some(SettingsValues::from_config(&self.config)),
+                    diagnostics: Some(diagnostics_view.report.clone()),
+                    diagnostics_view: Some(diagnostics_view),
                     ..Default::default()
                 });
             }
             SettingsCommand::Reload => {
                 if self.reload_config() {
+                    let diagnostics_view = self.settings_diagnostics_view();
                     self.settings.update(SettingsUpdate {
                         values: Some(SettingsValues::from_config(&self.config)),
                         status: Some("配置已重新加载。".into()),
+                        diagnostics: Some(diagnostics_view.report.clone()),
+                        diagnostics_view: Some(diagnostics_view),
                         ..Default::default()
                     });
                 } else {
@@ -648,17 +721,19 @@ impl DockApp {
                 }
             }
             SettingsCommand::RefreshDiagnostics => {
-                let diagnostics = self.settings_diagnostics();
+                let diagnostics_view = self.settings_diagnostics_view();
                 self.settings.update(SettingsUpdate {
-                    diagnostics: Some(diagnostics),
-                    status: Some("诊断信息已更新。".into()),
+                    diagnostics: Some(diagnostics_view.report.clone()),
+                    diagnostics_view: Some(diagnostics_view),
                     ..Default::default()
                 });
             }
             SettingsCommand::CopyDiagnostics => {
-                let diagnostics = self.settings_diagnostics();
-                match copy_diagnostics(self.hwnd, &diagnostics) {
+                let diagnostics_view = self.settings_diagnostics_view();
+                match copy_diagnostics(self.hwnd, &diagnostics_view.report) {
                     Ok(()) => self.settings.update(SettingsUpdate {
+                        diagnostics: Some(diagnostics_view.report.clone()),
+                        diagnostics_view: Some(diagnostics_view),
                         status: Some("诊断信息已复制到剪贴板。".into()),
                         ..Default::default()
                     }),
@@ -683,6 +758,29 @@ impl DockApp {
             }
             SettingsCommand::CheckForUpdates => {
                 self.updater.check_now();
+            }
+            SettingsCommand::CheckForUpdatesIfNeeded => {
+                self.updater.check_if_needed();
+            }
+            SettingsCommand::SetUpdateConfig {
+                check_on_startup,
+                check_interval_hours,
+                notify_popup,
+                route_mode,
+            } => {
+                self.updater.set_config(
+                    check_on_startup,
+                    check_interval_hours,
+                    notify_popup,
+                    &route_mode,
+                );
+                self.font_service.set_route_mode(&route_mode);
+                let snapshot = self.updater.snapshot();
+                self.settings.update(SettingsUpdate {
+                    status: Some("更新检测与线路设置已保存。".into()),
+                    update_view: Some(update_view_from_snapshot(&snapshot)),
+                    ..Default::default()
+                });
             }
             SettingsCommand::InstallUpdate => {
                 self.updater.launch_update();
@@ -794,9 +892,12 @@ impl DockApp {
                 state.map_or(mode, |s| s.preferred),
             ),
         };
+        let diagnostics_view = self.settings_diagnostics_view();
         self.settings.update(SettingsUpdate {
             status: Some(status),
             startup: Some((enabled, startup_choice(mode))),
+            diagnostics: Some(diagnostics_view.report.clone()),
+            diagnostics_view: Some(diagnostics_view),
             ..Default::default()
         });
     }
@@ -808,9 +909,12 @@ impl DockApp {
             |error| format!("启动方式偏好无法保存：{error}"),
             |_| "启动方式偏好已保存。".into(),
         );
+        let diagnostics_view = self.settings_diagnostics_view();
         self.settings.update(SettingsUpdate {
             status: Some(status),
             startup: Some((false, startup_choice(mode))),
+            diagnostics: Some(diagnostics_view.report.clone()),
+            diagnostics_view: Some(diagnostics_view),
             ..Default::default()
         });
     }
@@ -838,7 +942,7 @@ impl DockApp {
         }
     }
 
-    fn settings_diagnostics(&self) -> String {
+    pub(super) fn settings_diagnostics_view(&self) -> SettingsDiagnosticsView {
         let executable = std::env::current_exe()
             .map(|path| path.display().to_string())
             .unwrap_or_else(|_| "不可用".into());
@@ -899,19 +1003,23 @@ impl DockApp {
             &self.active_dock_font_en,
             &self.font_catalog,
         );
-        format!(
+        let version = env!("CARGO_PKG_VERSION").to_string();
+        let pid = std::process::id().to_string();
+        let explorer_pid_str = if explorer_pid == 0 {
+            "不可用".to_string()
+        } else {
+            explorer_pid.to_string()
+        };
+        let log_dir_str = log_directory.display().to_string();
+        let report = format!(
             "版本：{}\n进程 ID：{}\n内存工作集：{}\nDock 中文字体：{}\nDock 英文字体：{}\n运行权限：{}\nExplorer 进程 ID：{}\n守护进程：{}\nUAC：{}\n开机启动：{}\n开始菜单快捷方式：{}\n兼容性标记：{}\n程序路径：{}\n配置文件：{}\n日志目录：{}\n",
-            env!("CARGO_PKG_VERSION"),
-            std::process::id(),
+            version,
+            pid,
             memory,
             dock_zh_desc,
             dock_en_desc,
             privilege,
-            if explorer_pid == 0 {
-                "不可用".into()
-            } else {
-                explorer_pid.to_string()
-            },
+            explorer_pid_str,
             guard,
             uac,
             startup,
@@ -919,8 +1027,26 @@ impl DockApp {
             compatibility,
             executable,
             config,
-            log_directory.display()
-        )
+            log_dir_str
+        );
+        SettingsDiagnosticsView {
+            version,
+            pid,
+            memory,
+            privilege: privilege.to_string(),
+            uac,
+            guard: guard.to_string(),
+            explorer_pid: explorer_pid_str,
+            startup,
+            dock_zh_font: dock_zh_desc,
+            dock_en_font: dock_en_desc,
+            compatibility,
+            shortcut,
+            exe_path: executable,
+            config_path: config,
+            log_dir: log_dir_str,
+            report,
+        }
     }
 }
 

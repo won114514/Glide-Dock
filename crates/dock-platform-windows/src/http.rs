@@ -117,10 +117,10 @@ pub fn http_get_with_progress(
     }
     let headers = if host == "api.github.com" {
         "Accept: application/vnd.github+json\r\nUser-Agent: Glide-Dock\r\nAccept-Encoding: identity\r\n"
-    } else if host == "cnb.cool" {
+    } else if host == "cnb.cool" && !path.contains("/releases/download/") {
         "Accept: text/html\r\nAccept-Encoding: identity\r\n"
     } else {
-        "Accept: application/octet-stream\r\nAccept-Encoding: identity\r\n"
+        "Accept: application/octet-stream, */*\r\nAccept-Encoding: identity\r\n"
     }
     .encode_utf16()
     .collect::<Vec<_>>();
@@ -235,11 +235,14 @@ pub fn is_allowed_host(host: &str) -> bool {
             | "cnb.cool"
             | "release-assets.githubusercontent.com"
             | "objects.githubusercontent.com"
+            | "asset.cnb.cool"
             | "cdn.cnb.cool"
             | "assets.cnb.cool"
             | "download.cnb.cool"
             | "cnbcdn.com"
-    ) || host.ends_with(".cnbcdn.com")
+    ) || host.ends_with(".cnb.cool")
+        || host.ends_with(".cnbcdn.com")
+        || host.ends_with(".githubusercontent.com")
 }
 
 fn validate_final_url(request: *mut c_void) -> Result<(), String> {
@@ -304,4 +307,24 @@ fn hex_lower(bytes: &[u8]) -> String {
         output.push(HEX[(byte & 0x0f) as usize] as char);
     }
     output
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn allows_cnb_and_github_redirect_asset_domains() {
+        assert_eq!(
+            split_https_url("https://asset.cnb.cool/assets/t/3ejv11a83qzRQhXeEiJWVfrdgoP").unwrap(),
+            ("asset.cnb.cool", "/assets/t/3ejv11a83qzRQhXeEiJWVfrdgoP")
+        );
+        assert!(is_allowed_host("asset.cnb.cool"));
+        assert!(is_allowed_host("assets.cnb.cool"));
+        assert!(is_allowed_host("cdn.cnb.cool"));
+        assert!(is_allowed_host("sub.cnbcdn.com"));
+        assert!(is_allowed_host("objects.githubusercontent.com"));
+        assert!(!is_allowed_host("evil-cnb.cool"));
+        assert!(!is_allowed_host("attacker.invalid"));
+    }
 }

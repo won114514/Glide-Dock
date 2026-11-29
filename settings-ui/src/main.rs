@@ -14,6 +14,7 @@ use std::process::ExitCode;
 use std::rc::Rc;
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
 use dock_core::fonts::{
     FOLLOW_ZH_FONT_ID, FontCatalogEntry, SYSTEM_FONT_ID, normalize_en_font_id, normalize_font_id,
@@ -21,8 +22,8 @@ use dock_core::fonts::{
 use dock_core::models::{DockFont, DockLayer, HoverPreset, LaunchPreset};
 use dock_core::settings_ipc::{
     COPYDATA_UI_MAGIC, DockToUiEvent, MAX_COPYDATA_BYTES, NoticeKind, NoticeUpdate,
-    SettingsCommand, SettingsFontManageView, SettingsUpdate, SettingsUpdateView, SettingsValues,
-    StartupChoice, UiBootstrap, UiLaunchMode,
+    SettingsCommand, SettingsDiagnosticsView, SettingsFontManageView, SettingsUpdate,
+    SettingsUpdateView, SettingsValues, StartupChoice, UiBootstrap, UiLaunchMode,
 };
 use dock_core::theme::{AccentColor, ThemeMode};
 use dock_platform_windows::fonts::{find_font_by_id, load_font_catalog, resolve_font_files};
@@ -68,9 +69,11 @@ struct UiAppState {
     font_lists: Arc<FontCatalogLists>,
     font_manager: Arc<FontManager>,
     font_manage: SettingsFontManageView,
+    diagnostics_view: SettingsDiagnosticsView,
     app_version: String,
     startup_enabled: bool,
     startup_mode: StartupChoice,
+    _live_timer: slint::Timer,
 }
 
 impl UiAppState {
@@ -147,6 +150,35 @@ fn main() -> ExitCode {
     std::thread::spawn(move || run_ipc_listener(dock_hwnd_arg, ipc_commands));
 
     let latest_values = Arc::new(Mutex::new(boot.values.clone()));
+    let live_timer = slint::Timer::default();
+    live_timer.start(
+        slint::TimerMode::Repeated,
+        Duration::from_secs(2),
+        move || {
+            UI_STATE.with_borrow(|slot| {
+                let Some(state) = slot.as_ref() else {
+                    return;
+                };
+                if !state.settings_open {
+                    return;
+                }
+                let Some(window) = state.settings.as_ref() else {
+                    return;
+                };
+                match window.get_page() {
+                    4 => {
+                        let _ = state.commands.send(SettingsCommand::RefreshDiagnostics);
+                    }
+                    5 => {
+                        let _ = state
+                            .commands
+                            .send(SettingsCommand::CheckForUpdatesIfNeeded);
+                    }
+                    _ => {}
+                }
+            });
+        },
+    );
     let mut state = UiAppState {
         dock_hwnd: dock_hwnd_arg,
         commands: cmd_tx,
@@ -162,9 +194,11 @@ fn main() -> ExitCode {
         font_lists,
         font_manager,
         font_manage: boot.font_manage.clone(),
+        diagnostics_view: boot.diagnostics_view.clone(),
         app_version: boot.app_version.clone(),
         startup_enabled: boot.startup_enabled,
         startup_mode: boot.startup_mode,
+        _live_timer: live_timer,
     };
 
     match boot.mode {
@@ -186,6 +220,7 @@ fn main() -> ExitCode {
                 &state.font_manage,
                 boot.system_dark,
                 &boot.update_view,
+                &state.diagnostics_view,
             ) else {
                 return ExitCode::FAILURE;
             };
@@ -212,6 +247,24 @@ fn main() -> ExitCode {
                     theme: Some(boot.values.appearance.theme),
                     system_dark: Some(boot.system_dark),
                     feedback: Some(String::new()),
+                    update_versions: if kind == NoticeKind::UpdateReady {
+                        Some((
+                            boot.update_view.current_version.clone(),
+                            boot.update_view.latest_version.clone(),
+                        ))
+                    } else {
+                        None
+                    },
+                    update_source: if kind == NoticeKind::UpdateReady {
+                        Some(boot.update_view.source.clone())
+                    } else {
+                        None
+                    },
+                    update_notes: if kind == NoticeKind::UpdateReady {
+                        Some(boot.update_view.release_notes.clone())
+                    } else {
+                        None
+                    },
                     show: true,
                 },
             );
@@ -359,6 +412,9 @@ fn handle_dock_event(event: DockToUiEvent) {
                 if let Some(font_manage) = update.font_manage.as_ref() {
                     state.font_manage = font_manage.clone();
                 }
+                if let Some(diagnostics_view) = update.diagnostics_view.as_ref() {
+                    state.diagnostics_view = diagnostics_view.clone();
+                }
                 if update.font_id.is_some() || update.font_en_id.is_some() {
                     let prev_family = state.font_family.clone();
                     let next_zh = update.font_id.as_deref().unwrap_or(&state.font_id);
@@ -409,6 +465,7 @@ fn handle_dock_event(event: DockToUiEvent) {
                         &state.font_manage,
                         sys_dark,
                         &view,
+                        &state.diagnostics_view,
                     ) {
                         state.settings = Some(window);
                     }
@@ -463,6 +520,7 @@ fn create_settings_window(
     font_manage: &SettingsFontManageView,
     system_dark: bool,
     update_view: &SettingsUpdateView,
+    diagnostics_view: &SettingsDiagnosticsView,
 ) -> Result<SettingsWindow, slint::PlatformError> {
     let window = SettingsWindow::new()?;
     let monitor = metrics_for_window(HWND(dock_hwnd as *mut _));
@@ -477,7 +535,7 @@ fn create_settings_window(
     window.set_startup_mode(startup_mode.as_id().into());
     apply_settings_ui_font_props(&window, font_id, font_en_id, font_family, font_lists, false);
     window.set_status_message("设置已连接到 Glide-Dock 主程序。".into());
-    window.set_diagnostics("选择“刷新诊断”以查看运行信息。".into());
+    apply_diagnostics_view(&window, diagnostics_view);
     apply_update_view(&window, update_view);
 
     window.window().on_close_requested(|| {
@@ -607,6 +665,20 @@ fn create_settings_window(
 
     let weak = window.as_weak();
     let actions = commands.clone();
+    window.on_update_config_changed(move || {
+        let Some(window) = weak.upgrade() else {
+            return;
+        };
+        let _ = actions.send(SettingsCommand::SetUpdateConfig {
+            check_on_startup: window.get_update_check_on_startup(),
+            check_interval_hours: window.get_update_check_interval_hours() as u32,
+            notify_popup: window.get_update_notify_popup(),
+            route_mode: window.get_update_route_mode().to_string(),
+        });
+    });
+
+    let weak = window.as_weak();
+    let actions = commands.clone();
     window.on_action(move |action| {
         if action == "window-minimize" {
             if let Some(window) = weak.upgrade() {
@@ -659,6 +731,7 @@ fn create_settings_window(
             "copy-diagnostics" => SettingsCommand::CopyDiagnostics,
             "copy-motion" => SettingsCommand::CopyMotionConfig,
             "check-updates" => SettingsCommand::CheckForUpdates,
+            "auto-check-updates" => SettingsCommand::CheckForUpdatesIfNeeded,
             "install-update" => SettingsCommand::InstallUpdate,
             "open-cnb-releases" => SettingsCommand::OpenCnbReleases,
             "open-github-releases" => SettingsCommand::OpenGithubReleases,
@@ -698,6 +771,9 @@ fn apply_settings_update(
     }
     if let Some(diagnostics) = update.diagnostics {
         window.set_diagnostics(diagnostics.into());
+    }
+    if let Some(diagnostics_view) = update.diagnostics_view {
+        apply_diagnostics_view(window, &diagnostics_view);
     }
     if let Some((enabled, mode)) = update.startup {
         window.set_startup_enabled(enabled);
@@ -750,6 +826,31 @@ fn apply_update_view(window: &SettingsWindow, update: &SettingsUpdateView) {
     window.set_update_github_status(update.github_status.clone().into());
     window.set_update_last_check(update.last_check_text.clone().into());
     window.set_update_notes(update.release_notes.clone().into());
+    window.set_update_check_on_startup(update.check_on_startup);
+    window.set_update_check_interval_hours(update.check_interval_hours as i32);
+    window.set_update_notify_popup(update.notify_popup);
+    window.set_update_route_mode(update.route_mode.clone().into());
+}
+
+fn apply_diagnostics_view(window: &SettingsWindow, view: &SettingsDiagnosticsView) {
+    if !view.report.is_empty() {
+        window.set_diagnostics(view.report.clone().into());
+    }
+    window.set_diag_version(view.version.clone().into());
+    window.set_diag_pid(view.pid.clone().into());
+    window.set_diag_memory(view.memory.clone().into());
+    window.set_diag_privilege(view.privilege.clone().into());
+    window.set_diag_uac(view.uac.clone().into());
+    window.set_diag_guard(view.guard.clone().into());
+    window.set_diag_explorer_pid(view.explorer_pid.clone().into());
+    window.set_diag_startup(view.startup.clone().into());
+    window.set_diag_dock_zh_font(view.dock_zh_font.clone().into());
+    window.set_diag_dock_en_font(view.dock_en_font.clone().into());
+    window.set_diag_compatibility(view.compatibility.clone().into());
+    window.set_diag_shortcut(view.shortcut.clone().into());
+    window.set_diag_exe_path(view.exe_path.clone().into());
+    window.set_diag_config_path(view.config_path.clone().into());
+    window.set_diag_log_dir(view.log_dir.clone().into());
 }
 
 fn create_notice_dialog(
@@ -794,6 +895,18 @@ fn create_notice_dialog(
         "copy-command" => {
             let _ = actions.send(SettingsCommand::CopyNoticeCommand);
         }
+        "install-update" => {
+            let _ = actions.send(SettingsCommand::InstallUpdate);
+            if let Some(dialog) = weak.upgrade() {
+                let _ = dialog.hide();
+            }
+            UI_STATE.with_borrow_mut(|slot| {
+                if let Some(state) = slot.as_mut() {
+                    state.notice_open = false;
+                    state.maybe_quit_if_all_closed();
+                }
+            });
+        }
         "quit-dock" => {
             let _ = actions.send(SettingsCommand::QuitDock);
             let _ = slint::quit_event_loop();
@@ -813,6 +926,16 @@ fn apply_notice_update(dialog: &NoticeDialog, dock_hwnd: isize, update: NoticeUp
     if let Some(feedback) = update.feedback {
         dialog.set_feedback_message(feedback.into());
     }
+    if let Some((current, latest)) = update.update_versions {
+        dialog.set_update_current_version(current.into());
+        dialog.set_update_latest_version(latest.into());
+    }
+    if let Some(source) = update.update_source {
+        dialog.set_update_source(source.into());
+    }
+    if let Some(notes) = update.update_notes {
+        dialog.set_update_notes(notes.into());
+    }
     if let Some(kind) = update.kind {
         dialog.set_kind(kind.id().into());
     }
@@ -827,6 +950,7 @@ fn apply_notice_update(dialog: &NoticeDialog, dock_hwnd: isize, update: NoticeUp
         let (target_w, target_h) = match kind {
             NoticeKind::BuiltinAdminApproval => (620.0_f32, 540.0_f32),
             NoticeKind::ElevatedWarning => (520.0_f32, 292.0_f32),
+            NoticeKind::UpdateReady => (560.0_f32, 380.0_f32),
         };
         let size = slint::LogicalSize::new(
             target_w.min(available_width),
@@ -1337,12 +1461,20 @@ mod update_view_tests {
             managed: true,
             latest_version: env!("CARGO_PKG_VERSION").into(),
             status: format!("当前已是最新版本 v{}。", env!("CARGO_PKG_VERSION")),
+            check_on_startup: true,
+            check_interval_hours: 6,
+            notify_popup: true,
+            route_mode: "smart".into(),
             ..Default::default()
         };
         apply_update_view(&window, &snapshot);
         assert!(window.get_update_managed());
         assert_eq!(window.get_app_version().as_str(), env!("CARGO_PKG_VERSION"));
         assert!(!window.get_update_checking());
+        assert!(window.get_update_check_on_startup());
+        assert_eq!(window.get_update_check_interval_hours(), 6);
+        assert!(window.get_update_notify_popup());
+        assert_eq!(window.get_update_route_mode().as_str(), "smart");
 
         snapshot.checking = true;
         snapshot.status = "正在检查更新…".into();
@@ -1376,6 +1508,31 @@ mod update_view_tests {
         // Switch UI to About page and confirm all properties bind cleanly.
         window.set_page(5);
         assert_eq!(window.get_page(), 5);
+
+        let diag = SettingsDiagnosticsView {
+            version: env!("CARGO_PKG_VERSION").into(),
+            pid: "1234".into(),
+            memory: "12.5 MiB".into(),
+            privilege: "普通用户权限".into(),
+            uac: "已开启".into(),
+            guard: "运行中".into(),
+            explorer_pid: "4321".into(),
+            startup: "已启用".into(),
+            dock_zh_font: "Windows 系统字体".into(),
+            dock_en_font: "Windows 系统字体（Segoe UI）".into(),
+            compatibility: "未设置".into(),
+            shortcut: r"C:\Glide-Dock.lnk".into(),
+            exe_path: r"C:\Program Files\Glide-Dock\glide-dock.exe".into(),
+            config_path: r"C:\Users\me\AppData\Roaming\Glide-Dock\config.json".into(),
+            log_dir: r"C:\Users\me\AppData\Local\Glide-Dock\logs".into(),
+            report: "版本：0.4.6\n".into(),
+        };
+        apply_diagnostics_view(&window, &diag);
+        window.set_page(4);
+        assert_eq!(window.get_page(), 4);
+        assert_eq!(window.get_diag_pid().as_str(), "1234");
+        assert_eq!(window.get_diag_memory().as_str(), "12.5 MiB");
+        assert_eq!(window.get_diag_guard().as_str(), "运行中");
 
         let catalog = load_font_catalog();
         let lists = FontCatalogLists::from_catalog(&catalog);
@@ -1432,5 +1589,21 @@ mod update_view_tests {
         dialog.set_kind(NoticeKind::ElevatedWarning.id().into());
         assert!(!dialog.get_builtin_mode());
         assert_eq!(dialog.get_dialog_title().as_str(), "检测到管理员权限");
+
+        apply_notice_update(
+            &dialog,
+            0,
+            NoticeUpdate {
+                kind: Some(NoticeKind::UpdateReady),
+                update_versions: Some(("0.4.6".into(), "0.5.0".into())),
+                update_source: Some("线路 CNB".into()),
+                update_notes: Some("• 修复更新下载".into()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(dialog.get_dialog_title().as_str(), "发现新版本");
+        assert_eq!(dialog.get_update_current_version().as_str(), "0.4.6");
+        assert_eq!(dialog.get_update_latest_version().as_str(), "0.5.0");
+        assert_eq!(dialog.get_update_source().as_str(), "线路 CNB");
     }
 }

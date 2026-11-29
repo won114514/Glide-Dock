@@ -10,8 +10,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use dock_core::FontCatalogEntry;
 use dock_core::settings_ipc::SettingsFontManageView;
 use dock_platform_windows::font_release::{
-    FontWorkerAction, RemoteFontManifest, apply_with_optional_elevation, download_and_extract_font,
-    fetch_remote_font_manifest,
+    FontWorkerAction, RemoteFontManifest, apply_with_optional_elevation,
+    download_and_extract_font_with_route, fetch_remote_font_manifest_with_route,
 };
 use dock_platform_windows::{fonts_dir_writable, fonts_root, is_elevated};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
@@ -27,6 +27,7 @@ enum FontTask {
 struct FontManageInner {
     view: SettingsFontManageView,
     manifest: Option<RemoteFontManifest>,
+    route_mode: String,
     catalog_dirty: bool,
     removed_id: Option<String>,
 }
@@ -39,7 +40,7 @@ pub(super) struct FontManageService {
 }
 
 impl FontManageService {
-    pub(super) fn new(owner: isize) -> Self {
+    pub(super) fn new(owner: isize, route_mode: &str) -> Self {
         let (tx, rx) = mpsc::channel();
         let requires_uac = Self::check_requires_uac();
         let inner = Arc::new(Mutex::new(FontManageInner {
@@ -55,6 +56,7 @@ impl FontManageService {
                 requires_uac,
             },
             manifest: None,
+            route_mode: route_mode.to_string(),
             catalog_dirty: false,
             removed_id: None,
         }));
@@ -63,6 +65,15 @@ impl FontManageService {
             .name("glide-font-manager".into())
             .spawn(move || run_worker(rx, worker_inner, owner));
         Self { inner, tx, owner }
+    }
+
+    pub(super) fn set_route_mode(&self, route_mode: &str) {
+        let mut guard = self.inner.lock().unwrap();
+        if guard.route_mode == route_mode {
+            return;
+        }
+        guard.route_mode = route_mode.to_string();
+        guard.manifest = None;
     }
 
     pub(super) fn snapshot(&self) -> SettingsFontManageView {
@@ -135,13 +146,16 @@ fn run_worker(rx: Receiver<FontTask>, inner: Arc<Mutex<FontManageInner>>, owner:
 }
 
 fn handle_download(entry: FontCatalogEntry, inner: &Arc<Mutex<FontManageInner>>, owner: isize) {
+    let (cached, route_mode) = {
+        let guard = inner.lock().unwrap();
+        (guard.manifest.clone(), guard.route_mode.clone())
+    };
     let remote = {
-        let cached = inner.lock().unwrap().manifest.clone();
         if let Some(manifest) = cached {
             Ok(manifest)
         } else {
             update_progress(inner, owner, 5, "正在获取 Release 字体清单…".into());
-            fetch_remote_font_manifest(env!("CARGO_PKG_VERSION"))
+            fetch_remote_font_manifest_with_route(env!("CARGO_PKG_VERSION"), &route_mode)
         }
     };
 
@@ -172,22 +186,24 @@ fn handle_download(entry: FontCatalogEntry, inner: &Arc<Mutex<FontManageInner>>,
             .as_nanos()
     ));
     let mut last_notified_pct = 5u8;
-    let staged_result = download_and_extract_font(&remote, &entry, &staging_root, |pct| {
-        let mapped = 8 + (u16::from(pct) * 78 / 100) as u8;
-        if mapped >= last_notified_pct.saturating_add(3) || pct == 100 {
-            last_notified_pct = mapped;
-            update_progress(
-                inner,
-                owner,
-                i32::from(mapped),
-                format!(
-                    "正在从 {} 下载 {}（{pct}%）",
-                    remote.source.label(),
-                    entry.name
-                ),
-            );
-        }
-    });
+    let staged_result = download_and_extract_font_with_route(
+        &remote,
+        &entry,
+        &staging_root,
+        &route_mode,
+        |source, pct| {
+            let mapped = 8 + (u16::from(pct) * 78 / 100) as u8;
+            if mapped >= last_notified_pct.saturating_add(3) || pct == 100 {
+                last_notified_pct = mapped;
+                update_progress(
+                    inner,
+                    owner,
+                    i32::from(mapped),
+                    format!("正在从 {} 下载 {}（{pct}%）", source.label(), entry.name),
+                );
+            }
+        },
+    );
 
     let staged_dir = match staged_result {
         Ok(path) => path,

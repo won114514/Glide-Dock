@@ -343,7 +343,9 @@ impl DockApp {
         let resolve_service = ResolveService::spawn(hwnd);
         let window_tracker = WindowTracker::install(hwnd);
         let updater = crate::update::UpdateService::new(persist, hwnd.0 as isize);
-        let font_service = crate::font_manager::FontManageService::new(hwnd.0 as isize);
+        let font_route = updater.snapshot().route_mode.clone();
+        let font_service =
+            crate::font_manager::FontManageService::new(hwnd.0 as isize, &font_route);
         let font_catalog = load_font_catalog();
         let dock_font = config.appearance.dock_font.clone();
         let dock_font_en = config.appearance.dock_font_en.clone();
@@ -2223,6 +2225,7 @@ impl DockApp {
             let values = SettingsValues::from_config(&self.config);
             let snapshot = self.updater.snapshot();
             let font_manage = self.font_service.snapshot();
+            let diagnostics_view = self.settings_diagnostics_view();
             if let Err(error) = self.settings.open_notice(
                 self.hwnd,
                 kind,
@@ -2231,6 +2234,7 @@ impl DockApp {
                 &snapshot,
                 &self.font_catalog,
                 &font_manage,
+                &diagnostics_view,
             ) {
                 tracing::error!(%error, "failed to open privilege notice dialog");
             }
@@ -2243,9 +2247,11 @@ impl DockApp {
             return;
         }
         self.font_catalog = load_font_catalog();
+        self.updater.check_if_needed();
         let values = SettingsValues::from_config(&self.config);
         let snapshot = self.updater.snapshot();
         let font_manage = self.font_service.snapshot();
+        let diagnostics_view = self.settings_diagnostics_view();
         if let Err(error) = self.settings.open(
             self.hwnd,
             values,
@@ -2253,6 +2259,7 @@ impl DockApp {
             &snapshot,
             &self.font_catalog,
             &font_manage,
+            &diagnostics_view,
         ) {
             tracing::error!(%error, "failed to open settings");
             self.set_error(format!("无法打开设置窗口：{error}"));

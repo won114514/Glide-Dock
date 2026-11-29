@@ -695,13 +695,14 @@ pub fn install_selected_fonts(
             &remote,
             entry,
             &staging_root,
-            |pct| {
+            |source, pct| {
                 let scaled =
                     5 + base_percent + (u16::from(pct) * u16::from(span_percent) / 100) as u8;
                 report(InstallProgress {
                     percent: scaled.min(98),
                     message: format!(
-                        "正在下载字体（{}/{total}）：{}（{pct}%）",
+                        "正在从 {} 下载字体（{}/{total}）：{}（{pct}%）",
+                        source.label(),
                         index + 1,
                         entry.name
                     ),
