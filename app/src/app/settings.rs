@@ -4,14 +4,16 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use dock_core::layout::Metrics;
-use dock_core::models::{Appearance, Behavior, MonitorConfig, MotionConfig};
+use dock_core::models::{Appearance, Behavior, DockFont, MonitorConfig, MotionConfig};
 use dock_core::settings_ipc::{
-    COPYDATA_UI_MAGIC, DockToUiEvent, NoticeKind, NoticeUpdate, SettingsCommand, SettingsUpdate,
-    SettingsUpdateView, SettingsValues, StartupChoice, UiBootstrap, UiLaunchMode,
+    COPYDATA_UI_MAGIC, DockToUiEvent, NoticeKind, NoticeUpdate, SettingsCommand,
+    SettingsFontManageView, SettingsUpdate, SettingsUpdateView, SettingsValues, StartupChoice,
+    UiBootstrap, UiLaunchMode,
 };
+use dock_core::{DEFAULT_BUNDLED_FONT_ID, FOLLOW_ZH_FONT_ID, FontCatalogEntry, SYSTEM_FONT_ID};
 use dock_platform_windows::{
-    SingleInstance, SingleInstanceOutcome, is_elevated, is_low_integrity, is_window, open_path,
-    prefers_light_theme,
+    SingleInstance, SingleInstanceOutcome, find_catalog_entry, find_font_by_id, is_elevated,
+    is_low_integrity, is_window, load_font_catalog, open_path, prefers_light_theme,
     registry::Key,
     send_copydata,
     startup::{self, StartupMode, StartupState},
@@ -123,6 +125,7 @@ impl SettingsHost {
         true
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn spawn_helper(
         &mut self,
         owner: HWND,
@@ -130,6 +133,8 @@ impl SettingsHost {
         values: SettingsValues,
         config_path: &Path,
         update_snapshot: &crate::update::UpdateSnapshot,
+        font_catalog: &[FontCatalogEntry],
+        font_manage: &SettingsFontManageView,
     ) -> Result<(), SettingsLaunchError> {
         let helper = std::env::current_exe()?.with_file_name("glide-settings.exe");
         if !helper.is_file() {
@@ -144,16 +149,20 @@ impl SettingsHost {
                 executable: None,
             }
         });
+        let (font_id, font_en_id) = read_font_preferences(config_directory, font_catalog);
         let boot = UiBootstrap {
             mode,
             dock_hwnd: owner.0 as isize,
             app_version: env!("CARGO_PKG_VERSION").to_string(),
-            font_id: read_font_preference(config_directory),
+            font_id,
+            font_en_id,
+            available_fonts: font_catalog.to_vec(),
             values,
             startup_enabled: startup_state.enabled,
             startup_mode: startup_choice(startup_state.preferred),
             system_dark: !prefers_light_theme(),
             update_view: update_view_from_snapshot(update_snapshot),
+            font_manage: font_manage.clone(),
         };
         let payload = serde_json::to_vec(&boot).map_err(std::io::Error::other)?;
         let mut child = Command::new(&helper)
@@ -190,9 +199,13 @@ impl SettingsHost {
         values: SettingsValues,
         config_path: &Path,
         update_snapshot: &crate::update::UpdateSnapshot,
+        font_catalog: &[FontCatalogEntry],
+        font_manage: &SettingsFontManageView,
     ) -> Result<(), SettingsLaunchError> {
         let update = SettingsUpdate {
             values: Some(values.clone()),
+            available_fonts: Some(font_catalog.to_vec()),
+            font_manage: Some(font_manage.clone()),
             update_view: Some(update_view_from_snapshot(update_snapshot)),
             show: true,
             ..Default::default()
@@ -206,9 +219,12 @@ impl SettingsHost {
             values,
             config_path,
             update_snapshot,
+            font_catalog,
+            font_manage,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn open_notice(
         &mut self,
         owner: HWND,
@@ -216,6 +232,8 @@ impl SettingsHost {
         values: SettingsValues,
         config_path: &Path,
         update_snapshot: &crate::update::UpdateSnapshot,
+        font_catalog: &[FontCatalogEntry],
+        font_manage: &SettingsFontManageView,
     ) -> Result<(), SettingsLaunchError> {
         let update = NoticeUpdate {
             kind: Some(kind),
@@ -233,6 +251,8 @@ impl SettingsHost {
             values,
             config_path,
             update_snapshot,
+            font_catalog,
+            font_manage,
         )
     }
 
@@ -317,22 +337,70 @@ fn font_preference_path(directory: &Path) -> std::path::PathBuf {
     directory.join("settings-ui.json")
 }
 
-fn read_font_preference(directory: &Path) -> String {
-    std::fs::read(font_preference_path(directory))
+fn read_font_preferences(directory: &Path, catalog: &[FontCatalogEntry]) -> (String, String) {
+    let parsed = std::fs::read(font_preference_path(directory))
         .ok()
-        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-        .and_then(|value| {
-            value
-                .get("FontId")
-                .or_else(|| value.get("fontId"))
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_owned)
-        })
-        .filter(|font| font == "system" || font == "noto-sans-sc")
-        .unwrap_or_else(|| "noto-sans-sc".into())
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
+
+    let raw_zh = parsed.as_ref().and_then(|value| {
+        value
+            .get("FontId")
+            .or_else(|| value.get("fontId"))
+            .and_then(serde_json::Value::as_str)
+    });
+    let raw_en = parsed.as_ref().and_then(|value| {
+        value
+            .get("FontEnId")
+            .or_else(|| value.get("fontEnId"))
+            .and_then(serde_json::Value::as_str)
+    });
+
+    let zh_id = match raw_zh {
+        Some(id) if id.eq_ignore_ascii_case(SYSTEM_FONT_ID) => SYSTEM_FONT_ID.to_string(),
+        Some(id) if find_font_by_id(catalog, id).is_some() => dock_core::normalize_font_id(id),
+        _ if find_font_by_id(catalog, DEFAULT_BUNDLED_FONT_ID).is_some() => {
+            DEFAULT_BUNDLED_FONT_ID.to_string()
+        }
+        _ => SYSTEM_FONT_ID.to_string(),
+    };
+
+    let en_id = match raw_en {
+        Some(id) if id.eq_ignore_ascii_case(SYSTEM_FONT_ID) => SYSTEM_FONT_ID.to_string(),
+        Some(id) if id.eq_ignore_ascii_case(FOLLOW_ZH_FONT_ID) => FOLLOW_ZH_FONT_ID.to_string(),
+        Some(id) if find_font_by_id(catalog, id).is_some() => dock_core::normalize_en_font_id(id),
+        _ => SYSTEM_FONT_ID.to_string(),
+    };
+
+    (zh_id, en_id)
 }
 
-fn write_font_preference(directory: &Path, font_id: &str) -> std::io::Result<()> {
+fn validate_settings_font_pair(
+    zh_id: &str,
+    en_id: &str,
+    catalog: &[FontCatalogEntry],
+) -> (String, String) {
+    let zh = if zh_id.eq_ignore_ascii_case(SYSTEM_FONT_ID) {
+        SYSTEM_FONT_ID.to_string()
+    } else if let Some(entry) = find_font_by_id(catalog, zh_id) {
+        entry.id.clone()
+    } else {
+        SYSTEM_FONT_ID.to_string()
+    };
+
+    let en = if en_id.eq_ignore_ascii_case(SYSTEM_FONT_ID) {
+        SYSTEM_FONT_ID.to_string()
+    } else if en_id.eq_ignore_ascii_case(FOLLOW_ZH_FONT_ID) {
+        FOLLOW_ZH_FONT_ID.to_string()
+    } else if let Some(entry) = find_font_by_id(catalog, en_id) {
+        entry.id.clone()
+    } else {
+        SYSTEM_FONT_ID.to_string()
+    };
+
+    (zh, en)
+}
+
+fn write_font_preferences(directory: &Path, zh_id: &str, en_id: &str) -> std::io::Result<()> {
     std::fs::create_dir_all(directory)?;
     let path = font_preference_path(directory);
     let temporary = path.with_extension("json.tmp");
@@ -345,14 +413,8 @@ fn write_font_preference(directory: &Path, font_id: &str) -> std::io::Result<()>
         .as_object_mut()
         .ok_or_else(|| std::io::Error::other("settings preference is not an object"))?;
     object.insert("Version".into(), serde_json::json!(1));
-    object.insert(
-        "FontId".into(),
-        serde_json::json!(if font_id == "system" {
-            "system"
-        } else {
-            "noto-sans-sc"
-        }),
-    );
+    object.insert("FontId".into(), serde_json::json!(zh_id));
+    object.insert("FontEnId".into(), serde_json::json!(en_id));
     let mut bytes = serde_json::to_vec_pretty(&value).map_err(std::io::Error::other)?;
     bytes.push(b'\n');
     std::fs::write(&temporary, bytes)?;
@@ -363,6 +425,30 @@ fn write_font_preference(directory: &Path, font_id: &str) -> std::io::Result<()>
             Err(error)
         }
     }
+}
+
+fn describe_dock_font_pair(
+    zh: &DockFont,
+    en: &DockFont,
+    catalog: &[FontCatalogEntry],
+) -> (String, String) {
+    let zh_desc = if zh.is_system() {
+        "Windows 系统字体".to_string()
+    } else if let Some(entry) = find_font_by_id(catalog, zh.as_id()) {
+        format!("{} [{}]", entry.name, entry.id)
+    } else {
+        format!("{}（未在目录找到，已回退系统字体）", zh.as_id())
+    };
+    let en_desc = if en.is_system() {
+        "Windows 系统字体（Segoe UI）".to_string()
+    } else if en.is_follow_zh() {
+        "跟随所选中文字体".to_string()
+    } else if let Some(entry) = find_font_by_id(catalog, en.as_id()) {
+        format!("{} [{}]", entry.name, entry.id)
+    } else {
+        format!("{}（未在目录找到，已回退系统字体）", en.as_id())
+    };
+    (zh_desc, en_desc)
 }
 
 fn process_memory_bytes() -> Option<usize> {
@@ -444,6 +530,46 @@ impl DockApp {
         self.settings.update_update_view(&snapshot);
     }
 
+    pub(super) fn on_font_manage_updated(&mut self) {
+        let (view, dirty, removed_id) = self.font_service.take_updates();
+        if !dirty {
+            self.settings.update(SettingsUpdate {
+                font_manage: Some(view),
+                ..Default::default()
+            });
+            return;
+        }
+        self.font_catalog = load_font_catalog();
+        let mut config_changed = false;
+        if let Some(removed) = removed_id.as_deref() {
+            if self.config.appearance.dock_font.as_id() == removed {
+                self.config.appearance.dock_font = DockFont::system();
+                config_changed = true;
+            }
+            if self.config.appearance.dock_font_en.as_id() == removed {
+                self.config.appearance.dock_font_en = DockFont::system();
+                config_changed = true;
+            }
+        }
+        if config_changed {
+            self.config.normalize();
+            let _ = self.store.save(&self.config);
+        }
+        self.sync_dock_font();
+        let directory = self.store.path().parent().unwrap_or_else(|| Path::new("."));
+        let (ui_zh, ui_en) = read_font_preferences(directory, &self.font_catalog);
+        let _ = write_font_preferences(directory, &ui_zh, &ui_en);
+        self.settings.update(SettingsUpdate {
+            status: Some(view.status.clone()),
+            values: Some(SettingsValues::from_config(&self.config)),
+            font_id: Some(ui_zh),
+            font_en_id: Some(ui_en),
+            available_fonts: Some(self.font_catalog.clone()),
+            font_manage: Some(view),
+            ..Default::default()
+        });
+    }
+
     pub(super) fn on_settings_copydata(&mut self, bytes: &[u8]) {
         let Ok(command) = serde_json::from_slice::<SettingsCommand>(bytes) else {
             tracing::warn!("ignoring malformed settings IPC payload");
@@ -508,7 +634,19 @@ impl DockApp {
             SettingsCommand::SetStartupMode(mode) => {
                 self.set_startup_mode(startup_mode_from(mode));
             }
-            SettingsCommand::SetFont(font_id) => self.set_settings_font(font_id),
+            SettingsCommand::SetFonts { zh_id, en_id } => {
+                self.set_settings_fonts(zh_id, en_id);
+            }
+            SettingsCommand::DownloadFont(id) => {
+                if let Some(entry) = find_catalog_entry(&self.font_catalog, &id) {
+                    self.font_service.start_download(entry.clone());
+                }
+            }
+            SettingsCommand::RemoveFont(id) => {
+                if let Some(entry) = find_catalog_entry(&self.font_catalog, &id) {
+                    self.font_service.start_remove(entry.clone());
+                }
+            }
             SettingsCommand::RefreshDiagnostics => {
                 let diagnostics = self.settings_diagnostics();
                 self.settings.update(SettingsUpdate {
@@ -677,19 +815,26 @@ impl DockApp {
         });
     }
 
-    fn set_settings_font(&mut self, font_id: String) {
+    fn set_settings_fonts(&mut self, zh_id: String, en_id: String) {
         let directory = self.store.path().parent().unwrap_or_else(|| Path::new("."));
-        match write_font_preference(directory, &font_id) {
+        let (zh, en) = validate_settings_font_pair(&zh_id, &en_id, &self.font_catalog);
+        match write_font_preferences(directory, &zh, &en) {
             Ok(()) => self.settings.update(SettingsUpdate {
-                font_id: Some(font_id),
-                status: Some("字体偏好已保存。".into()),
+                font_id: Some(zh),
+                font_en_id: Some(en),
+                status: Some("设置窗口字体偏好已保存。".into()),
                 ..Default::default()
             }),
-            Err(error) => self.settings.update(SettingsUpdate {
-                status: Some(format!("字体偏好无法保存：{error}")),
-                font_id: Some(read_font_preference(directory)),
-                ..Default::default()
-            }),
+            Err(error) => {
+                let (fallback_zh, fallback_en) =
+                    read_font_preferences(directory, &self.font_catalog);
+                self.settings.update(SettingsUpdate {
+                    status: Some(format!("设置窗口字体偏好无法保存：{error}")),
+                    font_id: Some(fallback_zh),
+                    font_en_id: Some(fallback_en),
+                    ..Default::default()
+                });
+            }
         }
     }
 
@@ -749,12 +894,18 @@ impl DockApp {
         let compatibility = diagnostic_executable_registry_value();
         let shortcut = diagnostic_start_menu_shortcut();
         let log_directory = dock_storage::log_dir();
+        let (dock_zh_desc, dock_en_desc) = describe_dock_font_pair(
+            &self.active_dock_font,
+            &self.active_dock_font_en,
+            &self.font_catalog,
+        );
         format!(
-            "版本：{}\n进程 ID：{}\n内存工作集：{}\nDock 字体：{}\n运行权限：{}\nExplorer 进程 ID：{}\n守护进程：{}\nUAC：{}\n开机启动：{}\n开始菜单快捷方式：{}\n兼容性标记：{}\n程序路径：{}\n配置文件：{}\n日志目录：{}\n",
+            "版本：{}\n进程 ID：{}\n内存工作集：{}\nDock 中文字体：{}\nDock 英文字体：{}\n运行权限：{}\nExplorer 进程 ID：{}\n守护进程：{}\nUAC：{}\n开机启动：{}\n开始菜单快捷方式：{}\n兼容性标记：{}\n程序路径：{}\n配置文件：{}\n日志目录：{}\n",
             env!("CARGO_PKG_VERSION"),
             std::process::id(),
             memory,
-            self.active_dock_font.label(),
+            dock_zh_desc,
+            dock_en_desc,
             privilege,
             if explorer_pid == 0 {
                 "不可用".into()

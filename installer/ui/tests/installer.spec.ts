@@ -7,7 +7,7 @@ import type { MockOptions } from './mock';
 async function open(page: Page, options: MockOptions = {}) {
   await page.addInitScript(setupMock, options);
   await page.goto('/');
-  await expect(page.locator('#version')).toHaveText('v0.4.5');
+  await expect(page.locator('#version')).toHaveText('v0.4.6');
 }
 async function preferences(page: Page) {
   await expect(page.locator('#primary-button')).toBeEnabled();
@@ -105,6 +105,22 @@ test('app search and selection preserve choices across wizard navigation', async
   await expect(page.locator('#app-list').getByRole('checkbox', { checked: true })).toHaveCount(17);
   await page.locator('#clear-apps').click();
   await expect(page.locator('#app-list').getByRole('checkbox', { checked: true })).toHaveCount(0);
+});
+
+test('optional font selection preserves choices across wizard navigation and submits IDs', async ({ page }) => {
+  await open(page); await preferences(page);
+  await page.locator('#fonts-toggle').click();
+  await page.locator('#select-recommended-fonts').click();
+  await expect(page.locator('#font-list').getByRole('checkbox', { checked: true })).toHaveCount(3);
+  await page.locator('#primary-button').click();
+  await expect(page.locator('#confirm-page')).toBeVisible();
+  await page.locator('#back-button').click();
+  await expect(page.locator('#font-list').getByRole('checkbox', { checked: true })).toHaveCount(3);
+  await page.locator('#primary-button').click();
+  await page.locator('#primary-button').click();
+  await expect(page.locator('#completion-view')).toBeVisible();
+  const call = await page.evaluate(() => (window as any).__calls.find((entry: any) => entry.command === 'start_install'));
+  expect(call.args.options.selected_fonts).toEqual(['noto-sans-sc', 'smiley-sans', 'open-runde']);
 });
 
 test('latest path validation wins and browsing supports Chinese paths', async ({ page }) => {

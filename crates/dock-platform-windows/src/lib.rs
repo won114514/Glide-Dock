@@ -8,7 +8,10 @@
 pub mod com;
 pub mod dragdrop;
 pub mod error;
+pub mod font_release;
+pub mod fonts;
 pub mod glass;
+pub mod http;
 pub mod icons;
 pub mod monitor;
 pub mod process;
@@ -27,6 +30,10 @@ pub mod window;
 pub use com::ComGuard;
 pub use dragdrop::{DropPayload, accept_files, parse_drop};
 pub use error::{PlatformError, Result};
+pub use fonts::{
+    builtin_font_catalog, find_catalog_entry, find_font_by_id, fonts_dir_writable, fonts_root,
+    load_font_catalog, load_font_catalog_from, resolve_font_files, resolve_font_files_from,
+};
 pub use glass::GlassBackdrop;
 pub use icons::{IconImage, IconResult, IconService, WM_ICON_READY, extract_icon};
 pub use monitor::{

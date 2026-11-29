@@ -36,6 +36,34 @@ export async function publishCnb({
   if (!checksumMatch || checksumMatch[1].toLowerCase() !== expectedHash || checksumMatch[2] !== executableName) {
     throw new Error('Installer SHA-256 does not match its checksum file.');
   }
+  const fontFiles = [];
+  const fontManifestName = 'Glide-Dock-fonts-manifest.json';
+  const fontManifestPath = path.resolve(cwd, assetsDirectory, fontManifestName);
+  let fontManifestBytes = null;
+  try {
+    fontManifestBytes = await readFile(fontManifestPath);
+  } catch (error) {
+    if (error?.code !== 'ENOENT') throw error;
+  }
+  if (fontManifestBytes) {
+    let manifest;
+    try { manifest = JSON.parse(fontManifestBytes.toString('utf8')); }
+    catch { throw new Error('Font manifest JSON is invalid.'); }
+    if (manifest?.version !== 1 || !Array.isArray(manifest?.fonts)) {
+      throw new Error('Font manifest format is invalid.');
+    }
+    fontFiles.push({ name: fontManifestName, bytes: fontManifestBytes });
+    for (const font of manifest.fonts) {
+      if (!/^Glide-Dock-font-[a-z0-9-]+\.zip$/.test(font?.archive ?? '') || !/^[a-fA-F0-9]{64}$/.test(font?.sha256 ?? '')) {
+        throw new Error('Font manifest contains an invalid archive entry.');
+      }
+      const archiveBytes = await readFile(path.resolve(cwd, assetsDirectory, font.archive));
+      if (archiveBytes.length !== Number(font.archive_bytes) || sha256(archiveBytes) !== font.sha256.toLowerCase()) {
+        throw new Error('Font archive checksum does not match manifest: ' + font.archive);
+      }
+      fontFiles.push({ name: font.archive, bytes: archiveBytes });
+    }
+  }
   const notes = await readFile(path.resolve(cwd, notesFile ?? ('docs/releases/' + tag + '.md')), 'utf8');
   if (!notes.trim()) throw new Error('Release notes must not be empty.');
   const commit = runGit(['rev-parse', 'HEAD']);
@@ -75,7 +103,7 @@ export async function publishCnb({
     runGit(['push', '--atomic', 'https://cnb.cool/' + repository + '.git',
       'HEAD:refs/heads/' + branch, 'refs/tags/' + tag + ':refs/tags/' + tag]);
   }
-  const files = [{ name: executableName, bytes: executable }, { name: checksumName, bytes: checksum }];
+  const files = [{ name: executableName, bytes: executable }, { name: checksumName, bytes: checksum }, ...fontFiles];
   function verifyAssets(assets) {
     for (const file of files) {
       const asset = assets?.find(asset => asset.name === file.name);

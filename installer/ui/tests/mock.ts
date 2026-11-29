@@ -17,18 +17,24 @@ export interface MockOptions {
 export function setupMock(options: MockOptions = {}) {
   const win = window as any;
   const mode = options.mode ?? 'install';
-  const existing = mode === 'install' ? null : { scope: 'current-user', version: options.updateBlocked === 'same' ? '0.4.5' : options.updateBlocked === 'older' ? '0.5.0' : options.updateBlocked === 'unknown' ? null : '0.4.4', install_directory: 'C:\\Users\\演示用户\\AppData\\Local\\Programs\\Glide-Dock' };
+  const existing = mode === 'install' ? null : { scope: 'current-user', version: options.updateBlocked === 'same' ? '0.4.6' : options.updateBlocked === 'older' ? '0.5.0' : options.updateBlocked === 'unknown' ? null : '0.4.5', install_directory: 'C:\\Users\\演示用户\\AppData\\Local\\Programs\\Glide-Dock' };
   const info = {
-    version: '0.4.5', mode, auto_update: !!options.autoUpdate, payload_ready: mode !== 'uninstall' && !options.missingPayload,
+    version: '0.4.6', mode, auto_update: !!options.autoUpdate, payload_ready: mode !== 'uninstall' && !options.missingPayload,
     update_eligibility: mode === 'update' ? {
       allowed: !options.updateBlocked,
       title: options.updateBlocked === 'same' ? '已安装此版本' : options.updateBlocked === 'older' ? '安装包版本较旧' : options.updateBlocked === 'unknown' ? '无法判断已安装版本' : '准备更新',
-      message: options.updateBlocked ? '请使用更高版本的安装包。卸载请使用 Windows“已安装的应用”。' : '将 Glide-Dock 从 0.4.4 更新到 0.4.5，保留当前设置和 Dock 条目。',
+      message: options.updateBlocked ? '请使用更高版本的安装包。卸载请使用 Windows“已安装的应用”。' : '将 Glide-Dock 从 0.4.5 更新到 0.4.6，保留当前设置和 Dock 条目。',
     } : null,
     install_directory: existing?.install_directory ?? 'C:\\Users\\演示用户\\AppData\\Local\\Programs\\Glide-Dock', existing,
     checks: [{ name: '系统兼容性', passed: true, message: 'Windows 11，64 位系统。' },
       { name: '安装文件', passed: !options.failedCheck, message: options.failedCheck ? '安装包数据不完整，请重新下载。' : '安装文件可用，磁盘空间充足。' }],
     apps: options.emptyApps ? [] : Array.from({ length: 18 }, (_, index) => ({ name: index ? '示例应用 ' + index : '用于检查布局的很长的应用程序名称以及附加说明', path: 'C:\\Apps\\app' + index + '.exe', source: '开始菜单' })),
+    fonts: [
+      { id: 'noto-sans-sc', name: '思源黑体 (Noto Sans SC)', language: 'zh', bundled: true, installed: false },
+      { id: 'smiley-sans', name: '得意黑 (Smiley Sans)', language: 'zh', bundled: true, installed: false },
+      { id: 'open-runde', name: 'Open Runde', language: 'en', bundled: true, installed: false },
+      { id: 'lxgw-wenkai', name: '霞鹜文楷 (LXGW WenKai)', language: 'zh', bundled: false, installed: false },
+    ],
   };
   const calls: any[] = [];
   win.__calls = calls;

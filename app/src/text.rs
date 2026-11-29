@@ -1,12 +1,14 @@
 //! Dock text backend adapter backed by Windows DirectWrite.
 //!
 //! Defaults to `DWRITE_FACTORY_TYPE_SHARED` (zero heap font retention) and can
-//! optionally load the bundled `NotoSansSC-VF.ttf` on user request.
+//! optionally load paired Chinese / English catalog fonts on user request.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
-use dock_core::{Color as ThemeColor, DockFont};
-use dock_platform_windows::{TextRenderer, TextWeight, centered_baseline};
+use dock_core::{Color as ThemeColor, DockFont, FontCatalogEntry};
+use dock_platform_windows::{
+    TextRenderer, TextWeight, centered_baseline, find_font_by_id, resolve_font_files,
+};
 use dock_render::{TextBackend, Weight};
 use tiny_skia::{Pixmap, PremultipliedColorU8};
 
@@ -21,40 +23,52 @@ impl NativeText {
         }
     }
 
-    pub(crate) fn for_dock_font(font: DockFont) -> Self {
-        match font {
-            DockFont::System => Self::system(),
-            DockFont::NotoSansSc => {
-                if let Some(path) = bundled_font_path()
-                    && let Some(renderer) = TextRenderer::from_font_file(&path, "Noto Sans SC")
-                {
-                    return Self { inner: renderer };
-                }
-                tracing::warn!(
-                    "bundled NotoSansSC-VF.ttf unavailable; falling back to Windows system font"
-                );
-                Self::system()
+    pub(crate) fn for_dock_fonts(
+        zh: &DockFont,
+        en: &DockFont,
+        catalog: &[FontCatalogEntry],
+    ) -> Self {
+        let resolve_entry = |font: &DockFont| -> Option<(Vec<PathBuf>, String)> {
+            if font.is_system() || font.is_follow_zh() {
+                return None;
             }
-        }
+            let Some(entry) = find_font_by_id(catalog, font.as_id()) else {
+                tracing::warn!(
+                    font_id = font.as_id(),
+                    "requested Dock font missing from catalog; using system fallback"
+                );
+                return None;
+            };
+            let paths = resolve_font_files(entry);
+            if paths.is_empty() {
+                tracing::warn!(
+                    font_id = font.as_id(),
+                    "Dock font files not found on disk; using system fallback"
+                );
+                return None;
+            }
+            Some((paths, entry.family.clone()))
+        };
+
+        let zh_resolved = resolve_entry(zh);
+        let follow_zh = en.is_follow_zh() && zh_resolved.is_some();
+        let en_resolved = if follow_zh { None } else { resolve_entry(en) };
+        let renderer = TextRenderer::from_paired_fonts(
+            zh_resolved
+                .as_ref()
+                .map(|(paths, family)| (paths.as_slice(), family.as_str())),
+            en_resolved
+                .as_ref()
+                .map(|(paths, family)| (paths.as_slice(), family.as_str())),
+            follow_zh,
+        );
+        Self { inner: renderer }
     }
 
     #[cfg(test)]
     pub(crate) fn uses_custom_font(&self) -> bool {
         self.inner.is_custom()
     }
-}
-
-fn bundled_font_path() -> Option<PathBuf> {
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(directory) = exe.parent()
-    {
-        let installed = directory.join("assets/fonts/NotoSansSC-VF.ttf");
-        if installed.is_file() {
-            return Some(installed);
-        }
-    }
-    let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets/fonts/NotoSansSC-VF.ttf");
-    workspace.is_file().then_some(workspace)
 }
 
 fn map_weight(weight: Weight) -> TextWeight {
@@ -172,9 +186,11 @@ mod tests {
 
     #[test]
     fn renders_light_menu_with_directwrite_text() {
+        let catalog = dock_platform_windows::load_font_catalog();
         let system = NativeText::system();
         assert!(!system.uses_custom_font());
-        let noto = NativeText::for_dock_font(DockFont::NotoSansSc);
+        let noto =
+            NativeText::for_dock_fonts(&DockFont::noto_sans_sc(), &DockFont::system(), &catalog);
         assert!(noto.uses_custom_font());
 
         let mut renderer = Renderer::with_text_backend(Arc::new(noto));

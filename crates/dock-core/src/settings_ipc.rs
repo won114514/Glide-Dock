@@ -4,7 +4,13 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Appearance, Behavior, DockConfig, MonitorConfig, MotionConfig, ThemeMode};
+use crate::{
+    Appearance, Behavior, DockConfig, FontCatalogEntry, MonitorConfig, MotionConfig, ThemeMode,
+};
+
+fn default_system_id() -> String {
+    crate::SYSTEM_FONT_ID.to_string()
+}
 
 /// Magic `COPYDATASTRUCT.dwData` tag identifying Glide-Dock UI JSON frames.
 pub const COPYDATA_UI_MAGIC: usize = 0x4744_5549;
@@ -151,6 +157,21 @@ pub struct SettingsUpdateView {
     pub last_check_text: String,
 }
 
+/// Summary of online font catalog download/removal state for Settings UI.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SettingsFontManageView {
+    /// Whether a font download or elevated install/removal is currently active.
+    pub busy: bool,
+    /// Font catalog ID currently being downloaded or removed (empty when idle).
+    pub active_id: String,
+    /// Download/install progress percentage in `0..=100`.
+    pub progress: i32,
+    /// Localized status banner shown inside the font manager card.
+    pub status: String,
+    /// Whether modifying `<install_dir>/assets/fonts` currently requires UAC elevation.
+    pub requires_uac: bool,
+}
+
 /// Incremental update pushed from `glide-dock.exe` to the open settings window.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SettingsUpdate {
@@ -162,8 +183,17 @@ pub struct SettingsUpdate {
     pub values: Option<SettingsValues>,
     /// Startup toggle + mode.
     pub startup: Option<(bool, StartupChoice)>,
-    /// Active settings UI font id.
+    /// Active settings UI Chinese font id.
     pub font_id: Option<String>,
+    /// Active settings UI English font id.
+    #[serde(default)]
+    pub font_en_id: Option<String>,
+    /// Refreshed catalog entries after installing or removing a font package.
+    #[serde(default)]
+    pub available_fonts: Option<Vec<FontCatalogEntry>>,
+    /// Updated font download/UAC progress snapshot.
+    #[serde(default)]
+    pub font_manage: Option<SettingsFontManageView>,
     /// Whether Windows apps/system theme is dark.
     pub system_dark: Option<bool>,
     /// Latest updater snapshot.
@@ -196,8 +226,14 @@ pub struct UiBootstrap {
     pub dock_hwnd: isize,
     /// Application semantic version shown in Settings -> About.
     pub app_version: String,
-    /// Current settings font id (`"noto-sans-sc"` or `"system"`).
+    /// Current settings Chinese font id (`"noto-sans-sc"`, `"system"`, or catalog id).
     pub font_id: String,
+    /// Current settings English font id (`"system"`, `"follow-zh"`, or catalog id).
+    #[serde(default = "default_system_id")]
+    pub font_en_id: String,
+    /// Discovered fonts available under `assets/fonts/`.
+    #[serde(default)]
+    pub available_fonts: Vec<FontCatalogEntry>,
     /// Initial settings values.
     pub values: SettingsValues,
     /// Whether logon startup is enabled.
@@ -208,6 +244,9 @@ pub struct UiBootstrap {
     pub system_dark: bool,
     /// Initial updater status snapshot.
     pub update_view: SettingsUpdateView,
+    /// Initial online font manager state and UAC hint.
+    #[serde(default)]
+    pub font_manage: SettingsFontManageView,
 }
 
 /// Messages sent from `glide-settings.exe` -> `glide-dock.exe` via `WM_COPYDATA`.
@@ -234,8 +273,17 @@ pub enum SettingsCommand {
     },
     /// Changes logon autostart mode without altering enablement.
     SetStartupMode(StartupChoice),
-    /// Persists settings UI font preference.
-    SetFont(String),
+    /// Persists settings UI Chinese and English font preferences.
+    SetFonts {
+        /// Selected Chinese font ID (`"system"` or catalog ID).
+        zh_id: String,
+        /// Selected English font ID (`"system"`, `"follow-zh"`, or catalog ID).
+        en_id: String,
+    },
+    /// Downloads and installs a font package by catalog ID (using UAC if needed).
+    DownloadFont(String),
+    /// Removes a downloaded font package directory by catalog ID (using UAC if needed).
+    RemoveFont(String),
     /// Requests a fresh runtime diagnostics report.
     RefreshDiagnostics,
     /// Copies runtime diagnostics to the clipboard.

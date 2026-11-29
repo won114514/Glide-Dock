@@ -57,8 +57,9 @@ export async function mirrorGithubRelease({
   const assetsDirectory = path.join(scratch, 'assets');
   await mkdir(assetsDirectory);
   const files = new Map();
-  for (const name of names) {
+  async function downloadVerifiedAsset(name) {
     const asset = release.assets.find(asset => asset.name === name);
+    if (!asset) throw new Error('GitHub release is missing expected asset: ' + name);
     const url = new URL(asset.browser_download_url);
     if (url.origin !== 'https://github.com' || url.pathname !== '/' + githubRepository + '/releases/download/' + tag + '/' + name) {
       throw new Error('GitHub returned an unexpected installer download URL.');
@@ -71,10 +72,31 @@ export async function mirrorGithubRelease({
     if (asset.digest?.startsWith('sha256:') && asset.digest.slice(7) !== hash(bytes)) throw new Error('GitHub asset digest mismatch: ' + name);
     files.set(name, bytes);
     await writeFile(path.join(assetsDirectory, name), bytes);
+    return bytes;
   }
+  for (const name of names) await downloadVerifiedAsset(name);
   const checksum = files.get(names[1]).toString('utf8').trim().match(/^([a-fA-F0-9]{64})\s+\*?(.+)$/);
   if (!checksum || checksum[1].toLowerCase() !== hash(files.get(executableName)) || checksum[2] !== executableName) {
     throw new Error('Downloaded installer does not match its SHA-256 file.');
+  }
+  const fontManifestName = 'Glide-Dock-fonts-manifest.json';
+  if (release.assets.some(asset => asset.name === fontManifestName)) {
+    const manifestBytes = await downloadVerifiedAsset(fontManifestName);
+    let manifest;
+    try { manifest = JSON.parse(manifestBytes.toString('utf8')); }
+    catch { throw new Error('Downloaded font manifest JSON is invalid.'); }
+    if (manifest?.version !== 1 || !Array.isArray(manifest?.fonts)) {
+      throw new Error('Downloaded font manifest format is invalid.');
+    }
+    for (const font of manifest.fonts) {
+      if (!/^Glide-Dock-font-[a-z0-9-]+\.zip$/.test(font?.archive ?? '') || !/^[a-fA-F0-9]{64}$/.test(font?.sha256 ?? '')) {
+        throw new Error('Downloaded font manifest contains an invalid archive entry.');
+      }
+      const archiveBytes = await downloadVerifiedAsset(font.archive);
+      if (archiveBytes.length !== Number(font.archive_bytes) || hash(archiveBytes) !== font.sha256.toLowerCase()) {
+        throw new Error('Downloaded font archive checksum mismatch: ' + font.archive);
+      }
+    }
   }
   const sourceDirectory = path.join(scratch, 'source');
   runGit(['worktree', 'add', '--detach', sourceDirectory, commit]);

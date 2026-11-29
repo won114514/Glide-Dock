@@ -20,6 +20,15 @@ async function fixture(t, options = {}) {
   const executable = Buffer.from('official GitHub build');
   const checksum = (options.badChecksum ? '0'.repeat(64) : hash(executable)) + '  ' + executableName + '\n';
   const files = new Map([[executableName, executable], [executableName + '.sha256', Buffer.from(checksum)]]);
+  if (options.withFonts) {
+    const fontZip = Buffer.from('PK-font-zip-fixture');
+    const manifest = Buffer.from(JSON.stringify({
+      version: 1, tag,
+      fonts: [{ id: 'smiley-sans', dir: 'SmileySans', archive: 'Glide-Dock-font-smiley-sans.zip', archive_bytes: fontZip.length, sha256: options.badFontHash ? '0'.repeat(64) : hash(fontZip) }],
+    }));
+    files.set('Glide-Dock-fonts-manifest.json', manifest);
+    files.set('Glide-Dock-font-smiley-sans.zip', fontZip);
+  }
   const release = { tag_name: tag, draft: false, assets: [...files].map(([name, bytes]) => ({
     name, size: bytes.length, digest: 'sha256:' + (options.badDigest ? '0'.repeat(64) : hash(bytes)),
     browser_download_url: (options.badUrl ? 'https://attacker.example' : 'https://github.com') + '/' + repository + '/releases/download/' + tag + '/' + name,
@@ -139,5 +148,20 @@ test('rejects a GitHub asset digest mismatch', async t => {
 test('rejects an installer URL outside the expected GitHub repository', async t => {
   const f = await fixture(t, { badUrl: true });
   await assert.rejects(mirrorGithubRelease(f.config), /unexpected installer download URL/);
+  assert.equal(f.getPublication(), undefined);
+});
+
+test('mirrors font manifest and font archives alongside the installer', async t => {
+  const f = await fixture(t, { withFonts: true });
+  await mirrorGithubRelease(f.config);
+  const publication = f.getPublication();
+  for (const [name, bytes] of f.files) {
+    assert.deepEqual(await readFile(path.join(publication.assetsDirectory, name)), bytes);
+  }
+});
+
+test('rejects font archive whose hash differs from downloaded font manifest', async t => {
+  const f = await fixture(t, { withFonts: true, badFontHash: true });
+  await assert.rejects(mirrorGithubRelease(f.config), /font archive checksum mismatch/i);
   assert.equal(f.getPublication(), undefined);
 });

@@ -56,6 +56,7 @@ struct SetupInfo {
     existing: Option<InstallRecord>,
     checks: Vec<PreflightCheck>,
     apps: Vec<RecommendedApp>,
+    fonts: Vec<dock_core::FontCatalogEntry>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -325,6 +326,11 @@ fn setup_info(session: State<'_, Session>) -> Result<SetupInfo, String> {
         } else {
             Vec::new()
         },
+        fonts: if session.mode == "install" {
+            dock_platform_windows::builtin_font_catalog()
+        } else {
+            Vec::new()
+        },
     })
 }
 
@@ -367,6 +373,7 @@ fn check_destination(
         launch_after_install: false,
         theme: ThemeMode::System,
         selected_apps: Vec::new(),
+        selected_fonts: Vec::new(),
         update: update || session.mode == "update",
     };
     let path = match engine::resolve_install_target(&options) {
@@ -467,6 +474,13 @@ fn start_install(
             allowed.name == selected.name && same_path(&allowed.path, &selected.path)
         })
     });
+    let catalog = dock_platform_windows::builtin_font_catalog();
+    options.selected_fonts = options
+        .selected_fonts
+        .iter()
+        .map(|id| dock_core::normalize_font_id(id))
+        .filter(|id| catalog.iter().any(|entry| entry.id == *id))
+        .collect();
     start_operation(&session, OperationRequest::Install(options))
 }
 
@@ -671,13 +685,32 @@ fn run_operation(request: OperationRequest, token: &str) -> i32 {
     let mut current_percent = 1;
     let outcome = match request {
         OperationRequest::Install(options) if !UNINSTALL_ONLY => (|| {
+            let has_fonts = !options.selected_fonts.is_empty();
+            let extract_scale = if has_fonts { 45u16 } else { 72u16 };
             engine::install(&options, |progress| {
-                let percent = 4 + (u16::from(progress.percent) * 72 / 100) as u8;
+                let percent = 4 + (u16::from(progress.percent) * extract_scale / 100) as u8;
                 report_operation_progress(token, &mut current_percent, percent, progress.message);
             })
             .map_err(|error| error.to_string())?;
+            let warnings = if has_fonts {
+                engine::install_selected_fonts(
+                    &options.install_directory,
+                    &options.selected_fonts,
+                    |progress| {
+                        let percent = 50 + (u16::from(progress.percent) * 34 / 100) as u8;
+                        report_operation_progress(
+                            token,
+                            &mut current_percent,
+                            percent,
+                            progress.message,
+                        );
+                    },
+                )
+            } else {
+                Vec::new()
+            };
             finish_install(&options, token, &mut current_percent)?;
-            Ok(Vec::new())
+            Ok(warnings)
         })(),
         OperationRequest::Uninstall(request) => (|| {
             let config = dock_storage::config_dir();
@@ -896,6 +929,7 @@ mod routing_tests {
                 launch_after_install: false,
                 theme: ThemeMode::System,
                 selected_apps: Vec::new(),
+                selected_fonts: Vec::new(),
                 update: false,
             })
         }
@@ -1065,6 +1099,7 @@ mod routing_tests {
                 launch_after_install: false,
                 theme: ThemeMode::System,
                 selected_apps: Vec::new(),
+                selected_fonts: Vec::new(),
                 update,
             };
             let args = [

@@ -243,46 +243,76 @@ pub enum DockLayer {
     Topmost,
 }
 
-/// Font backend preference for text rendered inside the Dock itself.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum DockFont {
-    /// Use Windows DirectWrite shared system font cache (`Segoe UI` + OS CJK fallback).
-    ///
-    /// Keeps resident Dock memory minimal (typically under 5 MB).
-    #[default]
-    System,
-    /// Load the bundled variable font (`assets/fonts/NotoSansSC-VF.ttf`).
-    ///
-    /// Increases Dock memory usage noticeably compared to the system font.
-    NotoSansSc,
+/// Font identifier for text rendered inside the Dock itself.
+///
+/// Defaults to `"system"` (Windows DirectWrite shared OS font cache, keeping
+/// resident memory minimal), and accepts `"follow-zh"` (for English slot pairing)
+/// or any catalog ID listed in `assets/fonts/catalog.json` (including `"noto-sans-sc"`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DockFont(String);
+
+impl Default for DockFont {
+    fn default() -> Self {
+        Self::system()
+    }
 }
 
 impl DockFont {
-    /// Stable identifier used in config, settings UI, and diagnostics.
+    /// Reserved identifier selecting the Windows system font stack (`Segoe UI` / Microsoft YaHei).
+    pub const SYSTEM_ID: &'static str = crate::fonts::SYSTEM_FONT_ID;
+
+    /// Default bundled Chinese font identifier (`assets/fonts/NotoSansSC/`).
+    pub const DEFAULT_BUNDLED_ID: &'static str = crate::fonts::DEFAULT_BUNDLED_FONT_ID;
+
+    /// Reserved English-slot identifier indicating English text follows the selected Chinese font.
+    pub const FOLLOW_ZH_ID: &'static str = crate::fonts::FOLLOW_ZH_FONT_ID;
+
+    /// Creates the default system font selector.
     #[must_use]
-    pub const fn as_id(self) -> &'static str {
-        match self {
-            Self::System => "system",
-            Self::NotoSansSc => "noto-sans-sc",
-        }
+    pub fn system() -> Self {
+        Self(Self::SYSTEM_ID.to_string())
     }
 
-    /// Parses a UI or configuration identifier, falling back to [`Self::System`].
+    /// Creates the bundled Noto Sans SC font selector.
+    #[must_use]
+    pub fn noto_sans_sc() -> Self {
+        Self(Self::DEFAULT_BUNDLED_ID.to_string())
+    }
+
+    /// Creates the `"follow-zh"` selector for English text pairing.
+    #[must_use]
+    pub fn follow_zh() -> Self {
+        Self(Self::FOLLOW_ZH_ID.to_string())
+    }
+
+    /// Returns the normalized identifier persisted in `config.json`.
+    #[must_use]
+    pub fn as_id(&self) -> &str {
+        &self.0
+    }
+
+    /// Parses a UI or configuration identifier, falling back to `"system"` when empty.
     #[must_use]
     pub fn from_id(value: &str) -> Self {
-        match value {
-            "noto-sans-sc" => Self::NotoSansSc,
-            _ => Self::System,
-        }
+        Self(crate::fonts::normalize_font_id(value))
     }
 
-    /// Human-readable label shown in diagnostics.
+    /// Parses an English font slot identifier (`"system"`, `"follow-zh"`, or catalog ID).
     #[must_use]
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::System => "Windows 系统字体（DirectWrite 共享缓存 · 省内存）",
-            Self::NotoSansSc => "内置中文字体（Noto Sans SC · 额外映射与缓存开销）",
-        }
+    pub fn from_en_id(value: &str) -> Self {
+        Self(crate::fonts::normalize_en_font_id(value))
+    }
+
+    /// Returns `true` when this selector points to the OS system font stack.
+    #[must_use]
+    pub fn is_system(&self) -> bool {
+        self.0 == Self::SYSTEM_ID
+    }
+
+    /// Returns `true` when this selector follows the active Chinese font.
+    #[must_use]
+    pub fn is_follow_zh(&self) -> bool {
+        self.0 == Self::FOLLOW_ZH_ID
     }
 }
 
@@ -334,9 +364,12 @@ pub struct Appearance {
     pub frosted_glass: bool,
     /// Prefer hardware rendering for the main Dock window.
     pub gpu_acceleration: bool,
-    /// Font used for labels and context menus rendered inside the Dock.
+    /// Chinese/CJK font used for labels and context menus rendered inside the Dock.
     #[serde(default)]
     pub dock_font: DockFont,
+    /// Independent Latin/English font used inside the Dock (`"system"`, `"follow-zh"`, or catalog ID).
+    #[serde(default)]
+    pub dock_font_en: DockFont,
 }
 
 impl Default for Appearance {
@@ -354,7 +387,8 @@ impl Default for Appearance {
             edge_margin: 10.0,
             frosted_glass: true,
             gpu_acceleration: false,
-            dock_font: DockFont::System,
+            dock_font: DockFont::system(),
+            dock_font_en: DockFont::system(),
         }
     }
 }
@@ -368,6 +402,8 @@ impl Appearance {
         self.corner_radius = clamp_finite(self.corner_radius, 0.0, 64.0, 20.0);
         self.opacity = clamp_finite(self.opacity, 0.2, 1.0, 0.78);
         self.edge_margin = clamp_finite(self.edge_margin, 0.0, 200.0, 10.0);
+        self.dock_font = DockFont::from_id(self.dock_font.as_id());
+        self.dock_font_en = DockFont::from_en_id(self.dock_font_en.as_id());
     }
 }
 
@@ -1121,20 +1157,24 @@ mod tests {
 
     #[test]
     fn dock_font_defaults_to_system_and_unknowns_fall_back() {
-        assert_eq!(Appearance::default().dock_font, DockFont::System);
+        assert_eq!(Appearance::default().dock_font, DockFont::system());
+        assert_eq!(Appearance::default().dock_font_en, DockFont::system());
 
         let legacy: Appearance = serde_json::from_str("{}").expect("legacy appearance");
-        assert_eq!(legacy.dock_font, DockFont::System);
+        assert_eq!(legacy.dock_font, DockFont::system());
+        assert_eq!(legacy.dock_font_en, DockFont::system());
 
         let mut config = DockConfig::default();
-        config.appearance.dock_font = DockFont::NotoSansSc;
-        let saved = serde_json::to_string(&config).expect("serialize dock font");
-        let reloaded: DockConfig = serde_json::from_str(&saved).expect("deserialize dock font");
-        assert_eq!(reloaded.appearance.dock_font, DockFont::NotoSansSc);
+        config.appearance.dock_font = DockFont::from_id("LXGW-WenKai");
+        config.appearance.dock_font_en = DockFont::from_en_id("open-runde");
+        let saved = serde_json::to_string(&config).expect("serialize dock fonts");
+        let reloaded: DockConfig = serde_json::from_str(&saved).expect("deserialize dock fonts");
+        assert_eq!(reloaded.appearance.dock_font.as_id(), "lxgw-wenkai");
+        assert_eq!(reloaded.appearance.dock_font_en.as_id(), "open-runde");
 
-        let unknown: DockFont = serde_json::from_str("\"comic-sans\"").expect("fallback");
-        assert_eq!(unknown, DockFont::System);
-        assert_eq!(DockFont::from_id("unknown"), DockFont::System);
-        assert_eq!(DockFont::from_id("noto-sans-sc"), DockFont::NotoSansSc);
+        assert_eq!(DockFont::from_id(""), DockFont::system());
+        assert_eq!(DockFont::from_id("System"), DockFont::system());
+        assert_eq!(DockFont::from_id("noto-sans-sc"), DockFont::noto_sans_sc());
+        assert_eq!(DockFont::from_en_id("follow-zh"), DockFont::follow_zh());
     }
 }

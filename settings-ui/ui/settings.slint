@@ -3,6 +3,13 @@ import { SettingsStyle } from "styles.slint";
 import { WindowControls } from "window-controls.slint";
 export { NoticeDialog } from "notice-dialog.slint";
 
+export struct FontCatalogItem {
+    id: string,
+    name: string,
+    badge: string,
+    installed: bool,
+}
+
 component SettingCard inherits Rectangle {
     in property <string> title;
     in property <string> description;
@@ -88,11 +95,48 @@ component ContentCard inherits Rectangle {
     content := VerticalLayout { padding: 16px; spacing: 12px; @children }
 }
 
-component DockFontCard inherits Rectangle {
-    in-out property <string> dock-font: "system";
-    callback edited();
-    property <bool> stacked: self.width < 560px;
-    property <length> control-width: 244px;
+component FontPairRow inherits Rectangle {
+    in property <string> label;
+    in property <[string]> model;
+    in property <int> current-index;
+    in property <length> control-width: 280px;
+    in property <bool> stacked;
+    callback selected(int);
+    min-width: 0px;
+    preferred-height: root.stacked ? 66px : 34px;
+    height: self.preferred-height;
+
+    Text {
+        x: 0px;
+        y: root.stacked ? 0px : (parent.height - self.height) / 2;
+        width: root.stacked ? parent.width : max(0px, parent.width - root.control-width - 16px);
+        text: root.label;
+        color: SettingsStyle.text;
+        font-size: 13px;
+        vertical-alignment: center;
+        wrap: word-wrap;
+    }
+    ComboBox {
+        x: root.stacked ? 0px : parent.width - root.control-width;
+        y: root.stacked ? 26px : 0px;
+        width: root.stacked ? parent.width : root.control-width;
+        height: 34px;
+        model: root.model;
+        current-index: root.current-index;
+        selected(_) => { root.selected(self.current-index); }
+    }
+}
+
+component FontPairCard inherits Rectangle {
+    in property <string> title;
+    in property <string> description;
+    in property <[string]> zh-labels: ["系统默认（Segoe UI / 微软雅黑）"];
+    in property <int> zh-index: 0;
+    in property <[string]> en-labels: ["系统默认（Segoe UI）"];
+    in property <int> en-index: 0;
+    callback zh-selected(int);
+    callback en-selected(int);
+    property <bool> stacked: self.width < 580px;
     min-width: 0px;
     preferred-height: content.preferred-height;
     height: self.preferred-height;
@@ -105,61 +149,148 @@ component DockFontCard inherits Rectangle {
     content := VerticalLayout {
         padding: 16px;
         spacing: 10px;
-        Rectangle {
-            min-width: 0px;
-            preferred-height: root.stacked ? font-info.preferred-height + 46px : max(34px, font-info.preferred-height);
-            height: self.preferred-height;
-            font-info := VerticalLayout {
-                x: 0px;
-                y: root.stacked ? 0px : (parent.height - self.height) / 2;
-                width: root.stacked ? parent.width : max(0px, parent.width - root.control-width - 20px);
-                height: self.preferred-height;
-                spacing: 4px;
-                Text { text: "Dock 字体"; color: SettingsStyle.text; font-size: 14px; font-weight: 600; wrap: word-wrap; }
-                Text {
-                    text: "控制 Dock 图标悬停提示、右键菜单与托盘菜单使用的字体，与下方设置窗口字体相互独立。";
-                    color: SettingsStyle.muted;
-                    font-size: 12px;
-                    wrap: word-wrap;
-                }
-            }
-            ComboBox {
-                x: root.stacked ? 0px : parent.width - root.control-width;
-                y: root.stacked ? font-info.height + 12px : (parent.height - 34px) / 2;
-                width: root.stacked ? parent.width : root.control-width;
-                height: 34px;
-                model: ["Windows 系统字体（省内存 · 推荐）", "内置中文字体（占用更多内存）"];
-                current-index: root.dock-font == "noto-sans-sc" ? 1 : 0;
-                selected => {
-                    root.dock-font = self.current-index == 1 ? "noto-sans-sc" : "system";
-                    root.edited();
-                }
-            }
-        }
-        Rectangle {
-            min-width: 0px;
-            preferred-height: dock-font-notice.preferred-height + 20px;
-            height: self.preferred-height;
-            border-radius: 6px;
-            border-width: 1px;
-            background: root.dock-font == "noto-sans-sc"
-                ? (SettingsStyle.dark ? #362918 : #fff7e6)
-                : (SettingsStyle.dark ? #1e2832 : #f0f6fc);
-            border-color: root.dock-font == "noto-sans-sc"
-                ? (SettingsStyle.dark ? #8a6121 : #f0c36d)
-                : (SettingsStyle.dark ? #2d4256 : #c8dff5);
-            dock-font-notice := Text {
-                x: 12px;
-                y: 10px;
-                width: parent.width - 24px;
-                color: root.dock-font == "noto-sans-sc"
-                    ? (SettingsStyle.dark ? #f6d38b : #7c4a03)
-                    : SettingsStyle.muted;
+        VerticalLayout {
+            spacing: 4px;
+            Text { text: root.title; color: SettingsStyle.text; font-size: 14px; font-weight: 600; wrap: word-wrap; }
+            Text {
+                text: root.description;
+                color: SettingsStyle.muted;
                 font-size: 12px;
                 wrap: word-wrap;
-                text: root.dock-font == "noto-sans-sc"
-                    ? "内存提示：当前正在使用内置字体（NotoSansSC-VF.ttf，文件约 17.8 MB）。虽然已通过 Windows DirectWrite 按需映射优化，相比系统字体仍会带来额外的私有内存与字体文件映射缓存开销（绘制悬停提示和菜单字形时增长）。如需最低常驻占用，建议切回「Windows 系统字体」。"
-                    : "内存说明：当前默认使用 Windows DirectWrite 系统字体共享缓存，Dock 无需加载大体积字体文件，常驻内存可压至 5 MB 以内。若切换为「内置中文字体」，Dock 会加载约 17.8 MB 的 NotoSansSC-VF.ttf 字体映射并产生额外的字体缓存开销。";
+            }
+        }
+        FontPairRow {
+            label: "中文字体";
+            model: root.zh-labels;
+            current-index: root.zh-index;
+            stacked: root.stacked;
+            selected(idx) => { root.zh-selected(idx); }
+        }
+        FontPairRow {
+            label: "英文字体";
+            model: root.en-labels;
+            current-index: root.en-index;
+            stacked: root.stacked;
+            selected(idx) => { root.en-selected(idx); }
+        }
+    }
+}
+
+component FontLibraryCard inherits Rectangle {
+    in property <[FontCatalogItem]> items;
+    in property <bool> busy: false;
+    in property <string> active-id: "";
+    in property <float> progress: 0;
+    in property <string> status: "";
+    in property <bool> requires-uac: false;
+    callback download-font(string);
+    callback remove-font(string);
+    min-width: 0px;
+    preferred-height: content.preferred-height;
+    height: self.preferred-height;
+    vertical-stretch: 0;
+    background: SettingsStyle.surface;
+    border-color: SettingsStyle.line;
+    border-width: 1px;
+    border-radius: 8px;
+
+    content := VerticalLayout {
+        padding: 16px;
+        spacing: 10px;
+        VerticalLayout {
+            spacing: 4px;
+            Text { text: "字体资源库（在线下载 / 管理）"; color: SettingsStyle.text; font-size: 14px; font-weight: 600; wrap: word-wrap; }
+            Text {
+                text: root.requires-uac
+                    ? "当前安装目录需要管理员权限；点击下载或删除字体时会请求 Windows UAC 授权。已下载的字体会自动加入上方下拉列表。"
+                    : "从官方 Release 按需下载或移除开源中英文字体包，下载后自动加入上方下拉列表。";
+                color: SettingsStyle.muted;
+                font-size: 12px;
+                wrap: word-wrap;
+            }
+        }
+        if root.busy : ProgressIndicator {
+            height: 6px;
+            progress: root.progress;
+        }
+        if root.status != "" : Text {
+            text: root.status;
+            color: SettingsStyle.muted;
+            font-size: 12px;
+            wrap: word-wrap;
+        }
+        ScrollView {
+            height: 240px;
+            VerticalLayout {
+                spacing: 6px;
+                padding-right: 6px;
+                for item in root.items : Rectangle {
+                    height: 40px;
+                    border-radius: 6px;
+                    border-width: 1px;
+                    border-color: SettingsStyle.line;
+                    background: SettingsStyle.dark ? #1c222b : #f8fafc;
+                    HorizontalLayout {
+                        padding-left: 10px;
+                        padding-right: 8px;
+                        spacing: 8px;
+                        alignment: space-between;
+                        HorizontalLayout {
+                            spacing: 8px;
+                            alignment: start;
+                            Text {
+                                text: item.name;
+                                color: SettingsStyle.text;
+                                font-size: 12.5px;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                            Rectangle {
+                                width: 38px;
+                                height: 20px;
+                                y: 10px;
+                                border-radius: 4px;
+                                background: SettingsStyle.dark ? #26303d : #e8eef6;
+                                Text {
+                                    text: item.badge;
+                                    color: SettingsStyle.muted;
+                                    font-size: 11px;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                            }
+                            if item.installed : Rectangle {
+                                width: 48px;
+                                height: 20px;
+                                y: 10px;
+                                border-radius: 4px;
+                                background: SettingsStyle.dark ? #1c3829 : #e6f4ea;
+                                Text {
+                                    text: "已安装";
+                                    color: SettingsStyle.dark ? #7ce2a5 : #137333;
+                                    font-size: 11px;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+                        if item.installed : Button {
+                            text: root.busy && root.active-id == item.id ? "处理中…" : "移除";
+                            height: 28px;
+                            y: 6px;
+                            enabled: !root.busy;
+                            clicked => { root.remove-font(item.id); }
+                        }
+                        if !item.installed : Button {
+                            text: root.busy && root.active-id == item.id ? "下载中…" : "下载安装";
+                            height: 28px;
+                            y: 6px;
+                            primary: true;
+                            enabled: !root.busy;
+                            clicked => { root.download-font(item.id); }
+                        }
+                    }
+                }
             }
         }
     }
@@ -198,7 +329,7 @@ export component SettingsWindow inherits Window {
     preferred-width: min(980px, root.available-width);
     preferred-height: min(720px, root.available-height);
     background: SettingsStyle.canvas;
-    default-font-family: root.font-id == "noto-sans-sc" ? "Noto Sans SC" : "Segoe UI";
+    default-font-family: root.font-family;
     default-font-size: 13px;
     in property <bool> system-dark: false;
     in property <string> app-version;
@@ -226,7 +357,24 @@ export component SettingsWindow inherits Window {
     in-out property <string> accent: "blue";
     in-out property <string> layer: "desktop";
     in-out property <string> dock-font: "system";
+    in-out property <string> dock-font-en: "system";
+    in-out property <[string]> dock-zh-labels: ["系统默认（Segoe UI / 微软雅黑）"];
+    in-out property <int> dock-zh-index: 0;
+    in-out property <[string]> dock-en-labels: ["系统默认（Segoe UI）"];
+    in-out property <int> dock-en-index: 0;
     in-out property <string> font-id: "noto-sans-sc";
+    in-out property <string> font-en-id: "system";
+    in-out property <string> font-family: "Segoe UI";
+    in-out property <[string]> settings-zh-labels: ["Windows 系统字体"];
+    in-out property <int> settings-zh-index: 0;
+    in-out property <[string]> settings-en-labels: ["Windows 系统字体"];
+    in-out property <int> settings-en-index: 0;
+    in-out property <[FontCatalogItem]> font-library-items: [];
+    in-out property <bool> font-manage-busy: false;
+    in-out property <string> font-manage-active-id: "";
+    in-out property <float> font-manage-progress: 0;
+    in-out property <string> font-manage-status: "";
+    in-out property <bool> font-manage-requires-uac: false;
     in-out property <float> icon-size: 48;
     in-out property <float> spacing: 18;
     in-out property <float> dock-padding: 14;
@@ -257,6 +405,12 @@ export component SettingsWindow inherits Window {
 
     callback settings-changed();
     callback action(string);
+    callback dock-zh-selected(int);
+    callback dock-en-selected(int);
+    callback settings-zh-selected(int);
+    callback settings-en-selected(int);
+    callback font-download(string);
+    callback font-remove(string);
 
 
     init => { root.sync-palette(); }
@@ -352,19 +506,35 @@ export component SettingsWindow inherits Window {
                                     selected => { root.theme = ["system", "light", "dark"][self.current-index]; root.settings-changed(); }
                                 }
                             }
-                            DockFontCard {
-                                dock-font <=> root.dock-font;
-                                edited => { root.settings-changed(); }
+                            FontPairCard {
+                                title: "Dock 字体（中英独立搭配）";
+                                description: "分别控制 Dock 悬停提示、右键菜单与托盘菜单中的中文及英文/数字字体，与下方设置窗口字体相互独立。";
+                                zh-labels: root.dock-zh-labels;
+                                zh-index: root.dock-zh-index;
+                                en-labels: root.dock-en-labels;
+                                en-index: root.dock-en-index;
+                                zh-selected(idx) => { root.dock-zh-selected(idx); }
+                                en-selected(idx) => { root.dock-en-selected(idx); }
                             }
-                            SettingCard {
-                                title: "设置窗口字体";
-                                description: "仅在设置与提示窗口生效（窗口关闭后进程立即退出释放内存，不影响 Dock 常驻内存）。";
-                                ComboBox {
-                                    height: 34px;
-                                    model: ["内置中文字体", "Windows 系统字体"];
-                                    current-index: root.font-id == "noto-sans-sc" ? 0 : 1;
-                                    selected => { root.font-id = self.current-index == 0 ? "noto-sans-sc" : "system"; root.action("font-changed"); }
-                                }
+                            FontPairCard {
+                                title: "设置窗口字体（中英独立搭配）";
+                                description: "分别控制设置中心与提示弹窗中的中文及英文/数字字体，实时生效。";
+                                zh-labels: root.settings-zh-labels;
+                                zh-index: root.settings-zh-index;
+                                en-labels: root.settings-en-labels;
+                                en-index: root.settings-en-index;
+                                zh-selected(idx) => { root.settings-zh-selected(idx); }
+                                en-selected(idx) => { root.settings-en-selected(idx); }
+                            }
+                            FontLibraryCard {
+                                items: root.font-library-items;
+                                busy: root.font-manage-busy;
+                                active-id: root.font-manage-active-id;
+                                progress: root.font-manage-progress;
+                                status: root.font-manage-status;
+                                requires-uac: root.font-manage-requires-uac;
+                                download-font(id) => { root.font-download(id); }
+                                remove-font(id) => { root.font-remove(id); }
                             }
                             SectionLabel { text: "启动与窗口"; }
                             SettingCard {

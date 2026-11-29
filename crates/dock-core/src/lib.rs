@@ -9,6 +9,7 @@
 
 pub mod animation;
 pub mod events;
+pub mod fonts;
 pub mod geometry;
 pub mod layout;
 pub mod magnification;
@@ -20,6 +21,11 @@ pub mod theme;
 
 pub use animation::{ScalarSpring, Spring, SpringSet};
 pub use events::{DockCommand, DockEvent};
+pub use fonts::{
+    BUILTIN_FONT_CATALOG_JSON, DEFAULT_BUNDLED_FONT_ID, FOLLOW_ZH_FONT_ID, FontCatalogEntry,
+    FontLanguage, FontReleaseAsset, FontReleaseManifest, SYSTEM_FONT_ID, normalize_en_font_id,
+    normalize_font_id,
+};
 pub use geometry::{Point, Rect, Size};
 pub use layout::{
     DockGeometry, FrameLayout, Metrics, insertion_index, insertion_x, target_scales, tooltip_rect,

@@ -20,6 +20,11 @@ preview/selftest.png
 *.log
 dist/
 
+# Downloaded runtime font binaries (fetched & cached by CI / scripts/fetch-fonts.ps1)
+/assets/fonts/**
+!/assets/fonts/
+!/assets/fonts/catalog.json
+
 # Installer frontend
 /installer/ui/node_modules/
 /installer/ui/playwright-report/

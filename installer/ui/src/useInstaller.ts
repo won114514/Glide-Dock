@@ -24,6 +24,9 @@ export function useInstaller() {
   const [selected, setSelected] = useState<Set<number>>(new Set());
   const [query, setQuery] = useState('');
   const [appsOpen, setAppsOpen] = useState(false);
+  const [selectedFonts, setSelectedFonts] = useState<Set<string>>(new Set());
+  const [fontQuery, setFontQuery] = useState('');
+  const [fontsOpen, setFontsOpen] = useState(false);
   const [uninstallOpen, setUninstallOpen] = useState(false);
   const [deletePersonalData, setDeletePersonalData] = useState(false);
   const [feedback, setFeedback] = useState<{ message: string; intent: FeedbackIntent }>({ message: '正在读取安装信息…', intent: 'info' });
@@ -196,6 +199,25 @@ export function useInstaller() {
   const visibleApps = (info?.apps ?? []).map((app, index) => ({ app, index })).filter(({ app }) => (app.name + ' ' + app.source).toLocaleLowerCase().includes(normalizedQuery));
   function selectVisible() { setSelected(previous => new Set([...previous, ...visibleApps.map(({ index }) => index)])); }
 
+  function toggleFont(id: string, checked: boolean) {
+    setSelectedFonts(previous => {
+      const next = new Set(previous);
+      if (checked) next.add(id); else next.delete(id);
+      return next;
+    });
+  }
+  const normalizedFontQuery = fontQuery.trim().toLocaleLowerCase();
+  const visibleFonts = (info?.fonts ?? []).filter(font => {
+    const langLabel = font.language === 'zh' ? '中文' : font.language === 'en' ? '英文' : '中英';
+    return (font.name + ' ' + font.id + ' ' + langLabel).toLocaleLowerCase().includes(normalizedFontQuery);
+  });
+  function selectRecommendedFonts() {
+    setSelectedFonts(previous => new Set([...previous, ...(info?.fonts ?? []).filter(font => font.bundled).map(font => font.id)]));
+  }
+  function selectVisibleFonts() {
+    setSelectedFonts(previous => new Set([...previous, ...visibleFonts.map(font => font.id)]));
+  }
+
   async function startOperation(command: string, args: Record<string, unknown>) {
     if (busyRef.current || !info) return;
     busyRef.current = true;
@@ -222,7 +244,9 @@ export function useInstaller() {
       scope, install_directory: installPath.trim(), create_desktop_shortcut: !updating && desktopShortcut,
       enable_startup: !updating && startupEnabled, startup_mode: startupMode,
       launch_after_install: updating || launchAfterInstall, theme,
-      selected_apps: updating ? [] : info.apps.filter((_, index) => selected.has(index)), update: updating,
+      selected_apps: updating ? [] : info.apps.filter((_, index) => selected.has(index)),
+      selected_fonts: updating ? [] : Array.from(selectedFonts),
+      update: updating,
     }, update: updating });
   }
 
@@ -252,7 +276,10 @@ export function useInstaller() {
   return {
     info, loadError, mode, page, furthestPage, scope, installPath, destination, checking, theme, startupEnabled,
     startupMode, desktopShortcut, launchAfterInstall, selected, query, uninstallOpen, deletePersonalData,
-    feedback, busy, browsing, complete, canInstall, progress, phase, visibleApps, appsOpen, setAppsOpen, primaryLabel, primaryDisabled: primaryDisabled || browsing, primaryAction,
+    feedback, busy, browsing, complete, canInstall, progress, phase, visibleApps, appsOpen, setAppsOpen,
+    selectedFonts, setSelectedFonts, fontQuery, setFontQuery, fontsOpen, setFontsOpen, visibleFonts,
+    toggleFont, selectRecommendedFonts, selectVisibleFonts,
+    primaryLabel, primaryDisabled: primaryDisabled || browsing, primaryAction,
     changeScope, changePath, browse, navigate, nextPage, toggleApp, selectVisible, close, beginUninstall,
     setTheme, setStartupEnabled, setStartupMode, setDesktopShortcut, setLaunchAfterInstall, setQuery,
     setSelected, setUninstallOpen, setDeletePersonalData,

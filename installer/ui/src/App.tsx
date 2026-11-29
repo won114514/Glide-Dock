@@ -138,6 +138,28 @@ function Preferences({ state: s }: { state: InstallerState }) {
         </AccordionPanel>
       </AccordionItem>
     </Accordion>
+    <Accordion collapsible className="apps-accordion" openItems={s.fontsOpen ? ['fonts'] : []} onToggle={(_, data) => s.setFontsOpen(data.openItems.includes('fonts'))}>
+      <AccordionItem value="fonts">
+        <AccordionHeader id="fonts-toggle" icon={<Color20Regular />}><span className="apps-heading"><Text weight="medium">下载可选字体包</Text><Caption1 id="font-select-count">{s.selectedFonts.size ? '已选 ' + s.selectedFonts.size + ' 套' : '安装器不自带 · 可按需从 Release 下载'}</Caption1></span></AccordionHeader>
+        <AccordionPanel>
+          <div className="apps-section" id="optional-fonts">
+            <Caption1 className="muted" id="fonts-heading">安装包已移除内置字体；可勾选需要的中英文字体包，也可安装后在设置页面随时下载。</Caption1>
+            <div className="apps-toolbar">
+              <Input id="font-search" type="search" contentBefore={<Search16Regular />} placeholder="搜索字体" aria-label="搜索字体" value={s.fontQuery} disabled={s.busy} onChange={(_, data) => s.setFontQuery(data.value)} />
+              <Button id="select-recommended-fonts" appearance="subtle" size="small" disabled={s.busy || !(s.info?.fonts?.length)} onClick={s.selectRecommendedFonts}>推荐</Button>
+              <Button id="select-fonts" appearance="subtle" size="small" disabled={s.busy || !s.visibleFonts.length} onClick={s.selectVisibleFonts}>全选</Button>
+              <Button id="clear-fonts" appearance="subtle" size="small" disabled={s.busy || !s.selectedFonts.size} onClick={() => s.setSelectedFonts(new Set())}>清空</Button>
+            </div>
+            <div className="app-list" id="font-list" role="group" aria-labelledby="fonts-heading">
+              {s.visibleFonts.map(font => <Checkbox key={font.id} className="app-row" checked={s.selectedFonts.has(font.id)} disabled={s.busy}
+                aria-label={'下载字体 ' + font.name} onChange={(_, data) => s.toggleFont(font.id, !!data.checked)}
+                label={<span className="app-row-copy"><Text truncate wrap={false}>{font.name}</Text><Caption1 className="muted">{font.language === 'zh' ? '中文' : font.language === 'en' ? '英文' : '中英'}{font.bundled ? ' · 推荐轻量' : ''}</Caption1></span>} />)}
+              {!s.visibleFonts.length && <Text className="empty-state muted">没有匹配的字体。</Text>}
+            </div>
+          </div>
+        </AccordionPanel>
+      </AccordionItem>
+    </Accordion>
   </section>;
 }
 
@@ -150,6 +172,7 @@ function EnvironmentChecks({ state }: { state: InstallerState }) {
 function Confirmation({ state: s }: { state: InstallerState }) {
   const updating = s.mode === 'update';
   const apps = s.info?.apps.filter((_, index) => s.selected.has(index)) ?? [];
+  const fonts = (s.info?.fonts ?? []).filter(font => s.selectedFonts.has(font.id));
   const details = [
     ...(updating ? [['已安装版本', s.info?.existing?.version ?? '无法识别'], ['安装包版本', s.info?.version ?? '']] : []),
     ['安装到', s.installPath.trim()], ['安装范围', s.scope === 'all-users' ? '这台电脑的所有用户' : '当前账户'],
@@ -157,6 +180,7 @@ function Confirmation({ state: s }: { state: InstallerState }) {
     ['登录启动', updating ? '保留当前设置' : !s.startupEnabled ? '关闭' : s.startupMode === 'task' ? '计划任务' : '兼容方式'],
     ['桌面快捷方式', updating ? '保留现状' : s.desktopShortcut ? '创建' : '不创建'],
     ['加入 Dock', updating ? '保留现有条目' : apps.length ? apps.length + ' 个：' + apps.slice(0, 3).map(app => app.name).join('、') + (apps.length > 3 ? '…' : '') : '暂不添加'],
+    ['下载字体', updating ? '保留现有字体' : fonts.length ? fonts.length + ' 套：' + fonts.slice(0, 2).map(font => font.name).join('、') + (fonts.length > 2 ? '…' : '') : '暂不下载（可在设置中按需下载）'],
   ];
   return <section className="page" id="confirm-page">
     <Intro title={updating ? s.info?.update_eligibility?.title ?? '无法判断已安装版本' : '准备安装'}>{updating ? s.info?.update_eligibility?.message : '确认以下内容，准备好后即可开始安装。'}</Intro>

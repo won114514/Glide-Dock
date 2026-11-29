@@ -1,0 +1,257 @@
+[
+  {
+    "id": "noto-sans-sc",
+    "name": "思源黑体 (Noto Sans SC)",
+    "family": "Noto Sans SC",
+    "language": "zh",
+    "dir": "NotoSansSC",
+    "files": ["NotoSansSC-VF.ttf"],
+    "license": "SIL OFL 1.1",
+    "bundled": true
+  },
+  {
+    "id": "smiley-sans",
+    "name": "得意黑 (Smiley Sans)",
+    "family": "Smiley Sans",
+    "language": "zh",
+    "dir": "SmileySans",
+    "files": ["SmileySans-Oblique.ttf"],
+    "license": "SIL OFL 1.1",
+    "bundled": true
+  },
+  {
+    "id": "zhuque-fangsong",
+    "name": "朱雀仿宋 (Zhuque Fangsong)",
+    "family": "Zhuque Fangsong (technical preview)",
+    "language": "zh",
+    "dir": "ZhuqueFangsong",
+    "files": ["ZhuqueFangsong-Regular.ttf"],
+    "license": "SIL OFL 1.1",
+    "bundled": true
+  },
+  {
+    "id": "sarasa-gothic-sc",
+    "name": "更纱黑体 (Sarasa Gothic SC)",
+    "family": "Sarasa Gothic SC",
+    "language": "zh",
+    "dir": "SarasaGothicSC",
+    "files": [
+      "SarasaGothicSC-Light.ttf",
+      "SarasaGothicSC-Regular.ttf",
+      "SarasaGothicSC-SemiBold.ttf",
+      "SarasaGothicSC-Bold.ttf"
+    ],
+    "license": "SIL OFL 1.1",
+    "bundled": false
+  },
+  {
+    "id": "lxgw-wenkai",
+    "name": "霞鹜文楷 (LXGW WenKai)",
+    "family": "LXGW WenKai",
+    "language": "zh",
+    "dir": "LxgwWenKai",
+    "files": [
+      "LXGWWenKai-Light.ttf",
+      "LXGWWenKai-Regular.ttf",
+      "LXGWWenKai-Medium.ttf"
+    ],
+    "license": "SIL OFL 1.1",
+    "bundled": false
+  },
+  {
+    "id": "wenyuan-rounded-sc",
+    "name": "文源圆体 (WenYuan Rounded SC)",
+    "family": "WenYuan Rounded SC VF",
+    "language": "zh",
+    "dir": "WenYuanRoundedSC",
+    "files": ["WenYuanRoundedSCVF.ttf"],
+    "license": "SIL OFL 1.1",
+    "bundled": false
+  },
+  {
+    "id": "maple-mono-cn",
+    "name": "Maple Mono CN",
+    "family": "Maple Mono CN",
+    "language": "zh",
+    "dir": "MapleMono",
+    "files": [
+      "MapleMono-CN-Regular.ttf",
+      "MapleMono-CN-Medium.ttf",
+      "MapleMono-CN-SemiBold.ttf",
+      "MapleMono-CN-Bold.ttf"
+    ],
+    "license": "SIL OFL 1.1",
+    "bundled": false
+  },
+  {
+    "id": "howsen-liu-fangrun",
+    "name": "鸿森流方润 (HowsenLiu Fangrun)",
+    "family": "HowsenLiu Fangrun",
+    "language": "zh",
+    "dir": "HowsenLiuFangrun",
+    "files": [
+      "HowsenLiuFangrun-Regular.ttf",
+      "HowsenLiuFangrun-Medium.ttf"
+    ],
+    "license": "SIL OFL 1.1",
+    "bundled": false
+  },
+  {
+    "id": "xi-mo-hei-sc",
+    "name": "溪墨黑 (Xi Mo Hei SC)",
+    "family": "Xi Mo Hei SC",
+    "language": "zh",
+    "dir": "XiMoHeiSC",
+    "files": [
+      "XiMoHeiSC-Light.otf",
+      "XiMoHeiSC-Normal.otf",
+      "XiMoHeiSC-Regular.otf",
+      "XiMoHeiSC-Medium.otf",
+      "XiMoHeiSC-Bold.otf",
+      "XiMoHeiSC-Heavy.otf"
+    ],
+    "license": "SIL OFL 1.1",
+    "bundled": false
+  },
+  {
+    "id": "xi-mo-hei-ink-sc",
+    "name": "溪墨墨黑 (Xi Mo Hei Ink SC)",
+    "family": "Xi Mo Hei Ink SC",
+    "language": "zh",
+    "dir": "XiMoHeiInkSC",
+    "files": [
+      "XiMoHeiInkSC-Bold.otf",
+      "XiMoHeiInkSC-Heavy.otf"
+    ],
+    "license": "SIL OFL 1.1",
+    "bundled": false
+  },
+  {
+    "id": "open-runde",
+    "name": "Open Runde",
+    "family": "Open Runde",
+    "language": "en",
+    "dir": "OpenRunde",
+    "files": [
+      "OpenRunde-Regular.otf",
+      "OpenRunde-Medium.otf",
+      "OpenRunde-Semibold.otf",
+      "OpenRunde-Bold.otf"
+    ],
+    "license": "SIL OFL 1.1",
+    "bundled": true
+  },
+  {
+    "id": "plus-jakarta-sans",
+    "name": "Plus Jakarta Sans",
+    "family": "Plus Jakarta Sans",
+    "language": "en",
+    "dir": "PlusJakartaSans",
+    "files": [
+      "PlusJakartaSans-Regular.ttf",
+      "PlusJakartaSans-Medium.ttf",
+      "PlusJakartaSans-SemiBold.ttf",
+      "PlusJakartaSans-Bold.ttf"
+    ],
+    "license": "SIL OFL 1.1",
+    "bundled": true
+  },
+  {
+    "id": "dm-sans",
+    "name": "DM Sans",
+    "family": "DeepMind Sans",
+    "language": "en",
+    "dir": "DMSans",
+    "files": [
+      "DeepMindSans-Regular.ttf",
+      "DeepMindSans-Medium.ttf",
+      "DeepMindSans-Bold.ttf"
+    ],
+    "license": "SIL OFL 1.1",
+    "bundled": true
+  },
+  {
+    "id": "onest",
+    "name": "Onest",
+    "family": "Onest",
+    "language": "en",
+    "dir": "Onest",
+    "files": [
+      "Onest-Regular.ttf",
+      "Onest-Medium.ttf",
+      "Onest-SemiBold.ttf",
+      "Onest-Bold.ttf"
+    ],
+    "license": "SIL OFL 1.1",
+    "bundled": true
+  },
+  {
+    "id": "space-grotesk",
+    "name": "Space Grotesk",
+    "family": "Space Grotesk",
+    "language": "en",
+    "dir": "SpaceGrotesk",
+    "files": [
+      "SpaceGrotesk-Light.ttf",
+      "SpaceGrotesk-Regular.ttf",
+      "SpaceGrotesk-Medium.ttf",
+      "SpaceGrotesk-Bold.ttf"
+    ],
+    "license": "SIL OFL 1.1",
+    "bundled": true
+  },
+  {
+    "id": "jetbrains-mono",
+    "name": "JetBrains Mono",
+    "family": "JetBrains Mono",
+    "language": "en",
+    "dir": "JetBrainsMono",
+    "files": [
+      "JetBrainsMono-Regular.ttf",
+      "JetBrainsMono-Medium.ttf",
+      "JetBrainsMono-SemiBold.ttf",
+      "JetBrainsMono-Bold.ttf"
+    ],
+    "license": "SIL OFL 1.1",
+    "bundled": true
+  },
+  {
+    "id": "encode-sans",
+    "name": "Encode Sans",
+    "family": "Encode Sans",
+    "language": "en",
+    "dir": "EncodeSans",
+    "files": [
+      "EncodeSans-Regular.ttf",
+      "EncodeSans-SemiBold.ttf",
+      "EncodeSans-Bold.ttf"
+    ],
+    "license": "SIL OFL 1.1",
+    "bundled": true
+  },
+  {
+    "id": "leon-sans",
+    "name": "Leon Sans",
+    "family": "Leon Sans",
+    "language": "en",
+    "dir": "LeonSans",
+    "files": ["LeonSans[wght].ttf"],
+    "license": "SIL OFL 1.1",
+    "bundled": true
+  },
+  {
+    "id": "pt-sans",
+    "name": "PT Sans",
+    "family": "PT Sans",
+    "language": "en",
+    "dir": "PTSans",
+    "files": [
+      "PTSans-Regular.ttf",
+      "PTSans-Italic.ttf",
+      "PTSans-Bold.ttf",
+      "PTSans-BoldItalic.ttf"
+    ],
+    "license": "SIL OFL 1.1",
+    "bundled": true
+  }
+]

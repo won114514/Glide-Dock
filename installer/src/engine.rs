@@ -89,6 +89,8 @@ pub struct InstallOptions {
     pub launch_after_install: bool,
     pub theme: ThemeMode,
     pub selected_apps: Vec<RecommendedApp>,
+    #[serde(default)]
+    pub selected_fonts: Vec<String>,
     pub update: bool,
 }
 
@@ -556,6 +558,12 @@ pub fn install(
         }
         fs::rename(&stage, &directory)?;
         new_moved = true;
+        if options.update && old_moved {
+            preserve_existing_fonts(
+                &backup.join("assets").join("fonts"),
+                &directory.join("assets").join("fonts"),
+            );
+        }
         report(InstallProgress {
             percent: 94,
             message: "正在创建快捷方式…".into(),
@@ -591,6 +599,137 @@ pub fn install(
         version: Some(env!("CARGO_PKG_VERSION").into()),
         install_directory: directory,
     })
+}
+
+fn preserve_existing_fonts(backup_fonts: &Path, target_fonts: &Path) {
+    if !backup_fonts.is_dir() {
+        return;
+    }
+    let _ = fs::create_dir_all(target_fonts);
+    let Ok(entries) = fs::read_dir(backup_fonts) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_dir() {
+            continue;
+        }
+        let target_subdir = target_fonts.join(entry.file_name());
+        if !target_subdir.exists() {
+            let _ = copy_font_tree(&entry.path(), &target_subdir);
+        }
+    }
+}
+
+fn copy_font_tree(source: &Path, destination: &Path) -> io::Result<()> {
+    fs::create_dir_all(destination)?;
+    for item in fs::read_dir(source)? {
+        let item = item?;
+        let file_type = item.file_type()?;
+        if file_type.is_symlink() {
+            continue;
+        }
+        if file_type.is_file() {
+            fs::copy(item.path(), destination.join(item.file_name()))?;
+        }
+    }
+    Ok(())
+}
+
+/// Downloads and installs user-selected font packages from Release without failing core setup.
+pub fn install_selected_fonts(
+    install_directory: &Path,
+    selected_fonts: &[String],
+    mut report: impl FnMut(InstallProgress),
+) -> Vec<String> {
+    let catalog = dock_platform_windows::builtin_font_catalog();
+    let mut entries = Vec::new();
+    for id in selected_fonts {
+        let normalized = dock_core::normalize_font_id(id);
+        if let Some(entry) = catalog.iter().find(|item| item.id == normalized)
+            && !entries
+                .iter()
+                .any(|existing: &&dock_core::FontCatalogEntry| existing.id == entry.id)
+        {
+            entries.push(entry);
+        }
+    }
+    if entries.is_empty() {
+        return Vec::new();
+    }
+
+    report(InstallProgress {
+        percent: 5,
+        message: "正在连接 Release 获取字体列表…".into(),
+    });
+    let remote = match dock_platform_windows::font_release::fetch_remote_font_manifest(env!(
+        "CARGO_PKG_VERSION"
+    )) {
+        Ok(remote) => remote,
+        Err(error) => {
+            return vec![format!(
+                "未能下载所选字体（{error}）；安装完成后可在设置页面重试下载。"
+            )];
+        }
+    };
+
+    let staging_root = std::env::temp_dir().join(format!(
+        "glide-setup-fonts-{}-{}",
+        std::process::id(),
+        unique_nanos()
+    ));
+    let target_fonts_root = install_directory.join("assets").join("fonts");
+    let total = entries.len();
+    let mut warnings = Vec::new();
+
+    for (index, entry) in entries.iter().enumerate() {
+        let base_percent = (index * 90 / total) as u8;
+        let span_percent = (90 / total).max(1) as u8;
+        report(InstallProgress {
+            percent: 5 + base_percent,
+            message: format!("正在下载字体（{}/{total}）：{}…", index + 1, entry.name),
+        });
+        let result = dock_platform_windows::font_release::download_and_extract_font(
+            &remote,
+            entry,
+            &staging_root,
+            |pct| {
+                let scaled =
+                    5 + base_percent + (u16::from(pct) * u16::from(span_percent) / 100) as u8;
+                report(InstallProgress {
+                    percent: scaled.min(98),
+                    message: format!(
+                        "正在下载字体（{}/{total}）：{}（{pct}%）",
+                        index + 1,
+                        entry.name
+                    ),
+                });
+            },
+        )
+        .and_then(|staged_dir| {
+            dock_platform_windows::font_release::install_staged_font_dir(
+                &target_fonts_root,
+                &entry.dir,
+                &staged_dir,
+            )
+            .map_err(|error| error.to_string())
+        });
+        if let Err(error) = result {
+            warnings.push(format!(
+                "字体 {} 下载失败：{error}（安装完成后可在设置中重试）",
+                entry.name
+            ));
+        }
+    }
+
+    let _ = fs::remove_dir_all(&staging_root);
+    report(InstallProgress {
+        percent: 100,
+        message: "字体下载处理完成。".into(),
+    });
+    warnings
 }
 
 /// Removes a registered install tree and its machine/user shortcuts. It never touches user settings.

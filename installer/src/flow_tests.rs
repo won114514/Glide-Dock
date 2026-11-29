@@ -124,6 +124,7 @@ impl Guard {
             launch_after_install: false,
             theme: ThemeMode::System,
             selected_apps: Vec::new(),
+            selected_fonts: Vec::new(),
             update,
         }
     }

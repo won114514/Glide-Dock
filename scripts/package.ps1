@@ -1,4 +1,4 @@
-﻿param([switch]$SkipBuild)
+﻿param([switch]$SkipBuild, [switch]$AllFonts)
 # Builds a runnable Glide-Dock distribution outside the repository.
 # The package contains the Rust Dock and its documentation. The standalone
 # Tauri installer is built separately by build-installer.ps1.
@@ -35,12 +35,29 @@ Copy-Item -LiteralPath 'README.md' -Destination (Join-Path $stage 'README.md') -
 Copy-Item -LiteralPath 'docs\ANIMATION.md' -Destination (Join-Path $stage 'ANIMATION.md') -Force
 New-Item -ItemType Directory -Force -Path (Join-Path $stage 'docs') | Out-Null
 Copy-Item -Path 'docs\*.md' -Destination (Join-Path $stage 'docs') -Force
-Copy-Item -LiteralPath 'assets' -Destination (Join-Path $stage 'assets') -Recurse -Force
-# Slint loads the bundled Chinese font from the installed assets directory.
-$fontDirectory = Join-Path $stage 'assets\fonts'
+$assetsDestination = Join-Path $stage 'assets'
+New-Item -ItemType Directory -Force -Path $assetsDestination | Out-Null
+Get-ChildItem -LiteralPath 'assets' | Where-Object { $_.Name -ne 'fonts' } | ForEach-Object {
+    Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $assetsDestination $_.Name) -Recurse -Force
+}
+# Package catalog.json only by default; pass -AllFonts to embed font binaries locally.
+$fontDirectory = Join-Path $assetsDestination 'fonts'
 New-Item -ItemType Directory -Force -Path $fontDirectory | Out-Null
-Copy-Item -LiteralPath 'assets\fonts\NotoSansSC-VF.ttf' -Destination (Join-Path $fontDirectory 'NotoSansSC-VF.ttf') -Force
-Copy-Item -LiteralPath 'assets\fonts\OFL-1.1.txt' -Destination (Join-Path $fontDirectory 'OFL-1.1.txt') -Force
+$catalogPath = 'assets\fonts\catalog.json'
+if (Test-Path -LiteralPath $catalogPath) {
+    Copy-Item -LiteralPath $catalogPath -Destination (Join-Path $fontDirectory 'catalog.json') -Force
+    if ($AllFonts) {
+        $catalog = Get-Content -LiteralPath $catalogPath -Raw -Encoding UTF8 | ConvertFrom-Json
+        foreach ($entry in $catalog) {
+            $srcDir = Join-Path 'assets\fonts' $entry.dir
+            if (Test-Path -LiteralPath $srcDir) {
+                Copy-Item -LiteralPath $srcDir -Destination (Join-Path $fontDirectory $entry.dir) -Recurse -Force
+            }
+        }
+    }
+} else {
+    Copy-Item -LiteralPath 'assets\fonts' -Destination $fontDirectory -Recurse -Force
+}
 Copy-Item -LiteralPath 'LICENSE-MIT' -Destination (Join-Path $stage 'LICENSE-MIT') -Force
 Copy-Item -LiteralPath 'LICENSE-APACHE' -Destination (Join-Path $stage 'LICENSE-APACHE') -Force
 @"

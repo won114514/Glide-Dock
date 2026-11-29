@@ -4,7 +4,7 @@
 
 use std::cell::RefCell;
 use std::ffi::c_void;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::OnceLock;
 
@@ -13,10 +13,10 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_GLYPH_RUN,
     DWRITE_GLYPH_RUN_DESCRIPTION, DWRITE_LINE_METRICS, DWRITE_MATRIX, DWRITE_MEASURING_MODE,
     DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC, DWRITE_STRIKETHROUGH, DWRITE_TEXT_METRICS,
-    DWRITE_TEXTURE_CLEARTYPE_3x1, DWRITE_UNDERLINE, DWRITE_WORD_WRAPPING_NO_WRAP,
-    DWriteCreateFactory, IDWriteFactory, IDWriteFactory3, IDWriteFactory5, IDWriteFontCollection,
-    IDWriteInlineObject, IDWritePixelSnapping_Impl, IDWriteTextLayout, IDWriteTextRenderer,
-    IDWriteTextRenderer_Impl,
+    DWRITE_TEXT_RANGE, DWRITE_TEXTURE_CLEARTYPE_3x1, DWRITE_UNDERLINE,
+    DWRITE_WORD_WRAPPING_NO_WRAP, DWriteCreateFactory, IDWriteFactory, IDWriteFactory3,
+    IDWriteFactory5, IDWriteFontCollection, IDWriteInlineObject, IDWritePixelSnapping_Impl,
+    IDWriteTextLayout, IDWriteTextRenderer, IDWriteTextRenderer_Impl,
 };
 use windows::core::{BOOL, HSTRING, IUnknown, Interface, PCWSTR, Ref, implement, w};
 
@@ -60,6 +60,7 @@ struct SharedFactory(IDWriteFactory);
 unsafe impl Send for SharedFactory {}
 unsafe impl Sync for SharedFactory {}
 
+#[derive(Clone)]
 struct CustomFont {
     collection: IDWriteFontCollection,
     family: Vec<u16>,
@@ -72,9 +73,10 @@ unsafe impl Send for CustomFont {}
 unsafe impl Sync for CustomFont {}
 
 /// DirectWrite text measurer and rasterizer for either the OS system font stack
-/// or a scoped custom font file.
+/// or scoped custom Chinese / English font collections.
 pub struct TextRenderer {
-    custom: Option<CustomFont>,
+    zh: Option<CustomFont>,
+    en: Option<CustomFont>,
 }
 
 impl Default for TextRenderer {
@@ -87,43 +89,60 @@ impl TextRenderer {
     /// Creates a renderer using Windows `Segoe UI` and system font fallback.
     #[must_use]
     pub fn system() -> Self {
-        Self { custom: None }
+        Self { zh: None, en: None }
     }
 
-    /// Loads `path` into a scoped DirectWrite font collection for `preferred_family`.
+    /// Loads a single font file into a scoped DirectWrite font collection for both scripts.
     ///
     /// Dropping the returned renderer releases the custom font collection reference.
     #[must_use]
     pub fn from_font_file(path: &Path, preferred_family: &str) -> Option<Self> {
-        if !path.is_file() {
-            return None;
-        }
-        let factory = dwrite_factory()?;
-        let factory5: IDWriteFactory5 = factory.cast().ok()?;
-        let factory3: IDWriteFactory3 = factory.cast().ok()?;
-        let path_h = HSTRING::from(path.as_os_str());
-        let font_file = unsafe { factory.CreateFontFileReference(&path_h, None) }.ok()?;
-        let builder = unsafe { factory5.CreateFontSetBuilder() }.ok()?;
-        unsafe { builder.AddFontFile(&font_file) }.ok()?;
-        let font_set = unsafe { builder.CreateFontSet() }.ok()?;
-        let collection1 = unsafe { factory3.CreateFontCollectionFromFontSet(&font_set) }.ok()?;
-        let collection: IDWriteFontCollection = collection1.cast().ok()?;
-        let family = resolve_family_utf16(&collection, preferred_family)?;
+        Self::from_font_files(&[path.to_path_buf()], preferred_family)
+    }
+
+    /// Loads multiple weight/style files of one font family into a scoped DirectWrite collection.
+    #[must_use]
+    pub fn from_font_files(paths: &[PathBuf], preferred_family: &str) -> Option<Self> {
+        let custom = load_custom_font(paths, preferred_family)?;
         Some(Self {
-            custom: Some(CustomFont { collection, family }),
+            zh: Some(custom.clone()),
+            en: Some(custom),
         })
     }
 
-    /// Returns `true` when rendering against an explicitly loaded font collection.
+    /// Builds a script-paired DirectWrite renderer for independent Chinese and English fonts.
+    ///
+    /// Pass `None` for either script to keep Windows' shared system font (`Segoe UI` /
+    /// OS CJK fallback) for that script, or set `follow_zh_for_en` so Latin runs inherit
+    /// the loaded Chinese font collection directly.
+    #[must_use]
+    pub fn from_paired_fonts(
+        zh: Option<(&[PathBuf], &str)>,
+        en: Option<(&[PathBuf], &str)>,
+        follow_zh_for_en: bool,
+    ) -> Self {
+        let zh_custom = zh.and_then(|(paths, family)| load_custom_font(paths, family));
+        let en_custom = if follow_zh_for_en {
+            zh_custom.clone()
+        } else {
+            en.and_then(|(paths, family)| load_custom_font(paths, family))
+        };
+        Self {
+            zh: zh_custom,
+            en: en_custom,
+        }
+    }
+
+    /// Returns `true` when rendering against at least one explicitly loaded font collection.
     #[must_use]
     pub fn is_custom(&self) -> bool {
-        self.custom.is_some()
+        self.zh.is_some() || self.en.is_some()
     }
 
     /// Measures single-line advance width using Windows DirectWrite.
     #[must_use]
     pub fn measure(&self, text: &str, px_size: f32, weight: TextWeight) -> f32 {
-        let Some((_, layout)) = create_layout(self.custom.as_ref(), text, px_size, weight) else {
+        let Some((_, layout)) = create_layout(self, text, px_size, weight) else {
             return 0.0;
         };
         let mut metrics = DWRITE_TEXT_METRICS::default();
@@ -137,7 +156,7 @@ impl TextRenderer {
     /// Rasterizes `text` into a transient grayscale alpha mask with baseline metrics.
     #[must_use]
     pub fn rasterize(&self, text: &str, px_size: f32, weight: TextWeight) -> Option<TextBitmap> {
-        let (factory, layout) = create_layout(self.custom.as_ref(), text, px_size, weight)?;
+        let (factory, layout) = create_layout(self, text, px_size, weight)?;
 
         let mut line = [DWRITE_LINE_METRICS::default()];
         let mut count = 0u32;
@@ -248,8 +267,117 @@ fn dwrite_factory() -> Option<&'static IDWriteFactory> {
         .map(|wrapper| &wrapper.0)
 }
 
-fn create_layout(
+fn load_custom_font(paths: &[PathBuf], preferred_family: &str) -> Option<CustomFont> {
+    let factory = dwrite_factory()?;
+    let factory5: IDWriteFactory5 = factory.cast().ok()?;
+    let factory3: IDWriteFactory3 = factory.cast().ok()?;
+    let builder = unsafe { factory5.CreateFontSetBuilder() }.ok()?;
+    let mut added = 0usize;
+    for path in paths.iter().filter(|path| path.is_file()) {
+        let path_h = HSTRING::from(path.as_os_str());
+        if let Ok(font_file) = unsafe { factory.CreateFontFileReference(&path_h, None) }
+            && unsafe { builder.AddFontFile(&font_file) }.is_ok()
+        {
+            added += 1;
+        }
+    }
+    if added == 0 {
+        return None;
+    }
+    let font_set = unsafe { builder.CreateFontSet() }.ok()?;
+    let collection1 = unsafe { factory3.CreateFontCollectionFromFontSet(&font_set) }.ok()?;
+    let collection: IDWriteFontCollection = collection1.cast().ok()?;
+    let family = resolve_family_utf16(&collection, preferred_family)?;
+    Some(CustomFont { collection, family })
+}
+
+fn is_cjk_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{2E80}'..='\u{303F}'
+            | '\u{31C0}'..='\u{31EF}'
+            | '\u{3400}'..='\u{4DBF}'
+            | '\u{4E00}'..='\u{9FFF}'
+            | '\u{F900}'..='\u{FAFF}'
+            | '\u{FE30}'..='\u{FE4F}'
+            | '\u{FF00}'..='\u{FFEF}'
+            | '\u{20000}'..='\u{2FA1F}'
+            | '\u{2014}'
+            | '\u{2018}'
+            | '\u{2019}'
+            | '\u{201C}'
+            | '\u{201D}'
+            | '\u{2026}'
+    )
+}
+
+fn apply_script_fonts(layout: &IDWriteTextLayout, renderer: &TextRenderer, text: &str) {
+    if renderer.zh.is_none() && renderer.en.is_none() {
+        return;
+    }
+    let mut run_start = 0u32;
+    let mut run_len = 0u32;
+    let mut run_cjk = false;
+
+    for ch in text.chars() {
+        let cjk = is_cjk_char(ch);
+        let u16_len = ch.len_utf16() as u32;
+        if run_len == 0 {
+            run_cjk = cjk;
+            run_len = u16_len;
+        } else if cjk == run_cjk {
+            run_len += u16_len;
+        } else {
+            apply_run_font(
+                layout,
+                if run_cjk {
+                    renderer.zh.as_ref()
+                } else {
+                    renderer.en.as_ref()
+                },
+                run_start,
+                run_len,
+            );
+            run_start += run_len;
+            run_len = u16_len;
+            run_cjk = cjk;
+        }
+    }
+    if run_len > 0 {
+        apply_run_font(
+            layout,
+            if run_cjk {
+                renderer.zh.as_ref()
+            } else {
+                renderer.en.as_ref()
+            },
+            run_start,
+            run_len,
+        );
+    }
+}
+
+fn apply_run_font(
+    layout: &IDWriteTextLayout,
     custom: Option<&CustomFont>,
+    start_position: u32,
+    length: u32,
+) {
+    let Some(custom) = custom else {
+        return;
+    };
+    let range = DWRITE_TEXT_RANGE {
+        startPosition: start_position,
+        length,
+    };
+    unsafe {
+        let _ = layout.SetFontCollection(&custom.collection, range);
+        let _ = layout.SetFontFamilyName(PCWSTR(custom.family.as_ptr()), range);
+    }
+}
+
+fn create_layout(
+    renderer: &TextRenderer,
     text: &str,
     px_size: f32,
     weight: TextWeight,
@@ -259,17 +387,8 @@ fn create_layout(
     }
     let factory = dwrite_factory()?.clone();
     let format = unsafe {
-        match custom {
-            Some(custom) => factory.CreateTextFormat(
-                PCWSTR(custom.family.as_ptr()),
-                &custom.collection,
-                weight.dwrite(),
-                DWRITE_FONT_STYLE_NORMAL,
-                DWRITE_FONT_STRETCH_NORMAL,
-                px_size,
-                w!("zh-CN"),
-            ),
-            None => factory.CreateTextFormat(
+        factory
+            .CreateTextFormat(
                 w!("Segoe UI"),
                 None,
                 weight.dwrite(),
@@ -277,9 +396,8 @@ fn create_layout(
                 DWRITE_FONT_STRETCH_NORMAL,
                 px_size,
                 w!("zh-CN"),
-            ),
-        }
-        .ok()?
+            )
+            .ok()?
     };
     unsafe {
         let _ = format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
@@ -290,6 +408,7 @@ fn create_layout(
             .CreateTextLayout(&utf16, &format, 100_000.0, 100_000.0)
             .ok()?
     };
+    apply_script_fonts(&layout, renderer, text);
     Some((factory, layout))
 }
 
@@ -461,8 +580,8 @@ mod tests {
 
     #[test]
     fn loads_and_rasterizes_custom_ttf_font() {
-        let font_path =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts/NotoSansSC-VF.ttf");
+        let font_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../assets/fonts/NotoSansSC/NotoSansSC-VF.ttf");
         assert!(font_path.is_file(), "bundled font asset should exist");
 
         let renderer =
@@ -479,5 +598,35 @@ mod tests {
             TextRenderer::from_font_file(&font_path.with_file_name("missing.ttf"), "Noto Sans SC")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn loads_multi_weight_ttf_and_otf_paired_fonts() {
+        let fonts_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts");
+        let zh_paths = vec![fonts_root.join("SmileySans/SmileySans-Oblique.ttf")];
+        let en_otf_paths = vec![
+            fonts_root.join("OpenRunde/OpenRunde-Regular.otf"),
+            fonts_root.join("OpenRunde/OpenRunde-Semibold.otf"),
+            fonts_root.join("OpenRunde/OpenRunde-Bold.otf"),
+        ];
+        let paired = TextRenderer::from_paired_fonts(
+            Some((&zh_paths, "Smiley Sans")),
+            Some((&en_otf_paths, "Open Runde")),
+            false,
+        );
+        assert!(paired.is_custom());
+        let bmp = paired
+            .rasterize("退出 Glide-Dock", 14.0, TextWeight::Semibold)
+            .expect("paired zh+otf rasterizes");
+        assert!(bmp.width > 40 && bmp.height > 10);
+
+        let zh_multi_ttf = vec![
+            fonts_root.join("LxgwWenKai/LXGWWenKai-Light.ttf"),
+            fonts_root.join("LxgwWenKai/LXGWWenKai-Regular.ttf"),
+            fonts_root.join("LxgwWenKai/LXGWWenKai-Medium.ttf"),
+        ];
+        let follow =
+            TextRenderer::from_paired_fonts(Some((&zh_multi_ttf, "LXGW WenKai")), None, true);
+        assert!(follow.measure("打开 Glide-Dock 设置", 14.0, TextWeight::Regular) > 60.0);
     }
 }

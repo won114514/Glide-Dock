@@ -7,6 +7,7 @@ export component NoticeDialog inherits Window {
     in property <string> theme: "system";
     in property <bool> system-dark: false;
     in property <string> font-id: "noto-sans-sc";
+    in property <string> font-family: "Segoe UI";
     in property <length> available-width: 1920px;
     in property <length> available-height: 1080px;
     in-out property <string> feedback-message: "";
@@ -25,7 +26,7 @@ export component NoticeDialog inherits Window {
     preferred-width: min(root.target-width, root.available-width);
     preferred-height: min(root.target-height, root.available-height);
     background: SettingsStyle.canvas;
-    default-font-family: root.font-id == "noto-sans-sc" ? "Noto Sans SC" : "Segoe UI";
+    default-font-family: root.font-family;
     default-font-size: 13px;
 
     callback action(string);

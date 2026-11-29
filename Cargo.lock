@@ -1461,7 +1461,7 @@ dependencies = [
 
 [[package]]
 name = "dock-core"
-version = "0.4.5"
+version = "0.4.6"
 dependencies = [
  "serde",
  "serde_json",
@@ -1469,21 +1469,24 @@ dependencies = [
 
 [[package]]
 name = "dock-platform-windows"
-version = "0.4.5"
+version = "0.4.6"
 dependencies = [
  "dock-core",
+ "semver",
  "serde",
  "serde_json",
+ "sha2 0.11.1",
  "thiserror 2.0.21",
  "tracing",
  "windows",
  "windows-core",
  "windows-numerics",
+ "zip",
 ]
 
 [[package]]
 name = "dock-render"
-version = "0.4.5"
+version = "0.4.6"
 dependencies = [
  "ab_glyph",
  "dock-core",
@@ -1493,7 +1496,7 @@ dependencies = [
 
 [[package]]
 name = "dock-storage"
-version = "0.4.5"
+version = "0.4.6"
 dependencies = [
  "dock-core",
  "serde_json",
@@ -2220,7 +2223,7 @@ dependencies = [
 
 [[package]]
 name = "glide-dock"
-version = "0.4.5"
+version = "0.4.6"
 dependencies = [
  "dock-core",
  "dock-platform-windows",
@@ -2241,7 +2244,7 @@ dependencies = [
 
 [[package]]
 name = "glide-settings"
-version = "0.4.5"
+version = "0.4.6"
 dependencies = [
  "dock-core",
  "dock-platform-windows",
@@ -2255,7 +2258,7 @@ dependencies = [
 
 [[package]]
 name = "glide-setup"
-version = "0.4.5"
+version = "0.4.6"
 dependencies = [
  "dock-core",
  "dock-platform-windows",
@@ -2273,7 +2276,7 @@ dependencies = [
 
 [[package]]
 name = "glide-uninstall"
-version = "0.4.5"
+version = "0.4.6"
 dependencies = [
  "dock-core",
  "dock-platform-windows",

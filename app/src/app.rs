@@ -13,17 +13,18 @@ use dock_core::models::{DockConfig, DockFont, DockItem, DockLayer, ItemKind, Lau
 use dock_core::settings_ipc::{COPYDATA_UI_MAGIC, MAX_COPYDATA_BYTES, NoticeKind, SettingsValues};
 use dock_core::state::{DragSession, MenuAction, MenuEntry, MenuIcon, MenuTarget};
 use dock_core::theme::{Palette, ResolvedTheme, ThemeMode};
-use dock_core::{DockState, MotionEngine, MotionSnapshot, MotionTuning};
+use dock_core::{DockState, FontCatalogEntry, MotionEngine, MotionSnapshot, MotionTuning};
 use dock_platform_windows::{
     DropPayload, GlassBackdrop, IconImage, IconService, LayeredSurface, MENU_WINDOW_CLASS,
     MonitorMetrics, PlatformError, ResolveService, ResolvedEntry, StoreAppService, TrayEvent,
     TrayIcon, WM_APP_LAUNCH_RESULT, WM_APP_STORE_APPS, WM_APP_WINDOW_EVENT, WM_ICON_READY,
     WM_PATHS_RESOLVED, WindowTracker, accept_files, animations_enabled, capture_mouse,
     clamp_window, copydata_payload, create_layered_popup, cursor_position,
-    is_builtin_admin_without_approval, is_elevated, is_low_integrity, metrics_for_window,
-    open_path, open_start_menu, parse_drop, pick_store_app, place_above_desktop, place_dock,
-    prefers_light_theme, register_class, release_mouse, reveal, screen_to_client, set_bounds,
-    set_topmost, show_no_activate, trim_working_set, visible_window_paths, windows_build,
+    is_builtin_admin_without_approval, is_elevated, is_low_integrity, load_font_catalog,
+    metrics_for_window, open_path, open_start_menu, parse_drop, pick_store_app,
+    place_above_desktop, place_dock, prefers_light_theme, register_class, release_mouse, reveal,
+    screen_to_client, set_bounds, set_topmost, show_no_activate, trim_working_set,
+    visible_window_paths, windows_build,
 };
 use dock_render::icons::IconMap;
 use dock_render::{
@@ -62,6 +63,7 @@ use settings::SettingsHost;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 pub const WM_APP_OPEN_SETTINGS: u32 = WM_APP + 8;
 pub const WM_APP_ENSURE_TRAY: u32 = WM_APP + 9;
+pub(crate) const WM_APP_FONT_MANAGE: u32 = WM_APP + 10;
 pub(crate) const WM_APP_SETTINGS_COMMAND: u32 = WM_APP + 7;
 
 const TIMER_TOOLTIP: usize = 2;
@@ -254,6 +256,8 @@ pub struct DockApp {
     palette: Palette,
     theme: ResolvedTheme,
     active_dock_font: DockFont,
+    active_dock_font_en: DockFont,
+    font_catalog: Vec<FontCatalogEntry>,
     icons: IconMap,
     icon_service: IconService,
     icon_generation: u64,
@@ -283,6 +287,7 @@ pub struct DockApp {
     glass_failed: bool,
     settings: SettingsHost,
     updater: crate::update::UpdateService,
+    font_service: crate::font_manager::FontManageService,
     tray: Option<TrayIcon>,
     tray_menu: Option<TrayMenuView>,
     _window_tracker: Option<WindowTracker>,
@@ -338,9 +343,12 @@ impl DockApp {
         let resolve_service = ResolveService::spawn(hwnd);
         let window_tracker = WindowTracker::install(hwnd);
         let updater = crate::update::UpdateService::new(persist, hwnd.0 as isize);
-        let dock_font = config.appearance.dock_font;
+        let font_service = crate::font_manager::FontManageService::new(hwnd.0 as isize);
+        let font_catalog = load_font_catalog();
+        let dock_font = config.appearance.dock_font.clone();
+        let dock_font_en = config.appearance.dock_font_en.clone();
         let mut renderer = Renderer::with_text_backend(Arc::new(
-            crate::text::NativeText::for_dock_font(dock_font),
+            crate::text::NativeText::for_dock_fonts(&dock_font, &dock_font_en, &font_catalog),
         ));
         let build = windows_build();
         renderer.set_start_style(if build == 0 || build >= 22000 {
@@ -369,6 +377,8 @@ impl DockApp {
             palette,
             theme,
             active_dock_font: dock_font,
+            active_dock_font_en: dock_font_en,
+            font_catalog,
             icons: IconMap::new(),
             icon_service,
             icon_generation: 0,
@@ -398,6 +408,7 @@ impl DockApp {
             glass_failed: false,
             settings: SettingsHost::default(),
             updater,
+            font_service,
             tray: None,
             tray_menu: None,
             _window_tracker: window_tracker,
@@ -574,6 +585,10 @@ impl DockApp {
             }
             WM_APP_SETTINGS_COMMAND => {
                 self.on_update_worker_ready();
+                LRESULT(0)
+            }
+            WM_APP_FONT_MANAGE => {
+                self.on_font_manage_updated();
                 LRESULT(0)
             }
             WM_APP_OPEN_SETTINGS => {
@@ -1637,17 +1652,24 @@ impl DockApp {
     }
 
     pub(super) fn sync_dock_font(&mut self) {
-        let next = self.config.appearance.dock_font;
-        if next == self.active_dock_font {
+        let next_zh = self.config.appearance.dock_font.clone();
+        let next_en = self.config.appearance.dock_font_en.clone();
+        if next_zh == self.active_dock_font && next_en == self.active_dock_font_en {
             return;
         }
         self.close_menu_immediately();
         self.tray_menu = None;
+        self.font_catalog = load_font_catalog();
         self.renderer
-            .set_text_backend(Arc::new(crate::text::NativeText::for_dock_font(next)));
+            .set_text_backend(Arc::new(crate::text::NativeText::for_dock_fonts(
+                &next_zh,
+                &next_en,
+                &self.font_catalog,
+            )));
         self.renderer.trim_caches();
-        self.active_dock_font = next;
-        if next == DockFont::System {
+        self.active_dock_font = next_zh.clone();
+        self.active_dock_font_en = next_en.clone();
+        if next_zh.is_system() && (next_en.is_system() || next_en.is_follow_zh()) {
             trim_working_set();
         }
     }
@@ -2200,10 +2222,16 @@ impl DockApp {
         if let Some(kind) = notice {
             let values = SettingsValues::from_config(&self.config);
             let snapshot = self.updater.snapshot();
-            if let Err(error) =
-                self.settings
-                    .open_notice(self.hwnd, kind, values, self.store.path(), &snapshot)
-            {
+            let font_manage = self.font_service.snapshot();
+            if let Err(error) = self.settings.open_notice(
+                self.hwnd,
+                kind,
+                values,
+                self.store.path(),
+                &snapshot,
+                &self.font_catalog,
+                &font_manage,
+            ) {
                 tracing::error!(%error, "failed to open privilege notice dialog");
             }
         }
@@ -2214,12 +2242,18 @@ impl DockApp {
             self.set_error("配置为只读，暂时无法打开设置".to_string());
             return;
         }
+        self.font_catalog = load_font_catalog();
         let values = SettingsValues::from_config(&self.config);
         let snapshot = self.updater.snapshot();
-        if let Err(error) = self
-            .settings
-            .open(self.hwnd, values, self.store.path(), &snapshot)
-        {
+        let font_manage = self.font_service.snapshot();
+        if let Err(error) = self.settings.open(
+            self.hwnd,
+            values,
+            self.store.path(),
+            &snapshot,
+            &self.font_catalog,
+            &font_manage,
+        ) {
             tracing::error!(%error, "failed to open settings");
             self.set_error(format!("无法打开设置窗口：{error}"));
         }

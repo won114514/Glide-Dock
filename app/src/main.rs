@@ -3,6 +3,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod font_manager;
 mod guard;
 mod launcher;
 mod presenter;
@@ -44,6 +45,14 @@ fn main() -> std::process::ExitCode {
         .is_some_and(|arg| arg == startup::STARTUP_WORKER_FLAG)
     {
         return std::process::ExitCode::from(startup::run_startup_worker(&args) as u8);
+    }
+    if args
+        .first()
+        .is_some_and(|arg| arg == dock_platform_windows::font_release::FONT_WORKER_FLAG)
+    {
+        return std::process::ExitCode::from(dock_platform_windows::font_release::run_font_worker(
+            &args,
+        ) as u8);
     }
     let options = match Options::parse(args) {
         Ok(Some(options)) => options,
