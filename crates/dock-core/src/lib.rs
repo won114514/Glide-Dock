@@ -17,6 +17,7 @@ pub mod models;
 pub mod motion;
 pub mod settings_ipc;
 pub mod state;
+pub mod sync;
 pub mod theme;
 
 pub use animation::{ScalarSpring, Spring, SpringSet};
@@ -28,7 +29,8 @@ pub use fonts::{
 };
 pub use geometry::{Point, Rect, Size};
 pub use layout::{
-    DockGeometry, FrameLayout, Metrics, insertion_index, insertion_x, target_scales, tooltip_rect,
+    DockGeometry, FrameLayout, Metrics, insertion_index, insertion_index_excluding, insertion_x,
+    insertion_x_excluding, target_scales, tooltip_rect,
 };
 pub use models::{
     Appearance, Behavior, CONFIG_VERSION, DockConfig, DockFont, DockItem, DockLayer, DockPosition,
@@ -37,7 +39,9 @@ pub use models::{
 pub use motion::{
     IconMotion, MotionEngine, MotionSnapshot, MotionTuning, RippleMotion, waiting_opacity,
 };
+pub use settings_ipc::{ReleaseRouteMode, StartupChoice};
 pub use state::{
     DockState, DragSession, ErrorToast, MenuAction, MenuEntry, MenuIcon, MenuTarget, TooltipState,
 };
+pub use sync::LockRecover;
 pub use theme::{AccentColor, Color, Palette, ResolvedTheme, ThemeMode};

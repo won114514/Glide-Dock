@@ -2,7 +2,7 @@
 
 use std::ffi::OsStr;
 use std::fs::{self, File};
-use std::io::{self, Cursor, Write};
+use std::io::{self, BufReader, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::mpsc;
 use std::thread;
@@ -10,14 +10,16 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use dock_core::{
     BUILTIN_FONT_CATALOG_JSON, FontCatalogEntry, FontReleaseAsset, FontReleaseManifest,
-    normalize_font_id,
+    ReleaseRouteMode, normalize_font_id,
 };
 use serde::{Deserialize, Serialize};
 use zip::ZipArchive;
 
 use crate::fonts::{builtin_font_catalog, fonts_dir_writable};
-use crate::http::{http_get, http_get_with_progress, sha256_hex, sha256_matches};
+use crate::http::{http_download_to_file_with_progress, http_get, sha256_matches};
 use crate::process::{elevation_canceled, quote_argument, run_elevated};
+pub use crate::release::ReleaseSource;
+use crate::release::fetch_release_list;
 use crate::system::is_elevated;
 
 /// Command-line flag invoking `glide-dock.exe` as an elevated font install/removal worker.
@@ -26,58 +28,11 @@ pub const FONT_WORKER_FLAG: &str = "--glide-font-worker";
 /// Release manifest asset filename published alongside `Glide-Dock-v*-Setup.exe`.
 pub const FONT_MANIFEST_ASSET: &str = "Glide-Dock-fonts-manifest.json";
 
-const GITHUB_REPOSITORY: &str = "won114514/Glide-Dock";
-const CNB_REPOSITORY: &str = "won114514/Glide-Dock";
-const GITHUB_RELEASES_API: &str = "https://api.github.com/repos/won114514/Glide-Dock/releases";
-const CNB_RELEASES_PAGE: &str = "https://cnb.cool/won114514/Glide-Dock/-/releases";
 const MAX_MANIFEST_BYTES: usize = 2 * 1024 * 1024;
 const MAX_FONT_ARCHIVE_BYTES: usize = 160 * 1024 * 1024;
 const MAX_FONT_ENTRY_BYTES: u64 = 80 * 1024 * 1024;
 const MAX_WORKER_PAYLOAD_BYTES: usize = 16 * 1024;
 const CNB_PRIORITY_GRACE: Duration = Duration::from_millis(400);
-
-/// Official Release mirror source providing font manifest and archive assets.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ReleaseSource {
-    /// CNB mirror (`cnb.cool`).
-    Cnb,
-    /// GitHub Releases (`github.com`).
-    Github,
-}
-
-impl ReleaseSource {
-    /// Display name for status banners.
-    #[must_use]
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Cnb => "CNB",
-            Self::Github => "GitHub",
-        }
-    }
-
-    /// Fallback source if the primary download fails.
-    #[must_use]
-    pub const fn other(self) -> Self {
-        match self {
-            Self::Cnb => Self::Github,
-            Self::Github => Self::Cnb,
-        }
-    }
-
-    /// Direct download URL for asset `name` under `tag`.
-    #[must_use]
-    pub fn asset_url(self, tag: &str, name: &str) -> String {
-        match self {
-            Self::Cnb => {
-                format!("https://cnb.cool/{CNB_REPOSITORY}/-/releases/download/{tag}/{name}")
-            }
-            Self::Github => {
-                format!("https://github.com/{GITHUB_REPOSITORY}/releases/download/{tag}/{name}")
-            }
-        }
-    }
-}
 
 /// Discovered Release font manifest bound to its fastest responding source.
 #[derive(Debug, Clone)]
@@ -108,13 +63,13 @@ impl RemoteFontManifest {
 /// preferring a matching `tag_hint` release (for example `"v0.4.5"`) and falling back
 /// to the latest release that carries the font manifest.
 pub fn fetch_remote_font_manifest(tag_hint: &str) -> Result<RemoteFontManifest, String> {
-    fetch_remote_font_manifest_with_route(tag_hint, "smart")
+    fetch_remote_font_manifest_with_route(tag_hint, ReleaseRouteMode::Smart)
 }
 
-/// Fetches the font manifest using `"smart"`, `"cnb"`, or `"github"` route preference.
+/// Fetches the font manifest using [`ReleaseRouteMode`] preference.
 pub fn fetch_remote_font_manifest_with_route(
     tag_hint: &str,
-    route_mode: &str,
+    route_mode: ReleaseRouteMode,
 ) -> Result<RemoteFontManifest, String> {
     let hint = normalize_tag(tag_hint);
     let hint_cnb = hint.clone();
@@ -128,7 +83,7 @@ pub fn fetch_remote_font_manifest_with_route(
 }
 
 fn race_font_manifest_sources<F1, F2>(
-    route_mode: &str,
+    route_mode: ReleaseRouteMode,
     cnb_task: F1,
     github_task: F2,
 ) -> Result<RemoteFontManifest, String>
@@ -136,7 +91,7 @@ where
     F1: FnOnce() -> Result<RemoteFontManifest, String> + Send + 'static,
     F2: FnOnce() -> Result<RemoteFontManifest, String> + Send + 'static,
 {
-    let prefer_github = route_mode.trim().eq_ignore_ascii_case("github");
+    let prefer_github = route_mode == ReleaseRouteMode::Github;
     let (tx, rx) = mpsc::channel();
     let tx_cnb = tx.clone();
     thread::spawn(move || {
@@ -247,106 +202,13 @@ fn parse_font_manifest(bytes: &[u8]) -> Result<FontReleaseManifest, String> {
 }
 
 fn find_latest_tag_with_manifest(source: ReleaseSource) -> Result<String, String> {
-    match source {
-        ReleaseSource::Github => {
-            let bytes = http_get(GITHUB_RELEASES_API, MAX_MANIFEST_BYTES)?;
-            let releases: Vec<serde_json::Value> =
-                serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
-            for release in releases {
-                if release
-                    .get("draft")
-                    .and_then(serde_json::Value::as_bool)
-                    .unwrap_or(false)
-                    || release
-                        .get("prerelease")
-                        .and_then(serde_json::Value::as_bool)
-                        .unwrap_or(false)
-                {
-                    continue;
-                }
-                let Some(tag) = release.get("tag_name").and_then(serde_json::Value::as_str) else {
-                    continue;
-                };
-                let has_manifest = release
-                    .get("assets")
-                    .and_then(serde_json::Value::as_array)
-                    .is_some_and(|assets| {
-                        assets.iter().any(|asset| {
-                            asset.get("name").and_then(serde_json::Value::as_str)
-                                == Some(FONT_MANIFEST_ASSET)
-                        })
-                    });
-                if has_manifest {
-                    return Ok(tag.to_string());
-                }
-            }
-            Err("GitHub Release 中尚未上传字体清单".into())
-        }
-        ReleaseSource::Cnb => {
-            let html = http_get(CNB_RELEASES_PAGE, MAX_MANIFEST_BYTES)?;
-            parse_latest_cnb_tag_with_manifest(&html)
-        }
-    }
-}
-
-fn parse_latest_cnb_tag_with_manifest(html: &[u8]) -> Result<String, String> {
-    let text = std::str::from_utf8(html).map_err(|error| format!("CNB 页面编码无效：{error}"))?;
-    let marker = "id=\"__NEXT_DATA__\"";
-    let start = text
-        .find(marker)
-        .and_then(|index| text[index..].find('>').map(|end| index + end + 1))
-        .ok_or_else(|| "CNB 页面缺少发布数据".to_string())?;
-    let end = text[start..]
-        .find("</script>")
-        .map(|index| start + index)
-        .ok_or_else(|| "CNB 页面发布数据不完整".to_string())?;
-    let root: serde_json::Value =
-        serde_json::from_str(&text[start..end]).map_err(|error| error.to_string())?;
-    let releases =
-        find_cnb_releases(&root).ok_or_else(|| "CNB 发布页未包含 Release 列表".to_string())?;
+    let releases = fetch_release_list(source, MAX_MANIFEST_BYTES)?;
     for release in releases {
-        if release.get("is_draft").and_then(serde_json::Value::as_bool) == Some(true)
-            || release
-                .get("is_prerelease")
-                .and_then(serde_json::Value::as_bool)
-                == Some(true)
-        {
-            continue;
-        }
-        let Some(tag_ref) = release.get("tag_ref").and_then(serde_json::Value::as_str) else {
-            continue;
-        };
-        let Some(tag) = tag_ref.rsplit('/').next() else {
-            continue;
-        };
-        let has_manifest = release
-            .get("assets")
-            .and_then(serde_json::Value::as_array)
-            .is_some_and(|assets| {
-                assets.iter().any(|asset| {
-                    asset.get("name").and_then(serde_json::Value::as_str)
-                        == Some(FONT_MANIFEST_ASSET)
-                })
-            });
-        if has_manifest {
-            return Ok(tag.to_string());
+        if release.has_asset(FONT_MANIFEST_ASSET) {
+            return Ok(release.tag_name);
         }
     }
-    Err("CNB Release 中尚未上传字体清单".into())
-}
-
-fn find_cnb_releases(value: &serde_json::Value) -> Option<&Vec<serde_json::Value>> {
-    match value {
-        serde_json::Value::Object(object) => object.iter().find_map(|(key, val)| {
-            if key == "releases" && val.is_array() {
-                val.as_array()
-            } else {
-                find_cnb_releases(val)
-            }
-        }),
-        serde_json::Value::Array(items) => items.iter().find_map(find_cnb_releases),
-        _ => None,
-    }
+    Err(format!("{} Release 中尚未上传字体清单", source.label()))
 }
 
 /// Downloads, SHA-256 verifies, and extracts a font archive into `staging_fonts_root/<dir>`.
@@ -356,15 +218,21 @@ pub fn download_and_extract_font(
     staging_fonts_root: &Path,
     on_progress: impl FnMut(ReleaseSource, u8),
 ) -> Result<PathBuf, String> {
-    download_and_extract_font_with_route(remote, entry, staging_fonts_root, "smart", on_progress)
+    download_and_extract_font_with_route(
+        remote,
+        entry,
+        staging_fonts_root,
+        ReleaseRouteMode::Smart,
+        on_progress,
+    )
 }
 
-/// Downloads and verifies a font archive with an explicit `"smart"`, `"cnb"`, or `"github"` route.
+/// Downloads and verifies a font archive with an explicit [`ReleaseRouteMode`].
 pub fn download_and_extract_font_with_route(
     remote: &RemoteFontManifest,
     entry: &FontCatalogEntry,
     staging_fonts_root: &Path,
-    route_mode: &str,
+    route_mode: ReleaseRouteMode,
     mut on_progress: impl FnMut(ReleaseSource, u8),
 ) -> Result<PathBuf, String> {
     let asset = remote
@@ -373,71 +241,99 @@ pub fn download_and_extract_font_with_route(
     if !safe_archive_name(&asset.archive) || !safe_relative_dir(&entry.dir) {
         return Err("字体资源名称无效".into());
     }
-    let primary_source = match route_mode.trim().to_ascii_lowercase().as_str() {
-        "cnb" => ReleaseSource::Cnb,
-        "github" => ReleaseSource::Github,
-        _ => remote.source,
+    let primary_source = match route_mode {
+        ReleaseRouteMode::Cnb => ReleaseSource::Cnb,
+        ReleaseRouteMode::Github => ReleaseSource::Github,
+        ReleaseRouteMode::Smart => remote.source,
     };
     let fallback_source = primary_source.other();
     let primary_url = primary_source.asset_url(&remote.tag, &asset.archive);
     let fallback_url = fallback_source.asset_url(&remote.tag, &asset.archive);
 
-    let archive_bytes = match download_verified_archive(
+    let archive_path = staging_fonts_root.join(format!("{}.download.zip", entry.dir));
+    let _ = fs::remove_file(&archive_path);
+    let download_res = match download_verified_archive_to_file(
         &primary_url,
+        &archive_path,
         asset.archive_bytes,
         &asset.sha256,
         &mut |pct| on_progress(primary_source, pct),
     ) {
-        Ok(bytes) => bytes,
-        Err(primary_err) => download_verified_archive(
+        Ok(()) => Ok(()),
+        Err(primary_err) => download_verified_archive_to_file(
             &fallback_url,
+            &archive_path,
             asset.archive_bytes,
             &asset.sha256,
             &mut |pct| on_progress(fallback_source, pct),
         )
-        .map_err(|fallback_err| format!("{primary_err}；备用源：{fallback_err}"))?,
+        .map_err(|fallback_err| format!("{primary_err}；备用源：{fallback_err}")),
     };
+    if let Err(err) = download_res {
+        let _ = fs::remove_file(&archive_path);
+        return Err(err);
+    }
 
     let staged_dir = staging_fonts_root.join(&entry.dir);
-    extract_verified_font_zip(&archive_bytes, &staged_dir, entry)?;
+    let extract_res = File::open(&archive_path)
+        .map_err(|error| format!("读取字体压缩包失败：{error}"))
+        .and_then(|file| {
+            extract_verified_font_zip_reader(BufReader::new(file), &staged_dir, entry)
+        });
+    let _ = fs::remove_file(&archive_path);
+    extract_res?;
     Ok(staged_dir)
 }
 
-fn download_verified_archive(
+fn download_verified_archive_to_file(
     url: &str,
+    dest: &Path,
     expected_bytes: u64,
     expected_sha256: &str,
     on_progress: &mut impl FnMut(u8),
-) -> Result<Vec<u8>, String> {
+) -> Result<(), String> {
     let mut last_percent = 0u8;
-    let bytes = http_get_with_progress(url, MAX_FONT_ARCHIVE_BYTES, |received, total| {
-        let total = if total > 0 { total } else { expected_bytes };
-        let pct = received
-            .saturating_mul(100)
-            .checked_div(total)
-            .map_or(0, |value| value.min(99) as u8);
-        if pct != last_percent {
-            last_percent = pct;
-            on_progress(pct);
-        }
-    })?;
-    if expected_bytes > 0 && bytes.len() as u64 != expected_bytes {
+    let (received, actual_hash) = http_download_to_file_with_progress(
+        url,
+        dest,
+        MAX_FONT_ARCHIVE_BYTES,
+        |received, total| {
+            let total = if total > 0 { total } else { expected_bytes };
+            let pct = received
+                .saturating_mul(100)
+                .checked_div(total)
+                .map_or(0, |value| value.min(99) as u8);
+            if pct != last_percent {
+                last_percent = pct;
+                on_progress(pct);
+            }
+        },
+    )?;
+    if expected_bytes > 0 && received != expected_bytes {
+        let _ = fs::remove_file(dest);
         return Err(format!(
-            "字体压缩包大小不一致（实际 {} 字节，预期 {} 字节）",
-            bytes.len(),
-            expected_bytes
+            "字体压缩包大小不一致（实际 {received} 字节，预期 {expected_bytes} 字节）"
         ));
     }
-    let actual_hash = sha256_hex(&bytes);
     if !sha256_matches(&actual_hash, expected_sha256) {
+        let _ = fs::remove_file(dest);
         return Err("字体压缩包 SHA-256 校验不匹配".into());
     }
     on_progress(100);
-    Ok(bytes)
+    Ok(())
 }
 
+#[cfg(test)]
 fn extract_verified_font_zip(
     bytes: &[u8],
+    destination_dir: &Path,
+    entry: &FontCatalogEntry,
+) -> Result<(), String> {
+    extract_verified_font_zip_reader(io::Cursor::new(bytes), destination_dir, entry)
+}
+
+fn extract_verified_font_zip_reader<R: io::Read + io::Seek>(
+    reader: R,
     destination_dir: &Path,
     entry: &FontCatalogEntry,
 ) -> Result<(), String> {
@@ -447,8 +343,8 @@ fn extract_verified_font_zip(
     fs::create_dir_all(destination_dir)
         .map_err(|error| format!("创建临时字体目录失败：{error}"))?;
 
-    let mut archive = ZipArchive::new(Cursor::new(bytes))
-        .map_err(|error| format!("字体压缩包格式无效：{error}"))?;
+    let mut archive =
+        ZipArchive::new(reader).map_err(|error| format!("字体压缩包格式无效：{error}"))?;
     let mut extracted_files = 0usize;
     for index in 0..archive.len() {
         let mut item = archive
@@ -810,7 +706,12 @@ mod tests {
                 }
             })
         );
-        let tag = parse_latest_cnb_tag_with_manifest(html.as_bytes()).unwrap();
+        let releases = crate::release::parse_releases(ReleaseSource::Cnb, html.as_bytes()).unwrap();
+        let tag = releases
+            .into_iter()
+            .find(|r| r.has_asset(FONT_MANIFEST_ASSET))
+            .map(|r| r.tag_name)
+            .unwrap();
         assert_eq!(tag, "v0.4.6");
     }
 
@@ -830,7 +731,7 @@ mod tests {
         let manifest = parse_font_manifest(json.to_string().as_bytes()).unwrap();
         let started = Instant::now();
         let picked = race_font_manifest_sources(
-            "smart",
+            ReleaseRouteMode::Smart,
             move || {
                 Ok(RemoteFontManifest {
                     source: ReleaseSource::Cnb,
@@ -862,14 +763,12 @@ mod tests {
 
     #[test]
     fn zip_extraction_and_install_rejects_unexpected_files() {
-        let temp = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target/test-data")
-            .join(format!("glide-font-zip-test-{}", unique_token()));
+        let temp = crate::test_data_dir().join(format!("glide-font-zip-test-{}", unique_token()));
         let _ = fs::remove_dir_all(&temp);
         fs::create_dir_all(&temp).unwrap();
 
         // Build a zip containing a bogus .exe file -> must be rejected.
-        let mut cursor = Cursor::new(Vec::new());
+        let mut cursor = io::Cursor::new(Vec::new());
         {
             let mut zip = zip::ZipWriter::new(&mut cursor);
             zip.start_file("unexpected.bin", zip::write::SimpleFileOptions::default())
@@ -884,7 +783,7 @@ mod tests {
         assert!(err.contains("非预期文件"));
 
         // Valid font zip + install into target root.
-        let mut valid_cursor = Cursor::new(Vec::new());
+        let mut valid_cursor = io::Cursor::new(Vec::new());
         {
             let mut zip = zip::ZipWriter::new(&mut valid_cursor);
             zip.start_file(

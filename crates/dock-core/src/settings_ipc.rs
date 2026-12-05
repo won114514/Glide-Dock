@@ -18,6 +18,70 @@ pub const COPYDATA_UI_MAGIC: usize = 0x4744_5549;
 /// Maximum accepted `WM_COPYDATA` payload length in bytes (1 MiB).
 pub const MAX_COPYDATA_BYTES: usize = 1024 * 1024;
 
+/// Mirror selection strategy for self-updates and downloadable catalog fonts.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum ReleaseRouteMode {
+    /// Automatically race mirrors with domestic CNB preference.
+    #[default]
+    Smart,
+    /// Prefer the CNB mirror (`cnb.cool`) and fall back to GitHub.
+    Cnb,
+    /// Prefer GitHub Releases and fall back to CNB.
+    Github,
+}
+
+impl ReleaseRouteMode {
+    /// Parses a persisted or UI route identifier, defaulting unknown values to [`Self::Smart`].
+    #[must_use]
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "cnb" => Self::Cnb,
+            "github" => Self::Github,
+            _ => Self::Smart,
+        }
+    }
+
+    /// Stable lowercase identifier used in JSON payloads and Slint UI bindings.
+    #[must_use]
+    pub const fn as_id(self) -> &'static str {
+        match self {
+            Self::Smart => "smart",
+            Self::Cnb => "cnb",
+            Self::Github => "github",
+        }
+    }
+}
+
+impl From<&str> for ReleaseRouteMode {
+    fn from(value: &str) -> Self {
+        Self::parse(value)
+    }
+}
+
+impl Serialize for ReleaseRouteMode {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_id())
+    }
+}
+
+impl<'de> Deserialize<'de> for ReleaseRouteMode {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct RouteVisitor;
+        impl serde::de::Visitor<'_> for RouteVisitor {
+            type Value = ReleaseRouteMode;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a release route mode string")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                Ok(ReleaseRouteMode::parse(value))
+            }
+        }
+        deserializer.deserialize_str(RouteVisitor)
+    }
+}
+
 /// Persisted startup mechanism selection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -168,9 +232,9 @@ pub struct SettingsUpdateView {
     /// Show a popup notification dialog when a new update is ready.
     #[serde(default)]
     pub notify_popup: bool,
-    /// Route selection policy (`"smart"`, `"cnb"`, `"github"`).
+    /// Route selection policy (`Smart`, `Cnb`, `Github`).
     #[serde(default)]
-    pub route_mode: String,
+    pub route_mode: ReleaseRouteMode,
 }
 
 /// Structured runtime diagnostics snapshot for the Diagnostics & Maintenance page.
@@ -370,8 +434,9 @@ pub enum SettingsCommand {
         check_interval_hours: u32,
         /// Show an update notification popup when a new release is ready.
         notify_popup: bool,
-        /// Route preference (`"smart"`, `"cnb"`, `"github"`).
-        route_mode: String,
+        /// Route preference (`Smart`, `Cnb`, `Github`).
+        #[serde(default)]
+        route_mode: ReleaseRouteMode,
     },
     /// Downloads/launches the downloaded update installer.
     InstallUpdate,

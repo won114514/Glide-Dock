@@ -179,6 +179,8 @@ pub struct DockGeometry {
     pub icon: f32,
     /// Width of each slot, including separators.
     pub slot_widths: Vec<f32>,
+    /// Precomputed horizontal center of each slot at rest.
+    slot_centers: Vec<f32>,
     /// Gap after each slot (`len - 1`); separators use tighter gaps.
     pub gaps: Vec<f32>,
     /// Default gap between icons.
@@ -256,6 +258,12 @@ impl DockGeometry {
             content_width,
             metrics.icon,
         );
+        let mut slot_centers = Vec::with_capacity(item_count);
+        let mut slot_x = content_base.x;
+        for (index, width) in widths.iter().enumerate() {
+            slot_centers.push(slot_x + width / 2.0);
+            slot_x += width + gaps.get(index).copied().unwrap_or(0.0);
+        }
 
         Self {
             window: Size::new(window_width, window_height),
@@ -263,6 +271,7 @@ impl DockGeometry {
             content_base,
             icon: metrics.icon,
             slot_widths: widths,
+            slot_centers,
             gaps,
             gap: metrics.gap,
             padding: metrics.padding,
@@ -278,16 +287,16 @@ impl DockGeometry {
         self.item_count == 0
     }
 
+    /// Precomputed horizontal center of every icon slot at rest.
+    #[must_use]
+    pub fn slot_centers_slice(&self) -> &[f32] {
+        &self.slot_centers
+    }
+
     /// Horizontal center of every icon slot at rest.
     #[must_use]
     pub fn slot_centers(&self) -> Vec<f32> {
-        let mut centers = Vec::with_capacity(self.item_count);
-        let mut x = self.content_base.x;
-        for (index, width) in self.slot_widths.iter().enumerate() {
-            centers.push(x + width / 2.0);
-            x += width + self.gaps.get(index).copied().unwrap_or(0.0);
-        }
-        centers
+        self.slot_centers.clone()
     }
 
     /// Rectangle of a slot at rest.
@@ -369,7 +378,7 @@ impl FrameLayout {
             };
         }
 
-        let centers = geometry.slot_centers();
+        let centers = geometry.slot_centers_slice();
         let bottom = geometry.dock_base.bottom() - metrics.padding;
         let mut icons: Vec<Rect> = (0..count)
             .map(|index| {
@@ -513,7 +522,13 @@ pub fn target_scales(
 
     let range = (metrics.range_slots.max(0.5)) * (metrics.icon + metrics.gap);
     let factor = metrics.max_factor;
-    for (index, center) in geometry.slot_centers().into_iter().enumerate().take(count) {
+    for (index, center) in geometry
+        .slot_centers_slice()
+        .iter()
+        .copied()
+        .enumerate()
+        .take(count)
+    {
         let distance = (center - cursor.x).abs();
         let t = clamp01(1.0 - distance / range);
         let weight = smoothstep(t);
@@ -552,6 +567,59 @@ pub fn insertion_index(icons: &[Rect], x: f32) -> usize {
         }
     }
     icons.len()
+}
+
+/// Computes the insertion index for a horizontal drag at `x`, skipping `excluded`.
+///
+/// The returned index is in `0..=remaining_len` where `remaining_len` is
+/// `icons.len()` minus 1 if `excluded < icons.len()`.
+#[must_use]
+pub fn insertion_index_excluding(icons: &[Rect], excluded: usize, x: f32) -> usize {
+    let mut logical = 0usize;
+    for (index, rect) in icons.iter().enumerate() {
+        if index == excluded {
+            continue;
+        }
+        if x < rect.center().x {
+            return logical;
+        }
+        logical += 1;
+    }
+    logical
+}
+
+/// Horizontal position of the insertion indicator, skipping `excluded`.
+#[must_use]
+pub fn insertion_x_excluding(
+    icons: &[Rect],
+    excluded: usize,
+    index: usize,
+    gap: f32,
+) -> Option<f32> {
+    let remaining = icons
+        .len()
+        .saturating_sub(usize::from(excluded < icons.len()));
+    if remaining == 0 {
+        return None;
+    }
+    let index = index.min(remaining);
+    let nth = |target: usize| -> Option<Rect> {
+        icons
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != excluded)
+            .nth(target)
+            .map(|(_, rect)| *rect)
+    };
+    if index == 0 {
+        nth(0).map(|first| first.left() - gap / 2.0)
+    } else if index == remaining {
+        nth(remaining - 1).map(|last| last.right() + gap / 2.0)
+    } else {
+        nth(index - 1)
+            .zip(nth(index))
+            .map(|(prev, next)| (prev.right() + next.left()) / 2.0)
+    }
 }
 
 /// Horizontal position of the insertion indicator.
@@ -604,7 +672,7 @@ mod tests {
     #[test]
     fn slot_centers_are_uniform() {
         let geometry = DockGeometry::new(5, &metrics());
-        let centers = geometry.slot_centers();
+        let centers = geometry.slot_centers_slice();
         assert_eq!(centers.len(), 5);
         for pair in centers.windows(2) {
             assert!((pair[1] - pair[0] - 66.0).abs() < 0.01);
@@ -688,7 +756,7 @@ mod tests {
         let behavior = Behavior::default();
         let m = Metrics::new(&Appearance::default(), &behavior, &config, 1.0);
         let geometry = DockGeometry::new(10, &m);
-        let centers = geometry.slot_centers();
+        let centers = geometry.slot_centers_slice();
         let x = (centers[4] + centers[5]) / 2.0;
         let frame_at = |x| {
             let cursor = Point::new(x, geometry.content_base.center().y);
@@ -866,6 +934,39 @@ mod tests {
         );
         let geometry = DockGeometry::new(count, &m);
         assert!((geometry.window.width - m.window_width(count)).abs() < 0.01);
+    }
+
+    #[test]
+    fn insertion_excluding_matches_filtered_list() {
+        let m = metrics();
+        let geometry = DockGeometry::new(5, &m);
+        let frame = FrameLayout::compute(&geometry, &m, &[1.0; 5]);
+        let icons = &frame.icons;
+        for excluded in 0..icons.len() {
+            let remaining: Vec<Rect> = icons
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| *i != excluded)
+                .map(|(_, r)| *r)
+                .collect();
+            for probe_x in [
+                -50.0,
+                icons[0].left(),
+                icons[1].center().x,
+                icons[2].center().x + 5.0,
+                icons[4].right() + 50.0,
+            ] {
+                let idx_ex = insertion_index_excluding(icons, excluded, probe_x);
+                let idx_ref = insertion_index(&remaining, probe_x);
+                assert_eq!(idx_ex, idx_ref);
+                assert_eq!(
+                    insertion_x_excluding(icons, excluded, idx_ex, geometry.gap),
+                    insertion_x(&remaining, idx_ref, geometry.gap),
+                );
+            }
+        }
+        assert_eq!(insertion_index_excluding(&icons[..1], 0, 10.0), 0);
+        assert_eq!(insertion_x_excluding(&icons[..1], 0, 0, geometry.gap), None);
     }
 
     #[test]

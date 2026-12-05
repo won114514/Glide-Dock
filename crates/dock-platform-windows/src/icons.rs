@@ -5,6 +5,8 @@
 //! an `mpsc` channel plus a posted `WM_ICON_READY` message.
 
 use std::ffi::c_void;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 
@@ -39,6 +41,21 @@ pub struct IconImage {
     pub rgba: Vec<u8>,
 }
 
+impl IconImage {
+    /// Encodes this premultiplied icon bitmap into a straight-alpha PNG data URL
+    /// suitable for browser `<img>` elements.
+    #[must_use]
+    pub fn to_png_data_url(&self) -> String {
+        if self.width == 0 || self.height == 0 || self.rgba.is_empty() {
+            return String::new();
+        }
+        let png = encode_straight_png(&self.rgba, self.width, self.height);
+        let mut url = String::from("data:image/png;base64,");
+        encode_base64_into(&png, &mut url);
+        url
+    }
+}
+
 /// A request sent to the icon worker.
 #[derive(Debug, Clone)]
 pub struct IconRequest {
@@ -71,6 +88,7 @@ pub struct IconResult {
 pub struct IconService {
     sender: Sender<IconRequest>,
     receiver: Receiver<IconResult>,
+    current_generation: Arc<AtomicU64>,
 }
 
 impl IconService {
@@ -79,12 +97,17 @@ impl IconService {
     pub fn spawn(hwnd: HWND) -> Self {
         let (request_sender, request_receiver) = mpsc::channel::<IconRequest>();
         let (result_sender, result_receiver) = mpsc::channel::<IconResult>();
+        let current_generation = Arc::new(AtomicU64::new(0));
+        let worker_generation = Arc::clone(&current_generation);
         let hwnd_value = hwnd.0 as isize;
         let spawn_result = thread::Builder::new()
             .name("glide-dock-icons".to_string())
             .spawn(move || {
                 let _com = ComGuard::sta();
                 while let Ok(request) = request_receiver.recv() {
+                    if request.generation < worker_generation.load(Ordering::Acquire) {
+                        continue;
+                    }
                     let result = process_request(&request);
                     let _ = result_sender.send(result);
                     unsafe {
@@ -103,7 +126,14 @@ impl IconService {
         Self {
             sender: request_sender,
             receiver: result_receiver,
+            current_generation,
         }
+    }
+
+    /// Updates the active configuration generation so queued stale requests can
+    /// be skipped by the worker before invoking Shell icon extraction.
+    pub fn set_generation(&self, generation: u64) {
+        self.current_generation.store(generation, Ordering::Release);
     }
 
     /// Queues an icon extraction. Failures are silently ignored when the worker
@@ -243,7 +273,7 @@ fn hbitmap_to_image(hbitmap: HBITMAP) -> Result<IconImage> {
         ));
     }
 
-    Ok(normalize_bgra(&buffer, width, height))
+    Ok(normalize_bgra_in_place(buffer, width, height))
 }
 
 /// Converts a top-down BGRA buffer into premultiplied RGBA.
@@ -251,40 +281,162 @@ fn hbitmap_to_image(hbitmap: HBITMAP) -> Result<IconImage> {
 /// The shell is inconsistent about premultiplication: some providers return
 /// straight alpha, others already premultiplied. A single scan for `rgb > a`
 /// tells us which one we received and avoids dark halos around icons.
+#[cfg(test)]
 fn normalize_bgra(bgra: &[u8], width: u32, height: u32) -> IconImage {
-    let pixel_count = (width as usize) * (height as usize);
-    let (all_pixels, _) = bgra.as_chunks::<4>();
-    let pixels = &all_pixels[..pixel_count.min(all_pixels.len())];
-    let has_alpha = pixels.iter().any(|pixel| pixel[3] != 0);
-    let straight = pixels.iter().any(|pixel| {
-        pixel[3] != 0 && (pixel[0] > pixel[3] || pixel[1] > pixel[3] || pixel[2] > pixel[3])
-    });
+    normalize_bgra_in_place(bgra.to_vec(), width, height)
+}
 
-    let mut rgba = Vec::with_capacity(pixel_count * 4);
-    for pixel in pixels {
-        let blue = u32::from(pixel[0]);
-        let green = u32::from(pixel[1]);
-        let red = u32::from(pixel[2]);
-        let alpha = if has_alpha { u32::from(pixel[3]) } else { 255 };
-        let (red, green, blue) = if straight && alpha < 255 {
-            (
-                (red * alpha) / 255,
-                (green * alpha) / 255,
-                (blue * alpha) / 255,
-            )
-        } else {
-            (red, green, blue)
-        };
-        rgba.push(red as u8);
-        rgba.push(green as u8);
-        rgba.push(blue as u8);
-        rgba.push(alpha as u8);
+fn normalize_bgra_in_place(mut buffer: Vec<u8>, width: u32, height: u32) -> IconImage {
+    let expected_bytes = (width as usize)
+        .saturating_mul(height as usize)
+        .saturating_mul(4);
+    buffer.truncate(expected_bytes);
+    let (pixels, _) = buffer.as_chunks_mut::<4>();
+    let mut has_alpha = false;
+    let mut straight = false;
+    for pixel in pixels.iter_mut() {
+        let b = pixel[0];
+        let r = pixel[2];
+        let a = pixel[3];
+        pixel[0] = r;
+        pixel[2] = b;
+        if a != 0 {
+            has_alpha = true;
+            if b > a || pixel[1] > a || r > a {
+                straight = true;
+            }
+        }
+    }
+    if !has_alpha {
+        for pixel in pixels.iter_mut() {
+            pixel[3] = 255;
+        }
+    } else if straight {
+        for pixel in pixels.iter_mut() {
+            let alpha = u32::from(pixel[3]);
+            if alpha < 255 {
+                pixel[0] = ((u32::from(pixel[0]) * alpha) / 255) as u8;
+                pixel[1] = ((u32::from(pixel[1]) * alpha) / 255) as u8;
+                pixel[2] = ((u32::from(pixel[2]) * alpha) / 255) as u8;
+            }
+        }
     }
 
     IconImage {
         width,
         height,
-        rgba,
+        rgba: buffer,
+    }
+}
+
+fn encode_straight_png(premultiplied_rgba: &[u8], width: u32, height: u32) -> Vec<u8> {
+    let row_bytes = (width as usize) * 4;
+    let mut raw = Vec::with_capacity((row_bytes + 1) * (height as usize));
+    for y in 0..(height as usize) {
+        raw.push(0); // filter type 0 (None)
+        let row_start = y * row_bytes;
+        for x in 0..(width as usize) {
+            let offset = row_start + x * 4;
+            if offset + 3 >= premultiplied_rgba.len() {
+                raw.extend_from_slice(&[0, 0, 0, 0]);
+                continue;
+            }
+            let r = premultiplied_rgba[offset];
+            let g = premultiplied_rgba[offset + 1];
+            let b = premultiplied_rgba[offset + 2];
+            let a = premultiplied_rgba[offset + 3];
+            match a {
+                0 => raw.extend_from_slice(&[0, 0, 0, 0]),
+                255 => raw.extend_from_slice(&[r, g, b, 255]),
+                _ => {
+                    let alpha = u16::from(a);
+                    let half = alpha / 2;
+                    let unpremul =
+                        |c: u8| -> u8 { ((u16::from(c) * 255 + half) / alpha).min(255) as u8 };
+                    raw.extend_from_slice(&[unpremul(r), unpremul(g), unpremul(b), a]);
+                }
+            }
+        }
+    }
+
+    let mut zlib = Vec::with_capacity(raw.len() + 16);
+    zlib.extend_from_slice(&[0x78, 0x01]);
+    let mut offset = 0;
+    while offset < raw.len() {
+        let end = (offset + 65_535).min(raw.len());
+        let block = &raw[offset..end];
+        let is_last = end == raw.len();
+        let len = block.len() as u16;
+        zlib.push(u8::from(is_last));
+        zlib.extend_from_slice(&len.to_le_bytes());
+        zlib.extend_from_slice(&(!len).to_le_bytes());
+        zlib.extend_from_slice(block);
+        offset = end;
+    }
+    zlib.extend_from_slice(&adler32(&raw).to_be_bytes());
+
+    let mut png = Vec::with_capacity(zlib.len() + 64);
+    png.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+    push_png_chunk(&mut png, b"IHDR", &ihdr);
+    push_png_chunk(&mut png, b"IDAT", &zlib);
+    push_png_chunk(&mut png, b"IEND", &[]);
+    png
+}
+
+fn push_png_chunk(out: &mut Vec<u8>, chunk_type: &[u8; 4], data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    out.extend_from_slice(chunk_type);
+    out.extend_from_slice(data);
+    let mut crc = crc32_update(0xFFFF_FFFF, chunk_type);
+    crc = crc32_update(crc, data);
+    out.extend_from_slice(&(!crc).to_be_bytes());
+}
+
+fn crc32_update(mut crc: u32, bytes: &[u8]) -> u32 {
+    for &byte in bytes {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    crc
+}
+
+fn adler32(bytes: &[u8]) -> u32 {
+    const MOD: u32 = 65_521;
+    let mut s1 = 1u32;
+    let mut s2 = 0u32;
+    for &byte in bytes {
+        s1 = (s1 + u32::from(byte)) % MOD;
+        s2 = (s2 + s1) % MOD;
+    }
+    (s2 << 16) | s1
+}
+
+fn encode_base64_into(bytes: &[u8], out: &mut String) {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    for chunk in bytes.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = chunk.get(1).copied().map_or(0, u32::from);
+        let b2 = chunk.get(2).copied().map_or(0, u32::from);
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((triple >> 6) & 0x3F) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(triple & 0x3F) as usize] as char
+        } else {
+            '='
+        });
     }
 }
 
@@ -339,5 +491,17 @@ mod tests {
         let icon = extract_icon(&path, 64).expect("packaged icon");
         assert!(icon.width > 0);
         assert!(icon.rgba.iter().any(|value| *value > 0));
+    }
+
+    #[test]
+    fn encodes_png_data_url_with_valid_signature() {
+        let image = IconImage {
+            width: 2,
+            height: 1,
+            rgba: vec![128, 0, 0, 128, 0, 255, 0, 255],
+        };
+        let url = image.to_png_data_url();
+        assert!(url.starts_with("data:image/png;base64,iVBORw0KGgo"));
+        assert_eq!(url.len() % 4, "data:image/png;base64,".len() % 4);
     }
 }

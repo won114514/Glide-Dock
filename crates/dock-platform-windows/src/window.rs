@@ -1,18 +1,22 @@
 //! Layered popup window creation and small coordinate helpers.
 
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, POINT, WPARAM};
+use windows::Win32::Graphics::Dwm::{
+    DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DWMWCP_ROUND,
+    DWMWINDOWATTRIBUTE, DwmSetWindowAttribute,
+};
 use windows::Win32::Graphics::Gdi::{ClientToScreen, HBRUSH, ScreenToClient};
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CreateWindowExW, FindWindowW, GW_HWNDPREV, GWL_EXSTYLE, GetCursorPos,
-    GetWindow, GetWindowLongPtrW, HICON, HWND_MESSAGE, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW,
-    IsWindow, LoadCursorW, RegisterClassW, SMTO_ABORTIFHUNG, SMTO_BLOCK, SW_HIDE,
-    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
-    SendMessageTimeoutW, SetWindowLongPtrW, SetWindowPos, ShowWindow, WINDOW_EX_STYLE,
-    WINDOW_STYLE, WM_COPYDATA, WNDCLASSW, WNDPROC, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    GetWindow, GetWindowLongPtrW, GetWindowThreadProcessId, HICON, HWND_MESSAGE, HWND_NOTOPMOST,
+    HWND_TOPMOST, IDC_ARROW, IsWindow, LoadCursorW, RegisterClassW, SMTO_ABORTIFHUNG, SMTO_BLOCK,
+    SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SWP_SHOWWINDOW, SendMessageTimeoutW, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_COPYDATA, WNDCLASSW, WNDPROC, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::PCWSTR;
 
@@ -289,6 +293,28 @@ pub fn is_window(hwnd: HWND) -> bool {
 
 /// Sends an application-tagged byte slice to `hwnd` via `WM_COPYDATA`.
 pub fn send_copydata(hwnd: HWND, tag: usize, payload: &[u8]) -> Result<()> {
+    send_copydata_from(HWND::default(), hwnd, tag, payload)
+}
+
+/// Returns the id of the process that owns `hwnd`.
+#[must_use]
+pub fn window_process_id(hwnd: HWND) -> Option<u32> {
+    if hwnd.0.is_null() {
+        return None;
+    }
+    let mut pid = 0u32;
+    unsafe {
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    }
+    (pid != 0).then_some(pid)
+}
+
+/// Sends a tagged byte slice via `WM_COPYDATA`, passing `sender` as `wParam`
+/// as the message contract requires.
+///
+/// The sender handle is a sanity check for the receiver, not authentication:
+/// any process in the session may call this API.
+pub fn send_copydata_from(sender: HWND, hwnd: HWND, tag: usize, payload: &[u8]) -> Result<()> {
     let cb_data = u32::try_from(payload.len())
         .map_err(|_| PlatformError::Window("WM_COPYDATA payload too large".to_string()))?;
     let data = COPYDATASTRUCT {
@@ -301,7 +327,7 @@ pub fn send_copydata(hwnd: HWND, tag: usize, payload: &[u8]) -> Result<()> {
         SendMessageTimeoutW(
             hwnd,
             WM_COPYDATA,
-            WPARAM(0),
+            WPARAM(sender.0 as usize),
             LPARAM((&raw const data) as isize),
             SMTO_ABORTIFHUNG | SMTO_BLOCK,
             1_500,
@@ -343,4 +369,44 @@ pub unsafe fn copydata_payload(
     }
     let slice = unsafe { std::slice::from_raw_parts(data.lpData.cast::<u8>(), len) };
     Some(slice.to_vec())
+}
+
+const DWMWA_BORDER_COLOR: DWMWINDOWATTRIBUTE = DWMWINDOWATTRIBUTE(34);
+const DWMWA_COLOR_NONE: u32 = 0xFFFF_FFFE;
+
+/// Applies Windows 11 DWM corner rounding, immersive dark mode, and optional
+/// border suppression to a top-level window. Unsupported attributes on older
+/// Windows versions are safely ignored.
+pub fn apply_dwm_window_chrome(hwnd: HWND, rounded: bool, dark: bool, suppress_dwm_border: bool) {
+    if hwnd.0.is_null() {
+        return;
+    }
+    let corner = if rounded {
+        DWMWCP_ROUND
+    } else {
+        DWMWCP_DONOTROUND
+    };
+    let dark_flag: i32 = i32::from(dark);
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            std::ptr::from_ref(&corner).cast(),
+            std::mem::size_of_val(&corner) as u32,
+        );
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            std::ptr::from_ref(&dark_flag).cast(),
+            std::mem::size_of_val(&dark_flag) as u32,
+        );
+        if suppress_dwm_border {
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_BORDER_COLOR,
+                std::ptr::from_ref(&DWMWA_COLOR_NONE).cast(),
+                std::mem::size_of_val(&DWMWA_COLOR_NONE) as u32,
+            );
+        }
+    }
 }

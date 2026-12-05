@@ -24,10 +24,25 @@ pub(super) struct D2dPainter {
     gradients: Vec<([Color; 2], ID2D1LinearGradientBrush)>,
     glow: Option<([u8; 3], ID2D1RadialGradientBrush)>,
     shadow: ID2D1Effect,
+    dock_shadow_effect: ID2D1Effect,
     shadow_source: Option<(D2D_SIZE_U, ID2D1Bitmap1)>,
+    dock_shadow: Option<DockShadowCache>,
     shadow_pending: bool,
+    polygons: Vec<([i32; 8], u8, ID2D1PathGeometry)>,
     textures: HashMap<usize, Texture>,
     upload: Vec<u8>,
+}
+
+struct DockShadowCache {
+    width_bits: u32,
+    height_bits: u32,
+    radius_bits: u32,
+    blur_bits: u32,
+    color: Color,
+    pad: f32,
+    bitmap_width: f32,
+    bitmap_height: f32,
+    bitmap: ID2D1Bitmap1,
 }
 
 struct Texture {
@@ -54,6 +69,7 @@ impl D2dPainter {
                 None,
             )?;
             let shadow = context.CreateEffect(&CLSID_D2D1GaussianBlur)?;
+            let dock_shadow_effect = shadow_context.CreateEffect(&CLSID_D2D1GaussianBlur)?;
             Ok(Self {
                 context,
                 shadow_context,
@@ -64,8 +80,11 @@ impl D2dPainter {
                 gradients: Vec::new(),
                 glow: None,
                 shadow,
+                dock_shadow_effect,
                 shadow_source: None,
+                dock_shadow: None,
                 shadow_pending: false,
+                polygons: Vec::new(),
                 textures: HashMap::new(),
                 upload: Vec::new(),
             })
@@ -193,10 +212,11 @@ impl D2dPainter {
                     }
                 }
                 DrawCommand::Polygon {
-                    ref points,
+                    points,
+                    len,
                     color: fill,
                 } => {
-                    self.polygon(points, fill)?;
+                    self.polygon(&points[..usize::from(len).min(points.len())], fill)?;
                 }
                 DrawCommand::Glow {
                     rect,
@@ -212,9 +232,14 @@ impl D2dPainter {
                     blur,
                     offset,
                     color: fill,
-                    ..
+                    dock,
                 } => {
-                    self.shadow(rect.translate(0.0, offset), radius, blur, fill)?;
+                    let translated = rect.translate(0.0, offset);
+                    if dock {
+                        self.draw_dock_shadow(translated, radius, blur, fill)?;
+                    } else {
+                        self.shadow(translated, radius, blur, fill)?;
+                    }
                 }
                 DrawCommand::Bitmap {
                     ref pixels,
@@ -252,7 +277,75 @@ impl D2dPainter {
         Ok(brush)
     }
 
-    fn polygon(&self, points: &[(f32, f32)], fill: Color) -> Result<()> {
+    fn polygon(&mut self, points: &[(f32, f32)], fill: Color) -> Result<()> {
+        if points.len() < 3 {
+            return Ok(());
+        }
+        let (mut min_x, mut min_y) = points[0];
+        let (mut max_x, mut max_y) = points[0];
+        for &(x, y) in &points[1..] {
+            min_x = min_x.min(x);
+            min_y = min_y.min(y);
+            max_x = max_x.max(x);
+            max_y = max_y.max(y);
+        }
+        let w = max_x - min_x;
+        let h = max_y - min_y;
+        if points.len() <= 4 && w > 0.001 && h > 0.001 {
+            let mut key = [0i32; 8];
+            for (index, &(x, y)) in points.iter().enumerate() {
+                key[index * 2] = (((x - min_x) / w) * 100_000.0).round() as i32;
+                key[index * 2 + 1] = (((y - min_y) / h) * 100_000.0).round() as i32;
+            }
+            let len = points.len() as u8;
+            let geometry = if let Some((_, _, cached)) = self
+                .polygons
+                .iter()
+                .find(|(k, cached_len, _)| *k == key && *cached_len == len)
+            {
+                cached.clone()
+            } else {
+                let geometry = unsafe {
+                    let geometry = self.factory.CreatePathGeometry()?;
+                    let sink = geometry.Open()?;
+                    sink.BeginFigure(
+                        point((key[0] as f32 / 100_000.0, key[1] as f32 / 100_000.0)),
+                        D2D1_FIGURE_BEGIN_FILLED,
+                    );
+                    for index in 1..points.len() {
+                        sink.AddLine(point((
+                            key[index * 2] as f32 / 100_000.0,
+                            key[index * 2 + 1] as f32 / 100_000.0,
+                        )));
+                    }
+                    sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                    sink.Close()?;
+                    geometry
+                };
+                if self.polygons.len() >= 8 {
+                    self.polygons.remove(0);
+                }
+                self.polygons.push((key, len, geometry.clone()));
+                geometry
+            };
+            let matrix = Matrix3x2 {
+                M11: w,
+                M12: 0.0,
+                M21: 0.0,
+                M22: h,
+                M31: min_x,
+                M32: min_y,
+            };
+            unsafe {
+                self.solid.SetColor(&color(fill));
+                self.context.SetTransform(&matrix);
+                self.context
+                    .FillGeometry(&geometry, &self.solid, None::<&ID2D1Brush>);
+                self.context.SetTransform(&Matrix3x2::identity());
+            }
+            return Ok(());
+        }
+
         let Some((&first, rest)) = points.split_first() else {
             return Ok(());
         };
@@ -315,6 +408,132 @@ impl D2dPainter {
         Ok(())
     }
 
+    fn draw_dock_shadow(&mut self, rect: Rect, radius: f32, blur: f32, fill: Color) -> Result<()> {
+        if fill.a == 0 || rect.width <= 0.0 || rect.height <= 0.0 {
+            return Ok(());
+        }
+        let width_bits = rect.width.to_bits();
+        let height_bits = rect.height.to_bits();
+        let radius_bits = radius.to_bits();
+        let blur_bits = blur.to_bits();
+        let cache_hit = self.dock_shadow.as_ref().is_some_and(|cache| {
+            cache.width_bits == width_bits
+                && cache.height_bits == height_bits
+                && cache.radius_bits == radius_bits
+                && cache.blur_bits == blur_bits
+                && cache.color == fill
+        });
+        if !cache_hit {
+            if self.shadow_pending {
+                unsafe { self.context.Flush(None, None) }?;
+                self.shadow_pending = false;
+            }
+            let sigma = blur.max(1.0) / 2.0;
+            let pad = (sigma * 3.0).ceil() + 4.0;
+            let width = (rect.width.ceil() + 2.0 * pad).max(1.0) as u32;
+            let height = (rect.height.ceil() + 2.0 * pad).max(1.0) as u32;
+            let size = D2D_SIZE_U { width, height };
+            let source = self.ensure_shadow_source(size)?;
+            let target_props = bitmap_properties(D2D1_BITMAP_OPTIONS_TARGET);
+            let cached = unsafe {
+                self.shadow_context
+                    .CreateBitmap(size, None, 0, &target_props)
+            }?;
+            let local = Rect::new(pad, pad, rect.width, rect.height);
+            let brush = &self.solid;
+            let offscreen = &self.shadow_context;
+            unsafe {
+                offscreen.SetTarget(&source);
+                offscreen.BeginDraw();
+                offscreen.Clear(None);
+                brush.SetColor(&color(fill));
+                offscreen.FillRoundedRectangle(&round_rect(local, radius), brush);
+                let pass1 = offscreen.EndDraw(None, None);
+                offscreen.SetTarget(None::<&ID2D1Image>);
+                pass1?;
+
+                self.dock_shadow_effect.SetInput(0, &source, true);
+                self.dock_shadow_effect.SetValue(
+                    D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION.0 as u32,
+                    D2D1_PROPERTY_TYPE_FLOAT,
+                    &sigma.to_ne_bytes(),
+                )?;
+                let output = self.dock_shadow_effect.GetOutput()?;
+                let src_bounds = D2D_RECT_F {
+                    left: 0.0,
+                    top: 0.0,
+                    right: width as f32,
+                    bottom: height as f32,
+                };
+                offscreen.SetTarget(&cached);
+                offscreen.BeginDraw();
+                offscreen.Clear(None);
+                offscreen.DrawImage(
+                    &output,
+                    Some(&Vector2::new(0.0, 0.0)),
+                    Some(&src_bounds),
+                    D2D1_INTERPOLATION_MODE_LINEAR,
+                    D2D1_COMPOSITE_MODE_SOURCE_OVER,
+                );
+                let pass2 = offscreen.EndDraw(None, None);
+                offscreen.SetTarget(None::<&ID2D1Image>);
+                self.dock_shadow_effect
+                    .SetInput(0, None::<&ID2D1Image>, true);
+                pass2?;
+            }
+            self.dock_shadow = Some(DockShadowCache {
+                width_bits,
+                height_bits,
+                radius_bits,
+                blur_bits,
+                color: fill,
+                pad,
+                bitmap_width: width as f32,
+                bitmap_height: height as f32,
+                bitmap: cached,
+            });
+        }
+        if let Some(cache) = &self.dock_shadow {
+            let dest = D2D_RECT_F {
+                left: rect.x - cache.pad,
+                top: rect.y - cache.pad,
+                right: rect.x - cache.pad + cache.bitmap_width,
+                bottom: rect.y - cache.pad + cache.bitmap_height,
+            };
+            unsafe {
+                self.context.DrawBitmap(
+                    &cache.bitmap,
+                    Some(&dest),
+                    1.0,
+                    D2D1_INTERPOLATION_MODE_LINEAR,
+                    None,
+                    None,
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn ensure_shadow_source(&mut self, min_size: D2D_SIZE_U) -> Result<ID2D1Bitmap1> {
+        let alloc_size = D2D_SIZE_U {
+            width: min_size.width.next_multiple_of(64),
+            height: min_size.height.next_multiple_of(64),
+        };
+        if let Some((cached, source)) = &self.shadow_source
+            && cached.width >= min_size.width
+            && cached.height >= min_size.height
+        {
+            return Ok(source.clone());
+        }
+        let properties = bitmap_properties(D2D1_BITMAP_OPTIONS_TARGET);
+        let source = unsafe {
+            self.shadow_context
+                .CreateBitmap(alloc_size, None, 0, &properties)
+        }?;
+        self.shadow_source = Some((alloc_size, source.clone()));
+        Ok(source)
+    }
+
     fn shadow(&mut self, rect: Rect, radius: f32, blur: f32, fill: Color) -> Result<()> {
         // A compact GPU scratch bitmap keeps gaussian blur off the large
         // transparent headroom reserved for the menu. Reuse its allocation.
@@ -323,23 +542,10 @@ impl D2dPainter {
             unsafe { self.context.Flush(None, None) }?;
         }
         let size = D2D_SIZE_U {
-            width: (rect.width.ceil() as u32 + 2).next_multiple_of(64),
-            height: (rect.height.ceil() as u32 + 2).next_multiple_of(64),
+            width: rect.width.ceil() as u32 + 2,
+            height: rect.height.ceil() as u32 + 2,
         };
-        let source = match &self.shadow_source {
-            Some((cached, source))
-                if cached.width >= size.width && cached.height >= size.height =>
-            {
-                source.clone()
-            }
-            _ => {
-                let properties = bitmap_properties(D2D1_BITMAP_OPTIONS_TARGET);
-                let source =
-                    unsafe { self.shadow_context.CreateBitmap(size, None, 0, &properties) }?;
-                self.shadow_source = Some((size, source.clone()));
-                source
-            }
-        };
+        let source = self.ensure_shadow_source(size)?;
         let brush = &self.solid;
         let target = &self.shadow_context;
         let absolute = Vector2::new(rect.x.floor() - 1.0, rect.y.floor() - 1.0);
@@ -381,8 +587,12 @@ impl D2dPainter {
             return Ok(());
         }
         let key = Arc::as_ptr(pixels) as usize;
-        let bitmap = match self.textures.get(&key) {
-            Some(texture) => texture.bitmap.clone(),
+        let cached = self.textures.get(&key).and_then(|texture| {
+            let source = texture.source.upgrade()?;
+            Arc::ptr_eq(&source, pixels).then(|| texture.bitmap.clone())
+        });
+        let bitmap = match cached {
+            Some(bitmap) => bitmap,
             None => {
                 self.upload.clear();
                 self.upload.reserve(pixels.data().len());
@@ -427,9 +637,15 @@ impl D2dPainter {
         unsafe {
             self.context.SetTransform(&matrix);
             let interpolation = if transform.is_translate() {
-                D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR
+                let integer = (transform.tx - transform.tx.round()).abs() < 1e-3
+                    && (transform.ty - transform.ty.round()).abs() < 1e-3;
+                if integer {
+                    D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR
+                } else {
+                    D2D1_INTERPOLATION_MODE_LINEAR
+                }
             } else {
-                D2D1_INTERPOLATION_MODE_LINEAR
+                D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC
             };
             self.context
                 .DrawBitmap(&bitmap, None, opacity, interpolation, None, None);

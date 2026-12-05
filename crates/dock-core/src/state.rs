@@ -52,6 +52,10 @@ pub enum MenuIcon {
     Search,
     /// Task view display.
     TaskView,
+    /// Visual separator insertion.
+    Separator,
+    /// Packaged / Store application grid.
+    StoreApp,
 }
 
 /// Action attached to a context menu entry.

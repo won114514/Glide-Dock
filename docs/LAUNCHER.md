@@ -88,7 +88,7 @@ AAM 正常可用。测试时请用打包目录中的 exe，不要直接运行工
 - `crates/dock-platform-windows/src/shell.rs` — 启动分派、LNK 解析、AAM
 - `crates/dock-platform-windows/src/store.rs` — AppsFolder 扫描、原生选择菜单
 - `app/src/launcher.rs` — 后台启动队列
-- `app/src/app.rs` — 右键菜单 `AddStoreApp`、`on_store_apps`、插入条目
+- `app/src/app/menu.rs`、`app/src/app/items.rs` — 右键菜单 `AddStoreApp`、`on_store_apps`、插入条目
 
 ## 验证
 

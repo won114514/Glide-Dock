@@ -49,6 +49,17 @@ impl MagnificationController {
         anchors: &MagnificationAnchors,
         settings: &MagnificationSettings,
     ) -> &[f32] {
+        self.update_slice(dt, cursor_x, anchors.as_slice(), settings)
+    }
+
+    /// Advances the field by `dt` seconds against a slice of fixed centres.
+    pub fn update_slice(
+        &mut self,
+        dt: f32,
+        cursor_x: Option<f32>,
+        anchors: &[f32],
+        settings: &MagnificationSettings,
+    ) -> &[f32] {
         self.sync(anchors.len());
         if !settings.enabled || settings.max_scale <= 1.0 || settings.radius <= 0.0 {
             self.reset();
@@ -61,7 +72,7 @@ impl MagnificationController {
             0.0
         };
         let mut active = false;
-        for (scale, anchor) in self.current.iter_mut().zip(anchors.as_slice()) {
+        for (scale, anchor) in self.current.iter_mut().zip(anchors) {
             let target = cursor_x.map_or(1.0, |x| {
                 target_scale(x, *anchor, settings.max_scale, settings.radius)
             });

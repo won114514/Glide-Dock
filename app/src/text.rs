@@ -197,9 +197,13 @@ mod tests {
         renderer.trim_caches();
         let entries = vec![
             MenuEntry::action("设置...", MenuAction::OpenSettings, MenuIcon::Settings),
-            MenuEntry::action("添加开始菜单", MenuAction::AddStartWidget, MenuIcon::Open),
-            MenuEntry::action("添加分隔线", MenuAction::AddSeparator, MenuIcon::Edit),
-            MenuEntry::action("添加商店应用...", MenuAction::AddStoreApp, MenuIcon::Open),
+            MenuEntry::action("添加开始菜单", MenuAction::AddStartWidget, MenuIcon::Start),
+            MenuEntry::action("添加分隔线", MenuAction::AddSeparator, MenuIcon::Separator),
+            MenuEntry::action(
+                "添加商店应用...",
+                MenuAction::AddStoreApp,
+                MenuIcon::StoreApp,
+            ),
             MenuEntry::Separator,
             MenuEntry::danger("退出 Glide-Dock", MenuAction::Quit, MenuIcon::Power),
         ];
@@ -209,6 +213,7 @@ mod tests {
                 entries: &entries,
                 layout: &layout,
                 hovered: Some(2),
+                pressed: None,
                 palette: Palette::light(),
             })
             .expect("light menu should render");

@@ -82,7 +82,7 @@ impl DockPresenter {
                 }
             }
         }
-        let Some(pixmap) = renderer.render_frame(frame) else {
+        let Some(pixmap) = renderer.render_frame_reusing(frame) else {
             tracing::error!("could not allocate CPU Dock frame");
             return Submission::Failed;
         };

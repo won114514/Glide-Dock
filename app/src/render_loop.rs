@@ -71,8 +71,15 @@ impl FrameScheduler {
         if self.active() {
             return;
         }
-        self.last_frame = Instant::now();
-        self.deadline = Some(self.last_frame + self.period);
+        let now = Instant::now();
+        self.last_frame = now;
+        // Fire frame 1 immediately from idle when backed by WaitableTimer; the
+        // following frame resumes the exact refresh-rate cadence.
+        self.deadline = Some(if self.timer.is_some() {
+            now
+        } else {
+            now + self.period
+        });
         self.arm();
     }
 

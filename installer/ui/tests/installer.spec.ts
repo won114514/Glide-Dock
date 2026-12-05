@@ -17,6 +17,10 @@ async function preferences(page: Page) {
 async function confirm(page: Page) {
   await preferences(page);
   await page.locator('#primary-button').click();
+  await expect(page.locator('#apps-page')).toBeVisible();
+  await page.locator('#primary-button').click();
+  await expect(page.locator('#fonts-page')).toBeVisible();
+  await page.locator('#primary-button').click();
   await expect(page.locator('#confirm-page')).toBeVisible();
 }
 async function layout(page: Page) {
@@ -47,23 +51,39 @@ for (const colorScheme of ['light', 'dark'] as const) {
       await preferences(page);
       await layout(page);
       await expect(page.locator('[data-completed-step]')).toHaveCount(1);
-      await expect(page.getByRole('tab', { selected: true })).toHaveCount(1);
+      await expect(page.locator('#install-steps').getByRole('tab', { selected: true })).toHaveCount(1);
+      await expect(page.locator('#setup-subnav').getByRole('tab', { selected: true })).toHaveCount(1);
       await expect(page.locator('#step-setup')).toHaveAttribute('aria-selected', 'true');
+      await expect(page.locator('#subtab-preferences')).toHaveAttribute('aria-selected', 'true');
       expect(await page.locator('body').innerText()).not.toMatch(/[✓✔]/);
       if (width === 840) {
         const overflow = await page.locator('#main-content').evaluate(element => element.scrollHeight - element.clientHeight);
         expect(overflow).toBeLessThanOrEqual(1);
         await page.screenshot({ path: path.resolve('../../preview/' + (colorScheme === 'light' ? '25-installer-fluent-light.png' : '26-installer-fluent-dark.png')), animations: 'disabled' });
       }
+      await page.locator('#primary-button').click();
+      await expect(page.locator('#apps-page')).toBeVisible();
+      await layout(page);
+      if (width === 840) {
+        const overflow = await page.locator('#main-content').evaluate(element => element.scrollHeight - element.clientHeight);
+        expect(overflow).toBeLessThanOrEqual(1);
+      }
+      await page.locator('#primary-button').click();
+      await expect(page.locator('#fonts-page')).toBeVisible();
+      await layout(page);
+      if (width === 840) {
+        const overflow = await page.locator('#main-content').evaluate(element => element.scrollHeight - element.clientHeight);
+        expect(overflow).toBeLessThanOrEqual(1);
+      }
       await page.locator('#main-content').evaluate(element => { element.scrollTop = element.scrollHeight; });
       await page.locator('#primary-button').click();
       await expect(page.locator('#confirm-page')).toBeVisible();
-      await expect(page.getByRole('tab', { selected: true })).toHaveCount(1);
+      await expect(page.locator('#install-steps').getByRole('tab', { selected: true })).toHaveCount(1);
       await expect(page.locator('#step-confirm')).toHaveAttribute('aria-selected', 'true');
       await expect(page.locator('#main-content')).toHaveJSProperty('scrollTop', 0);
       await layout(page);
       await page.locator('#back-button').click();
-      await expect(page.locator('#setup-page')).toBeVisible();
+      await expect(page.locator('#fonts-page')).toBeVisible();
       await expect(page.locator('#main-content')).toHaveJSProperty('scrollTop', 0);
       expect(errors).toEqual([]);
       await context.close();
@@ -71,9 +91,9 @@ for (const colorScheme of ['light', 'dark'] as const) {
   }
 }
 
-test('square window frame surrounds a single centered close button', async ({ page }) => {
+test('rounded window frame surrounds a single centered close button', async ({ page }) => {
   await open(page);
-  await expect(page.locator('.setup-window')).toHaveCSS('border-radius', '0px');
+  await expect(page.locator('.setup-window')).toHaveCSS('border-radius', '8px');
   await expect(page.locator('.setup-window')).toHaveCSS('border-width', '1px');
   await expect(page.locator('.titlebar button')).toHaveCount(1);
   const close = page.getByRole('button', { name: '关闭', exact: true });
@@ -88,20 +108,28 @@ test('square window frame surrounds a single centered close button', async ({ pa
   expect(geometry.size).toEqual([40, 32]);
   expect(geometry.iconSize).toEqual([28, 28]);
   expect(geometry.centerOffset).toEqual([0, 0]);
-  await expect(close).toHaveCSS('border-radius', '0px');
+  await expect(close).toHaveCSS('border-radius', '6px');
   await close.click();
   expect(await page.evaluate(() => (window as any).__calls.some((call: any) => call.command === 'window.close'))).toBe(true);
 });
 
 test('app search and selection preserve choices across wizard navigation', async ({ page }) => {
   await open(page); await preferences(page);
-  await page.locator('#apps-toggle').click();
+  await page.locator('#subtab-apps').click();
+  await expect(page.locator('#apps-page')).toBeVisible();
+  await expect(page.locator('#app-list .app-icon-img').first()).toBeVisible();
+  expect(await page.locator('#app-list .app-icon-img').first().evaluate(img => (img as HTMLImageElement).complete && (img as HTMLImageElement).naturalWidth > 0)).toBe(true);
   await page.locator('#app-search').fill('不存在');
   await expect(page.locator('#app-list').getByRole('checkbox')).toHaveCount(0);
   await page.locator('#app-search').fill('示例');
   await page.locator('#select-apps').click();
   await expect(page.locator('#app-list').getByRole('checkbox', { checked: true })).toHaveCount(17);
-  await page.locator('#primary-button').click(); await page.locator('#back-button').click();
+  await page.locator('#primary-button').click();
+  await expect(page.locator('#fonts-page')).toBeVisible();
+  await page.locator('#primary-button').click();
+  await expect(page.locator('#confirm-page')).toBeVisible();
+  await page.locator('#back-button').click();
+  await page.locator('#subtab-apps').click();
   await expect(page.locator('#app-list').getByRole('checkbox', { checked: true })).toHaveCount(17);
   await page.locator('#clear-apps').click();
   await expect(page.locator('#app-list').getByRole('checkbox', { checked: true })).toHaveCount(0);
@@ -109,7 +137,8 @@ test('app search and selection preserve choices across wizard navigation', async
 
 test('optional font selection preserves choices across wizard navigation and submits IDs', async ({ page }) => {
   await open(page); await preferences(page);
-  await page.locator('#fonts-toggle').click();
+  await page.locator('#subtab-fonts').click();
+  await expect(page.locator('#fonts-page')).toBeVisible();
   await page.locator('#select-recommended-fonts').click();
   await expect(page.locator('#font-list').getByRole('checkbox', { checked: true })).toHaveCount(3);
   await page.locator('#primary-button').click();
@@ -121,6 +150,30 @@ test('optional font selection preserves choices across wizard navigation and sub
   await expect(page.locator('#completion-view')).toBeVisible();
   const call = await page.evaluate(() => (window as any).__calls.find((entry: any) => entry.command === 'start_install'));
   expect(call.args.options.selected_fonts).toEqual(['noto-sans-sc', 'smiley-sans', 'open-runde']);
+});
+
+test('fluent dropdowns select theme and startup mode cleanly', async ({ page }) => {
+  await open(page); await preferences(page);
+  await page.locator('#theme-select').click();
+  const themeListbox = page.getByRole('listbox');
+  await expect(themeListbox).toBeVisible();
+  const triggerBox = await page.locator('#theme-select').boundingBox();
+  const listBox = await themeListbox.boundingBox();
+  expect(Math.abs(listBox!.x - triggerBox!.x)).toBeLessThan(24);
+  expect(listBox!.y).toBeGreaterThanOrEqual(triggerBox!.y);
+  await page.getByRole('option', { name: '深色' }).click();
+  await page.locator('#startup-mode').click();
+  await expect(page.getByRole('listbox')).toBeVisible();
+  await page.getByRole('option', { name: '兼容方式（注册表）' }).click();
+  await page.locator('#subtab-fonts').click();
+  await page.locator('#primary-button').click();
+  await expect(page.locator('#confirm-page')).toBeVisible();
+  await expect(page.getByText('兼容方式（注册表）')).toBeVisible();
+  await page.locator('#primary-button').click();
+  await expect(page.locator('#completion-view')).toBeVisible();
+  const call = await page.evaluate(() => (window as any).__calls.find((entry: any) => entry.command === 'start_install'));
+  expect(call.args.options.theme).toBe('dark');
+  expect(call.args.options.startup_mode).toBe('run');
 });
 
 test('latest path validation wins and browsing supports Chinese paths', async ({ page }) => {
@@ -347,7 +400,11 @@ test('rounded cards keep their outlines aligned with the surface', async ({ page
     const radii = await card.evaluate(element => ({ surface: getComputedStyle(element).borderRadius, outline: getComputedStyle(element, '::after').borderRadius }));
     expect(parseFloat(radii.surface)).toBeGreaterThan(0);
     expect(radii.outline).toBe(radii.surface);
-    if (selector === '.preference-settings') await page.locator('#primary-button').click();
+    if (selector === '.preference-settings') {
+      await page.locator('#primary-button').click();
+      await page.locator('#primary-button').click();
+      await page.locator('#primary-button').click();
+    }
   }
 });
 
@@ -432,4 +489,15 @@ test('a partial uninstall can be retried in the same window', async ({ page }) =
   await page.locator('#confirm-uninstall').click();
   await expect(page.getByRole('heading', { name: '卸载已完成' })).toBeVisible();
   expect(await page.evaluate(() => (window as any).__calls.filter((call: any) => call.command === 'start_uninstall').length)).toBe(2);
+});
+
+test('wizard transitions remain clean under reduced-motion and complete cleanly', async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  await open(page);
+  await confirm(page);
+  await expect(page.locator('#step-location .step-badge-wrap.is-completed')).toHaveCount(1);
+  await expect(page.locator('#step-setup .step-badge-wrap.is-completed')).toHaveCount(1);
+  await page.locator('#primary-button').click();
+  await expect(page.locator('.completion-emblem')).toBeVisible();
+  await layout(page);
 });

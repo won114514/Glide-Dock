@@ -1,3 +1,5 @@
+//! Out-of-process settings window host, IPC dispatch, and settings mutations.
+
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -12,35 +14,35 @@ use dock_core::settings_ipc::{
 };
 use dock_core::{DEFAULT_BUNDLED_FONT_ID, FOLLOW_ZH_FONT_ID, FontCatalogEntry, SYSTEM_FONT_ID};
 use dock_platform_windows::{
-    SingleInstance, SingleInstanceOutcome, find_catalog_entry, find_font_by_id, is_elevated,
-    is_low_integrity, is_window, load_font_catalog, open_path, prefers_light_theme,
-    registry::Key,
-    send_copydata,
+    find_catalog_entry, find_font_by_id, is_builtin_admin_without_approval, is_elevated, is_window,
+    load_font_catalog, open_path, prefers_light_theme, send_copydata_from,
     startup::{self, StartupMode, StartupState},
+    window_process_id,
 };
-use windows::Win32::Foundation::{HANDLE, HGLOBAL, HWND};
-use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
-};
-use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
-use windows::Win32::System::Ole::CF_UNICODETEXT;
-use windows::Win32::System::Registry::{
-    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE,
-};
-use windows::Win32::UI::WindowsAndMessaging::{GetShellWindow, GetWindowThreadProcessId};
+use windows::Win32::Foundation::HWND;
 
+use super::diagnostics::{BUILTIN_ADMIN_COMMAND_TEXT, copy_diagnostics, set_clipboard_text};
 use super::{DockApp, palette_for, resolve_theme};
-
-const GUARD_MUTEX_NAME: &str = r"Local\Glide-Dock.Guard";
-const UAC_REGISTRY_KEY: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System";
-const APP_COMPAT_REGISTRY_KEY: &str =
-    r"Software\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers";
+use crate::update::UpdateSnapshot;
 
 #[derive(Default)]
 pub(super) struct SettingsHost {
     child: Option<Child>,
     ui_hwnd: Option<HWND>,
+    /// The dock window, passed as the sender of every `WM_COPYDATA`.
+    owner: HWND,
     pending_events: Vec<DockToUiEvent>,
+}
+
+/// Snapshot of Dock state passed when opening or spawning the settings UI.
+pub(super) struct SettingsUiContext<'a> {
+    pub(super) owner: HWND,
+    pub(super) values: SettingsValues,
+    pub(super) config_path: &'a Path,
+    pub(super) update_snapshot: &'a UpdateSnapshot,
+    pub(super) font_catalog: &'a [FontCatalogEntry],
+    pub(super) font_manage: &'a SettingsFontManageView,
+    pub(super) diagnostics_view: &'a SettingsDiagnosticsView,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -65,9 +67,7 @@ fn startup_mode_from(choice: StartupChoice) -> StartupMode {
     }
 }
 
-pub(super) fn update_view_from_snapshot(
-    snapshot: &crate::update::UpdateSnapshot,
-) -> SettingsUpdateView {
+pub(super) fn update_view_from_snapshot(snapshot: &UpdateSnapshot) -> SettingsUpdateView {
     SettingsUpdateView {
         managed: snapshot.managed,
         checking: snapshot.checking,
@@ -86,11 +86,21 @@ pub(super) fn update_view_from_snapshot(
         check_on_startup: snapshot.check_on_startup,
         check_interval_hours: snapshot.check_interval_hours,
         notify_popup: snapshot.notify_popup,
-        route_mode: snapshot.route_mode.clone(),
+        route_mode: snapshot.route_mode,
     }
 }
 
 impl SettingsHost {
+    /// Whether a `WM_COPYDATA` sender belongs to the spawned settings process.
+    pub(super) fn accepts_sender(&self, sender: HWND) -> bool {
+        let Some(sender_pid) = window_process_id(sender) else {
+            return false;
+        };
+        self.child
+            .as_ref()
+            .is_some_and(|child| sender_pid == child.id())
+    }
+
     fn poll_child(&mut self) {
         let exited = match self.child.as_mut() {
             Some(child) => !matches!(child.try_wait(), Ok(None)),
@@ -116,7 +126,7 @@ impl SettingsHost {
                 return false;
             }
             if let Ok(payload) = serde_json::to_vec(&event) {
-                if send_copydata(hwnd, COPYDATA_UI_MAGIC, &payload).is_ok() {
+                if send_copydata_from(self.owner, hwnd, COPYDATA_UI_MAGIC, &payload).is_ok() {
                     return true;
                 }
                 self.ui_hwnd = None;
@@ -129,23 +139,16 @@ impl SettingsHost {
         true
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn spawn_helper(
         &mut self,
-        owner: HWND,
         mode: UiLaunchMode,
-        values: SettingsValues,
-        config_path: &Path,
-        update_snapshot: &crate::update::UpdateSnapshot,
-        font_catalog: &[FontCatalogEntry],
-        font_manage: &SettingsFontManageView,
-        diagnostics_view: &SettingsDiagnosticsView,
+        ctx: &SettingsUiContext<'_>,
     ) -> Result<(), SettingsLaunchError> {
         let helper = std::env::current_exe()?.with_file_name("glide-settings.exe");
         if !helper.is_file() {
             return Err(SettingsLaunchError::MissingHelper(helper));
         }
-        let config_directory = config_path.parent().unwrap_or_else(|| Path::new("."));
+        let config_directory = ctx.config_path.parent().unwrap_or_else(|| Path::new("."));
         let startup_state = startup::query(config_directory).unwrap_or_else(|error| {
             tracing::warn!(%error, "could not read startup registrations");
             StartupState {
@@ -154,32 +157,33 @@ impl SettingsHost {
                 executable: None,
             }
         });
-        let (font_id, font_en_id) = read_font_preferences(config_directory, font_catalog);
+        let (font_id, font_en_id) = read_font_preferences(config_directory, ctx.font_catalog);
         let boot = UiBootstrap {
             mode,
-            dock_hwnd: owner.0 as isize,
+            dock_hwnd: ctx.owner.0 as isize,
             app_version: env!("CARGO_PKG_VERSION").to_string(),
             font_id,
             font_en_id,
-            available_fonts: font_catalog.to_vec(),
-            values,
+            available_fonts: ctx.font_catalog.to_vec(),
+            values: ctx.values.clone(),
             startup_enabled: startup_state.enabled,
             startup_mode: startup_choice(startup_state.preferred),
             system_dark: !prefers_light_theme(),
-            update_view: update_view_from_snapshot(update_snapshot),
-            font_manage: font_manage.clone(),
-            diagnostics_view: diagnostics_view.clone(),
+            update_view: update_view_from_snapshot(ctx.update_snapshot),
+            font_manage: ctx.font_manage.clone(),
+            diagnostics_view: ctx.diagnostics_view.clone(),
         };
         let payload = serde_json::to_vec(&boot).map_err(std::io::Error::other)?;
         let mut child = Command::new(&helper)
             .arg("--dock-hwnd")
-            .arg((owner.0 as isize).to_string())
+            .arg((ctx.owner.0 as isize).to_string())
             .stdin(Stdio::piped())
             .spawn()?;
         if let Some(mut stdin) = child.stdin.take() {
             stdin.write_all(&payload)?;
         }
         self.child = Some(child);
+        self.owner = ctx.owner;
         self.ui_hwnd = None;
         self.pending_events.clear();
         Ok(())
@@ -194,83 +198,55 @@ impl SettingsHost {
         let queued = std::mem::take(&mut self.pending_events);
         for event in queued {
             if let Ok(payload) = serde_json::to_vec(&event) {
-                let _ = send_copydata(ui_hwnd, COPYDATA_UI_MAGIC, &payload);
+                let _ = send_copydata_from(self.owner, ui_hwnd, COPYDATA_UI_MAGIC, &payload);
             }
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn open(
-        &mut self,
-        owner: HWND,
-        values: SettingsValues,
-        config_path: &Path,
-        update_snapshot: &crate::update::UpdateSnapshot,
-        font_catalog: &[FontCatalogEntry],
-        font_manage: &SettingsFontManageView,
-        diagnostics_view: &SettingsDiagnosticsView,
-    ) -> Result<(), SettingsLaunchError> {
+    pub(super) fn open(&mut self, ctx: &SettingsUiContext<'_>) -> Result<(), SettingsLaunchError> {
         let update = SettingsUpdate {
-            values: Some(values.clone()),
-            available_fonts: Some(font_catalog.to_vec()),
-            font_manage: Some(font_manage.clone()),
-            update_view: Some(update_view_from_snapshot(update_snapshot)),
-            diagnostics: Some(diagnostics_view.report.clone()),
-            diagnostics_view: Some(diagnostics_view.clone()),
+            values: Some(ctx.values.clone()),
+            available_fonts: Some(ctx.font_catalog.to_vec()),
+            font_manage: Some(ctx.font_manage.clone()),
+            update_view: Some(update_view_from_snapshot(ctx.update_snapshot)),
+            diagnostics: Some(ctx.diagnostics_view.report.clone()),
+            diagnostics_view: Some(ctx.diagnostics_view.clone()),
             show: true,
             ..Default::default()
         };
         if self.send_event(DockToUiEvent::UpdateSettings(Box::new(update))) {
             return Ok(());
         }
-        self.spawn_helper(
-            owner,
-            UiLaunchMode::Settings,
-            values,
-            config_path,
-            update_snapshot,
-            font_catalog,
-            font_manage,
-            diagnostics_view,
-        )
+        self.spawn_helper(UiLaunchMode::Settings, ctx)
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn open_notice(
         &mut self,
-        owner: HWND,
         kind: NoticeKind,
-        values: SettingsValues,
-        config_path: &Path,
-        update_snapshot: &crate::update::UpdateSnapshot,
-        font_catalog: &[FontCatalogEntry],
-        font_manage: &SettingsFontManageView,
-        diagnostics_view: &SettingsDiagnosticsView,
+        ctx: &SettingsUiContext<'_>,
     ) -> Result<(), SettingsLaunchError> {
+        let snap = ctx.update_snapshot;
         let update = NoticeUpdate {
             kind: Some(kind),
-            theme: Some(values.appearance.theme),
+            theme: Some(ctx.values.appearance.theme),
             system_dark: Some(!prefers_light_theme()),
             feedback: Some(String::new()),
             update_versions: if kind == NoticeKind::UpdateReady {
-                Some((
-                    update_snapshot.current_version.clone(),
-                    update_snapshot.latest_version.clone(),
-                ))
+                Some((snap.current_version.clone(), snap.latest_version.clone()))
             } else {
                 None
             },
             update_source: if kind == NoticeKind::UpdateReady {
-                Some(if update_snapshot.source.is_empty() {
+                Some(if snap.source.is_empty() {
                     "校验完成".into()
                 } else {
-                    format!("线路 {} · 校验完成", update_snapshot.source)
+                    format!("线路 {} · 校验完成", snap.source)
                 })
             } else {
                 None
             },
             update_notes: if kind == NoticeKind::UpdateReady {
-                Some(update_snapshot.release_notes.clone())
+                Some(snap.release_notes.clone())
             } else {
                 None
             },
@@ -279,16 +255,7 @@ impl SettingsHost {
         if self.send_event(DockToUiEvent::UpdateNotice(update)) {
             return Ok(());
         }
-        self.spawn_helper(
-            owner,
-            UiLaunchMode::Notice(kind),
-            values,
-            config_path,
-            update_snapshot,
-            font_catalog,
-            font_manage,
-            diagnostics_view,
-        )
+        self.spawn_helper(UiLaunchMode::Notice(kind), ctx)
     }
 
     pub(super) fn shutdown(&mut self) {
@@ -296,7 +263,7 @@ impl SettingsHost {
             && is_window(hwnd)
             && let Ok(payload) = serde_json::to_vec(&DockToUiEvent::CloseUi)
         {
-            let _ = send_copydata(hwnd, COPYDATA_UI_MAGIC, &payload);
+            let _ = send_copydata_from(self.owner, hwnd, COPYDATA_UI_MAGIC, &payload);
         }
         self.pending_events.clear();
         if let Some(mut child) = self.child.take() {
@@ -350,7 +317,7 @@ impl SettingsHost {
         }
     }
 
-    pub(super) fn update_update_view(&mut self, snapshot: &crate::update::UpdateSnapshot) {
+    pub(super) fn update_update_view(&mut self, snapshot: &UpdateSnapshot) {
         self.poll_child();
         if self.child.is_some() {
             self.update(SettingsUpdate {
@@ -361,14 +328,7 @@ impl SettingsHost {
     }
 }
 
-fn startup_mode_label(mode: StartupMode) -> &'static str {
-    match mode {
-        StartupMode::Task => "登录任务",
-        StartupMode::Run => "兼容启动",
-    }
-}
-
-fn font_preference_path(directory: &Path) -> std::path::PathBuf {
+fn font_preference_path(directory: &Path) -> PathBuf {
     directory.join("settings-ui.json")
 }
 
@@ -462,104 +422,71 @@ fn write_font_preferences(directory: &Path, zh_id: &str, en_id: &str) -> std::io
     }
 }
 
-fn describe_dock_font_pair(
-    zh: &DockFont,
-    en: &DockFont,
-    catalog: &[FontCatalogEntry],
-) -> (String, String) {
-    let zh_desc = if zh.is_system() {
-        "Windows 系统字体".to_string()
-    } else if let Some(entry) = find_font_by_id(catalog, zh.as_id()) {
-        format!("{} [{}]", entry.name, entry.id)
-    } else {
-        format!("{}（未在目录找到，已回退系统字体）", zh.as_id())
-    };
-    let en_desc = if en.is_system() {
-        "Windows 系统字体（Segoe UI）".to_string()
-    } else if en.is_follow_zh() {
-        "跟随所选中文字体".to_string()
-    } else if let Some(entry) = find_font_by_id(catalog, en.as_id()) {
-        format!("{} [{}]", entry.name, entry.id)
-    } else {
-        format!("{}（未在目录找到，已回退系统字体）", en.as_id())
-    };
-    (zh_desc, en_desc)
-}
-
-fn process_memory_bytes() -> Option<usize> {
-    let mut counters = windows::Win32::System::ProcessStatus::PROCESS_MEMORY_COUNTERS::default();
-    unsafe {
-        windows::Win32::System::ProcessStatus::GetProcessMemoryInfo(
-            windows::Win32::System::Threading::GetCurrentProcess(),
-            &mut counters,
-            size_of_val(&counters) as u32,
-        )
-        .ok()?;
-    }
-    Some(counters.WorkingSetSize)
-}
-
-fn copy_diagnostics(owner: HWND, text: &str) -> std::io::Result<()> {
-    set_clipboard_text(owner, text)
-}
-
-struct ClipboardSession;
-
-impl ClipboardSession {
-    fn open(owner: HWND) -> std::io::Result<Self> {
-        unsafe { OpenClipboard(Some(owner)) }.map_err(std::io::Error::other)?;
-        Ok(Self)
-    }
-}
-
-impl Drop for ClipboardSession {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = CloseClipboard();
+impl DockApp {
+    fn dispatch_settings_ui(
+        &mut self,
+        notice: Option<NoticeKind>,
+        update_snapshot: &UpdateSnapshot,
+    ) -> Result<(), SettingsLaunchError> {
+        let font_manage = self.font_service.snapshot();
+        let diagnostics_view = self.settings_diagnostics_view();
+        let ctx = SettingsUiContext {
+            owner: self.hwnd,
+            values: SettingsValues::from_config(&self.config),
+            config_path: self.store.path(),
+            update_snapshot,
+            font_catalog: &self.font_catalog,
+            font_manage: &font_manage,
+            diagnostics_view: &diagnostics_view,
+        };
+        match notice {
+            Some(kind) => self.settings.open_notice(kind, &ctx),
+            None => self.settings.open(&ctx),
         }
     }
-}
 
-struct ClipboardMemory(Option<HGLOBAL>);
-
-impl Drop for ClipboardMemory {
-    fn drop(&mut self) {
-        if let Some(memory) = self.0.take() {
-            unsafe {
-                let _ = windows::Win32::Foundation::GlobalFree(Some(memory));
+    pub(super) fn check_startup_privilege_notice(&mut self) {
+        let notice = if is_builtin_admin_without_approval() {
+            tracing::warn!("built-in Administrator account is running without Admin Approval Mode");
+            Some(NoticeKind::BuiltinAdminApproval)
+        } else if is_elevated() {
+            tracing::warn!("Glide-Dock is running elevated; UIPI will block drag-and-drop");
+            Some(NoticeKind::ElevatedWarning)
+        } else {
+            None
+        };
+        if let Some(kind) = notice {
+            let snapshot = self.updater.snapshot();
+            if let Err(error) = self.dispatch_settings_ui(Some(kind), &snapshot) {
+                tracing::error!(%error, "failed to open privilege notice dialog");
             }
         }
     }
-}
 
-fn set_clipboard_text(owner: HWND, text: &str) -> std::io::Result<()> {
-    let _clipboard = ClipboardSession::open(owner)?;
-    unsafe { EmptyClipboard() }.map_err(std::io::Error::other)?;
-
-    let text: Vec<u16> = text.encode_utf16().chain([0]).collect();
-    let memory = unsafe { GlobalAlloc(GMEM_MOVEABLE, text.len() * std::mem::size_of::<u16>()) }
-        .map_err(std::io::Error::other)?;
-    let mut memory = ClipboardMemory(Some(memory));
-    let handle = memory.0.expect("clipboard memory is owned");
-    let buffer = unsafe { GlobalLock(handle) };
-    if buffer.is_null() {
-        return Err(std::io::Error::last_os_error());
+    /// Opens the settings center UI window.
+    pub(super) fn open_settings(&mut self) {
+        if self.read_only {
+            self.set_error("配置为只读，暂时无法打开设置".to_string());
+            return;
+        }
+        self.font_catalog = load_font_catalog();
+        self.updater.check_if_needed();
+        let snapshot = self.updater.snapshot();
+        if let Err(error) = self.dispatch_settings_ui(None, &snapshot) {
+            tracing::error!(%error, "failed to open settings");
+            self.set_error(format!("无法打开设置窗口：{error}"));
+        }
     }
-    unsafe {
-        std::ptr::copy_nonoverlapping(
-            text.as_ptr().cast::<u8>(),
-            buffer.cast(),
-            text.len() * std::mem::size_of::<u16>(),
-        );
-        let _ = GlobalUnlock(handle);
-    }
-    unsafe { SetClipboardData(CF_UNICODETEXT.0 as u32, Some(HANDLE(handle.0))) }
-        .map_err(std::io::Error::other)?;
-    memory.0 = None;
-    Ok(())
-}
 
-impl DockApp {
+    /// Pushes the current editable settings to an open settings window, for
+    /// changes made outside it (for example from the tray menu).
+    pub(super) fn sync_settings_values(&mut self) {
+        self.settings.update(SettingsUpdate {
+            values: Some(SettingsValues::from_config(&self.config)),
+            ..Default::default()
+        });
+    }
+
     pub(super) fn on_update_worker_ready(&mut self) {
         let snapshot = self.updater.snapshot();
         self.settings.update_update_view(&snapshot);
@@ -569,19 +496,9 @@ impl DockApp {
         if !popup_snapshot.ready || popup_snapshot.latest_version.is_empty() {
             return;
         }
-        let values = SettingsValues::from_config(&self.config);
-        let font_manage = self.font_service.snapshot();
-        let diagnostics_view = self.settings_diagnostics_view();
-        if let Err(error) = self.settings.open_notice(
-            self.hwnd,
-            NoticeKind::UpdateReady,
-            values,
-            self.store.path(),
-            &popup_snapshot,
-            &self.font_catalog,
-            &font_manage,
-            &diagnostics_view,
-        ) {
+        if let Err(error) =
+            self.dispatch_settings_ui(Some(NoticeKind::UpdateReady), &popup_snapshot)
+        {
             tracing::warn!(%error, "failed to open update-ready notification");
         }
     }
@@ -639,9 +556,21 @@ impl DockApp {
                 self.settings.register_ui_window(HWND(raw_hwnd as *mut _));
             }
             other => {
+                // Slider drags send many `Apply` commands; the update panel only
+                // changes for update-related commands, so skip the extra IPC
+                // round trip for everything else.
+                let touches_updates = matches!(
+                    other,
+                    SettingsCommand::CheckForUpdates
+                        | SettingsCommand::CheckForUpdatesIfNeeded
+                        | SettingsCommand::SetUpdateConfig { .. }
+                        | SettingsCommand::InstallUpdate
+                );
                 self.handle_settings_command(other);
-                let snapshot = self.updater.snapshot();
-                self.settings.update_update_view(&snapshot);
+                if touches_updates {
+                    let snapshot = self.updater.snapshot();
+                    self.settings.update_update_view(&snapshot);
+                }
             }
         }
     }
@@ -650,13 +579,25 @@ impl DockApp {
         match command {
             SettingsCommand::RegisterUiWindow(_) => {}
             SettingsCommand::Apply(values) => {
+                let fonts_before = (
+                    self.active_dock_font.clone(),
+                    self.active_dock_font_en.clone(),
+                );
                 self.apply_settings(*values);
-                let diagnostics_view = self.settings_diagnostics_view();
-                self.settings.update(SettingsUpdate {
-                    diagnostics: Some(diagnostics_view.report.clone()),
-                    diagnostics_view: Some(diagnostics_view),
-                    ..Default::default()
-                });
+                // Diagnostics query the registry, Task Scheduler and the token;
+                // only rebuild them when something they display changed.
+                let fonts_after = (
+                    self.active_dock_font.clone(),
+                    self.active_dock_font_en.clone(),
+                );
+                if fonts_before != fonts_after {
+                    let diagnostics_view = self.settings_diagnostics_view();
+                    self.settings.update(SettingsUpdate {
+                        diagnostics: Some(diagnostics_view.report.clone()),
+                        diagnostics_view: Some(diagnostics_view),
+                        ..Default::default()
+                    });
+                }
             }
             SettingsCommand::OpenConfigDirectory => self.open_config_dir(),
             SettingsCommand::OpenLogDirectory => {
@@ -772,9 +713,9 @@ impl DockApp {
                     check_on_startup,
                     check_interval_hours,
                     notify_popup,
-                    &route_mode,
+                    route_mode,
                 );
-                self.font_service.set_route_mode(&route_mode);
+                self.font_service.set_route_mode(route_mode);
                 let snapshot = self.updater.snapshot();
                 self.settings.update(SettingsUpdate {
                     status: Some("更新检测与线路设置已保存。".into()),
@@ -909,10 +850,13 @@ impl DockApp {
             |error| format!("启动方式偏好无法保存：{error}"),
             |_| "启动方式偏好已保存。".into(),
         );
+        // Report the real registration state; the mode preference alone must
+        // not make the switch look disabled.
+        let enabled = startup::query(directory).is_ok_and(|state| state.enabled);
         let diagnostics_view = self.settings_diagnostics_view();
         self.settings.update(SettingsUpdate {
             status: Some(status),
-            startup: Some((false, startup_choice(mode))),
+            startup: Some((enabled, startup_choice(mode))),
             diagnostics: Some(diagnostics_view.report.clone()),
             diagnostics_view: Some(diagnostics_view),
             ..Default::default()
@@ -941,144 +885,4 @@ impl DockApp {
             }
         }
     }
-
-    pub(super) fn settings_diagnostics_view(&self) -> SettingsDiagnosticsView {
-        let executable = std::env::current_exe()
-            .map(|path| path.display().to_string())
-            .unwrap_or_else(|_| "不可用".into());
-        let config = self.store.path().display().to_string();
-        let memory = process_memory_bytes()
-            .map(|bytes| format!("{:.1} MiB", bytes as f64 / 1_048_576.0))
-            .unwrap_or_else(|| "不可用".into());
-        let startup = startup::query(self.store.path().parent().unwrap_or_else(|| Path::new(".")))
-            .map(|state| {
-                if state.enabled {
-                    let executable = state
-                        .executable
-                        .as_deref()
-                        .map(|path| path.display().to_string())
-                        .unwrap_or_else(|| "目标路径未知".into());
-                    format!(
-                        "已启用（{}；{executable}）",
-                        startup_mode_label(state.preferred)
-                    )
-                } else {
-                    "未启用".into()
-                }
-            })
-            .unwrap_or_else(|error| format!("读取失败：{error}"));
-        let privilege = if is_low_integrity() {
-            "低完整性；拖放和配置写入可能受限"
-        } else if is_elevated() {
-            "管理员权限；拖入普通用户文件可能被 Windows 拦截"
-        } else {
-            "普通用户权限"
-        };
-        let mut explorer_pid = 0;
-        unsafe {
-            let _ = GetWindowThreadProcessId(GetShellWindow(), Some(&mut explorer_pid));
-        }
-        let guard = match SingleInstance::acquire_named(GUARD_MUTEX_NAME) {
-            SingleInstanceOutcome::Acquired(instance) => {
-                drop(instance);
-                "未运行"
-            }
-            SingleInstanceOutcome::AlreadyRunning => "运行中",
-            SingleInstanceOutcome::Failed(_) => "无法读取",
-        };
-        let uac = diagnostic_dword(HKEY_LOCAL_MACHINE, UAC_REGISTRY_KEY, "EnableLUA").map_or_else(
-            |error| format!("读取失败：{error}"),
-            |value| match value {
-                Some(1) => "已开启".into(),
-                Some(0) => "已关闭".into(),
-                Some(_) => "值异常".into(),
-                None => "未配置".into(),
-            },
-        );
-        let compatibility = diagnostic_executable_registry_value();
-        let shortcut = diagnostic_start_menu_shortcut();
-        let log_directory = dock_storage::log_dir();
-        let (dock_zh_desc, dock_en_desc) = describe_dock_font_pair(
-            &self.active_dock_font,
-            &self.active_dock_font_en,
-            &self.font_catalog,
-        );
-        let version = env!("CARGO_PKG_VERSION").to_string();
-        let pid = std::process::id().to_string();
-        let explorer_pid_str = if explorer_pid == 0 {
-            "不可用".to_string()
-        } else {
-            explorer_pid.to_string()
-        };
-        let log_dir_str = log_directory.display().to_string();
-        let report = format!(
-            "版本：{}\n进程 ID：{}\n内存工作集：{}\nDock 中文字体：{}\nDock 英文字体：{}\n运行权限：{}\nExplorer 进程 ID：{}\n守护进程：{}\nUAC：{}\n开机启动：{}\n开始菜单快捷方式：{}\n兼容性标记：{}\n程序路径：{}\n配置文件：{}\n日志目录：{}\n",
-            version,
-            pid,
-            memory,
-            dock_zh_desc,
-            dock_en_desc,
-            privilege,
-            explorer_pid_str,
-            guard,
-            uac,
-            startup,
-            shortcut,
-            compatibility,
-            executable,
-            config,
-            log_dir_str
-        );
-        SettingsDiagnosticsView {
-            version,
-            pid,
-            memory,
-            privilege: privilege.to_string(),
-            uac,
-            guard: guard.to_string(),
-            explorer_pid: explorer_pid_str,
-            startup,
-            dock_zh_font: dock_zh_desc,
-            dock_en_font: dock_en_desc,
-            compatibility,
-            shortcut,
-            exe_path: executable,
-            config_path: config,
-            log_dir: log_dir_str,
-            report,
-        }
-    }
 }
-
-fn diagnostic_dword(root: HKEY, path: &str, name: &str) -> std::io::Result<Option<u32>> {
-    let Some(key) = Key::open(root, path, KEY_QUERY_VALUE)? else {
-        return Ok(None);
-    };
-    key.dword(name)
-}
-
-fn diagnostic_executable_registry_value() -> String {
-    let Ok(executable) = std::env::current_exe() else {
-        return "无法读取程序路径".into();
-    };
-    match Key::open(HKEY_CURRENT_USER, APP_COMPAT_REGISTRY_KEY, KEY_QUERY_VALUE).and_then(|key| {
-        key.map(|key| key.text(&executable.to_string_lossy()))
-            .transpose()
-            .map(Option::flatten)
-    }) {
-        Ok(Some(value)) if !value.trim().is_empty() => value,
-        Ok(_) => "未设置".into(),
-        Err(error) => format!("读取失败：{error}"),
-    }
-}
-
-fn diagnostic_start_menu_shortcut() -> String {
-    ["APPDATA", "PROGRAMDATA"]
-        .into_iter()
-        .filter_map(|variable| std::env::var_os(variable).map(PathBuf::from))
-        .map(|root| root.join("Microsoft/Windows/Start Menu/Programs/Glide-Dock/Glide-Dock.lnk"))
-        .find(|path| path.is_file())
-        .map_or_else(|| "未找到".into(), |path| path.display().to_string())
-}
-
-const BUILTIN_ADMIN_COMMAND_TEXT: &str = r#"reg add "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System" /v FilterAdministratorToken /t REG_DWORD /d 1 /f"#;

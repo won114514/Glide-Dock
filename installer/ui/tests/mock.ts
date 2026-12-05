@@ -66,6 +66,16 @@ export function setupMock(options: MockOptions = {}) {
         if (response?.error) throw new Error(response.error);
         return response?.path === undefined ? 'D:\\我的应用\\Glide-Dock' : response.path;
       }
+      if (command === 'app_icons') {
+        const colors = ['#0067c0', '#0f766e', '#6d28d9', '#c2410c', '#be185d'];
+        const icons: Record<string, string> = {};
+        for (const [idx, path] of (args.paths ?? []).entries()) {
+          const color = colors[idx % colors.length];
+          const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32"><rect width="32" height="32" rx="8" fill="${color}"/><circle cx="16" cy="16" r="6" fill="#fff" opacity="0.9"/></svg>`;
+          icons[path] = 'data:image/svg+xml;utf8,' + encodeURIComponent(svg);
+        }
+        return icons;
+      }
       if (command === 'check_destination') {
         await sleep(args.installDirectory.includes('slow') ? 350 : 10);
         const valid = !args.installDirectory.includes('invalid');

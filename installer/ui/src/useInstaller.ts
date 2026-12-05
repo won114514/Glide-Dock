@@ -1,16 +1,27 @@
 import { useEffect, useRef, useState } from 'react';
 import { invoke, setupWindow } from './backend';
-import type { DestinationCheck, Mode, OperationStatus, Page, Scope, SetupInfo, StartupMode, Theme } from './backend';
+import type { DestinationCheck, Mode, OperationStatus, Page, Scope, SetupInfo, SetupSubPage, StartupMode, Theme } from './backend';
 
 export type FeedbackIntent = 'info' | 'success' | 'warning' | 'error';
+export type AppSourceFilter = 'all' | 'start' | 'desktop';
+export type FontLangFilter = 'all' | 'zh' | 'en';
+
 const pageOrder: Page[] = ['location', 'setup', 'confirm'];
+const setupSubOrder: SetupSubPage[] = ['preferences', 'apps', 'fonts'];
 const errorText = (error: unknown) => error instanceof Error ? error.message : String(error);
+
+const subPageFeedback: Record<SetupSubPage, string> = {
+  preferences: '先选好外观与启动方式，这些设置安装后也能随时调整。',
+  apps: '可选：挑选要固定到 Dock 的常用应用，安装后也可随时拖放添加。',
+  fonts: '可选：按需从 Release 下载字体包，也可安装后在设置页面随时管理。',
+};
 
 export function useInstaller() {
   const [info, setInfo] = useState<SetupInfo | null>(null);
   const [loadError, setLoadError] = useState('');
   const [mode, setMode] = useState<Mode>('install');
   const [page, setPage] = useState<Page>('location');
+  const [subPage, setSubPage] = useState<SetupSubPage>('preferences');
   const [furthestPage, setFurthestPage] = useState(0);
   const [scope, setScope] = useState<Scope>('current-user');
   const [installPath, setInstallPath] = useState('');
@@ -23,10 +34,12 @@ export function useInstaller() {
   const [launchAfterInstall, setLaunchAfterInstall] = useState(true);
   const [selected, setSelected] = useState<Set<number>>(new Set());
   const [query, setQuery] = useState('');
-  const [appsOpen, setAppsOpen] = useState(false);
+  const [appSourceFilter, setAppSourceFilter] = useState<AppSourceFilter>('all');
+  const [appIcons, setAppIcons] = useState<Record<string, string>>({});
+  const requestedIconsRef = useRef<Set<string>>(new Set());
   const [selectedFonts, setSelectedFonts] = useState<Set<string>>(new Set());
   const [fontQuery, setFontQuery] = useState('');
-  const [fontsOpen, setFontsOpen] = useState(false);
+  const [fontLangFilter, setFontLangFilter] = useState<FontLangFilter>('all');
   const [uninstallOpen, setUninstallOpen] = useState(false);
   const [deletePersonalData, setDeletePersonalData] = useState(false);
   const [feedback, setFeedback] = useState<{ message: string; intent: FeedbackIntent }>({ message: '正在读取安装信息…', intent: 'info' });
@@ -167,24 +180,61 @@ export function useInstaller() {
     }
   }
 
-  function enterPage(next: Page) {
+  function enterPage(next: Page, targetSubPage?: SetupSubPage) {
     setPage(next);
-    if (phase === 'idle') setFeedback({ message: {
-      location: '请选择安装位置。', setup: '这些设置也可以在安装后调整。', confirm: '确认安装清单后即可开始。',
-    }[next], intent: 'info' });
+    const activeSub = targetSubPage ?? subPage;
+    if (targetSubPage) setSubPage(targetSubPage);
+    if (phase === 'idle') setFeedback({
+      message: next === 'setup' ? subPageFeedback[activeSub]
+        : next === 'confirm' ? '确认安装清单后即可开始。' : '请选择安装位置。',
+      intent: 'info',
+    });
   }
 
   function navigate(next: Page) {
-    if (!busyRef.current && pageOrder.indexOf(next) <= furthestPage) enterPage(next);
+    if (!busyRef.current && pageOrder.indexOf(next) <= furthestPage) {
+      enterPage(next, next === 'setup' ? subPage : undefined);
+    }
+  }
+
+  function navigateSubPage(next: SetupSubPage) {
+    if (busyRef.current || page !== 'setup') return;
+    setSubPage(next);
+    if (phase === 'idle') setFeedback({ message: subPageFeedback[next], intent: 'info' });
   }
 
   function nextPage() {
     if (busyRef.current) return;
-    const index = pageOrder.indexOf(page);
-    if (index === 0 && (!destination.valid || checking)) return;
-    if (index < 2) {
-      setFurthestPage(Math.max(furthestPage, index + 1));
-      enterPage(pageOrder[index + 1]);
+    if (page === 'location') {
+      if (!destination.valid || checking) return;
+      setFurthestPage(Math.max(furthestPage, 1));
+      enterPage('setup', 'preferences');
+      return;
+    }
+    if (page === 'setup') {
+      const subIndex = setupSubOrder.indexOf(subPage);
+      if (subIndex < setupSubOrder.length - 1) {
+        navigateSubPage(setupSubOrder[subIndex + 1]);
+      } else {
+        setFurthestPage(Math.max(furthestPage, 2));
+        enterPage('confirm');
+      }
+    }
+  }
+
+  function prevPage() {
+    if (busyRef.current) return;
+    if (page === 'confirm') {
+      enterPage('setup', 'fonts');
+      return;
+    }
+    if (page === 'setup') {
+      const subIndex = setupSubOrder.indexOf(subPage);
+      if (subIndex > 0) {
+        navigateSubPage(setupSubOrder[subIndex - 1]);
+      } else {
+        enterPage('location');
+      }
     }
   }
 
@@ -196,8 +246,49 @@ export function useInstaller() {
     });
   }
   const normalizedQuery = query.trim().toLocaleLowerCase();
-  const visibleApps = (info?.apps ?? []).map((app, index) => ({ app, index })).filter(({ app }) => (app.name + ' ' + app.source).toLocaleLowerCase().includes(normalizedQuery));
+  const visibleApps = (info?.apps ?? [])
+    .map((app, index) => ({ app, index }))
+    .filter(({ app }) => {
+      if (appSourceFilter === 'desktop' && !app.source.includes('桌面')) return false;
+      if (appSourceFilter === 'start' && app.source.includes('桌面')) return false;
+      return (app.name + ' ' + app.source).toLocaleLowerCase().includes(normalizedQuery);
+    });
   function selectVisible() { setSelected(previous => new Set([...previous, ...visibleApps.map(({ index }) => index)])); }
+
+  useEffect(() => {
+    if (!info || mode !== 'install' || !info.apps.length) return;
+    let cancelled = false;
+    const prioritized = [
+      ...visibleApps.map(({ app }) => app.path),
+      ...info.apps.map(app => app.path),
+    ];
+    const pendingPaths: string[] = [];
+    const seen = new Set<string>();
+    for (const p of prioritized) {
+      if (!p || seen.has(p) || requestedIconsRef.current.has(p)) continue;
+      seen.add(p);
+      pendingPaths.push(p);
+    }
+    if (!pendingPaths.length) return;
+
+    const loadBatches = async () => {
+      for (let i = 0; i < pendingPaths.length; i += 24) {
+        if (cancelled) return;
+        const batch = pendingPaths.slice(i, i + 24);
+        batch.forEach(p => requestedIconsRef.current.add(p));
+        try {
+          const loaded = await invoke<Record<string, string>>('app_icons', { paths: batch });
+          if (!cancelled && loaded && Object.keys(loaded).length) {
+            setAppIcons(previous => ({ ...previous, ...loaded }));
+          }
+        } catch {
+          // Keep fallback initials cleanly if icon extraction is unavailable.
+        }
+      }
+    };
+    void loadBatches();
+    return () => { cancelled = true; };
+  }, [info, mode, page, subPage, query, appSourceFilter]);
 
   function toggleFont(id: string, checked: boolean) {
     setSelectedFonts(previous => {
@@ -208,6 +299,8 @@ export function useInstaller() {
   }
   const normalizedFontQuery = fontQuery.trim().toLocaleLowerCase();
   const visibleFonts = (info?.fonts ?? []).filter(font => {
+    if (fontLangFilter === 'zh' && font.language === 'en') return false;
+    if (fontLangFilter === 'en' && font.language === 'zh') return false;
     const langLabel = font.language === 'zh' ? '中文' : font.language === 'en' ? '英文' : '中英';
     return (font.name + ' ' + font.id + ' ' + langLabel).toLocaleLowerCase().includes(normalizedFontQuery);
   });
@@ -270,17 +363,22 @@ export function useInstaller() {
       primaryLabel = mode === 'update' ? (phase === 'failed' ? '重试更新' : info.auto_update ? '正在准备更新…' : '安装更新') : (phase === 'failed' ? '重试安装' : '开始安装');
       primaryDisabled = info.auto_update && phase !== 'failed' || !destination.valid || checking || !canInstall;
       primaryAction = () => { void beginInstall(); };
-    } else { primaryLabel = page === 'location' ? '下一步' : '查看安装清单'; primaryDisabled = page === 'location' && (!destination.valid || checking); }
+    } else if (page === 'location') {
+      primaryLabel = '下一步';
+      primaryDisabled = !destination.valid || checking;
+    } else {
+      primaryLabel = subPage === 'fonts' ? '查看安装清单' : '下一步';
+    }
   }
 
   return {
-    info, loadError, mode, page, furthestPage, scope, installPath, destination, checking, theme, startupEnabled,
-    startupMode, desktopShortcut, launchAfterInstall, selected, query, uninstallOpen, deletePersonalData,
-    feedback, busy, browsing, complete, canInstall, progress, phase, visibleApps, appsOpen, setAppsOpen,
-    selectedFonts, setSelectedFonts, fontQuery, setFontQuery, fontsOpen, setFontsOpen, visibleFonts,
+    info, loadError, mode, page, subPage, furthestPage, scope, installPath, destination, checking, theme, startupEnabled,
+    startupMode, desktopShortcut, launchAfterInstall, selected, query, appSourceFilter, setAppSourceFilter,
+    uninstallOpen, deletePersonalData, feedback, busy, browsing, complete, canInstall, progress, phase, visibleApps, appIcons,
+    selectedFonts, setSelectedFonts, fontQuery, setFontQuery, fontLangFilter, setFontLangFilter, visibleFonts,
     toggleFont, selectRecommendedFonts, selectVisibleFonts,
     primaryLabel, primaryDisabled: primaryDisabled || browsing, primaryAction,
-    changeScope, changePath, browse, navigate, nextPage, toggleApp, selectVisible, close, beginUninstall,
+    changeScope, changePath, browse, navigate, navigateSubPage, nextPage, prevPage, toggleApp, selectVisible, close, beginUninstall,
     setTheme, setStartupEnabled, setStartupMode, setDesktopShortcut, setLaunchAfterInstall, setQuery,
     setSelected, setUninstallOpen, setDeletePersonalData,
   };

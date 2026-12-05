@@ -141,11 +141,27 @@ impl WaveState {
     }
 
     /// Layout scales for every icon.
+    #[cfg(test)]
     #[must_use]
     pub fn sample(&self, now: f32, max_scale: f32, time_scale: f32, count: usize) -> Vec<f32> {
-        let mut scales = vec![1.0; count];
+        let mut scales = Vec::new();
+        self.sample_into(now, max_scale, time_scale, count, &mut scales);
+        scales
+    }
+
+    /// Writes layout scales for every icon into `scales`, reusing its capacity.
+    pub fn sample_into(
+        &self,
+        now: f32,
+        max_scale: f32,
+        time_scale: f32,
+        count: usize,
+        scales: &mut Vec<f32>,
+    ) {
+        scales.clear();
+        scales.resize(count, 1.0);
         let Some(anchor) = self.anchor else {
-            return scales;
+            return;
         };
         let slot_delay = self.slot_delay(time_scale);
         let rise = (0.120 * time_scale).max(0.001);
@@ -168,7 +184,6 @@ impl WaveState {
             }
             *slot_scale = 1.0 + (max_scale - 1.0) * weight * envelope;
         }
-        scales
     }
 
     fn slot_delay(&self, time_scale: f32) -> f32 {
@@ -195,11 +210,12 @@ pub fn wave_weights(anchor: usize, count: usize, range_slots: f32) -> Vec<f32> {
 
 /// Glide Zoom / Wave distance weights around the pointer.
 #[must_use]
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn cursor_weights(cursor: Point, geometry: &DockGeometry, metrics: &Metrics) -> Vec<f32> {
     let range = metrics.range_slots.max(0.5) * (metrics.icon + metrics.gap);
     geometry
-        .slot_centers()
-        .into_iter()
+        .slot_centers_slice()
+        .iter()
         .map(|center| smoothstep(clamp01(1.0 - (center - cursor.x).abs() / range)))
         .collect()
 }
@@ -230,11 +246,11 @@ pub fn perspective_targets(
     geometry: &DockGeometry,
     metrics: &Metrics,
 ) -> Vec<(f32, f32)> {
-    let centers = geometry.slot_centers();
+    let centers = geometry.slot_centers_slice();
     let range = metrics.range_slots.max(0.5) * (metrics.icon + metrics.gap);
     let icon_center_y = geometry.content_base.center().y;
     centers
-        .into_iter()
+        .iter()
         .map(|center| {
             let weight = smoothstep(clamp01(1.0 - (center - cursor.x).abs() / range));
             if weight <= 0.0 {

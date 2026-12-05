@@ -1,0 +1,839 @@
+import { ComboBox, ProgressIndicator, ScrollView } from "std-widgets.slint";
+import { SettingsStyle } from "styles.slint";
+
+export struct FontCatalogItem {
+    id: string,
+    name: string,
+    badge: string,
+    installed: bool,
+}
+
+export component AccentSwitch inherits Rectangle {
+    in-out property <bool> checked: false;
+    in property <bool> enabled: true;
+    callback toggled();
+
+    width: 44px;
+    height: 22px;
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+    border-radius: 11px;
+    opacity: root.enabled ? 1.0 : 0.45;
+    background: root.checked
+        ? (touch.pressed ? SettingsStyle.accent-pressed : touch.has-hover ? SettingsStyle.accent-hover : SettingsStyle.accent)
+        : (touch.pressed ? SettingsStyle.nav-pressed : touch.has-hover ? SettingsStyle.nav-hover : transparent);
+    border-width: root.checked ? 0px : 1.5px;
+    border-color: keyboard.has-focus ? SettingsStyle.accent : SettingsStyle.muted;
+    animate background, border-color { duration: SettingsStyle.fast-duration; easing: ease-out; }
+
+    forward-focus: keyboard;
+    accessible-role: switch;
+    accessible-checked: root.checked;
+    accessible-action-default => {
+        if (root.enabled) {
+            root.checked = !root.checked;
+            root.toggled();
+        }
+    }
+
+    thumb := Rectangle {
+        private property <length> size: touch.has-hover ? 15px : 13px;
+        width: touch.pressed ? 18px : self.size;
+        height: self.size;
+        border-radius: self.height / 2;
+        y: (parent.height - self.height) / 2;
+        x: root.checked ? parent.width - self.width - 4px : 4px;
+        background: root.checked ? SettingsStyle.accent-fg : SettingsStyle.muted;
+        animate x { duration: SettingsStyle.fast-duration; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
+        animate width, height, background { duration: SettingsStyle.fast-duration; easing: ease-out; }
+    }
+
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => {
+            root.checked = !root.checked;
+            root.toggled();
+        }
+    }
+
+    keyboard := FocusScope {
+        width: 0px;
+        enabled: root.enabled;
+        key-pressed(event) => {
+            if (event.text == Key.Space || event.text == Key.Return) {
+                root.checked = !root.checked;
+                root.toggled();
+                return accept;
+            }
+            return reject;
+        }
+    }
+}
+
+export component AccentSlider inherits Rectangle {
+    in property <float> minimum: 0;
+    in property <float> maximum: 100;
+    in property <float> step: 1;
+    in-out property <float> value: 0;
+    in property <bool> enabled: true;
+    callback edited();
+
+    private property <float> span: max(0.0001, root.maximum - root.minimum);
+    private property <float> ratio: clamp((root.value - root.minimum) / root.span, 0.0, 1.0);
+    private property <float> candidate: root.value;
+    private property <length> usable-width: max(1px, root.width - 18px);
+
+    height: 28px;
+    background: transparent;
+    opacity: root.enabled ? 1.0 : 0.45;
+    forward-focus: keyboard;
+    accessible-role: slider;
+    accessible-value: root.value;
+    accessible-value-minimum: root.minimum;
+    accessible-value-maximum: root.maximum;
+    accessible-value-step: root.step;
+
+    function apply-ratio(r: float) {
+        if (!root.enabled) { return; }
+        root.candidate = clamp(
+            round((r * root.span) / root.step) * root.step + root.minimum,
+            root.minimum,
+            root.maximum
+        );
+        if (abs(root.candidate - root.value) > 0.0001) {
+            root.value = root.candidate;
+            root.edited();
+        }
+    }
+
+    function step-by(delta: float) {
+        if (!root.enabled) { return; }
+        root.candidate = clamp(root.value + delta, root.minimum, root.maximum);
+        if (abs(root.candidate - root.value) > 0.0001) {
+            root.value = root.candidate;
+            root.edited();
+        }
+    }
+
+    Rectangle {
+        x: 9px;
+        y: (parent.height - 4px) / 2;
+        width: root.usable-width;
+        height: 4px;
+        border-radius: 2px;
+        background: SettingsStyle.line;
+        animate background { duration: SettingsStyle.color-duration; easing: ease-out; }
+    }
+
+    Rectangle {
+        x: 9px;
+        y: (parent.height - 4px) / 2;
+        width: root.ratio * root.usable-width;
+        height: 4px;
+        border-radius: 2px;
+        background: SettingsStyle.accent;
+        animate width { duration: touch.pressed ? 0ms : SettingsStyle.fast-duration; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
+        animate background { duration: SettingsStyle.color-duration; easing: ease-out; }
+    }
+
+    Rectangle {
+        x: root.ratio * root.usable-width;
+        y: (parent.height - 18px) / 2;
+        width: 18px;
+        height: 18px;
+        border-radius: 9px;
+        background: SettingsStyle.dark ? #2d3541 : #ffffff;
+        border-width: keyboard.has-focus ? 1.5px : 1px;
+        border-color: keyboard.has-focus ? SettingsStyle.accent : SettingsStyle.line-hover;
+        animate x { duration: touch.pressed ? 0ms : SettingsStyle.fast-duration; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
+        animate background, border-color { duration: SettingsStyle.fast-duration; easing: ease-out; }
+
+        Rectangle {
+            private property <length> dot-size: touch.pressed ? 7.5px : touch.has-hover ? 11px : 9px;
+            width: self.dot-size;
+            height: self.dot-size;
+            border-radius: self.width / 2;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            background: SettingsStyle.accent;
+            animate width, height { duration: SettingsStyle.fast-duration; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
+            animate background { duration: SettingsStyle.color-duration; easing: ease-out; }
+        }
+    }
+
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        pointer-event(event) => {
+            if (event.button == PointerEventButton.left && event.kind == PointerEventKind.down) {
+                root.apply-ratio(clamp((self.mouse-x - 9px) / root.usable-width, 0.0, 1.0));
+            }
+        }
+        moved => {
+            if (self.pressed) {
+                root.apply-ratio(clamp((self.mouse-x - 9px) / root.usable-width, 0.0, 1.0));
+            }
+        }
+    }
+
+    keyboard := FocusScope {
+        width: 0px;
+        enabled: root.enabled;
+        key-pressed(event) => {
+            if (event.text == Key.LeftArrow || event.text == Key.DownArrow) {
+                root.step-by(-root.step);
+                return accept;
+            }
+            if (event.text == Key.RightArrow || event.text == Key.UpArrow) {
+                root.step-by(root.step);
+                return accept;
+            }
+            return reject;
+        }
+    }
+}
+
+export component DockButton inherits Rectangle {
+    in property <string> text;
+    in property <bool> primary: false;
+    in property <bool> enabled: true;
+    in property <length> horizontal-padding: 14px;
+    callback clicked();
+
+    height: 34px;
+    min-width: label.preferred-width + root.horizontal-padding * 2;
+    border-radius: 7px;
+    opacity: root.enabled ? 1.0 : 0.45;
+    background: root.primary
+        ? (touch.pressed ? SettingsStyle.accent-pressed : touch.has-hover ? SettingsStyle.accent-hover : SettingsStyle.accent)
+        : (touch.pressed ? SettingsStyle.nav-pressed : touch.has-hover ? SettingsStyle.surface-hover : SettingsStyle.surface-subtle);
+    border-width: root.primary ? (keyboard.has-focus ? 1.5px : 0px) : 1px;
+    border-color: keyboard.has-focus
+        ? SettingsStyle.accent
+        : (touch.has-hover ? SettingsStyle.line-hover : SettingsStyle.line);
+    animate background, border-color { duration: SettingsStyle.fast-duration; easing: ease-out; }
+
+    forward-focus: keyboard;
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-action-default => {
+        if (root.enabled) { root.clicked(); }
+    }
+
+    label := Text {
+        text: root.text;
+        color: root.primary ? SettingsStyle.accent-fg : SettingsStyle.text;
+        font-size: 12.5px;
+        font-weight: root.primary ? 600 : 500;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        animate color { duration: SettingsStyle.fast-duration; easing: ease-out; }
+    }
+
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { root.clicked(); }
+    }
+
+    keyboard := FocusScope {
+        width: 0px;
+        enabled: root.enabled;
+        key-pressed(event) => {
+            if (event.text == Key.Space || event.text == Key.Return) {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
+}
+
+export component AccentSwatchButton inherits Rectangle {
+    in property <string> label;
+    in property <color> swatch;
+    in property <bool> selected: false;
+    callback clicked();
+
+    height: 36px;
+    min-width: 0px;
+    border-radius: 8px;
+    background: root.selected
+        ? SettingsStyle.accent-soft
+        : (touch.pressed ? SettingsStyle.nav-pressed : touch.has-hover ? SettingsStyle.surface-hover : SettingsStyle.surface-subtle);
+    border-width: root.selected ? 1.5px : 1px;
+    border-color: root.selected
+        ? SettingsStyle.accent
+        : (keyboard.has-focus ? SettingsStyle.accent : (touch.has-hover ? SettingsStyle.line-hover : SettingsStyle.line));
+    animate background, border-color { duration: SettingsStyle.fast-duration; easing: ease-out; }
+
+    forward-focus: keyboard;
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-action-default => { root.clicked(); }
+
+    HorizontalLayout {
+        alignment: center;
+        spacing: 7px;
+        padding-left: 8px;
+        padding-right: 8px;
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 12px;
+                height: 12px;
+                border-radius: 6px;
+                background: root.swatch;
+                border-width: 1px;
+                border-color: #ffffff.with-alpha(SettingsStyle.dark ? 0.35 : 0.7);
+            }
+        }
+        Text {
+            text: root.label;
+            color: root.selected ? SettingsStyle.text : SettingsStyle.muted;
+            font-size: 12.5px;
+            font-weight: root.selected ? 600 : 500;
+            vertical-alignment: center;
+            animate color { duration: SettingsStyle.fast-duration; easing: ease-out; }
+        }
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+
+    keyboard := FocusScope {
+        width: 0px;
+        key-pressed(event) => {
+            if (event.text == Key.Space || event.text == Key.Return) {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
+}
+
+component NavGlyph inherits Path {
+    in property <color> stroke-color;
+    width: 16px;
+    height: 16px;
+    viewbox-width: 16;
+    viewbox-height: 16;
+    fill: transparent;
+    stroke: root.stroke-color;
+    stroke-width: 1.35px;
+    accessible-role: none;
+    animate stroke { duration: SettingsStyle.fast-duration; easing: ease-out; }
+}
+
+export component SidebarNavItem inherits Rectangle {
+    in property <string> label;
+    in property <string> icon-id;
+    in property <bool> active: false;
+    callback clicked();
+
+    border-radius: 8px;
+    background: root.active
+        ? SettingsStyle.accent-soft
+        : (touch.pressed ? SettingsStyle.nav-pressed : touch.has-hover ? SettingsStyle.nav-hover : transparent);
+    border-width: keyboard.has-focus ? 1px : 0px;
+    border-color: SettingsStyle.accent;
+    animate background { duration: SettingsStyle.fast-duration; easing: ease-out; }
+
+    forward-focus: keyboard;
+    accessible-role: tab;
+    accessible-label: root.label;
+    accessible-item-selected: root.active;
+    accessible-action-default => { root.clicked(); }
+
+    HorizontalLayout {
+        padding-left: 14px;
+        padding-right: 12px;
+        spacing: 11px;
+        alignment: start;
+
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 16px;
+                height: 16px;
+                background: transparent;
+                if root.icon-id == "general": NavGlyph {
+                    stroke-color: root.active ? SettingsStyle.accent : SettingsStyle.muted;
+                    commands: "M 2.5 4.5 H 13.5 M 2.5 8 H 13.5 M 2.5 11.5 H 13.5 M 5.5 3 V 6 M 10.5 6.5 V 9.5 M 6.5 10 V 13";
+                }
+                if root.icon-id == "appearance": NavGlyph {
+                    stroke-color: root.active ? SettingsStyle.accent : SettingsStyle.muted;
+                    commands: "M 3 3.5 C 3 3.2 3.2 3 3.5 3 H 12.5 C 12.8 3 13 3.2 13 3.5 V 12.5 C 13 12.8 12.8 13 12.5 13 H 3.5 C 3.2 13 3 12.8 3 12.5 Z M 3 7 H 13 M 7.5 7 V 13";
+                }
+                if root.icon-id == "behavior": NavGlyph {
+                    stroke-color: root.active ? SettingsStyle.accent : SettingsStyle.muted;
+                    commands: "M 4 2.5 V 12.5 L 7.2 9.5 L 9.5 13.5 L 11.2 12.6 L 8.9 8.6 H 12.8 Z";
+                }
+                if root.icon-id == "motion": NavGlyph {
+                    stroke-color: root.active ? SettingsStyle.accent : SettingsStyle.muted;
+                    commands: "M 8 2 L 9.6 6.4 L 14 8 L 9.6 9.6 L 8 14 L 6.4 9.6 L 2 8 L 6.4 6.4 Z";
+                }
+                if root.icon-id == "diagnostics": NavGlyph {
+                    stroke-color: root.active ? SettingsStyle.accent : SettingsStyle.muted;
+                    commands: "M 8 2 L 13 4.2 V 7.8 C 13 11 10.8 13.2 8 14 C 5.2 13.2 3 11 3 7.8 V 4.2 Z M 5.5 8 L 7.2 9.7 L 10.8 6.1";
+                }
+                if root.icon-id == "about": NavGlyph {
+                    stroke-color: root.active ? SettingsStyle.accent : SettingsStyle.muted;
+                    commands: "M 8 2.2 C 11.2 2.2 13.8 4.8 13.8 8 C 13.8 11.2 11.2 13.8 8 13.8 C 4.8 13.8 2.2 11.2 2.2 8 C 2.2 4.8 4.8 2.2 8 2.2 Z M 8 7.2 V 11.2 M 8 4.6 V 5.1";
+                }
+            }
+        }
+
+        Text {
+            text: root.label;
+            color: root.active ? SettingsStyle.text : SettingsStyle.muted;
+            font-size: 13.5px;
+            font-weight: root.active ? 600 : 500;
+            vertical-alignment: center;
+            animate color { duration: SettingsStyle.fast-duration; easing: ease-out; }
+        }
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+
+    keyboard := FocusScope {
+        width: 0px;
+        key-pressed(event) => {
+            if (event.text == Key.Space || event.text == Key.Return) {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
+}
+
+export component SettingCard inherits Rectangle {
+    in property <string> title;
+    in property <string> description;
+    in property <length> control-width: 210px;
+    in property <bool> stacked: self.width < 530px;
+    min-width: 0px;
+    preferred-height: self.stacked ? info.preferred-height + 82px : max(78px, info.preferred-height + 32px);
+    height: self.preferred-height;
+    vertical-stretch: 0;
+    background: SettingsStyle.surface;
+    border-color: SettingsStyle.line;
+    border-width: 1px;
+    border-radius: 10px;
+    animate background, border-color { duration: SettingsStyle.color-duration; easing: ease-out; }
+
+    info := VerticalLayout {
+        x: 16px;
+        y: root.stacked ? 16px : (root.height - self.height) / 2;
+        width: root.stacked ? root.width - 32px : max(0px, root.width - root.control-width - 52px);
+        height: self.preferred-height;
+        spacing: 4px;
+        Text {
+            text: root.title;
+            color: SettingsStyle.text;
+            font-size: 14px;
+            font-weight: 600;
+            wrap: word-wrap;
+            animate color { duration: SettingsStyle.color-duration; easing: ease-out; }
+        }
+        Text {
+            text: root.description;
+            color: SettingsStyle.muted;
+            font-size: 12px;
+            wrap: word-wrap;
+            animate color { duration: SettingsStyle.color-duration; easing: ease-out; }
+        }
+    }
+    HorizontalLayout {
+        x: root.stacked ? 16px : root.width - root.control-width - 16px;
+        y: root.stacked ? info.y + info.height + 12px : (root.height - 34px) / 2;
+        width: root.stacked ? root.width - 32px : root.control-width;
+        height: 34px;
+        spacing: 8px;
+        alignment: end;
+        @children
+    }
+}
+
+export component SliderCard inherits Rectangle {
+    in property <string> title;
+    in property <string> description;
+    in property <string> value-label;
+    in property <float> minimum;
+    in property <float> maximum;
+    in property <float> step: 1;
+    in-out property <float> value;
+    in property <bool> enabled: true;
+    callback edited();
+    min-width: 0px;
+    preferred-height: content.preferred-height;
+    height: self.preferred-height;
+    vertical-stretch: 0;
+    background: SettingsStyle.surface;
+    border-color: SettingsStyle.line;
+    border-width: 1px;
+    border-radius: 10px;
+    animate background, border-color { duration: SettingsStyle.color-duration; easing: ease-out; }
+
+    content := VerticalLayout {
+        padding: 16px;
+        spacing: 8px;
+        HorizontalLayout {
+            spacing: 12px;
+            Text {
+                text: root.title;
+                color: SettingsStyle.text;
+                font-size: 14px;
+                font-weight: 600;
+                horizontal-stretch: 1;
+                vertical-alignment: center;
+                wrap: word-wrap;
+                animate color { duration: SettingsStyle.color-duration; easing: ease-out; }
+            }
+            Rectangle {
+                height: 24px;
+                width: val-text.preferred-width + 16px;
+                border-radius: 6px;
+                background: SettingsStyle.surface-subtle;
+                border-width: 1px;
+                border-color: SettingsStyle.line;
+                animate background, border-color { duration: SettingsStyle.color-duration; easing: ease-out; }
+                val-text := Text {
+                    text: root.value-label;
+                    color: root.enabled ? SettingsStyle.accent : SettingsStyle.muted;
+                    font-size: 12px;
+                    font-weight: 600;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                    animate color { duration: SettingsStyle.color-duration; easing: ease-out; }
+                }
+            }
+        }
+        Text {
+            text: root.description;
+            color: SettingsStyle.muted;
+            font-size: 12px;
+            wrap: word-wrap;
+            animate color { duration: SettingsStyle.color-duration; easing: ease-out; }
+        }
+        AccentSlider {
+            minimum: root.minimum;
+            maximum: root.maximum;
+            step: root.step;
+            value <=> root.value;
+            enabled: root.enabled;
+            accessible-label: root.title;
+            edited => { root.edited(); }
+        }
+    }
+}
+
+export component ContentCard inherits Rectangle {
+    min-width: 0px;
+    preferred-height: content.preferred-height;
+    height: self.preferred-height;
+    vertical-stretch: 0;
+    background: SettingsStyle.surface;
+    border-color: SettingsStyle.line;
+    border-width: 1px;
+    border-radius: 10px;
+    animate background, border-color { duration: SettingsStyle.color-duration; easing: ease-out; }
+    content := VerticalLayout { padding: 16px; spacing: 12px; @children }
+}
+
+component FontPairRow inherits Rectangle {
+    in property <string> label;
+    in property <[string]> model;
+    in property <int> current-index;
+    in property <length> control-width: 280px;
+    in property <bool> stacked;
+    callback selected(int);
+    min-width: 0px;
+    preferred-height: root.stacked ? 66px : 34px;
+    height: self.preferred-height;
+
+    Text {
+        x: 0px;
+        y: root.stacked ? 0px : (parent.height - self.height) / 2;
+        width: root.stacked ? parent.width : max(0px, parent.width - root.control-width - 16px);
+        text: root.label;
+        color: SettingsStyle.text;
+        font-size: 13px;
+        vertical-alignment: center;
+        wrap: word-wrap;
+        animate color { duration: SettingsStyle.color-duration; easing: ease-out; }
+    }
+    ComboBox {
+        x: root.stacked ? 0px : parent.width - root.control-width;
+        y: root.stacked ? 26px : 0px;
+        width: root.stacked ? parent.width : root.control-width;
+        height: 34px;
+        model: root.model;
+        current-index: root.current-index;
+        selected(_) => { root.selected(self.current-index); }
+    }
+}
+
+export component FontPairCard inherits Rectangle {
+    in property <string> title;
+    in property <string> description;
+    in property <[string]> zh-labels: ["系统默认（Segoe UI / 微软雅黑）"];
+    in property <int> zh-index: 0;
+    in property <[string]> en-labels: ["系统默认（Segoe UI）"];
+    in property <int> en-index: 0;
+    callback zh-selected(int);
+    callback en-selected(int);
+    property <bool> stacked: self.width < 580px;
+    min-width: 0px;
+    preferred-height: content.preferred-height;
+    height: self.preferred-height;
+    vertical-stretch: 0;
+    background: SettingsStyle.surface;
+    border-color: SettingsStyle.line;
+    border-width: 1px;
+    border-radius: 10px;
+    animate background, border-color { duration: SettingsStyle.color-duration; easing: ease-out; }
+
+    content := VerticalLayout {
+        padding: 16px;
+        spacing: 10px;
+        VerticalLayout {
+            spacing: 4px;
+            Text { text: root.title; color: SettingsStyle.text; font-size: 14px; font-weight: 600; wrap: word-wrap; }
+            Text {
+                text: root.description;
+                color: SettingsStyle.muted;
+                font-size: 12px;
+                wrap: word-wrap;
+            }
+        }
+        FontPairRow {
+            label: "中文字体";
+            model: root.zh-labels;
+            current-index: root.zh-index;
+            stacked: root.stacked;
+            selected(idx) => { root.zh-selected(idx); }
+        }
+        FontPairRow {
+            label: "英文字体";
+            model: root.en-labels;
+            current-index: root.en-index;
+            stacked: root.stacked;
+            selected(idx) => { root.en-selected(idx); }
+        }
+    }
+}
+
+export component FontLibraryCard inherits Rectangle {
+    in property <[FontCatalogItem]> items;
+    in property <bool> busy: false;
+    in property <string> active-id: "";
+    in property <float> progress: 0;
+    in property <string> status: "";
+    in property <bool> requires-uac: false;
+    callback download-font(string);
+    callback remove-font(string);
+    min-width: 0px;
+    preferred-height: content.preferred-height;
+    height: self.preferred-height;
+    vertical-stretch: 0;
+    background: SettingsStyle.surface;
+    border-color: SettingsStyle.line;
+    border-width: 1px;
+    border-radius: 10px;
+    animate background, border-color { duration: SettingsStyle.color-duration; easing: ease-out; }
+
+    content := VerticalLayout {
+        padding: 16px;
+        spacing: 10px;
+        VerticalLayout {
+            spacing: 4px;
+            Text { text: "字体资源库（在线下载 / 管理）"; color: SettingsStyle.text; font-size: 14px; font-weight: 600; wrap: word-wrap; }
+            Text {
+                text: root.requires-uac
+                    ? "当前安装目录需要管理员权限；点击下载或删除字体时会请求 Windows UAC 授权。已下载的字体会自动加入上方下拉列表。"
+                    : "从官方 Release 按需下载或移除开源中英文字体包，下载后自动加入上方下拉列表。";
+                color: SettingsStyle.muted;
+                font-size: 12px;
+                wrap: word-wrap;
+            }
+        }
+        if root.busy : ProgressIndicator {
+            height: 6px;
+            progress: root.progress;
+        }
+        if root.status != "" : Text {
+            text: root.status;
+            color: SettingsStyle.muted;
+            font-size: 12px;
+            wrap: word-wrap;
+        }
+        ScrollView {
+            height: 240px;
+            VerticalLayout {
+                spacing: 6px;
+                padding-right: 6px;
+                for item in root.items : Rectangle {
+                    height: 42px;
+                    border-radius: 8px;
+                    border-width: 1px;
+                    border-color: SettingsStyle.line;
+                    background: SettingsStyle.surface-subtle;
+                    animate background, border-color { duration: SettingsStyle.color-duration; easing: ease-out; }
+                    HorizontalLayout {
+                        padding-left: 12px;
+                        padding-right: 8px;
+                        spacing: 8px;
+                        alignment: space-between;
+                        HorizontalLayout {
+                            spacing: 8px;
+                            alignment: start;
+                            Text {
+                                text: item.name;
+                                color: SettingsStyle.text;
+                                font-size: 12.5px;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                            Rectangle {
+                                width: 38px;
+                                height: 20px;
+                                y: 11px;
+                                border-radius: 5px;
+                                background: SettingsStyle.dark ? #26303d : #e8eef6;
+                                Text {
+                                    text: item.badge;
+                                    color: SettingsStyle.muted;
+                                    font-size: 11px;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                            }
+                            if item.installed : Rectangle {
+                                width: 48px;
+                                height: 20px;
+                                y: 11px;
+                                border-radius: 5px;
+                                background: SettingsStyle.dark ? #1c3829 : #e6f4ea;
+                                Text {
+                                    text: "已安装";
+                                    color: SettingsStyle.dark ? #7ce2a5 : #137333;
+                                    font-size: 11px;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+                        if item.installed : DockButton {
+                            text: root.busy && root.active-id == item.id ? "处理中…" : "移除";
+                            height: 28px;
+                            y: 7px;
+                            horizontal-padding: 12px;
+                            enabled: !root.busy;
+                            clicked => { root.remove-font(item.id); }
+                        }
+                        if !item.installed : DockButton {
+                            text: root.busy && root.active-id == item.id ? "下载中…" : "下载安装";
+                            height: 28px;
+                            y: 7px;
+                            horizontal-padding: 12px;
+                            primary: true;
+                            enabled: !root.busy;
+                            clicked => { root.download-font(item.id); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+export component SectionLabel inherits Text {
+    color: SettingsStyle.muted;
+    font-size: 12px;
+    font-weight: 600;
+    height: 26px;
+    vertical-alignment: center;
+    vertical-stretch: 0;
+    animate color { duration: SettingsStyle.color-duration; easing: ease-out; }
+}
+
+export component PageTitle inherits Text {
+    color: SettingsStyle.text;
+    font-size: 27px;
+    font-weight: 700;
+    wrap: word-wrap;
+    animate color { duration: SettingsStyle.color-duration; easing: ease-out; }
+}
+
+export component BodyText inherits Text {
+    color: SettingsStyle.muted;
+    font-size: 12px;
+    wrap: word-wrap;
+    min-width: 0px;
+    animate color { duration: SettingsStyle.color-duration; easing: ease-out; }
+}
+
+export component StatusBadge inherits Rectangle {
+    in property <string> text;
+    in property <string> tone: "neutral";
+    height: 24px;
+    width: label.preferred-width + 20px;
+    border-radius: 6px;
+    background: root.tone == "good"
+        ? (SettingsStyle.dark ? #1c3829 : #e6f4ea)
+        : root.tone == "warn"
+            ? (SettingsStyle.dark ? #3d2e18 : #fef3c7)
+            : SettingsStyle.accent-soft;
+    animate background, width { duration: SettingsStyle.fast-duration; easing: ease-out; }
+    label := Text {
+        text: root.text;
+        font-size: 11.5px;
+        font-weight: 600;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        color: root.tone == "good"
+            ? (SettingsStyle.dark ? #7ce2a5 : #137333)
+            : root.tone == "warn"
+                ? (SettingsStyle.dark ? #fcd34d : #b45309)
+                : SettingsStyle.accent;
+    }
+}
+
+export component DiagRow inherits VerticalLayout {
+    in property <string> label;
+    in property <string> value;
+    in property <bool> divider: true;
+    spacing: 8px;
+    HorizontalLayout {
+        spacing: 12px;
+        alignment: start;
+        Text {
+            width: 118px;
+            text: root.label;
+            color: SettingsStyle.muted;
+            font-size: 12.5px;
+            vertical-alignment: top;
+        }
+        Text {
+            horizontal-stretch: 1;
+            min-width: 0px;
+            text: root.value;
+            color: SettingsStyle.text;
+            font-size: 12.5px;
+            wrap: word-wrap;
+        }
+    }
+    if root.divider : Rectangle {
+        height: 1px;
+        background: SettingsStyle.line;
+    }
+}

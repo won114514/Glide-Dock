@@ -1,0 +1,502 @@
+//! Dock application state machine: input → commands → state → pixels → config.
+
+use std::collections::BTreeSet;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Instant;
+
+use dock_core::geometry::Point;
+use dock_core::layout::{DockGeometry, FrameLayout, Metrics};
+use dock_core::models::{DockConfig, DockFont, DockLayer, ItemKind, LaunchType};
+use dock_core::theme::{Palette, ResolvedTheme, ThemeMode};
+use dock_core::{DockState, FontCatalogEntry, MotionEngine, MotionTuning};
+use dock_platform_windows::{
+    GlassBackdrop, IconImage, IconService, MonitorMetrics, PlatformError, ResolveService,
+    StoreAppService, TrayIcon, WindowTracker, accept_files, animations_enabled, is_low_integrity,
+    load_font_catalog, metrics_for_window, prefers_light_theme, release_mouse, show_no_activate,
+    windows_build,
+};
+use dock_render::icons::IconMap;
+use dock_render::{HitShape, Renderer, StartMenuStyle};
+use dock_storage::{ConfigStore, LoadOutcome, StorageError};
+use tiny_skia::{IntSize, Pixmap};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VIRTUAL_KEY};
+use windows::Win32::UI::WindowsAndMessaging::{PostQuitMessage, WM_APP};
+
+mod diagnostics;
+mod frame_stats;
+mod input;
+mod items;
+mod menu;
+mod render;
+mod settings;
+mod tray_menu;
+
+use frame_stats::FrameStats;
+use menu::{MenuView, MenuWindowPool};
+use settings::SettingsHost;
+use tray_menu::TrayMenuView;
+
+/// Mouse leave notification (defined in Win32::UI::Controls).
+const WM_MOUSELEAVE: u32 = 0x02A3;
+pub const WM_APP_OPEN_SETTINGS: u32 = WM_APP + 8;
+pub const WM_APP_ENSURE_TRAY: u32 = WM_APP + 9;
+pub(crate) const WM_APP_FONT_MANAGE: u32 = WM_APP + 10;
+pub(crate) const WM_APP_SETTINGS_COMMAND: u32 = WM_APP + 7;
+
+const TIMER_TOOLTIP: usize = 2;
+const TIMER_SAVE: usize = 3;
+const TIMER_ERROR: usize = 4;
+const TIMER_MENU: usize = 5;
+const TIMER_RUNNING: usize = 6;
+const TIMER_TRAY_RETRY: usize = 8;
+const TIMER_IDLE_TRIM: usize = 9;
+const IDLE_TRIM_DELAY_MS: u32 = 30_000;
+
+const MENU_POLL_MS: u32 = 60;
+/// Coalesces the burst of WinEvent notifications produced while an
+/// application opens (create/show/child events arrive in quick succession).
+const RUNNING_DEBOUNCE_MS: u32 = 80;
+/// Backstop for a menu left open while the user does something else. The
+/// foreground comparison normally closes it earlier.
+const MENU_TIMEOUT_SECS: f32 = 30.0;
+const TOOLTIP_DELAY_MS: u32 = 420;
+const SAVE_DEBOUNCE_MS: u32 = 300;
+const ERROR_LIFETIME_MS: u32 = 2_600;
+const DRAG_THRESHOLD_DIP: f32 = 8.0;
+const DRAG_REMOVE_GAP_DIP: f32 = 24.0;
+
+/// Errors raised while assembling the app.
+#[derive(Debug, thiserror::Error)]
+pub enum AppError {
+    /// Platform initialization failed.
+    #[error("{0}")]
+    Platform(#[from] PlatformError),
+    /// Configuration load failed.
+    #[error("{0}")]
+    Storage(#[from] StorageError),
+}
+
+/// The complete dock application.
+pub struct DockApp {
+    hwnd: HWND,
+    presenter: crate::presenter::DockPresenter,
+    hit_shapes: Vec<HitShape>,
+    renderer: Renderer,
+    store: ConfigStore,
+    config: DockConfig,
+    state: DockState,
+    metrics: Metrics,
+    geometry: DockGeometry,
+    layout: FrameLayout,
+    motion: MotionEngine,
+    animation_epoch: Instant,
+    system_animations: bool,
+    tooltip_spring: dock_core::ScalarSpring,
+    error_spring: dock_core::ScalarSpring,
+    menu_spring: dock_core::ScalarSpring,
+    palette: Palette,
+    theme: ResolvedTheme,
+    active_dock_font: DockFont,
+    active_dock_font_en: DockFont,
+    font_catalog: Vec<FontCatalogEntry>,
+    icons: IconMap,
+    icon_service: IconService,
+    icon_generation: u64,
+    requested_icon_size: u32,
+    resolve_service: ResolveService,
+    monitor: MonitorMetrics,
+    frames: crate::render_loop::FrameScheduler,
+    frame_stats: Option<FrameStats>,
+    tooltip_timer: bool,
+    save_timer: bool,
+    error_timer: bool,
+    running_timer: bool,
+    tray_retry_timer: bool,
+    idle_trim_timer: bool,
+    dock_dirty: bool,
+    tray_retry_index: usize,
+    error_message: Option<String>,
+    menu: Option<MenuView>,
+    menu_pool: Option<MenuWindowPool>,
+    menu_pressed: Option<usize>,
+    menu_right_down: bool,
+    menu_opened_at: Option<f32>,
+    menu_foreground: Option<HWND>,
+    window_visible: bool,
+    layer_topmost: bool,
+    window_origin: (i32, i32),
+    mouse_tracked: bool,
+    glass: Option<GlassBackdrop>,
+    native_glass: bool,
+    glass_failed: bool,
+    settings: SettingsHost,
+    updater: crate::update::UpdateService,
+    font_service: crate::font_manager::FontManageService,
+    tray: Option<TrayIcon>,
+    tray_menu: Option<TrayMenuView>,
+    _window_tracker: Option<WindowTracker>,
+    launcher: crate::launcher::LauncherService,
+    store_apps: StoreAppService,
+    store_scan_pending: bool,
+    pending_store_insert_at: Option<usize>,
+    read_only: bool,
+    read_only_warned: bool,
+    persist: bool,
+    shutdown_done: bool,
+}
+
+impl DockApp {
+    /// Builds the application, creates the surface and renders the first frame.
+    pub fn new(
+        hwnd: HWND,
+        store: ConfigStore,
+        outcome: LoadOutcome,
+        show: bool,
+        persist: bool,
+    ) -> Result<Self, AppError> {
+        for warning in &outcome.warnings {
+            tracing::warn!("{warning}");
+        }
+        if let Some(backup) = &outcome.backup {
+            tracing::warn!(path = %backup.display(), "corrupt configuration backed up");
+        }
+
+        let config = outcome.config;
+        let monitor = metrics_for_window(hwnd);
+        let dpi_scale = monitor.dpi_scale;
+        let theme = resolve_theme(config.appearance.theme);
+        let palette = palette_for(&config, theme);
+        let metrics = Metrics::new(
+            &config.appearance,
+            &config.behavior,
+            &config.motion,
+            dpi_scale,
+        );
+        let geometry = DockGeometry::with_items(&config.items, &metrics);
+        let scales = vec![1.0; config.items.len()];
+        let layout = FrameLayout::compute(&geometry, &metrics, &scales);
+        let system_animations = animations_enabled();
+        let motion = MotionEngine::new(MotionTuning::new(
+            &config.behavior,
+            &config.motion,
+            system_animations,
+        ));
+        let launcher = crate::launcher::LauncherService::new(hwnd);
+        let store_apps = StoreAppService::spawn(hwnd);
+        let presenter = crate::presenter::DockPresenter::new(hwnd)?;
+        let icon_service = IconService::spawn(hwnd);
+        let resolve_service = ResolveService::spawn(hwnd);
+        let window_tracker = WindowTracker::install(hwnd);
+        let updater = crate::update::UpdateService::new(persist, hwnd.0 as isize);
+        let font_route = updater.snapshot().route_mode;
+        let font_service = crate::font_manager::FontManageService::new(hwnd.0 as isize, font_route);
+        let font_catalog = load_font_catalog();
+        let dock_font = config.appearance.dock_font.clone();
+        let dock_font_en = config.appearance.dock_font_en.clone();
+        let mut renderer = Renderer::with_text_backend(Arc::new(
+            crate::text::NativeText::for_dock_fonts(&dock_font, &dock_font_en, &font_catalog),
+        ));
+        let build = windows_build();
+        renderer.set_start_style(if build == 0 || build >= 22000 {
+            StartMenuStyle::Windows11
+        } else {
+            StartMenuStyle::Windows10
+        });
+
+        let mut app = Self {
+            hwnd,
+            presenter,
+            hit_shapes: Vec::new(),
+            renderer,
+            store,
+            config,
+            state: DockState::default(),
+            metrics,
+            geometry,
+            layout,
+            motion,
+            animation_epoch: Instant::now(),
+            system_animations,
+            tooltip_spring: dock_core::ScalarSpring::new(0.0, 520.0, 0.86),
+            error_spring: dock_core::ScalarSpring::new(0.0, 430.0, 0.86),
+            menu_spring: dock_core::ScalarSpring::new(0.0, 540.0, 0.84),
+            palette,
+            theme,
+            active_dock_font: dock_font,
+            active_dock_font_en: dock_font_en,
+            font_catalog,
+            icons: IconMap::new(),
+            icon_service,
+            icon_generation: 0,
+            requested_icon_size: Self::desired_icon_size(&metrics),
+            resolve_service,
+            monitor,
+            frames: crate::render_loop::FrameScheduler::new(hwnd, monitor.refresh_hz),
+            frame_stats: FrameStats::from_env(),
+            tooltip_timer: false,
+            save_timer: false,
+            error_timer: false,
+            running_timer: false,
+            tray_retry_timer: false,
+            idle_trim_timer: false,
+            dock_dirty: true,
+            tray_retry_index: 0,
+            error_message: None,
+            menu: None,
+            menu_pool: None,
+            menu_pressed: None,
+            menu_right_down: false,
+            menu_opened_at: None,
+            menu_foreground: None,
+            window_visible: false,
+            layer_topmost: false,
+            window_origin: (0, 0),
+            mouse_tracked: false,
+            glass: None,
+            native_glass: false,
+            glass_failed: false,
+            settings: SettingsHost::default(),
+            updater,
+            font_service,
+            tray: None,
+            tray_menu: None,
+            _window_tracker: window_tracker,
+            launcher,
+            store_apps,
+            store_scan_pending: false,
+            pending_store_insert_at: None,
+            read_only: outcome.read_only,
+            read_only_warned: false,
+            persist,
+            shutdown_done: false,
+        };
+
+        app.state.unresolved = compute_unresolved(&app.config);
+        app.relayout_window(false);
+        app.request_all_icons();
+        app.refresh_running();
+        if is_low_integrity() {
+            tracing::warn!(
+                "Glide-Dock is running at Low integrity; child applications may fail to start"
+            );
+            if show {
+                app.set_error(
+                    "低完整性运行：应用可能无法启动，请将 Glide-Dock 移到桌面等普通目录"
+                        .to_string(),
+                );
+            }
+        }
+        if show {
+            show_no_activate(hwnd);
+            app.window_visible = true;
+            app.ensure_native_glass();
+            app.apply_dock_layer();
+            app.on_frame();
+        }
+        accept_files(hwnd);
+        if show {
+            let tray = TrayIcon::install(hwnd);
+            let installed = tray.is_installed();
+            app.tray = Some(tray);
+            if !installed {
+                app.schedule_tray_retry();
+            }
+            app.check_startup_privilege_notice();
+        }
+
+        if outcome.migrated && !outcome.read_only {
+            app.save_now();
+        }
+        Ok(app)
+    }
+
+    fn now(&self) -> f32 {
+        self.animation_epoch.elapsed().as_secs_f32()
+    }
+
+    fn motion_tuning(&self) -> MotionTuning {
+        MotionTuning::new(
+            &self.config.behavior,
+            &self.config.motion,
+            self.system_animations,
+        )
+    }
+
+    fn apply_motion_config(&mut self) {
+        let tuning = self.motion_tuning();
+        self.motion.apply_config(tuning, self.now());
+    }
+
+    fn set_theme(&mut self, theme: ThemeMode) {
+        if self.config.appearance.theme == theme {
+            return;
+        }
+        self.config.appearance.theme = theme;
+        self.theme = resolve_theme(theme);
+        self.palette = palette_for(&self.config, self.theme);
+        self.update_native_glass();
+        self.mark_dirty();
+        self.save_now();
+        self.sync_settings_values();
+        self.animate();
+    }
+
+    fn set_layer(&mut self, layer: DockLayer) {
+        if self.config.appearance.layer == layer {
+            return;
+        }
+        self.config.appearance.layer = layer;
+        self.apply_dock_layer();
+        self.save_now();
+        self.sync_settings_values();
+        self.animate();
+    }
+
+    fn quit(&self) {
+        unsafe { PostQuitMessage(0) };
+    }
+
+    /// Saves state and stops timers. Safe to call more than once.
+    pub fn shutdown(&mut self) {
+        if !self.shutdown_done {
+            self.save_now();
+            self.shutdown_without_save();
+        }
+    }
+
+    /// Stops timers without touching the user's configuration. Used by
+    /// `--selftest`, which must be side-effect free.
+    pub fn shutdown_without_save(&mut self) {
+        if self.shutdown_done {
+            return;
+        }
+        self.shutdown_done = true;
+        self.kill_all_timers();
+        self.presenter.detach();
+        release_mouse();
+        self.settings.shutdown();
+        if let Some(mut tray) = self.tray.take() {
+            tray.remove();
+        }
+        self.menu = None;
+        self.menu_pool = None;
+        self.tray_menu = None;
+        self.glass = None;
+        self.native_glass = false;
+        self.window_visible = false;
+    }
+}
+
+pub(super) fn resolve_theme(mode: ThemeMode) -> ResolvedTheme {
+    mode.resolve(prefers_light_theme())
+}
+
+pub(super) fn palette_for(config: &DockConfig, theme: ResolvedTheme) -> Palette {
+    Palette::for_theme(theme).with_accent(config.appearance.accent)
+}
+
+pub(super) fn compute_unresolved(config: &DockConfig) -> BTreeSet<u32> {
+    config
+        .items
+        .iter()
+        .filter(|item| {
+            item.kind != ItemKind::Separator
+                && item.kind != ItemKind::Widget
+                && item.launch_type != LaunchType::PackagedApp
+                && (item.target_path.trim().is_empty() || !Path::new(&item.target_path).exists())
+        })
+        .map(|item| item.id)
+        .collect()
+}
+
+pub(super) fn icon_to_pixmap(image: IconImage) -> Option<Pixmap> {
+    let size = IntSize::from_wh(image.width, image.height)?;
+    Pixmap::from_vec(image.rgba, size)
+}
+
+pub(super) fn mouse_point(lparam: LPARAM) -> Point {
+    let value = lparam.0 as u32;
+    let x = (value & 0xFFFF) as u16 as i16 as i32;
+    let y = ((value >> 16) & 0xFFFF) as u16 as i16 as i32;
+    Point::new(x as f32, y as f32)
+}
+
+pub(super) fn screen_point(lparam: LPARAM) -> POINT {
+    let value = lparam.0 as u32;
+    POINT {
+        x: (value & 0xFFFF) as u16 as i16 as i32,
+        y: ((value >> 16) & 0xFFFF) as u16 as i16 as i32,
+    }
+}
+
+pub(super) fn key_down(key: VIRTUAL_KEY) -> bool {
+    let state = unsafe { GetAsyncKeyState(i32::from(key.0)) };
+    (state as u16 & 0x8000) != 0
+}
+
+#[cfg(test)]
+mod tests {
+    use dock_core::DockItem;
+    use dock_platform_windows::paths_match;
+
+    use super::items::insert_item_at;
+    use super::tray_menu::{TRAY_RETRY_DELAYS_MS, tray_retry_delay};
+
+    #[test]
+    fn insert_item_at_respects_start_middle_and_end_positions() {
+        let mut items = vec![
+            DockItem::application(1, "A", r"C:\a.exe"),
+            DockItem::application(2, "B", r"C:\b.exe"),
+        ];
+        assert_eq!(
+            insert_item_at(&mut items, DockItem::separator(3), Some(1)),
+            1
+        );
+        assert_eq!(
+            insert_item_at(&mut items, DockItem::separator(4), Some(0)),
+            0
+        );
+        assert_eq!(insert_item_at(&mut items, DockItem::separator(5), None), 4);
+        assert_eq!(
+            insert_item_at(&mut items, DockItem::separator(6), Some(99)),
+            5
+        );
+        let ids: Vec<u32> = items.iter().map(|item| item.id).collect();
+        assert_eq!(ids, vec![4, 1, 3, 2, 5, 6]);
+    }
+
+    #[test]
+    fn tray_retries_are_bounded_to_one_minute() {
+        assert_eq!(
+            (0..TRAY_RETRY_DELAYS_MS.len())
+                .map(|index| tray_retry_delay(index).expect("scheduled delay"))
+                .sum::<u32>(),
+            60_000
+        );
+        assert_eq!(tray_retry_delay(TRAY_RETRY_DELAYS_MS.len()), None);
+    }
+
+    #[test]
+    fn exact_paths_match_case_insensitively() {
+        assert!(paths_match(r"C:\Tools\Editor.EXE", r"c:\tools\editor.exe"));
+    }
+
+    #[test]
+    fn same_name_outside_windowsapps_does_not_match() {
+        assert!(!paths_match(r"C:\Tools\python.exe", r"D:\Other\python.exe"));
+    }
+
+    #[test]
+    fn packaged_alias_matches_windowsapps_executable() {
+        assert!(paths_match(
+            r"C:\Users\me\AppData\Local\Microsoft\WindowsApps\notepad.exe",
+            r"C:\Program Files\WindowsApps\Microsoft.WindowsNotepad_11.0\Notepad.exe"
+        ));
+        assert!(paths_match(
+            r"C:\Tools\app.exe",
+            r"C:\Program Files\WindowsApps\Vendor.App_1.0\App.exe"
+        ));
+    }
+}

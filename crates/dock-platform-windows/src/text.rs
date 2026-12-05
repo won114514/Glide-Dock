@@ -6,8 +6,9 @@ use std::cell::RefCell;
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
+use dock_core::LockRecover;
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
     DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_GLYPH_RUN,
@@ -16,7 +17,7 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_TEXT_RANGE, DWRITE_TEXTURE_CLEARTYPE_3x1, DWRITE_UNDERLINE,
     DWRITE_WORD_WRAPPING_NO_WRAP, DWriteCreateFactory, IDWriteFactory, IDWriteFactory3,
     IDWriteFactory5, IDWriteFontCollection, IDWriteInlineObject, IDWritePixelSnapping_Impl,
-    IDWriteTextLayout, IDWriteTextRenderer, IDWriteTextRenderer_Impl,
+    IDWriteTextFormat, IDWriteTextLayout, IDWriteTextRenderer, IDWriteTextRenderer_Impl,
 };
 use windows::core::{BOOL, HSTRING, IUnknown, Interface, PCWSTR, Ref, implement, w};
 
@@ -72,11 +73,20 @@ struct CustomFont {
 unsafe impl Send for CustomFont {}
 unsafe impl Sync for CustomFont {}
 
+#[derive(Clone)]
+struct CachedTextFormat(IDWriteTextFormat);
+
+// SAFETY: `IDWriteTextFormat` is configured as immutable (`NO_WRAP`) under the
+// shared DirectWrite factory before insertion into the cache and read-only on reuse.
+unsafe impl Send for CachedTextFormat {}
+unsafe impl Sync for CachedTextFormat {}
+
 /// DirectWrite text measurer and rasterizer for either the OS system font stack
 /// or scoped custom Chinese / English font collections.
 pub struct TextRenderer {
     zh: Option<CustomFont>,
     en: Option<CustomFont>,
+    formats: Mutex<Vec<(u32, TextWeight, CachedTextFormat)>>,
 }
 
 impl Default for TextRenderer {
@@ -89,7 +99,11 @@ impl TextRenderer {
     /// Creates a renderer using Windows `Segoe UI` and system font fallback.
     #[must_use]
     pub fn system() -> Self {
-        Self { zh: None, en: None }
+        Self {
+            zh: None,
+            en: None,
+            formats: Mutex::new(Vec::new()),
+        }
     }
 
     /// Loads a single font file into a scoped DirectWrite font collection for both scripts.
@@ -107,6 +121,7 @@ impl TextRenderer {
         Some(Self {
             zh: Some(custom.clone()),
             en: Some(custom),
+            formats: Mutex::new(Vec::new()),
         })
     }
 
@@ -130,6 +145,7 @@ impl TextRenderer {
         Self {
             zh: zh_custom,
             en: en_custom,
+            formats: Mutex::new(Vec::new()),
         }
     }
 
@@ -386,6 +402,33 @@ fn create_layout(
         return None;
     }
     let factory = dwrite_factory()?.clone();
+    let format = get_or_create_text_format(&factory, &renderer.formats, px_size, weight)?;
+    let utf16: Vec<u16> = text.encode_utf16().collect();
+    let layout = unsafe {
+        factory
+            .CreateTextLayout(&utf16, &format, 100_000.0, 100_000.0)
+            .ok()?
+    };
+    apply_script_fonts(&layout, renderer, text);
+    Some((factory, layout))
+}
+
+fn get_or_create_text_format(
+    factory: &IDWriteFactory,
+    cache: &Mutex<Vec<(u32, TextWeight, CachedTextFormat)>>,
+    px_size: f32,
+    weight: TextWeight,
+) -> Option<IDWriteTextFormat> {
+    let key = px_size.to_bits();
+    {
+        let guard = cache.lock_recover();
+        if let Some((_, _, cached)) = guard
+            .iter()
+            .find(|(size_bits, cached_weight, _)| *size_bits == key && *cached_weight == weight)
+        {
+            return Some(cached.0.clone());
+        }
+    }
     let format = unsafe {
         factory
             .CreateTextFormat(
@@ -402,14 +445,17 @@ fn create_layout(
     unsafe {
         let _ = format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
     }
-    let utf16: Vec<u16> = text.encode_utf16().collect();
-    let layout = unsafe {
-        factory
-            .CreateTextLayout(&utf16, &format, 100_000.0, 100_000.0)
-            .ok()?
-    };
-    apply_script_fonts(&layout, renderer, text);
-    Some((factory, layout))
+    let mut guard = cache.lock_recover();
+    if !guard
+        .iter()
+        .any(|(size_bits, cached_weight, _)| *size_bits == key && *cached_weight == weight)
+    {
+        if guard.len() >= 16 {
+            guard.remove(0);
+        }
+        guard.push((key, weight, CachedTextFormat(format.clone())));
+    }
+    Some(format)
 }
 
 struct GlyphRunMask {

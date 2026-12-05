@@ -25,7 +25,7 @@ use std::collections::{BTreeSet, HashMap};
 use crate::animation::Spring;
 use crate::geometry::Point;
 use crate::layout::{DockGeometry, Metrics};
-use crate::magnification::{MagnificationAnchors, MagnificationController, MagnificationSettings};
+use crate::magnification::{MagnificationController, MagnificationSettings};
 use crate::models::{DockItem, HoverPreset, ItemKind, LaunchPreset};
 
 pub use status::waiting_opacity;
@@ -33,8 +33,8 @@ pub use tuning::MotionTuning;
 
 use compose::{ComposeInput, compose};
 use hover::{
-    TimedEnvelope, WaveState, bounce_lift, cursor_weights, fluid_hover_scale, glow_breathing,
-    perspective_targets, pointer_in_band,
+    TimedEnvelope, WaveState, bounce_lift, fluid_hover_scale, glow_breathing, perspective_targets,
+    pointer_in_band,
 };
 use launch::{LaunchPhase, LaunchState, nudge_distance};
 use press::{PressAccent, PressFrame, PressState};
@@ -143,6 +143,8 @@ pub struct MotionEngine {
     envelope: TimedEnvelope,
     wave: WaveState,
     magnification: MagnificationController,
+    nudges_scratch: Vec<f32>,
+    wave_scales_scratch: Vec<f32>,
 }
 
 impl MotionEngine {
@@ -160,6 +162,8 @@ impl MotionEngine {
             envelope: TimedEnvelope::default(),
             wave: WaveState::default(),
             magnification: MagnificationController::new(),
+            nudges_scratch: Vec::new(),
+            wave_scales_scratch: Vec::new(),
         }
     }
 
@@ -345,12 +349,11 @@ impl MotionEngine {
         let hovered_separator = hovered
             .and_then(|index| items.get(index))
             .is_some_and(|item| item.kind == ItemKind::Separator);
-        let classic_scales = if classic {
+        if classic {
             let settings = MagnificationSettings::classic(
                 self.tuning.max_scale,
                 metrics.range_slots * (metrics.icon + metrics.gap),
             );
-            let anchors = MagnificationAnchors::from_geometry(geometry, count);
             let classic_top = geometry.dock_base.top()
                 - (self.tuning.max_scale - 1.0).max(0.0) * metrics.icon
                 - metrics.icon * 0.5;
@@ -365,15 +368,11 @@ impl MotionEngine {
             } else {
                 None
             };
-            Some(
-                self.magnification
-                    .update(dt, cursor_x, &anchors, &settings)
-                    .to_vec(),
-            )
+            self.magnification
+                .update_slice(dt, cursor_x, geometry.slot_centers_slice(), &settings);
         } else {
             self.magnification.reset();
-            None
-        };
+        }
         let classic_active = classic && self.magnification.is_active();
 
         let mut active = self.envelope.is_active(now) || classic_active;
@@ -438,7 +437,9 @@ impl MotionEngine {
             active = true;
         }
 
-        let mut nudges = vec![0.0f32; count];
+        self.nudges_scratch.clear();
+        self.nudges_scratch.resize(count, 0.0);
+        let mut any_nudge = false;
         for (index, item) in items.iter().enumerate() {
             let Some(state) = self.items.get(&item.id) else {
                 continue;
@@ -447,35 +448,47 @@ impl MotionEngine {
             if factor <= 0.0 {
                 continue;
             }
+            any_nudge = true;
             let preset = state.launch.preset();
             for slot in 1..=2 {
                 let distance = nudge_distance(preset, slot) * factor * metrics.icon;
                 if index + slot < count {
-                    nudges[index + slot] += distance;
+                    self.nudges_scratch[index + slot] += distance;
                 }
                 if let Some(target) = index.checked_sub(slot) {
-                    nudges[target] -= distance;
+                    self.nudges_scratch[target] -= distance;
                 }
             }
         }
-        let nudge_limit = 0.05 * metrics.icon;
-        for nudge in &mut nudges {
-            *nudge = nudge.clamp(-nudge_limit, nudge_limit);
+        if any_nudge {
+            let nudge_limit = 0.05 * metrics.icon;
+            for nudge in &mut self.nudges_scratch {
+                *nudge = nudge.clamp(-nudge_limit, nudge_limit);
+            }
         }
 
-        let wave_scales =
-            if self.tuning.hover_enabled && self.tuning.hover_preset == HoverPreset::Wave {
-                self.wave
-                    .sample(now, self.tuning.max_scale, self.tuning.time_scale, count)
-            } else {
-                vec![1.0; count]
-            };
+        let wave_active =
+            self.tuning.hover_enabled && self.tuning.hover_preset == HoverPreset::Wave;
+        if wave_active {
+            self.wave.sample_into(
+                now,
+                self.tuning.max_scale,
+                self.tuning.time_scale,
+                count,
+                &mut self.wave_scales_scratch,
+            );
+        }
 
         let mut snapshot = MotionSnapshot {
             layout_scales: vec![1.0; count],
             icons: vec![IconMotion::default(); count],
             hover_progress: self.envelope.value(now).clamp(0.0, 1.0),
             active,
+        };
+        let classic_scales = if classic {
+            Some(self.magnification.scales())
+        } else {
+            None
         };
         let max_offset_px = MAX_OFFSET_DIP * metrics.scale;
         for (index, item) in items.iter().enumerate() {
@@ -484,20 +497,21 @@ impl MotionEngine {
             };
             let layout_scale = if item.kind == ItemKind::Separator {
                 1.0
-            } else if classic {
-                classic_scales
-                    .as_ref()
-                    .and_then(|scales| scales.get(index))
-                    .copied()
-                    .unwrap_or(1.0)
+            } else if let Some(scales) = classic_scales {
+                scales.get(index).copied().unwrap_or(1.0)
             } else {
                 match self.tuning.hover_preset {
                     HoverPreset::GlideZoom | HoverPreset::FluidPress => state
                         .hover_scale
                         .value
                         .clamp(0.8, self.tuning.max_scale * 1.06),
-                    HoverPreset::Wave => wave_scales[index],
-                    HoverPreset::Bounce | HoverPreset::Glow | HoverPreset::Perspective => 1.0,
+                    HoverPreset::Wave if wave_active => {
+                        self.wave_scales_scratch.get(index).copied().unwrap_or(1.0)
+                    }
+                    HoverPreset::Wave
+                    | HoverPreset::Bounce
+                    | HoverPreset::Glow
+                    | HoverPreset::Perspective => 1.0,
                 }
             };
             snapshot.layout_scales[index] = layout_scale;
@@ -521,7 +535,7 @@ impl MotionEngine {
                 neighbour_nudge: if item.kind == ItemKind::Separator {
                     0.0
                 } else {
-                    nudges[index]
+                    self.nudges_scratch[index]
                 },
                 press: press_frame,
                 launch: launch_frame,
@@ -599,6 +613,11 @@ impl MotionEngine {
     }
 
     fn sync_items(&mut self, items: &[DockItem]) {
+        if self.items.len() == items.len()
+            && items.iter().all(|item| self.items.contains_key(&item.id))
+        {
+            return;
+        }
         let ids: BTreeSet<u32> = items.iter().map(|item| item.id).collect();
         self.items.retain(|id, _| ids.contains(id));
         for item in items {
@@ -630,15 +649,6 @@ impl MotionEngine {
         }
         let cursor = self.cursor;
         let in_band = cursor.is_some_and(|point| pointer_in_band(point, geometry, metrics));
-        let glide_weights = if self.tuning.hover_preset == HoverPreset::GlideZoom
-            && self.tuning.hover_enabled
-            && hovered.is_some()
-            && in_band
-        {
-            cursor.map(|point| cursor_weights(point, geometry, metrics))
-        } else {
-            None
-        };
         let perspective = if self.tuning.hover_preset == HoverPreset::Perspective
             && self.tuning.hover_enabled
             && hovered.is_some()
@@ -650,7 +660,6 @@ impl MotionEngine {
         };
         let fluid_scale = fluid_hover_scale(self.tuning.max_scale);
         let lift = bounce_lift(metrics, self.tuning.max_scale);
-        let max_scale = self.tuning.max_scale;
         let anchor_changed = self.anchor_changed;
         let anchor_changed_at = self.anchor_changed_at;
 
@@ -666,18 +675,8 @@ impl MotionEngine {
             state.glow.set_target(0.0);
             match self.tuning.hover_preset {
                 HoverPreset::GlideZoom => {
-                    let target = glide_weights
-                        .as_ref()
-                        .and_then(|weights| weights.get(index))
-                        .map_or(1.0, |weight| 1.0 + (max_scale - 1.0) * weight);
-                    let delayed = anchor_changed
-                        && hovered != Some(index)
-                        && hovered.is_some_and(|anchor| {
-                            now < anchor_changed_at + index.abs_diff(anchor) as f32 * 0.035
-                        });
-                    if !delayed {
-                        state.hover_scale.set_target(target);
-                    }
+                    // Glide Zoom uses MagnificationController directly for layout_scales.
+                    state.hover_scale.set_target(1.0);
                 }
                 HoverPreset::FluidPress => {
                     let target = if hovered == Some(index) {

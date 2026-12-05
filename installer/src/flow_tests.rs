@@ -1,30 +1,111 @@
 //! Filesystem/registry integration tests with thread-local, isolated OS locations.
 
+use super::registry::{RegKey, RegValue, registry_root};
+use super::shortcuts::known_folder;
 use super::*;
+use dock_core::theme::ThemeMode;
 use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{self, Cursor, Write};
+use std::path::PathBuf;
 use std::sync::OnceLock;
-use windows::Win32::System::Registry::{
-    HKEY, KEY_ALL_ACCESS, REG_OPTION_NON_VOLATILE, RegCloseKey, RegCreateKeyExW, RegDeleteTreeW,
+use windows::Win32::System::Registry::KEY_QUERY_VALUE;
+use windows::Win32::UI::Shell::{
+    FOLDERID_CommonPrograms, FOLDERID_Desktop, FOLDERID_LocalAppData, FOLDERID_ProgramFiles,
+    FOLDERID_Programs, FOLDERID_PublicDesktop, FOLDERID_RoamingAppData,
 };
+use windows::core::GUID;
+
+type VirtualHive = BTreeMap<String, BTreeMap<String, RegValue>>;
 
 struct Sandbox {
     directory: PathBuf,
-    registry_path: String,
-    user: HKEY,
-    machine: HKEY,
+    user: VirtualHive,
+    machine: VirtualHive,
 }
 thread_local! { static SANDBOX: RefCell<Option<Sandbox>> = const { RefCell::new(None) }; }
 
 pub(super) fn sandbox_active() -> bool {
     SANDBOX.with_borrow(Option::is_some)
 }
-pub(super) fn registry_override(scope: InstallScope) -> Option<HKEY> {
-    SANDBOX.with_borrow(|value| {
-        value.as_ref().map(|sandbox| match scope {
-            InstallScope::CurrentUser => sandbox.user,
-            InstallScope::AllUsers => sandbox.machine,
-        })
+
+fn scope_index(scope: InstallScope) -> usize {
+    match scope {
+        InstallScope::CurrentUser => 0,
+        InstallScope::AllUsers => 1,
+    }
+}
+
+fn with_hive<R>(scope: InstallScope, f: impl FnOnce(&mut VirtualHive) -> R) -> R {
+    SANDBOX.with_borrow_mut(|value| {
+        let sandbox = value.as_mut().expect("flow_tests sandbox must be active");
+        let hive = if scope_index(scope) == 0 {
+            &mut sandbox.user
+        } else {
+            &mut sandbox.machine
+        };
+        f(hive)
     })
+}
+
+fn normalize_key(path: &str) -> String {
+    path.trim_matches('\\').to_ascii_lowercase()
+}
+
+pub(super) fn reg_exists(scope: InstallScope, path: &str) -> bool {
+    let key = normalize_key(path);
+    with_hive(scope, |hive| hive.contains_key(&key))
+}
+
+pub(super) fn reg_create(scope: InstallScope, path: &str) {
+    let key = normalize_key(path);
+    with_hive(scope, |hive| {
+        hive.entry(key).or_default();
+    });
+}
+
+pub(super) fn reg_delete(scope: InstallScope, path: &str) -> io::Result<()> {
+    let key = normalize_key(path);
+    let child_prefix = format!("{key}\\");
+    with_hive(scope, |hive| {
+        if hive
+            .keys()
+            .any(|existing| existing.starts_with(&child_prefix))
+        {
+            return Err(io::Error::from_raw_os_error(5));
+        }
+        hive.remove(&key);
+        Ok(())
+    })
+}
+
+pub(super) fn reg_read(scope: InstallScope, path: &str, name: &str) -> Option<RegValue> {
+    let key = normalize_key(path);
+    let value_name = name.to_ascii_lowercase();
+    with_hive(scope, |hive| {
+        hive.get(&key)
+            .and_then(|values| values.get(&value_name))
+            .cloned()
+    })
+}
+
+pub(super) fn reg_write(scope: InstallScope, path: &str, name: &str, value: RegValue) {
+    let key = normalize_key(path);
+    let value_name = name.to_ascii_lowercase();
+    with_hive(scope, |hive| {
+        hive.entry(key).or_default().insert(value_name, value);
+    });
+}
+
+pub(super) fn reg_remove(scope: InstallScope, path: &str, name: &str) {
+    let key = normalize_key(path);
+    let value_name = name.to_ascii_lowercase();
+    with_hive(scope, |hive| {
+        if let Some(values) = hive.get_mut(&key) {
+            values.remove(&value_name);
+        }
+    });
 }
 pub(super) fn folder_override(id: &GUID) -> Option<PathBuf> {
     SANDBOX.with_borrow(|value| {
@@ -68,34 +149,12 @@ impl Guard {
         static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let serial = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
         let token = format!("{}-{}", std::process::id(), unique_nanos());
-        let directory = std::env::temp_dir().join(format!("glide-flow-test-{token}"));
+        let directory = crate::test_data_dir().join(format!("glide-flow-test-{token}"));
         fs::create_dir(&directory).unwrap();
-        let registry_path = format!(r"Software\Glide-Dock-Installer-Tests\{token}");
-        let open = |suffix| {
-            let mut key = HKEY::default();
-            let name = wide(&format!(r"{registry_path}\{suffix}"));
-            unsafe {
-                RegCreateKeyExW(
-                    HKEY_CURRENT_USER,
-                    PCWSTR(name.as_ptr()),
-                    None,
-                    PCWSTR::null(),
-                    REG_OPTION_NON_VOLATILE,
-                    KEY_ALL_ACCESS,
-                    None,
-                    &mut key,
-                    None,
-                )
-            }
-            .ok()
-            .unwrap();
-            key
-        };
         let sandbox = Sandbox {
             directory,
-            user: open("User"),
-            machine: open("Machine"),
-            registry_path,
+            user: VirtualHive::new(),
+            machine: VirtualHive::new(),
         };
         SANDBOX.with_borrow_mut(|value| {
             assert!(value.is_none());
@@ -141,7 +200,7 @@ impl Guard {
             b"old embedded installer",
         )
         .unwrap();
-        let key = Key::create(registry_root(options.scope), LEGACY_UNINSTALL_KEY).unwrap();
+        let key = RegKey::create(registry_root(options.scope), LEGACY_UNINSTALL_KEY).unwrap();
         key.set_text(
             "InstallLocation",
             &options.install_directory.to_string_lossy(),
@@ -160,22 +219,9 @@ impl Drop for Guard {
         let sandbox = SANDBOX.with_borrow_mut(Option::take).unwrap();
         assert!(
             sandbox
-                .registry_path
-                .starts_with(r"Software\Glide-Dock-Installer-Tests\")
-        );
-        let name = wide(&sandbox.registry_path);
-        unsafe {
-            let _ = RegCloseKey(sandbox.user);
-            let _ = RegCloseKey(sandbox.machine);
-            RegDeleteTreeW(HKEY_CURRENT_USER, PCWSTR(name.as_ptr()))
-                .ok()
-                .unwrap();
-        }
-        assert!(
-            sandbox
                 .directory
                 .parent()
-                .is_some_and(|parent| parent == std::env::temp_dir())
+                .is_some_and(|parent| parent == crate::test_data_dir())
         );
         assert!(
             sandbox
@@ -207,7 +253,7 @@ fn fresh_install_deploys_only_standalone_uninstaller_and_correct_registration() 
             .join("Glide-Dock-Setup.exe")
             .exists()
     );
-    let key = Key::open(registry_root(record.scope), UNINSTALL_KEY, KEY_QUERY_VALUE)
+    let key = RegKey::open(registry_root(record.scope), UNINSTALL_KEY, KEY_QUERY_VALUE)
         .unwrap()
         .unwrap();
     assert_eq!(
@@ -217,6 +263,8 @@ fn fresh_install_deploys_only_standalone_uninstaller_and_correct_registration() 
             record.install_directory.join(UNINSTALL_EXE).display()
         )
     );
+    assert_eq!(key.dword("NoModify").unwrap(), Some(1));
+    assert_eq!(key.dword("NoRepair").unwrap(), Some(1));
     assert!(
         known_folder(&FOLDERID_Programs)
             .unwrap()
@@ -236,7 +284,7 @@ fn upgrades_legacy_registration_then_uninstalls_without_touching_settings() {
     let record = install(&options, |_| {}).unwrap();
     assert_eq!(record.version.as_deref(), Some(env!("CARGO_PKG_VERSION")));
     assert!(
-        Key::open(
+        RegKey::open(
             registry_root(record.scope),
             LEGACY_UNINSTALL_KEY,
             KEY_QUERY_VALUE
@@ -290,7 +338,7 @@ fn failed_upgrade_restores_old_program_and_uninstall_registration() {
             .is_file()
     );
     assert!(!options.install_directory.join(UNINSTALL_EXE).exists());
-    let key = Key::open(
+    let key = RegKey::open(
         registry_root(options.scope),
         LEGACY_UNINSTALL_KEY,
         KEY_QUERY_VALUE,
@@ -341,7 +389,7 @@ fn version_changed_after_staging_is_rechecked_before_replacing_files() {
     let options = sandbox.legacy_install(Some("0.4.1"));
     let outcome = install(&options, |progress| {
         if progress.percent == 83 {
-            Key::create(registry_root(options.scope), LEGACY_UNINSTALL_KEY)
+            RegKey::create(registry_root(options.scope), LEGACY_UNINSTALL_KEY)
                 .unwrap()
                 .set_text("DisplayVersion", env!("CARGO_PKG_VERSION"))
                 .unwrap();
@@ -427,7 +475,7 @@ fn changed_registration_does_not_delete_another_installation() {
     let other = sandbox.directory().join("Other-Glide-Dock");
     fs::create_dir(&other).unwrap();
     fs::write(other.join("glide-dock.exe"), b"other installation").unwrap();
-    Key::create(registry_root(record.scope), UNINSTALL_KEY)
+    RegKey::create(registry_root(record.scope), UNINSTALL_KEY)
         .unwrap()
         .set_text("InstallLocation", &other.to_string_lossy())
         .unwrap();
@@ -449,7 +497,7 @@ fn registration_cleanup_failure_is_a_warning_and_can_be_resumed() {
     let sandbox = Guard::new();
     let record = install(&sandbox.options(false), |_| {}).unwrap();
     let child = format!(r"{UNINSTALL_KEY}\Blocked");
-    drop(Key::create(registry_root(record.scope), &child).unwrap());
+    drop(RegKey::create(registry_root(record.scope), &child).unwrap());
     let warnings = uninstall(&record, |_| {}).unwrap();
     assert!(
         warnings
@@ -458,7 +506,7 @@ fn registration_cleanup_failure_is_a_warning_and_can_be_resumed() {
     );
     assert!(!record.install_directory.exists());
     assert_eq!(find_install().unwrap(), record);
-    Key::delete(registry_root(record.scope), &child).unwrap();
+    RegKey::delete(registry_root(record.scope), &child).unwrap();
     assert!(uninstall(&record, |_| {}).unwrap().is_empty());
     assert!(find_install().is_none());
 }

@@ -12,6 +12,9 @@ struct Span(i32, i32);
 pub(super) struct InputMask {
     displayed: Vec<Vec<Span>>,
     next: Vec<Vec<Span>>,
+    last_width: u32,
+    last_height: u32,
+    last_shapes: Vec<HitShape>,
 }
 
 impl InputMask {
@@ -20,6 +23,13 @@ impl InputMask {
         surface: &mut LayeredSurface,
         frame: &DockFrame,
     ) -> Result<()> {
+        if surface.has_valid_input_mask()
+            && self.last_width == frame.width
+            && self.last_height == frame.height
+            && self.last_shapes == frame.hit_shapes
+        {
+            return Ok(());
+        }
         let width = frame.width as i32;
         let height = frame.height as i32;
         build_rows(&mut self.next, width, height, &frame.hit_shapes);
@@ -47,6 +57,10 @@ impl InputMask {
             dirty
         })?;
         std::mem::swap(&mut self.displayed, &mut self.next);
+        self.last_width = frame.width;
+        self.last_height = frame.height;
+        self.last_shapes.clear();
+        self.last_shapes.extend_from_slice(&frame.hit_shapes);
         Ok(())
     }
 }

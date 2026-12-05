@@ -3,6 +3,7 @@ export type Scope = 'current-user' | 'all-users';
 export type Theme = 'system' | 'light' | 'dark';
 export type StartupMode = 'task' | 'run';
 export type Page = 'location' | 'setup' | 'confirm';
+export type SetupSubPage = 'preferences' | 'apps' | 'fonts';
 export interface RecommendedApp { name: string; path: string; source: string }
 export interface FontOption { id: string; name: string; language: 'zh' | 'en' | 'both'; bundled?: boolean; installed?: boolean }
 export interface PreflightCheck { name: string; message: string; passed: boolean }

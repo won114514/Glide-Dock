@@ -16,6 +16,7 @@ pub mod icons;
 pub mod monitor;
 pub mod process;
 pub mod registry;
+pub mod release;
 pub mod resolver;
 pub mod shell;
 pub mod startup;
@@ -37,7 +38,8 @@ pub use fonts::{
 pub use glass::GlassBackdrop;
 pub use icons::{IconImage, IconResult, IconService, WM_ICON_READY, extract_icon};
 pub use monitor::{
-    MonitorMetrics, WorkArea, clamp_window, metrics_for_window, place_dock, primary_work_area,
+    MenuPlacement, MonitorMetrics, WorkArea, clamp_window, metrics_for_point, metrics_for_window,
+    place_dock, place_menu_bubble, primary_work_area,
 };
 pub use resolver::{ResolveResult, ResolveService, WM_PATHS_RESOLVED};
 pub use shell::{
@@ -49,19 +51,19 @@ pub use system::{
     SingleInstance, SingleInstanceOutcome, activate_window, animations_enabled,
     find_window_by_title, has_visible_window, is_admin_approval_mode_enabled,
     is_builtin_admin_without_approval, is_builtin_administrator, is_elevated, is_low_integrity,
-    prefers_light_theme, running_executables, show_message, trim_working_set, visible_window_paths,
-    wait_for_desktop, windows_build,
+    paths_match, prefers_light_theme, running_executables, show_message, trim_working_set,
+    visible_window_paths, wait_for_desktop, windows_build,
 };
 pub use text::{
     TextBitmap, TextRenderer, TextWeight, centered_baseline, measure_text, rasterize_text,
 };
 pub use tracker::{WM_APP_LAUNCH_RESULT, WM_APP_WINDOW_EVENT, WindowTracker};
-pub use tray::{TrayCommand, TrayEvent, TrayIcon, WM_APP_TRAY};
+pub use tray::{TrayEvent, TrayIcon, WM_APP_TRAY};
 pub use window::{
-    capture_mouse, client_to_screen, copydata_payload, create_layered_popup, create_message_window,
-    cursor_position, hide, is_window, last_error, place_above_desktop, register_class,
-    release_mouse, screen_to_client, send_copydata, set_bounds, set_topmost, show_no_activate,
-    wide,
+    apply_dwm_window_chrome, capture_mouse, client_to_screen, copydata_payload,
+    create_layered_popup, create_message_window, cursor_position, hide, is_window, last_error,
+    place_above_desktop, register_class, release_mouse, screen_to_client, send_copydata,
+    send_copydata_from, set_bounds, set_topmost, show_no_activate, wide, window_process_id,
 };
 
 /// Window class name for the dock window.
@@ -69,3 +71,17 @@ pub const DOCK_WINDOW_CLASS: &str = "Glide-Dock.DockWindow";
 
 /// Window class name for the context menu window.
 pub const MENU_WINDOW_CLASS: &str = "Glide-Dock.MenuWindow";
+
+#[cfg(test)]
+pub(crate) fn test_data_dir() -> std::path::PathBuf {
+    // Keep test files inside the workspace so restrictive build sandboxes
+    // (which deny writes to %TEMP%) can still run the suite.
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(std::path::Path::parent)
+        .expect("workspace root exists")
+        .join("target")
+        .join("test-data");
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}

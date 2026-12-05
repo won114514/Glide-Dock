@@ -1,378 +1,15 @@
-import { AboutSlint, Button, ComboBox, Palette, ProgressIndicator, ScrollView, Slider, Switch } from "std-widgets.slint";
+import { Palette, ScrollView } from "std-widgets.slint";
+import { BodyText, FontCatalogItem, PageTitle, SidebarNavItem } from "components.slint";
+import { AboutPage } from "pages/about.slint";
+import { AppearancePage } from "pages/appearance.slint";
+import { BehaviorPage } from "pages/behavior.slint";
+import { DiagnosticsPage } from "pages/diagnostics.slint";
+import { GeneralPage } from "pages/general.slint";
+import { MotionPage } from "pages/motion.slint";
 import { SettingsStyle } from "styles.slint";
 import { WindowControls } from "window-controls.slint";
+export { FontCatalogItem } from "components.slint";
 export { NoticeDialog } from "notice-dialog.slint";
-
-export struct FontCatalogItem {
-    id: string,
-    name: string,
-    badge: string,
-    installed: bool,
-}
-
-component SettingCard inherits Rectangle {
-    in property <string> title;
-    in property <string> description;
-    in property <length> control-width: 210px;
-    in property <bool> stacked: self.width < 530px;
-    min-width: 0px;
-    preferred-height: self.stacked ? info.preferred-height + 82px : max(80px, info.preferred-height + 32px);
-    height: self.preferred-height;
-    vertical-stretch: 0;
-    background: SettingsStyle.surface;
-    border-color: SettingsStyle.line;
-    border-width: 1px;
-    border-radius: 8px;
-
-    info := VerticalLayout {
-        x: 16px;
-        y: root.stacked ? 16px : (root.height - self.height) / 2;
-        width: root.stacked ? root.width - 32px : max(0px, root.width - root.control-width - 52px);
-        height: self.preferred-height;
-        spacing: 4px;
-        Text { text: root.title; color: SettingsStyle.text; font-size: 14px; font-weight: 600; wrap: word-wrap; }
-        Text { text: root.description; color: SettingsStyle.muted; font-size: 12px; wrap: word-wrap; }
-    }
-    HorizontalLayout {
-        x: root.stacked ? 16px : root.width - root.control-width - 16px;
-        y: root.stacked ? info.y + info.height + 12px : (root.height - 34px) / 2;
-        width: root.stacked ? root.width - 32px : root.control-width;
-        height: 34px;
-        spacing: 8px;
-        alignment: end;
-        @children
-    }
-}
-
-component SliderCard inherits Rectangle {
-    in property <string> title;
-    in property <string> description;
-    in property <string> value-label;
-    in property <float> minimum;
-    in property <float> maximum;
-    in property <float> step: 1;
-    in-out property <float> value;
-    in property <bool> enabled: true;
-    callback edited();
-    min-width: 0px;
-    preferred-height: content.preferred-height;
-    height: self.preferred-height;
-    vertical-stretch: 0;
-    background: SettingsStyle.surface;
-    border-color: SettingsStyle.line;
-    border-width: 1px;
-    border-radius: 8px;
-    content := VerticalLayout {
-        padding: 16px;
-        spacing: 7px;
-        HorizontalLayout {
-            spacing: 12px;
-            Text { text: root.title; color: SettingsStyle.text; font-size: 14px; font-weight: 600; horizontal-stretch: 1; wrap: word-wrap; }
-            Text { text: root.value-label; color: SettingsStyle.muted; font-size: 13px; horizontal-alignment: right; }
-        }
-        Text { text: root.description; color: SettingsStyle.muted; font-size: 12px; wrap: word-wrap; }
-        Slider {
-            height: 28px;
-            minimum: root.minimum;
-            maximum: root.maximum;
-            step: root.step;
-            value <=> root.value;
-            enabled: root.enabled;
-            changed => { root.edited(); }
-        }
-    }
-}
-
-component ContentCard inherits Rectangle {
-    min-width: 0px;
-    preferred-height: content.preferred-height;
-    height: self.preferred-height;
-    vertical-stretch: 0;
-    background: SettingsStyle.surface;
-    border-color: SettingsStyle.line;
-    border-width: 1px;
-    border-radius: 8px;
-    content := VerticalLayout { padding: 16px; spacing: 12px; @children }
-}
-
-component FontPairRow inherits Rectangle {
-    in property <string> label;
-    in property <[string]> model;
-    in property <int> current-index;
-    in property <length> control-width: 280px;
-    in property <bool> stacked;
-    callback selected(int);
-    min-width: 0px;
-    preferred-height: root.stacked ? 66px : 34px;
-    height: self.preferred-height;
-
-    Text {
-        x: 0px;
-        y: root.stacked ? 0px : (parent.height - self.height) / 2;
-        width: root.stacked ? parent.width : max(0px, parent.width - root.control-width - 16px);
-        text: root.label;
-        color: SettingsStyle.text;
-        font-size: 13px;
-        vertical-alignment: center;
-        wrap: word-wrap;
-    }
-    ComboBox {
-        x: root.stacked ? 0px : parent.width - root.control-width;
-        y: root.stacked ? 26px : 0px;
-        width: root.stacked ? parent.width : root.control-width;
-        height: 34px;
-        model: root.model;
-        current-index: root.current-index;
-        selected(_) => { root.selected(self.current-index); }
-    }
-}
-
-component FontPairCard inherits Rectangle {
-    in property <string> title;
-    in property <string> description;
-    in property <[string]> zh-labels: ["系统默认（Segoe UI / 微软雅黑）"];
-    in property <int> zh-index: 0;
-    in property <[string]> en-labels: ["系统默认（Segoe UI）"];
-    in property <int> en-index: 0;
-    callback zh-selected(int);
-    callback en-selected(int);
-    property <bool> stacked: self.width < 580px;
-    min-width: 0px;
-    preferred-height: content.preferred-height;
-    height: self.preferred-height;
-    vertical-stretch: 0;
-    background: SettingsStyle.surface;
-    border-color: SettingsStyle.line;
-    border-width: 1px;
-    border-radius: 8px;
-
-    content := VerticalLayout {
-        padding: 16px;
-        spacing: 10px;
-        VerticalLayout {
-            spacing: 4px;
-            Text { text: root.title; color: SettingsStyle.text; font-size: 14px; font-weight: 600; wrap: word-wrap; }
-            Text {
-                text: root.description;
-                color: SettingsStyle.muted;
-                font-size: 12px;
-                wrap: word-wrap;
-            }
-        }
-        FontPairRow {
-            label: "中文字体";
-            model: root.zh-labels;
-            current-index: root.zh-index;
-            stacked: root.stacked;
-            selected(idx) => { root.zh-selected(idx); }
-        }
-        FontPairRow {
-            label: "英文字体";
-            model: root.en-labels;
-            current-index: root.en-index;
-            stacked: root.stacked;
-            selected(idx) => { root.en-selected(idx); }
-        }
-    }
-}
-
-component FontLibraryCard inherits Rectangle {
-    in property <[FontCatalogItem]> items;
-    in property <bool> busy: false;
-    in property <string> active-id: "";
-    in property <float> progress: 0;
-    in property <string> status: "";
-    in property <bool> requires-uac: false;
-    callback download-font(string);
-    callback remove-font(string);
-    min-width: 0px;
-    preferred-height: content.preferred-height;
-    height: self.preferred-height;
-    vertical-stretch: 0;
-    background: SettingsStyle.surface;
-    border-color: SettingsStyle.line;
-    border-width: 1px;
-    border-radius: 8px;
-
-    content := VerticalLayout {
-        padding: 16px;
-        spacing: 10px;
-        VerticalLayout {
-            spacing: 4px;
-            Text { text: "字体资源库（在线下载 / 管理）"; color: SettingsStyle.text; font-size: 14px; font-weight: 600; wrap: word-wrap; }
-            Text {
-                text: root.requires-uac
-                    ? "当前安装目录需要管理员权限；点击下载或删除字体时会请求 Windows UAC 授权。已下载的字体会自动加入上方下拉列表。"
-                    : "从官方 Release 按需下载或移除开源中英文字体包，下载后自动加入上方下拉列表。";
-                color: SettingsStyle.muted;
-                font-size: 12px;
-                wrap: word-wrap;
-            }
-        }
-        if root.busy : ProgressIndicator {
-            height: 6px;
-            progress: root.progress;
-        }
-        if root.status != "" : Text {
-            text: root.status;
-            color: SettingsStyle.muted;
-            font-size: 12px;
-            wrap: word-wrap;
-        }
-        ScrollView {
-            height: 240px;
-            VerticalLayout {
-                spacing: 6px;
-                padding-right: 6px;
-                for item in root.items : Rectangle {
-                    height: 40px;
-                    border-radius: 6px;
-                    border-width: 1px;
-                    border-color: SettingsStyle.line;
-                    background: SettingsStyle.dark ? #1c222b : #f8fafc;
-                    HorizontalLayout {
-                        padding-left: 10px;
-                        padding-right: 8px;
-                        spacing: 8px;
-                        alignment: space-between;
-                        HorizontalLayout {
-                            spacing: 8px;
-                            alignment: start;
-                            Text {
-                                text: item.name;
-                                color: SettingsStyle.text;
-                                font-size: 12.5px;
-                                vertical-alignment: center;
-                                overflow: elide;
-                            }
-                            Rectangle {
-                                width: 38px;
-                                height: 20px;
-                                y: 10px;
-                                border-radius: 4px;
-                                background: SettingsStyle.dark ? #26303d : #e8eef6;
-                                Text {
-                                    text: item.badge;
-                                    color: SettingsStyle.muted;
-                                    font-size: 11px;
-                                    horizontal-alignment: center;
-                                    vertical-alignment: center;
-                                }
-                            }
-                            if item.installed : Rectangle {
-                                width: 48px;
-                                height: 20px;
-                                y: 10px;
-                                border-radius: 4px;
-                                background: SettingsStyle.dark ? #1c3829 : #e6f4ea;
-                                Text {
-                                    text: "已安装";
-                                    color: SettingsStyle.dark ? #7ce2a5 : #137333;
-                                    font-size: 11px;
-                                    horizontal-alignment: center;
-                                    vertical-alignment: center;
-                                }
-                            }
-                        }
-                        if item.installed : Button {
-                            text: root.busy && root.active-id == item.id ? "处理中…" : "移除";
-                            height: 28px;
-                            y: 6px;
-                            enabled: !root.busy;
-                            clicked => { root.remove-font(item.id); }
-                        }
-                        if !item.installed : Button {
-                            text: root.busy && root.active-id == item.id ? "下载中…" : "下载安装";
-                            height: 28px;
-                            y: 6px;
-                            primary: true;
-                            enabled: !root.busy;
-                            clicked => { root.download-font(item.id); }
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-component SectionLabel inherits Text {
-    color: SettingsStyle.muted;
-    font-size: 12px;
-    font-weight: 600;
-    height: 26px;
-    vertical-alignment: center;
-    vertical-stretch: 0;
-}
-
-component PageTitle inherits Text {
-    color: SettingsStyle.text;
-    font-size: 27px;
-    font-weight: 700;
-    wrap: word-wrap;
-}
-
-component BodyText inherits Text {
-    color: SettingsStyle.muted;
-    font-size: 12px;
-    wrap: word-wrap;
-    min-width: 0px;
-}
-
-component StatusBadge inherits Rectangle {
-    in property <string> text;
-    in property <string> tone: "neutral";
-    height: 22px;
-    width: label.preferred-width + 18px;
-    border-radius: 4px;
-    background: root.tone == "good"
-        ? (SettingsStyle.dark ? #1c3829 : #e6f4ea)
-        : root.tone == "warn"
-            ? (SettingsStyle.dark ? #3d2e18 : #fef3c7)
-            : (SettingsStyle.dark ? #26303d : #e8eef6);
-    label := Text {
-        text: root.text;
-        font-size: 11.5px;
-        font-weight: 600;
-        horizontal-alignment: center;
-        vertical-alignment: center;
-        color: root.tone == "good"
-            ? (SettingsStyle.dark ? #7ce2a5 : #137333)
-            : root.tone == "warn"
-                ? (SettingsStyle.dark ? #fcd34d : #b45309)
-                : (SettingsStyle.dark ? #93c5fd : #1d4ed8);
-    }
-}
-
-component DiagRow inherits VerticalLayout {
-    in property <string> label;
-    in property <string> value;
-    in property <bool> divider: true;
-    spacing: 8px;
-    HorizontalLayout {
-        spacing: 12px;
-        alignment: start;
-        Text {
-            width: 118px;
-            text: root.label;
-            color: SettingsStyle.muted;
-            font-size: 12.5px;
-            vertical-alignment: top;
-        }
-        Text {
-            horizontal-stretch: 1;
-            min-width: 0px;
-            text: root.value;
-            color: SettingsStyle.text;
-            font-size: 12.5px;
-            wrap: word-wrap;
-        }
-    }
-    if root.divider : Rectangle {
-        height: 1px;
-        background: SettingsStyle.line;
-    }
-}
 
 export component SettingsWindow inherits Window {
     title: "Glide-Dock 设置";
@@ -387,6 +24,7 @@ export component SettingsWindow inherits Window {
     default-font-family: root.font-family;
     default-font-size: 13px;
     in property <bool> system-dark: false;
+    in property <bool> system-animations: true;
     in property <string> app-version;
     in property <bool> update-managed: false;
     in property <bool> update-checking: false;
@@ -406,8 +44,12 @@ export component SettingsWindow inherits Window {
     in-out property <bool> update-notify-popup: true;
     in-out property <string> update-route-mode: "smart";
     property <bool> dark-mode: root.theme == "dark" || (root.theme == "system" && root.system-dark);
+    property <bool> effective-animations: root.motion-enabled && (!root.respect-reduced-motion || root.system-animations);
     property <bool> short-window: root.height < 600px;
     property <bool> compact: root.width < 820px;
+    property <length> nav-item-height: root.short-window ? 34px : 40px;
+    property <length> nav-spacing: root.short-window ? 4px : 6px;
+    property <bool> page-entered: true;
     property <string> page-title: ["常规", "外观", "行为", "动画", "诊断与维护", "关于 Glide-Dock"][root.page];
     property <string> page-description: ["管理主题、启动方式和设置窗口偏好。", "调整 Dock 的尺寸、材质与屏幕位置。", "选择适合你的启动与交互方式。", "调整悬停和启动效果，改动可直接在 Dock 上查看。", "查看运行信息，排查启动、拖放与权限问题。", "一个轻量、贴近 Windows 的桌面 Dock。"][root.page];
 
@@ -486,527 +128,340 @@ export component SettingsWindow inherits Window {
     callback font-download(string);
     callback font-remove(string);
     callback update-config-changed();
+    callback page-changed(int);
 
+    page-enter-timer := Timer {
+        interval: 16ms;
+        running: false;
+        triggered => {
+            self.running = false;
+            root.page-entered = true;
+        }
+    }
 
     init => { root.sync-palette(); }
     changed dark-mode => { root.sync-palette(); }
+    changed accent => { root.sync-palette(); }
+    changed effective-animations => { root.sync-palette(); }
     changed page => {
         settings-scroll.content-y = 0px;
+        if (SettingsStyle.animations-enabled) {
+            root.page-entered = false;
+            page-enter-timer.running = true;
+            page-enter-timer.restart();
+        } else {
+            root.page-entered = true;
+        }
         if (root.page == 4) {
             root.action("refresh-diagnostics");
         }
         if (root.page == 5) {
             root.action("auto-check-updates");
         }
+        root.page-changed(root.page);
     }
     function sync-palette() {
         SettingsStyle.dark = root.dark-mode;
+        SettingsStyle.accent-id = root.accent;
+        SettingsStyle.animations-enabled = root.effective-animations;
         Palette.color-scheme = root.dark-mode ? ColorScheme.dark : ColorScheme.light;
     }
 
-    VerticalLayout {
+    Rectangle {
         x: 0px;
         y: 0px;
         width: root.width;
         height: root.height;
-        spacing: 0px;
-        Rectangle {
-            height: 44px;
-            background: SettingsStyle.sidebar;
-            HorizontalLayout {
-                spacing: 0px;
-                WindowMoveArea {
-                    horizontal-stretch: 1;
-                    HorizontalLayout {
-                        padding-left: 18px;
-                        Text { text: "Glide-Dock 设置"; color: SettingsStyle.text; font-size: 12px; vertical-alignment: center; }
-                    }
-                }
-                WindowControls {
-                    foreground: SettingsStyle.text;
-                    maximized: root.maximized;
-                    minimize => { root.action("window-minimize"); }
-                    toggle-maximize => { root.maximized = !root.maximized; }
-                    close => { root.action("window-close"); }
-                }
-            }
-        }
-        Rectangle { height: 1px; background: SettingsStyle.line; }
-        HorizontalLayout {
+        background: SettingsStyle.canvas;
+        border-radius: root.maximized ? 0px : 8px;
+        border-width: root.maximized ? 0px : 1px;
+        border-color: SettingsStyle.line;
+        clip: true;
+        animate background, border-color { duration: SettingsStyle.color-duration; easing: ease-out; }
+
+        VerticalLayout {
             spacing: 0px;
             Rectangle {
-                width: root.compact ? 178px : 212px;
+                height: 44px;
                 background: SettingsStyle.sidebar;
-                VerticalLayout {
-                    padding: 14px;
-                    padding-top: root.short-window ? 16px : 24px;
-                    spacing: root.short-window ? 6px : 8px;
-                    HorizontalLayout {
-                        spacing: 10px;
-                        Image { source: @image-url("../../assets/brand/01-Logo/Glide-Dock-Logo-Symbol.svg"); width: 28px; height: 28px; }
-                        Text { text: "Glide-Dock"; color: SettingsStyle.text; font-size: root.compact ? 16px : 19px; font-weight: 700; vertical-alignment: center; }
+                animate background { duration: SettingsStyle.color-duration; easing: ease-out; }
+                HorizontalLayout {
+                    spacing: 0px;
+                    WindowMoveArea {
+                        horizontal-stretch: 1;
+                        HorizontalLayout {
+                            padding-left: 16px;
+                            spacing: 8px;
+                            VerticalLayout {
+                                alignment: center;
+                                Image { source: @image-url("../../assets/brand/01-Logo/Glide-Dock-Logo-Symbol.svg"); width: 16px; height: 16px; }
+                            }
+                            Text {
+                                text: "Glide-Dock 设置";
+                                color: SettingsStyle.text;
+                                font-size: 12px;
+                                font-weight: 500;
+                                vertical-alignment: center;
+                                animate color { duration: SettingsStyle.color-duration; easing: ease-out; }
+                            }
+                        }
                     }
-                    BodyText { text: "设置中心"; height: root.short-window ? 20px : 28px; }
-                    for label[index] in ["常规", "外观", "行为", "动画", "诊断与维护", "关于"] : Button {
-                        text: label;
-                        height: root.short-window ? 34px : 40px;
-                        primary: root.page == index;
-                        clicked => { root.page = index; }
+                    WindowControls {
+                        foreground: SettingsStyle.text;
+                        maximized: root.maximized;
+                        minimize => { root.action("window-minimize"); }
+                        toggle-maximize => { root.maximized = !root.maximized; }
+                        close => { root.action("window-close"); }
                     }
-                    Rectangle { vertical-stretch: 1; background: transparent; }
-                    if !root.short-window: BodyText { text: "改动自动保存并应用到 Dock"; }
-                    BodyText { text: "v" + root.app-version; }
                 }
             }
-            Rectangle { width: 1px; background: SettingsStyle.line; }
-            VerticalLayout {
-                padding-top: root.compact ? 20px : 28px;
-                padding-left: root.compact ? 20px : 28px;
-                padding-right: root.compact ? 16px : 24px;
-                padding-bottom: 12px;
-                spacing: 6px;
-                PageTitle { text: root.page-title; }
-                BodyText { text: root.page-description; }
-                Rectangle { height: 10px; background: transparent; }
-                settings-scroll := ScrollView {
-                    vertical-stretch: 1;
-                    horizontal-scrollbar-policy: always-off;
-                    content-width: self.width;
+            Rectangle { height: 1px; background: SettingsStyle.line; animate background { duration: SettingsStyle.color-duration; easing: ease-out; } }
+            HorizontalLayout {
+                spacing: 0px;
+                Rectangle {
+                    width: root.compact ? 186px : 216px;
+                    background: SettingsStyle.sidebar;
+                    animate background { duration: SettingsStyle.color-duration; easing: ease-out; }
                     VerticalLayout {
-                        padding-right: 18px;
-                        padding-bottom: 12px;
-                        spacing: 8px;
-                        if root.page == 0: VerticalLayout {
-                            spacing: 8px;
-                            SectionLabel { text: "个性化"; }
-                            SettingCard {
-                                title: "颜色主题";
-                                description: "跟随 Windows，或固定使用浅色、深色。";
-                                ComboBox {
-                                    height: 34px;
-                                    model: ["跟随系统", "浅色", "深色"];
-                                    current-index: root.theme == "system" ? 0 : root.theme == "light" ? 1 : 2;
-                                    selected => { root.theme = ["system", "light", "dark"][self.current-index]; root.settings-changed(); }
+                        padding: 12px;
+                        padding-top: root.short-window ? 14px : 20px;
+                        spacing: root.short-window ? 8px : 12px;
+                        HorizontalLayout {
+                            padding-left: 4px;
+                            spacing: 10px;
+                            VerticalLayout {
+                                alignment: center;
+                                Image { source: @image-url("../../assets/brand/01-Logo/Glide-Dock-Logo-Symbol.svg"); width: 28px; height: 28px; }
+                            }
+                            VerticalLayout {
+                                alignment: center;
+                                spacing: 1px;
+                                Text {
+                                    text: "Glide-Dock";
+                                    color: SettingsStyle.text;
+                                    font-size: root.compact ? 15px : 17px;
+                                    font-weight: 700;
                                 }
-                            }
-                            FontPairCard {
-                                title: "Dock 字体（中英独立搭配）";
-                                description: "分别控制 Dock 悬停提示、右键菜单与托盘菜单中的中文及英文/数字字体，与下方设置窗口字体相互独立。";
-                                zh-labels: root.dock-zh-labels;
-                                zh-index: root.dock-zh-index;
-                                en-labels: root.dock-en-labels;
-                                en-index: root.dock-en-index;
-                                zh-selected(idx) => { root.dock-zh-selected(idx); }
-                                en-selected(idx) => { root.dock-en-selected(idx); }
-                            }
-                            FontPairCard {
-                                title: "设置窗口字体（中英独立搭配）";
-                                description: "分别控制设置中心与提示弹窗中的中文及英文/数字字体，实时生效。";
-                                zh-labels: root.settings-zh-labels;
-                                zh-index: root.settings-zh-index;
-                                en-labels: root.settings-en-labels;
-                                en-index: root.settings-en-index;
-                                zh-selected(idx) => { root.settings-zh-selected(idx); }
-                                en-selected(idx) => { root.settings-en-selected(idx); }
-                            }
-                            FontLibraryCard {
-                                items: root.font-library-items;
-                                busy: root.font-manage-busy;
-                                active-id: root.font-manage-active-id;
-                                progress: root.font-manage-progress;
-                                status: root.font-manage-status;
-                                requires-uac: root.font-manage-requires-uac;
-                                download-font(id) => { root.font-download(id); }
-                                remove-font(id) => { root.font-remove(id); }
-                            }
-                            SectionLabel { text: "启动与窗口"; }
-                            SettingCard {
-                                title: "开机自启动";
-                                description: "登录 Windows 后自动打开 Dock。";
-                                control-width: 52px;
-                                stacked: false;
-                                Switch { checked <=> root.startup-enabled; toggled => { root.action(self.checked ? "startup-enable" : "startup-disable"); } }
-                            }
-                            SettingCard {
-                                title: "启动方式";
-                                description: "计划任务启动更快；未授权时自动改用兼容方式。";
-                                ComboBox {
-                                    height: 34px;
-                                    model: ["快速（计划任务）", "兼容（注册表）"];
-                                    current-index: root.startup-mode == "task" ? 0 : 1;
-                                    selected => { root.startup-mode = self.current-index == 0 ? "task" : "run"; root.action(root.startup-enabled ? "startup-update" : "startup-mode"); }
-                                }
-                            }
-                            SettingCard {
-                                title: "Dock 层级";
-                                description: "控制 Dock 与其他窗口的前后顺序。";
-                                ComboBox {
-                                    height: 34px;
-                                    model: ["桌面同级", "交互时置顶", "始终置顶"];
-                                    current-index: root.layer == "desktop" ? 0 : root.layer == "dynamic" ? 1 : 2;
-                                    selected => { root.layer = ["desktop", "dynamic", "topmost"][self.current-index]; root.settings-changed(); }
-                                }
-                            }
-                            SectionLabel { text: "配置管理"; }
-                            ContentCard {
-                                BodyText { text: "配置由 Dock 统一保存。恢复默认会重置外观、行为和动画，保留 Dock 条目。"; }
-                                Button { text: "打开配置文件夹"; height: 34px; clicked => { root.action("open-config"); } }
-                                HorizontalLayout {
-                                    spacing: 8px;
-                                    Button { text: "重新加载"; height: 34px; clicked => { root.action("reload"); } }
-                                    Button { text: "恢复默认"; height: 34px; clicked => { root.action("reset"); } }
+                                Text {
+                                    text: "设置中心";
+                                    color: SettingsStyle.muted;
+                                    font-size: 11.5px;
                                 }
                             }
                         }
-                        if root.page == 1: VerticalLayout {
-                            spacing: 8px;
-                            SectionLabel { text: "颜色与材质"; }
-                            ContentCard {
-                                Text { text: "强调色"; color: SettingsStyle.text; font-size: 14px; font-weight: 600; }
-                                BodyText { text: "用于运行状态、拖动提示和选中状态。"; }
-                                HorizontalLayout {
-                                    spacing: 6px;
-                                    for label[index] in ["蓝色", "青绿", "紫罗兰", "暖橙", "玫瑰"]: Button {
-                                        text: label;
-                                        height: 34px;
-                                        min-width: 0px;
-                                        primary: root.accent == ["blue", "teal", "violet", "orange", "pink"][index];
-                                        clicked => { root.accent = ["blue", "teal", "violet", "orange", "pink"][index]; root.settings-changed(); }
-                                    }
+                        Rectangle {
+                            vertical-stretch: 0;
+                            height: 6 * root.nav-item-height + 5 * root.nav-spacing;
+                            background: transparent;
+
+                            VerticalLayout {
+                                spacing: root.nav-spacing;
+                                for nav[index] in [
+                                    { label: "常规", icon: "general" },
+                                    { label: "外观", icon: "appearance" },
+                                    { label: "行为", icon: "behavior" },
+                                    { label: "动画", icon: "motion" },
+                                    { label: "诊断与维护", icon: "diagnostics" },
+                                    { label: "关于", icon: "about" },
+                                ] : SidebarNavItem {
+                                    height: root.nav-item-height;
+                                    label: nav.label;
+                                    icon-id: nav.icon;
+                                    active: root.page == index;
+                                    clicked => { root.page = index; }
                                 }
                             }
-                            SettingCard {
-                                title: "毛玻璃背景";
-                                description: "使用 Windows 实时模糊；不可用时自动回退。";
-                                control-width: 52px;
-                                stacked: false;
-                                Switch { checked <=> root.frosted-glass; toggled => { root.settings-changed(); } }
-                            }
-                            SliderCard { title: "背景透明度"; description: "数值越大，Dock 背景越不透明。"; minimum: 20; maximum: 100; value <=> root.dock-opacity; value-label: round(root.dock-opacity) + " %"; edited => { root.settings-changed(); } }
-                            gpu-card := SettingCard {
-                                title: "GPU 加速";
-                                description: "开启后优先使用显卡绘制 Dock，不可用时自动使用 CPU。切换立即生效。";
-                                control-width: 52px;
-                                stacked: false;
-                                Switch {
-                                    accessible-label: gpu-card.title;
-                                    checked <=> root.gpu-acceleration;
-                                    toggled => { root.settings-changed(); }
-                                }
-                            }
-                            SectionLabel { text: "尺寸与间距"; }
-                            SliderCard { title: "图标大小"; description: "设置 Dock 中图标的基础尺寸。"; minimum: 24; maximum: 128; value <=> root.icon-size; value-label: round(root.icon-size) + " DIP"; edited => { root.settings-changed(); } }
-                            SliderCard { title: "图标间距"; description: "调整相邻图标之间的距离。"; minimum: 0; maximum: 48; value <=> root.spacing; value-label: round(root.spacing) + " DIP"; edited => { root.settings-changed(); } }
-                            SliderCard { title: "背景内边距"; description: "调整图标与 Dock 背景边缘的距离。"; minimum: 4; maximum: 48; value <=> root.dock-padding; value-label: round(root.dock-padding) + " DIP"; edited => { root.settings-changed(); } }
-                            SliderCard { title: "背景圆角"; description: "数值越大，背景边角越圆润。"; minimum: 0; maximum: 64; value <=> root.corner-radius; value-label: round(root.corner-radius) + " DIP"; edited => { root.settings-changed(); } }
-                            SectionLabel { text: "屏幕位置"; }
-                            SliderCard { title: "屏幕边缘距离"; description: "调整 Dock 与屏幕底部工作区边缘的距离。"; minimum: 0; maximum: 200; value <=> root.edge-margin; value-label: round(root.edge-margin) + " DIP"; edited => { root.settings-changed(); } }
-                            SliderCard { title: "水平位置微调"; description: "负值向左，正值向右，0 为居中。"; minimum: -500; maximum: 500; value <=> root.monitor-offset; value-label: round(root.monitor-offset) + " DIP"; edited => { root.settings-changed(); } }
-                        }
-                        if root.page == 2: VerticalLayout {
-                            spacing: 8px;
-                            SectionLabel { text: "交互反馈"; }
-                            SettingCard { title: "悬停放大"; description: "鼠标移到图标上时，平滑放大当前和邻近图标。"; control-width: 52px; stacked: false; Switch { checked <=> root.magnification; toggled => { root.settings-changed(); } } }
-                            SettingCard { title: "应用启动动画"; description: "启动应用时播放动画页中选定的效果。"; control-width: 52px; stacked: false; Switch { checked <=> root.launch-animation; toggled => { root.settings-changed(); } } }
-                            SettingCard { title: "悬停时显示名称"; description: "鼠标停在图标上时显示应用名称。"; control-width: 52px; stacked: false; Switch { checked <=> root.show-tooltips; toggled => { root.settings-changed(); } } }
-                            SettingCard { title: "显示运行状态"; description: "在正在运行的应用图标下显示状态点。"; control-width: 52px; stacked: false; Switch { checked <=> root.show-running-indicator; toggled => { root.settings-changed(); } } }
-                            ContentCard {
-                                Text { text: "自动隐藏"; color: SettingsStyle.text; font-size: 14px; font-weight: 600; }
-                                BodyText { text: "自动隐藏尚未实现，Dock 目前会持续显示。"; }
+
+                            // 左侧流体滑动强调色胶囊指示条
+                            Rectangle {
+                                x: 3px;
+                                y: root.page * (root.nav-item-height + root.nav-spacing) + (root.nav-item-height - 18px) / 2;
+                                width: 3.5px;
+                                height: 18px;
+                                border-radius: 2px;
+                                background: SettingsStyle.accent;
+                                animate y { duration: SettingsStyle.nav-duration; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
+                                animate background { duration: SettingsStyle.color-duration; easing: ease-out; }
                             }
                         }
-                        if root.page == 3: VerticalLayout {
-                            spacing: 8px;
-                            SectionLabel { text: "动画偏好"; }
-                            SettingCard { title: "启用动效"; description: "控制 Dock 的动画效果。"; control-width: 52px; stacked: false; Switch { checked <=> root.motion-enabled; toggled => { root.settings-changed(); } } }
-                            SettingCard { title: "跟随系统减少动态效果"; description: "尊重 Windows 的辅助功能设置。"; control-width: 52px; stacked: false; Switch { checked <=> root.respect-reduced-motion; toggled => { root.settings-changed(); } } }
-                            SettingCard {
-                                title: "悬停动效"; description: "鼠标移入图标时的视觉反馈。"; control-width: 240px;
-                                ComboBox {
-                                    height: 34px;
-                                    enabled: root.motion-enabled && root.magnification;
-                                    model: ["Glide Zoom · 平滑放大", "Bounce · 轻柔弹起", "Wave · 依次传递", "Fluid Press · 按压反馈", "Glow · 柔和光晕", "Perspective · 轻微倾斜"];
-                                    current-index: root.hover-preset == "glide_zoom" ? 0 : root.hover-preset == "bounce" ? 1 : root.hover-preset == "wave" ? 2 : root.hover-preset == "fluid_press" ? 3 : root.hover-preset == "glow" ? 4 : 5;
-                                    selected => { root.hover-preset = ["glide_zoom", "bounce", "wave", "fluid_press", "glow", "perspective"][self.current-index]; root.settings-changed(); }
-                                }
-                            }
-                            SettingCard {
-                                title: "启动动效"; description: "点击应用图标后播放的动画。"; control-width: 240px;
-                                ComboBox {
-                                    height: 34px;
-                                    enabled: root.motion-enabled && root.launch-animation;
-                                    model: ["Glide Launch · 快速上浮", "Triple Bounce · 三次弹跳", "Ripple Launch · 光环扩散", "Pulse Launch · 脉冲光晕"];
-                                    current-index: root.launch-preset == "glide_launch" ? 0 : root.launch-preset == "triple_bounce" ? 1 : root.launch-preset == "ripple_launch" ? 2 : 3;
-                                    selected => { root.launch-preset = ["glide_launch", "triple_bounce", "ripple_launch", "pulse_launch"][self.current-index]; root.settings-changed(); }
-                                }
-                            }
-                            SectionLabel { text: "效果参数"; }
-                            SliderCard { title: "最大放大倍率"; description: "控制悬停图标放大的上限。"; minimum: 1.05; maximum: 3.5; step: 0.05; value <=> root.max-scale; value-label: round(root.max-scale * 100) / 100 + " ×"; enabled: root.motion-enabled && root.magnification; edited => { root.settings-changed(); } }
-                            SliderCard { title: "动画响应时间"; description: "数值越小，响应越快。"; minimum: 80; maximum: 400; step: 5; value: root.hover-ms; value-label: root.hover-ms + " ms"; enabled: root.motion-enabled; edited => { root.hover-ms = round(self.value); root.settings-changed(); } }
-                            SliderCard { title: "弹性强度"; description: "控制动画的回弹幅度。"; minimum: 0; maximum: 100; value <=> root.elasticity; value-label: round(root.elasticity) + " %"; enabled: root.motion-enabled; edited => { root.settings-changed(); } }
-                            SliderCard { title: "悬停影响范围"; description: "控制多少个相邻图标参与悬停动画。"; minimum: 0.5; maximum: 8; step: 0.1; value <=> root.range-slots; value-label: round(root.range-slots * 10) / 10 + " 个图标"; enabled: root.motion-enabled && root.magnification; edited => { root.settings-changed(); } }
-                            Button { text: "复制动画配置"; height: 34px; clicked => { root.action("copy-motion"); } }
-                        }
-                        if root.page == 4: VerticalLayout {
-                            spacing: 8px;
-                            SectionLabel { text: "维护工具"; }
-                            ContentCard {
-                                HorizontalLayout {
-                                    spacing: 12px;
-                                    alignment: space-between;
-                                    Text {
-                                        text: "运行诊断与目录维护";
-                                        color: SettingsStyle.text;
-                                        font-size: 14px;
-                                        font-weight: 600;
-                                        vertical-alignment: center;
-                                    }
-                                    StatusBadge {
-                                        text: "实时自动同步";
-                                        tone: "good";
-                                    }
-                                }
-                                BodyText { text: "进入本页后各项运行指标会自动实时更新。关闭设置窗口后即自动释放界面内存与字体资源，Dock 主程序会继续在后台轻量运行。"; }
-                                HorizontalLayout {
-                                    spacing: 8px;
-                                    Button { text: "打开配置目录"; height: 34px; clicked => { root.action("open-config"); } }
-                                    Button { text: "打开日志目录"; height: 34px; clicked => { root.action("open-logs"); } }
-                                    Button { text: "复制诊断报告"; height: 34px; primary: true; clicked => { root.action("copy-diagnostics"); } }
-                                }
-                            }
-                            SectionLabel { text: "运行状态"; }
-                            ContentCard {
-                                DiagRow { label: "当前版本"; value: "v" + (root.diag-version != "" ? root.diag-version : root.app-version); }
-                                DiagRow { label: "主进程 / 内存"; value: "PID " + root.diag-pid + "  ·  工作集 " + root.diag-memory; }
-                                DiagRow { label: "守护 / Explorer"; value: "守护进程：" + root.diag-guard + "  ·  Explorer PID：" + root.diag-explorer-pid; }
-                                DiagRow { label: "运行权限"; value: root.diag-privilege; divider: false; }
-                            }
-                            SectionLabel { text: "环境与字体"; }
-                            ContentCard {
-                                DiagRow { label: "UAC 状态"; value: root.diag-uac; }
-                                DiagRow { label: "开机自启"; value: root.diag-startup; }
-                                DiagRow { label: "兼容性标记"; value: root.diag-compatibility; }
-                                DiagRow { label: "Dock 中文字体"; value: root.diag-dock-zh-font; }
-                                DiagRow { label: "Dock 英文字体"; value: root.diag-dock-en-font; divider: false; }
-                            }
-                            SectionLabel { text: "路径与快捷方式"; }
-                            ContentCard {
-                                DiagRow { label: "程序路径"; value: root.diag-exe-path; }
-                                DiagRow { label: "配置文件"; value: root.diag-config-path; }
-                                DiagRow { label: "日志目录"; value: root.diag-log-dir; }
-                                DiagRow { label: "开始菜单快捷方式"; value: root.diag-shortcut; divider: false; }
-                            }
-                        }
-                        if root.page == 5: VerticalLayout {
-                            spacing: 8px;
-                            SectionLabel { text: "软件更新"; }
-                            ContentCard {
-                                HorizontalLayout {
-                                    spacing: 12px;
-                                    alignment: space-between;
-                                    Text {
-                                        text: root.update-ready
-                                            ? ("新版本 v" + root.update-version + " 已就绪")
-                                            : root.update-downloading
-                                                ? ("正在下载更新 v" + root.update-version)
-                                                : root.update-checking
-                                                    ? "正在检查更新"
-                                                    : "版本与更新状态";
-                                        color: SettingsStyle.text;
-                                        font-size: 14px;
-                                        font-weight: 600;
-                                        vertical-alignment: center;
-                                    }
-                                    StatusBadge {
-                                        text: !root.update-managed
-                                            ? "便携模式"
-                                            : root.update-ready
-                                                ? ("可更新至 v" + root.update-version)
-                                                : root.update-downloading
-                                                    ? (round(root.update-progress * 100) + "%")
-                                                    : root.update-checking
-                                                        ? "检查中"
-                                                        : root.update-version != ""
-                                                            ? ("发现 v" + root.update-version)
-                                                            : ("v" + root.app-version + " 最新");
-                                        tone: root.update-ready
-                                            ? "good"
-                                            : (root.update-downloading || root.update-checking)
-                                                ? "neutral"
-                                                : !root.update-managed
-                                                    ? "warn"
-                                                    : "good";
-                                    }
-                                }
-                                BodyText { text: root.update-message; color: SettingsStyle.text; }
-                                if root.update-managed && root.update-downloading: VerticalLayout {
-                                    spacing: 6px;
-                                    ProgressIndicator {
-                                        progress: root.update-progress;
-                                        indeterminate: root.update-progress == 0;
-                                        height: 8px;
-                                    }
-                                }
-                                if root.update-managed: VerticalLayout {
-                                    spacing: 8px;
-                                    Rectangle { height: 1px; background: SettingsStyle.line; }
-                                    DiagRow {
-                                        label: "版本信息";
-                                        value: root.update-version != ""
-                                            ? ("当前 v" + root.app-version + "  →  新版 v" + root.update-version + (root.update-source != "" ? ("（来源：" + root.update-source + "）") : ""))
-                                            : ("当前运行 v" + root.app-version);
-                                    }
-                                    DiagRow {
-                                        label: "CNB 国内源";
-                                        value: root.update-cnb-status;
-                                    }
-                                    DiagRow {
-                                        label: "GitHub 国际源";
-                                        value: root.update-github-status;
-                                    }
-                                    DiagRow {
-                                        label: "上次检查";
-                                        value: root.update-last-check;
-                                        divider: root.update-notes != "";
-                                    }
-                                    if root.update-notes != "": VerticalLayout {
-                                        spacing: 6px;
-                                        Text {
-                                            text: "版本更新说明";
-                                            color: SettingsStyle.text;
-                                            font-size: 12.5px;
-                                            font-weight: 600;
-                                        }
-                                        Text {
-                                            text: root.update-notes;
-                                            color: SettingsStyle.muted;
-                                            font-size: 12px;
-                                            wrap: word-wrap;
-                                            max-height: 180px;
-                                            overflow: elide;
-                                        }
-                                    }
-                                    HorizontalLayout {
-                                        spacing: 8px;
-                                        if root.update-ready: Button {
-                                            text: root.update-launching ? "正在启动…" : "确认并开始更新";
-                                            primary: true;
-                                            enabled: !root.update-launching;
-                                            height: 34px;
-                                            clicked => { root.action("install-update"); }
-                                        }
-                                        Button {
-                                            text: root.update-checking ? "正在检查…" : (root.update-downloading ? "正在下载…" : "重新检查");
-                                            enabled: !root.update-checking && !root.update-downloading && !root.update-launching;
-                                            height: 34px;
-                                            clicked => { root.action("check-updates"); }
-                                        }
-                                    }
-                                    HorizontalLayout {
-                                        spacing: 8px;
-                                        Button { text: "CNB 发布页"; height: 34px; clicked => { root.action("open-cnb-releases"); } }
-                                        Button { text: "GitHub 发布页"; height: 34px; clicked => { root.action("open-github-releases"); } }
-                                        Rectangle { horizontal-stretch: 1; background: transparent; }
-                                    }
-                                }
-                                if !root.update-managed: HorizontalLayout {
-                                    spacing: 8px;
-                                    Button { text: "CNB 国内发布页"; height: 34px; primary: true; clicked => { root.action("open-cnb-releases"); } }
-                                    Button { text: "GitHub Releases"; height: 34px; clicked => { root.action("open-github-releases"); } }
-                                }
-                            }
-                            SectionLabel { text: "更新偏好"; }
-                            ContentCard {
-                                VerticalLayout {
-                                    spacing: 10px;
-                                    HorizontalLayout {
-                                        spacing: 12px;
-                                        alignment: space-between;
-                                        Text {
-                                            text: "每次启动时检查";
-                                            color: SettingsStyle.text;
-                                            font-size: 13px;
-                                            vertical-alignment: center;
-                                        }
-                                        Switch {
-                                            checked <=> root.update-check-on-startup;
-                                            toggled => { root.update-config-changed(); }
-                                        }
-                                    }
-                                    Rectangle { height: 1px; background: SettingsStyle.line; }
-                                    HorizontalLayout {
-                                        spacing: 12px;
-                                        alignment: space-between;
-                                        Text {
-                                            text: "固定时间检查";
-                                            color: SettingsStyle.text;
-                                            font-size: 13px;
-                                            vertical-alignment: center;
-                                        }
-                                        ComboBox {
-                                            width: 168px;
-                                            height: 34px;
-                                            model: ["关闭", "每 1 小时", "每 6 小时", "每 12 小时", "每 24 小时"];
-                                            current-index: root.update-check-interval-hours == 0 ? 0 : root.update-check-interval-hours == 1 ? 1 : root.update-check-interval-hours == 12 ? 3 : root.update-check-interval-hours == 24 ? 4 : 2;
-                                            selected => {
-                                                root.update-check-interval-hours = [0, 1, 6, 12, 24][self.current-index];
-                                                root.update-config-changed();
-                                            }
-                                        }
-                                    }
-                                    Rectangle { height: 1px; background: SettingsStyle.line; }
-                                    HorizontalLayout {
-                                        spacing: 12px;
-                                        alignment: space-between;
-                                        Text {
-                                            text: "更新就绪弹窗通知";
-                                            color: SettingsStyle.text;
-                                            font-size: 13px;
-                                            vertical-alignment: center;
-                                        }
-                                        Switch {
-                                            checked <=> root.update-notify-popup;
-                                            toggled => { root.update-config-changed(); }
-                                        }
-                                    }
-                                    Rectangle { height: 1px; background: SettingsStyle.line; }
-                                    HorizontalLayout {
-                                        spacing: 12px;
-                                        alignment: space-between;
-                                        Text {
-                                            text: "下载线路";
-                                            color: SettingsStyle.text;
-                                            font-size: 13px;
-                                            vertical-alignment: center;
-                                        }
-                                        ComboBox {
-                                            width: 168px;
-                                            height: 34px;
-                                            model: ["智能优选", "CNB 国内源", "GitHub 国际源"];
-                                            current-index: root.update-route-mode == "cnb" ? 1 : root.update-route-mode == "github" ? 2 : 0;
-                                            selected => {
-                                                root.update-route-mode = ["smart", "cnb", "github"][self.current-index];
-                                                root.update-config-changed();
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            ContentCard {
-                                Image { source: @image-url("../../assets/brand/01-Logo/Glide-Dock-Logo-Symbol.svg"); width: 56px; height: 56px; }
-                                Text { text: "Glide-Dock"; color: SettingsStyle.text; font-size: 24px; font-weight: 700; }
-                                BodyText { text: "版本 " + root.app-version; }
-                                BodyText { text: "你拖进去什么，它就有什么。拖入应用、文件或文件夹，建立适合自己的桌面启动栏。"; }
-                                BodyText { text: "设置自动保存，由 Dock 主程序统一管理。关闭设置不会退出 Dock。"; }
-                                Button { text: "打开配置文件夹"; height: 34px; clicked => { root.action("open-config"); } }
-                                BodyText { text: "开源许可：MIT OR Apache-2.0"; }
-                            }
-                            ContentCard { AboutSlint { preferred-height: 80px; } }
+                        Rectangle { vertical-stretch: 1; background: transparent; }
+                        VerticalLayout {
+                            padding-left: 6px;
+                            spacing: 2px;
+                            if !root.short-window: BodyText { text: "改动自动保存并应用到 Dock"; }
+                            BodyText { text: "v" + root.app-version; }
                         }
                     }
                 }
-                Rectangle { height: 1px; background: SettingsStyle.line; }
-                BodyText { text: root.status-message; height: self.preferred-height; overflow: elide; }
+                Rectangle { width: 1px; background: SettingsStyle.line; animate background { duration: SettingsStyle.color-duration; easing: ease-out; } }
+                VerticalLayout {
+                    spacing: 0px;
+                    VerticalLayout {
+                        padding-top: root.compact ? 18px : 24px;
+                        padding-left: root.compact ? 20px : 28px;
+                        padding-right: root.compact ? 16px : 24px;
+                        padding-bottom: 8px;
+                        spacing: 0px;
+                        vertical-stretch: 1;
+                        Rectangle {
+                            height: header-box.preferred-height;
+                            vertical-stretch: 0;
+                            background: transparent;
+                            header-box := VerticalLayout {
+                                x: 0px;
+                                width: parent.width;
+                                y: root.page-entered ? 0px : 6px;
+                                opacity: root.page-entered ? 1.0 : 0.25;
+                                spacing: 5px;
+                                animate y, opacity { duration: SettingsStyle.nav-duration; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
+                                PageTitle { text: root.page-title; }
+                                BodyText { text: root.page-description; }
+                            }
+                        }
+                        Rectangle { height: 12px; background: transparent; }
+                        settings-scroll := ScrollView {
+                            vertical-stretch: 1;
+                            horizontal-scrollbar-policy: always-off;
+                            content-width: self.width;
+                            VerticalLayout {
+                                padding-top: root.page-entered ? 0px : 10px;
+                                padding-right: 18px;
+                                padding-bottom: 14px;
+                                spacing: 8px;
+                                animate padding-top { duration: SettingsStyle.nav-duration; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
+
+                                if root.page == 0: GeneralPage {
+                                    theme <=> root.theme;
+                                    dock-zh-labels <=> root.dock-zh-labels;
+                                    dock-zh-index <=> root.dock-zh-index;
+                                    dock-en-labels <=> root.dock-en-labels;
+                                    dock-en-index <=> root.dock-en-index;
+                                    settings-zh-labels <=> root.settings-zh-labels;
+                                    settings-zh-index <=> root.settings-zh-index;
+                                    settings-en-labels <=> root.settings-en-labels;
+                                    settings-en-index <=> root.settings-en-index;
+                                    font-library-items: root.font-library-items;
+                                    font-manage-busy: root.font-manage-busy;
+                                    font-manage-active-id: root.font-manage-active-id;
+                                    font-manage-progress: root.font-manage-progress;
+                                    font-manage-status: root.font-manage-status;
+                                    font-manage-requires-uac: root.font-manage-requires-uac;
+                                    startup-enabled <=> root.startup-enabled;
+                                    startup-mode <=> root.startup-mode;
+                                    layer <=> root.layer;
+                                    settings-changed => { root.settings-changed(); }
+                                    action(cmd) => { root.action(cmd); }
+                                    dock-zh-selected(idx) => { root.dock-zh-selected(idx); }
+                                    dock-en-selected(idx) => { root.dock-en-selected(idx); }
+                                    settings-zh-selected(idx) => { root.settings-zh-selected(idx); }
+                                    settings-en-selected(idx) => { root.settings-en-selected(idx); }
+                                    font-download(id) => { root.font-download(id); }
+                                    font-remove(id) => { root.font-remove(id); }
+                                }
+                                if root.page == 1: AppearancePage {
+                                    accent <=> root.accent;
+                                    frosted-glass <=> root.frosted-glass;
+                                    dock-opacity <=> root.dock-opacity;
+                                    gpu-acceleration <=> root.gpu-acceleration;
+                                    icon-size <=> root.icon-size;
+                                    spacing-val <=> root.spacing;
+                                    dock-padding <=> root.dock-padding;
+                                    corner-radius <=> root.corner-radius;
+                                    edge-margin <=> root.edge-margin;
+                                    monitor-offset <=> root.monitor-offset;
+                                    settings-changed => { root.settings-changed(); }
+                                }
+                                if root.page == 2: BehaviorPage {
+                                    magnification <=> root.magnification;
+                                    launch-animation <=> root.launch-animation;
+                                    show-tooltips <=> root.show-tooltips;
+                                    show-running-indicator <=> root.show-running-indicator;
+                                    settings-changed => { root.settings-changed(); }
+                                }
+                                if root.page == 3: MotionPage {
+                                    motion-enabled <=> root.motion-enabled;
+                                    respect-reduced-motion <=> root.respect-reduced-motion;
+                                    hover-preset <=> root.hover-preset;
+                                    launch-preset <=> root.launch-preset;
+                                    max-scale <=> root.max-scale;
+                                    hover-ms <=> root.hover-ms;
+                                    elasticity <=> root.elasticity;
+                                    range-slots <=> root.range-slots;
+                                    magnification: root.magnification;
+                                    launch-animation: root.launch-animation;
+                                    settings-changed => { root.settings-changed(); }
+                                    action(cmd) => { root.action(cmd); }
+                                }
+                                if root.page == 4: DiagnosticsPage {
+                                    app-version: root.app-version;
+                                    diag-version: root.diag-version;
+                                    diag-pid: root.diag-pid;
+                                    diag-memory: root.diag-memory;
+                                    diag-privilege: root.diag-privilege;
+                                    diag-uac: root.diag-uac;
+                                    diag-guard: root.diag-guard;
+                                    diag-explorer-pid: root.diag-explorer-pid;
+                                    diag-startup: root.diag-startup;
+                                    diag-compatibility: root.diag-compatibility;
+                                    diag-dock-zh-font: root.diag-dock-zh-font;
+                                    diag-dock-en-font: root.diag-dock-en-font;
+                                    diag-exe-path: root.diag-exe-path;
+                                    diag-config-path: root.diag-config-path;
+                                    diag-log-dir: root.diag-log-dir;
+                                    diag-shortcut: root.diag-shortcut;
+                                    action(cmd) => { root.action(cmd); }
+                                }
+                                if root.page == 5: AboutPage {
+                                    app-version: root.app-version;
+                                    update-managed: root.update-managed;
+                                    update-checking: root.update-checking;
+                                    update-downloading: root.update-downloading;
+                                    update-ready: root.update-ready;
+                                    update-launching: root.update-launching;
+                                    update-progress: root.update-progress;
+                                    update-message: root.update-message;
+                                    update-version: root.update-version;
+                                    update-source: root.update-source;
+                                    update-cnb-status: root.update-cnb-status;
+                                    update-github-status: root.update-github-status;
+                                    update-last-check: root.update-last-check;
+                                    update-notes: root.update-notes;
+                                    update-check-on-startup <=> root.update-check-on-startup;
+                                    update-check-interval-hours <=> root.update-check-interval-hours;
+                                    update-notify-popup <=> root.update-notify-popup;
+                                    update-route-mode <=> root.update-route-mode;
+                                    action(cmd) => { root.action(cmd); }
+                                    update-config-changed => { root.update-config-changed(); }
+                                }
+                            }
+                        }
+                    }
+                    Rectangle { height: 1px; background: SettingsStyle.line; animate background { duration: SettingsStyle.color-duration; easing: ease-out; } }
+                    Rectangle {
+                        height: 36px;
+                        background: SettingsStyle.canvas;
+                        animate background { duration: SettingsStyle.color-duration; easing: ease-out; }
+                        HorizontalLayout {
+                            padding-left: root.compact ? 20px : 28px;
+                            padding-right: root.compact ? 16px : 24px;
+                            spacing: 8px;
+                            VerticalLayout {
+                                alignment: center;
+                                Rectangle {
+                                    width: 7px;
+                                    height: 7px;
+                                    border-radius: 3.5px;
+                                    background: #10b981;
+                                }
+                            }
+                            BodyText {
+                                text: root.status-message;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                        }
+                    }
+                }
             }
         }
     }

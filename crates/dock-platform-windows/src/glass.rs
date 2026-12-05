@@ -353,6 +353,10 @@ impl GlassBackdrop {
 
 impl Drop for GlassBackdrop {
     fn drop(&mut self) {
+        // Detach the composition target before its HWND disappears.
+        let _ = self
+            ._target
+            .SetRoot(None::<&windows::UI::Composition::Visual>);
         if !self.hwnd.is_invalid() {
             unsafe {
                 let _ = DestroyWindow(self.hwnd);

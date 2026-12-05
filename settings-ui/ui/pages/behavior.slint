@@ -1,0 +1,22 @@
+import { AccentSwitch, BodyText, ContentCard, SectionLabel, SettingCard } from "../components.slint";
+import { SettingsStyle } from "../styles.slint";
+
+export component BehaviorPage inherits VerticalLayout {
+    in-out property <bool> magnification;
+    in-out property <bool> launch-animation;
+    in-out property <bool> show-tooltips;
+    in-out property <bool> show-running-indicator;
+
+    callback settings-changed();
+
+    spacing: 8px;
+    SectionLabel { text: "交互反馈"; }
+    SettingCard { title: "悬停放大"; description: "鼠标移到图标上时，平滑放大当前和邻近图标。"; control-width: 52px; stacked: false; AccentSwitch { accessible-label: "悬停放大"; checked <=> root.magnification; toggled => { root.settings-changed(); } } }
+    SettingCard { title: "应用启动动画"; description: "启动应用时播放动画页中选定的效果。"; control-width: 52px; stacked: false; AccentSwitch { accessible-label: "应用启动动画"; checked <=> root.launch-animation; toggled => { root.settings-changed(); } } }
+    SettingCard { title: "悬停时显示名称"; description: "鼠标停在图标上时显示应用名称。"; control-width: 52px; stacked: false; AccentSwitch { accessible-label: "悬停时显示名称"; checked <=> root.show-tooltips; toggled => { root.settings-changed(); } } }
+    SettingCard { title: "显示运行状态"; description: "在正在运行的应用图标下显示状态点。"; control-width: 52px; stacked: false; AccentSwitch { accessible-label: "显示运行状态"; checked <=> root.show-running-indicator; toggled => { root.settings-changed(); } } }
+    ContentCard {
+        Text { text: "自动隐藏"; color: SettingsStyle.text; font-size: 14px; font-weight: 600; }
+        BodyText { text: "自动隐藏尚未实现，Dock 目前会持续显示。"; }
+    }
+}

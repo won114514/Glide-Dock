@@ -1,6 +1,6 @@
 //! Small system queries: theme preference, running executables, single instance.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -253,16 +253,22 @@ pub fn animations_enabled() -> bool {
     ok.is_ok() && enabled.as_bool()
 }
 
+#[derive(Default)]
+struct VisibleWindowScan {
+    seen_pids: HashSet<u32>,
+    paths: BTreeSet<String>,
+}
+
 /// Returns the lowercased image paths of processes that own a visible
 /// top-level window.
 #[must_use]
 pub fn visible_window_paths() -> Vec<String> {
-    let mut paths = BTreeSet::new();
-    let pointer = &mut paths as *mut BTreeSet<String> as isize;
+    let mut scan = VisibleWindowScan::default();
+    let pointer = &mut scan as *mut VisibleWindowScan as isize;
     unsafe {
         let _ = EnumWindows(Some(enum_visible_window), LPARAM(pointer));
     }
-    paths.into_iter().collect()
+    scan.paths.into_iter().collect()
 }
 
 unsafe extern "system" fn enum_visible_window(hwnd: HWND, lparam: LPARAM) -> BOOL {
@@ -276,9 +282,12 @@ unsafe extern "system" fn enum_visible_window(hwnd: HWND, lparam: LPARAM) -> BOO
     if pid == 0 {
         return BOOL(1);
     }
+    let scan = unsafe { &mut *(lparam.0 as *mut VisibleWindowScan) };
+    if !scan.seen_pids.insert(pid) {
+        return BOOL(1);
+    }
     if let Some(path) = process_path(pid) {
-        let paths = unsafe { &mut *(lparam.0 as *mut BTreeSet<String>) };
-        paths.insert(path.to_ascii_lowercase());
+        scan.paths.insert(path.to_ascii_lowercase());
     }
     BOOL(1)
 }
@@ -293,33 +302,38 @@ pub fn has_visible_window(path: &str) -> bool {
     if target.is_empty() {
         return false;
     }
-    let target = Path::new(target);
     visible_window_paths()
         .iter()
-        .any(|visible| paths_match(target, Path::new(visible)))
+        .any(|visible| paths_match(target, visible))
 }
 
-fn paths_match(target: &Path, visible: &Path) -> bool {
-    if target
-        .to_string_lossy()
-        .eq_ignore_ascii_case(&visible.to_string_lossy())
-    {
+/// Returns `true` when `target` and `visible` refer to the same executable,
+/// accounting for packaged `WindowsApps` aliases sharing the same file name.
+#[must_use]
+pub fn paths_match(target: &str, visible: &str) -> bool {
+    let target = target.trim();
+    let visible = visible.trim();
+    if target.is_empty() || visible.is_empty() {
+        return false;
+    }
+    if target.eq_ignore_ascii_case(visible) {
         return true;
     }
-    let same_name = target
+    let same_name = Path::new(target)
         .file_name()
-        .zip(visible.file_name())
+        .zip(Path::new(visible).file_name())
         .is_some_and(|(a, b)| {
             a.to_string_lossy()
                 .eq_ignore_ascii_case(&b.to_string_lossy())
         });
-    same_name
-        && (is_packaged_path(&target.to_string_lossy())
-            || is_packaged_path(&visible.to_string_lossy()))
+    same_name && (is_packaged_path(target) || is_packaged_path(visible))
 }
 
 fn is_packaged_path(path: &str) -> bool {
-    path.to_ascii_lowercase().contains("\\windowsapps\\")
+    const NEEDLE: &[u8] = b"\\windowsapps\\";
+    path.as_bytes()
+        .windows(NEEDLE.len())
+        .any(|window| window.eq_ignore_ascii_case(NEEDLE))
 }
 
 /// Finds a top-level window by its exact title.
@@ -541,5 +555,18 @@ mod tests {
         let _ = is_builtin_administrator();
         let _ = is_admin_approval_mode_enabled();
         let _ = is_builtin_admin_without_approval();
+    }
+
+    #[test]
+    fn paths_match_handles_exact_and_packaged_paths() {
+        assert!(paths_match(
+            "C:\\Windows\\System32\\notepad.exe",
+            "c:\\windows\\system32\\Notepad.exe"
+        ));
+        assert!(paths_match(
+            "C:\\Program Files\\WindowsApps\\Foo\\app.exe",
+            "C:\\Custom\\app.exe"
+        ));
+        assert!(!paths_match("C:\\A\\app.exe", "C:\\B\\app.exe"));
     }
 }

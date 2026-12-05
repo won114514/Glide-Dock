@@ -15,6 +15,9 @@ pub struct DockFrame {
     pub commands: Vec<DrawCommand>,
     /// Interactive geometry, independent of effects and composited opacity.
     pub hit_shapes: Vec<HitShape>,
+    /// Optional rounded dock background filled with alpha=1 on CPU layered
+    /// surfaces so `UpdateLayeredWindow` hit-tests native glass interiors.
+    pub native_glass_dock: Option<(Rect, f32)>,
 }
 
 /// One rounded rectangle in the input mask.
@@ -87,7 +90,8 @@ pub enum DrawCommand {
         color: Color,
     },
     Polygon {
-        points: Vec<(f32, f32)>,
+        points: [(f32, f32); 4],
+        len: u8,
         color: Color,
     },
     Glow {
@@ -130,6 +134,7 @@ impl DockFrame {
             height,
             commands: Vec::new(),
             hit_shapes: Vec::new(),
+            native_glass_dock: None,
         }
     }
 
@@ -199,8 +204,18 @@ impl DockFrame {
     }
 
     pub(crate) fn filled_polygon(&mut self, points: &[(f32, f32)], color: Color) {
+        if points.len() < 3 || points.len() > 4 {
+            debug_assert!(
+                points.len() <= 4,
+                "DrawCommand::Polygon supports up to 4 vertices"
+            );
+            return;
+        }
+        let mut storage = [(0.0, 0.0); 4];
+        storage[..points.len()].copy_from_slice(points);
         self.commands.push(DrawCommand::Polygon {
-            points: points.to_vec(),
+            points: storage,
+            len: points.len() as u8,
             color,
         });
     }

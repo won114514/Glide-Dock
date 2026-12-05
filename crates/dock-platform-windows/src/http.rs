@@ -1,8 +1,8 @@
 //! Shared WinHTTP HTTPS client and SHA-256 verification helpers for release assets.
 
 use std::ffi::c_void;
-use std::fs;
-use std::io::Read;
+use std::fs::{self, File};
+use std::io::{BufWriter, Read, Write};
 use std::path::Path;
 
 use sha2::{Digest, Sha256};
@@ -44,17 +44,14 @@ impl Drop for WinHttpHandle {
     }
 }
 
-/// Fetches an allowlisted HTTPS resource completely into memory up to `maximum` bytes.
-pub fn http_get(url: &str, maximum: usize) -> Result<Vec<u8>, String> {
-    http_get_with_progress(url, maximum, |_, _| {})
+struct OpenHttpsStream {
+    _session: WinHttpHandle,
+    _connection: WinHttpHandle,
+    request: WinHttpHandle,
+    total: u64,
 }
 
-/// Fetches an allowlisted HTTPS resource with `(received, total)` progress notifications.
-pub fn http_get_with_progress(
-    url: &str,
-    maximum: usize,
-    mut progress: impl FnMut(u64, u64),
-) -> Result<Vec<u8>, String> {
+fn open_https_stream(url: &str, maximum: usize) -> Result<OpenHttpsStream, String> {
     let (host, path) = split_https_url(url)?;
     let agent = wide(&format!("Glide-Dock/{}", env!("CARGO_PKG_VERSION")));
     let host_wide = wide(host);
@@ -115,9 +112,9 @@ pub fn http_get_with_progress(
         )
         .map_err(|error| format!("无法限制 HTTPS 重定向策略：{error}"))?;
     }
-    let headers = if host == "api.github.com" {
+    let headers = if host.eq_ignore_ascii_case("api.github.com") {
         "Accept: application/vnd.github+json\r\nUser-Agent: Glide-Dock\r\nAccept-Encoding: identity\r\n"
-    } else if host == "cnb.cool" && !path.contains("/releases/download/") {
+    } else if host.eq_ignore_ascii_case("cnb.cool") && !path.contains("/releases/download/") {
         "Accept: text/html\r\nAccept-Encoding: identity\r\n"
     } else {
         "Accept: application/octet-stream, */*\r\nAccept-Encoding: identity\r\n"
@@ -173,13 +170,32 @@ pub fn http_get_with_progress(
     if total > maximum as u64 {
         return Err("下载文件超过允许大小".into());
     }
+    Ok(OpenHttpsStream {
+        _session: session,
+        _connection: connection,
+        request,
+        total,
+    })
+}
 
-    let mut data = Vec::with_capacity((total as usize).min(maximum));
+/// Fetches an allowlisted HTTPS resource completely into memory up to `maximum` bytes.
+pub fn http_get(url: &str, maximum: usize) -> Result<Vec<u8>, String> {
+    http_get_with_progress(url, maximum, |_, _| {})
+}
+
+/// Fetches an allowlisted HTTPS resource with `(received, total)` progress notifications.
+pub fn http_get_with_progress(
+    url: &str,
+    maximum: usize,
+    mut progress: impl FnMut(u64, u64),
+) -> Result<Vec<u8>, String> {
+    let stream = open_https_stream(url, maximum)?;
+    let mut data = Vec::with_capacity((stream.total as usize).min(maximum));
     let mut received = 0u64;
     loop {
         let mut available = 0u32;
         unsafe {
-            WinHttpQueryDataAvailable(request.0, &mut available)
+            WinHttpQueryDataAvailable(stream.request.0, &mut available)
                 .map_err(|error| format!("读取下载数据失败：{error}"))?;
         }
         if available == 0 {
@@ -193,7 +209,7 @@ pub fn http_get_with_progress(
         let mut read = 0u32;
         unsafe {
             WinHttpReadData(
-                request.0,
+                stream.request.0,
                 data[start..].as_mut_ptr().cast(),
                 available,
                 &mut read,
@@ -202,12 +218,87 @@ pub fn http_get_with_progress(
         }
         data.truncate(start + read as usize);
         received += u64::from(read);
-        progress(received, total);
+        progress(received, stream.total);
     }
-    if total > 0 && received != total {
+    if stream.total > 0 && received != stream.total {
         return Err("下载内容长度与服务器声明不一致".into());
     }
     Ok(data)
+}
+
+/// Streams an allowlisted HTTPS resource directly to `dest` without buffering
+/// the entire payload in RAM, computing lowercase hex SHA-256 on the fly.
+pub fn http_download_to_file_with_progress(
+    url: &str,
+    dest: &Path,
+    maximum: usize,
+    mut progress: impl FnMut(u64, u64),
+) -> Result<(u64, String), String> {
+    let stream = open_https_stream(url, maximum)?;
+    if let Some(parent) = dest.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|error| format!("创建下载目录失败：{error}"))?;
+    }
+    let file = File::create(dest).map_err(|error| format!("创建下载文件失败：{error}"))?;
+    let mut writer = BufWriter::new(file);
+    let mut digest = Sha256::new();
+    let mut buffer = vec![0u8; 64 * 1024];
+    let mut received = 0u64;
+
+    let result = (|| -> Result<(u64, String), String> {
+        loop {
+            let mut available = 0u32;
+            unsafe {
+                WinHttpQueryDataAvailable(stream.request.0, &mut available)
+                    .map_err(|error| format!("读取下载数据失败：{error}"))?;
+            }
+            if available == 0 {
+                break;
+            }
+            let mut remaining = available as usize;
+            if received.saturating_add(remaining as u64) > maximum as u64 {
+                return Err("下载文件超过允许大小".into());
+            }
+            while remaining > 0 {
+                let to_read = remaining.min(buffer.len());
+                let mut read = 0u32;
+                unsafe {
+                    WinHttpReadData(
+                        stream.request.0,
+                        buffer[..to_read].as_mut_ptr().cast(),
+                        to_read as u32,
+                        &mut read,
+                    )
+                    .map_err(|error| format!("读取下载数据失败：{error}"))?;
+                }
+                if read == 0 {
+                    break;
+                }
+                let slice = &buffer[..read as usize];
+                writer
+                    .write_all(slice)
+                    .map_err(|error| format!("写入下载文件失败：{error}"))?;
+                digest.update(slice);
+                received += u64::from(read);
+                remaining -= read as usize;
+                progress(received, stream.total);
+            }
+        }
+        writer
+            .flush()
+            .map_err(|error| format!("刷新下载文件失败：{error}"))?;
+        if stream.total > 0 && received != stream.total {
+            return Err("下载内容长度与服务器声明不一致".into());
+        }
+        Ok((received, hex_lower(&digest.finalize())))
+    })();
+
+    if result.is_err() {
+        drop(writer);
+        let _ = fs::remove_file(dest);
+    }
+    result
 }
 
 /// Validates and splits an allowlisted HTTPS release URL into `(host, path_and_query)`.
@@ -218,17 +309,39 @@ pub fn split_https_url(url: &str) -> Result<(&str, &str), String> {
     let (host, path) = remainder
         .split_once('/')
         .ok_or_else(|| "下载地址无效".to_string())?;
-    if !is_allowed_host(host) || path.contains('#') || path.contains(' ') {
+    if !is_allowed_host(host)
+        || path.contains('#')
+        || path.contains(' ')
+        || path.chars().any(char::is_control)
+    {
         return Err("下载地址不在允许的发布域名中".into());
     }
     Ok((host, &remainder[host.len()..]))
 }
 
+/// `true` for a plain DNS name: ASCII letters, digits, `-` and single dots.
+/// Rejects userinfo (`@`), ports (`:`), whitespace and empty labels so a URL
+/// cannot smuggle a different authority past the allowlist.
+fn is_valid_dns_host(host: &str) -> bool {
+    !host.is_empty()
+        && host.len() <= 253
+        && !host.starts_with(['.', '-'])
+        && !host.ends_with(['.', '-'])
+        && !host.contains("..")
+        && host
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'.')
+}
+
 /// Returns `true` when `host` is an official GitHub / CNB release or object CDN domain.
 #[must_use]
 pub fn is_allowed_host(host: &str) -> bool {
+    if !is_valid_dns_host(host) {
+        return false;
+    }
+    let host = host.to_ascii_lowercase();
     matches!(
-        host,
+        host.as_str(),
         "api.github.com"
             | "github.com"
             | "api.cnb.cool"
@@ -326,5 +439,39 @@ mod tests {
         assert!(is_allowed_host("objects.githubusercontent.com"));
         assert!(!is_allowed_host("evil-cnb.cool"));
         assert!(!is_allowed_host("attacker.invalid"));
+    }
+
+    #[test]
+    fn host_matching_is_case_insensitive_and_rejects_authority_tricks() {
+        assert!(is_allowed_host("GitHub.COM"));
+        for url in [
+            "https://github.com@evil.example/x",
+            "https://evil.example@github.com/x",
+            "https://github.com:8443/x",
+            "https://github..com/x",
+            "https://.github.com/x",
+            "https://github.com./x",
+            "https://github.com/a b",
+            "https://github.com/a\u{7}b",
+            "http://github.com/x",
+        ] {
+            assert!(split_https_url(url).is_err(), "{url} must be rejected");
+        }
+        assert!(split_https_url("https://github.com/a/b?c=d").is_ok());
+    }
+
+    #[test]
+    fn streaming_download_rejects_disallowed_url_without_creating_file() {
+        let dest = crate::test_data_dir().join("glide-dock-http-disallowed-test.bin");
+        let _ = fs::remove_file(&dest);
+        let err = http_download_to_file_with_progress(
+            "https://attacker.invalid/file.exe",
+            &dest,
+            1024,
+            |_, _| {},
+        )
+        .unwrap_err();
+        assert!(!err.is_empty());
+        assert!(!dest.exists());
     }
 }

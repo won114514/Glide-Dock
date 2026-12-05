@@ -169,7 +169,7 @@ mod tests {
     }
     impl Fixture {
         fn new() -> Self {
-            let directory = std::env::temp_dir().join(format!(
+            let directory = crate::test_data_dir().join(format!(
                 "Glide-Dock-identity-test-{}-{}",
                 std::process::id(),
                 super::super::unique_nanos()

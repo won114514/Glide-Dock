@@ -12,7 +12,6 @@ Thumbs.db
 
 # Local runtime artifacts
 preview/demo-config.json
-settings-window.txt
 preview/*.txt
 preview/app-*.txt
 preview/live-*.png

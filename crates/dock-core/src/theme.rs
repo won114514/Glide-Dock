@@ -227,16 +227,26 @@ pub struct Palette {
     pub tooltip_border: Color,
     /// Tooltip text.
     pub tooltip_text: Color,
-    /// Context menu background.
+    /// Context menu background (top gradient stop).
     pub menu_bg: Color,
+    /// Context menu background (bottom gradient stop).
+    pub menu_bg_bottom: Color,
     /// Context menu border.
     pub menu_border: Color,
+    /// Context menu inner top highlight.
+    pub menu_highlight: Color,
+    /// Context menu hovered row border.
+    pub menu_hover_border: Color,
+    /// Context menu pressed row fill.
+    pub menu_pressed: Color,
     /// Context menu icon color.
     pub menu_icon: Color,
     /// Context menu text.
     pub menu_text: Color,
     /// Danger action text.
     pub danger: Color,
+    /// Danger action hover background.
+    pub danger_hover_bg: Color,
     /// Separator line inside menus.
     pub separator: Color,
     /// Empty state dashed border.
@@ -276,7 +286,7 @@ impl Palette {
             text_dim: Color::rgba(178, 178, 188, 220),
             text_faint: Color::rgba(138, 138, 150, 190),
             hover: Color::rgba(255, 255, 255, 18),
-            menu_hover: Color::rgba(255, 255, 255, 24),
+            menu_hover: Color::rgba(255, 255, 255, 22),
             pressed: Color::rgba(255, 255, 255, 14),
             accent: Color::rgb(96, 205, 255),
             motion_accent: Color::rgb(96, 205, 255).mix(Color::rgb(167, 139, 250), 0.45),
@@ -284,12 +294,17 @@ impl Palette {
             tooltip_bg: Color::rgba(26, 26, 32, 250),
             tooltip_border: Color::rgba(255, 255, 255, 30),
             tooltip_text: Color::rgba(250, 250, 252, 248),
-            menu_bg: Color::rgba(32, 32, 39, 252),
-            menu_border: Color::rgba(255, 255, 255, 26),
-            menu_icon: Color::rgba(220, 220, 228, 230),
-            menu_text: Color::rgba(242, 242, 246, 246),
-            danger: Color::rgba(255, 122, 122, 250),
-            separator: Color::rgba(255, 255, 255, 20),
+            menu_bg: Color::rgba(42, 43, 52, 238),
+            menu_bg_bottom: Color::rgba(26, 27, 34, 244),
+            menu_border: Color::rgba(255, 255, 255, 32),
+            menu_highlight: Color::rgba(255, 255, 255, 22),
+            menu_hover_border: Color::rgba(255, 255, 255, 18),
+            menu_pressed: Color::rgba(255, 255, 255, 34),
+            menu_icon: Color::rgba(216, 218, 228, 235),
+            menu_text: Color::rgba(244, 245, 248, 248),
+            danger: Color::rgba(255, 126, 126, 252),
+            danger_hover_bg: Color::rgba(232, 68, 68, 46),
+            separator: Color::rgba(255, 255, 255, 22),
             empty_border: Color::rgba(255, 255, 255, 34),
             empty_glyph: Color::rgba(160, 160, 172, 210),
             placeholder: Color::rgb(70, 70, 82),
@@ -313,7 +328,7 @@ impl Palette {
             text_dim: Color::rgba(92, 92, 102, 230),
             text_faint: Color::rgba(128, 128, 138, 210),
             hover: Color::rgba(0, 0, 0, 12),
-            menu_hover: Color::rgba(0, 0, 0, 16),
+            menu_hover: Color::rgba(0, 0, 0, 12),
             pressed: Color::rgba(0, 0, 0, 10),
             accent: Color::rgb(0, 103, 192),
             motion_accent: Color::rgb(0, 103, 192).mix(Color::rgb(124, 58, 237), 0.40),
@@ -321,11 +336,16 @@ impl Palette {
             tooltip_bg: Color::rgba(252, 252, 255, 252),
             tooltip_border: Color::rgba(0, 0, 0, 22),
             tooltip_text: Color::rgba(24, 24, 28, 250),
-            menu_bg: Color::rgba(250, 250, 253, 252),
-            menu_border: Color::rgba(0, 0, 0, 24),
-            menu_icon: Color::rgba(60, 60, 68, 235),
-            menu_text: Color::rgba(28, 28, 32, 246),
-            danger: Color::rgba(196, 43, 28, 250),
+            menu_bg: Color::rgba(255, 255, 255, 242),
+            menu_bg_bottom: Color::rgba(242, 244, 249, 244),
+            menu_border: Color::rgba(0, 0, 0, 26),
+            menu_highlight: Color::rgba(255, 255, 255, 235),
+            menu_hover_border: Color::rgba(0, 0, 0, 14),
+            menu_pressed: Color::rgba(0, 0, 0, 20),
+            menu_icon: Color::rgba(62, 65, 76, 238),
+            menu_text: Color::rgba(24, 25, 30, 248),
+            danger: Color::rgba(196, 43, 28, 252),
+            danger_hover_bg: Color::rgba(214, 42, 42, 24),
             separator: Color::rgba(0, 0, 0, 20),
             empty_border: Color::rgba(0, 0, 0, 40),
             empty_glyph: Color::rgba(90, 90, 100, 210),

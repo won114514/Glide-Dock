@@ -13,6 +13,7 @@ use crate::wide;
 pub struct Key(HKEY);
 
 /// Raw value saved for rollback, including its original type.
+#[derive(Clone)]
 pub struct Value(REG_VALUE_TYPE, Vec<u8>);
 
 fn check(status: WIN32_ERROR) -> io::Result<()> {

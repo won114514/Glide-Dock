@@ -14,7 +14,7 @@
 PNG 与 Windows ICO 均从同一份 SVG 直接按目标尺寸渲染，保留透明通道。
 PNG 提供 16、20、24、32、40、48、64、96、128、256、512、1024 像素；ICO 内含 16–256 像素的十个尺寸。
 FullColor 用于默认应用图标，Light/Dark 为背景适配版本；Mono SVG 使用 currentColor。
-05-Source 仅保留 SVG 源文件。01-Logo 中的横版 PNG 从新版 SVG 生成，供 WinUI 安装器使用。
+05-Source 仅保留 SVG 源文件。01-Logo 中的横版 PNG 从新版 SVG 生成，供安装器等界面使用。
 
 ## 重新生成
 
@@ -31,4 +31,4 @@ npm run brand:build -- --browser "C:/Program Files (x86)/Microsoft/Edge/Applicat
 ```
 
 生成脚本同时更新旧设置项目使用的 ICO/PNG，并校验透明角落、黑色边缘和输出尺寸。
-04-Showcase/Glide-Dock-Brand-Preview.png 为当前设计预览，同时用于 WinUI 安装器的欢迎页面。
+04-Showcase/Glide-Dock-Brand-Preview.png 为当前设计预览，供安装器欢迎页与仓库文档展示。

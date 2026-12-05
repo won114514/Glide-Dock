@@ -1,9 +1,10 @@
-#![windows_subsystem = "windows"]
+#![cfg_attr(not(test), windows_subsystem = "windows")]
 
 mod elevation;
 mod engine;
 mod version;
 
+use std::collections::HashMap;
 use std::fs;
 use std::io;
 use std::os::windows::process::CommandExt;
@@ -20,9 +21,6 @@ use serde::{Deserialize, Serialize};
 use tauri::{State, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 use webview2_com::AcceleratorKeyPressedEventHandler;
 use windows::Win32::Foundation::HWND;
-use windows::Win32::Graphics::Dwm::{
-    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DwmSetWindowAttribute,
-};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_F5, VK_MENU, VK_R};
 use windows::Win32::UI::Shell::{
@@ -156,6 +154,7 @@ fn main() {
             default_destination,
             check_destination,
             browse_destination,
+            app_icons,
             start_install,
             start_uninstall,
             operation_status,
@@ -236,15 +235,8 @@ fn create_setup_window(app: &tauri::App) -> tauri::Result<()> {
         }
     })?;
     let handle = window.hwnd()?;
-    // Keep the frame square on Windows 11; older Windows versions are already square.
-    unsafe {
-        let _ = DwmSetWindowAttribute(
-            HWND(handle.0),
-            DWMWA_WINDOW_CORNER_PREFERENCE,
-            std::ptr::from_ref(&DWMWCP_DONOTROUND).cast(),
-            std::mem::size_of_val(&DWMWCP_DONOTROUND) as u32,
-        );
-    }
+    let dark = !dock_platform_windows::prefers_light_theme();
+    dock_platform_windows::apply_dwm_window_chrome(HWND(handle.0), true, dark, true);
     window.show()?;
     Ok(())
 }
@@ -436,6 +428,45 @@ fn choose_folder(owner: HWND) -> windows::core::Result<Option<String>> {
         CoTaskMemFree(Some(display.0.cast()));
     }
     Ok(Some(path?))
+}
+
+#[tauri::command]
+async fn app_icons(
+    paths: Vec<String>,
+    session: State<'_, Session>,
+) -> Result<HashMap<String, String>, String> {
+    if UNINSTALL_ONLY || session.mode != "install" {
+        return Ok(HashMap::new());
+    }
+    let unique: Vec<String> = {
+        let mut seen = std::collections::HashSet::new();
+        paths
+            .into_iter()
+            .filter(|p| !p.trim().is_empty() && seen.insert(p.clone()))
+            .take(64)
+            .collect()
+    };
+    if unique.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let (sender, mut receiver) = tauri::async_runtime::channel(1);
+    std::thread::Builder::new()
+        .name("glide-setup-app-icons".into())
+        .spawn(move || {
+            let _com = dock_platform_windows::ComGuard::sta();
+            let mut result = HashMap::with_capacity(unique.len());
+            for path in unique {
+                if let Ok(image) = dock_platform_windows::extract_icon(&path, 64) {
+                    let url = image.to_png_data_url();
+                    if !url.is_empty() {
+                        result.insert(path, url);
+                    }
+                }
+            }
+            let _ = sender.blocking_send(result);
+        })
+        .map_err(|error| format!("无法提取应用图标：{error}"))?;
+    Ok(receiver.recv().await.unwrap_or_default())
 }
 
 #[tauri::command]
@@ -692,7 +723,7 @@ fn run_operation(request: OperationRequest, token: &str) -> i32 {
                 report_operation_progress(token, &mut current_percent, percent, progress.message);
             })
             .map_err(|error| error.to_string())?;
-            let warnings = if has_fonts {
+            let mut warnings = if has_fonts {
                 engine::install_selected_fonts(
                     &options.install_directory,
                     &options.selected_fonts,
@@ -709,7 +740,7 @@ fn run_operation(request: OperationRequest, token: &str) -> i32 {
             } else {
                 Vec::new()
             };
-            finish_install(&options, token, &mut current_percent)?;
+            finish_install(&options, token, &mut current_percent, &mut warnings)?;
             Ok(warnings)
         })(),
         OperationRequest::Uninstall(request) => (|| {
@@ -806,6 +837,7 @@ fn finish_install(
     options: &InstallOptions,
     token: &str,
     current_percent: &mut u8,
+    warnings: &mut Vec<String>,
 ) -> Result<(), String> {
     if !options.update {
         report_operation_progress(token, current_percent, 80, "正在保存首次启动设置…");
@@ -815,13 +847,16 @@ fn finish_install(
     let executable = options.install_directory.join("glide-dock.exe");
     if options.enable_startup && !options.update {
         report_operation_progress(token, current_percent, 87, "正在设置登录时自动启动…");
-        startup::enable_with_elevation(
+        if let Some(warning) = startup::enable_with_elevation(
             options.startup_mode,
             &executable,
             &dock_storage::config_dir(),
             &elevation::elevate_startup_task,
         )
-        .map_err(|error| format!("程序已安装，但登录启动项未能创建：{error}"))?;
+        .map_err(|error| format!("程序已安装，但登录启动项未能创建：{error}"))?
+        {
+            warnings.push(warning);
+        }
     }
     if options.launch_after_install {
         report_operation_progress(token, current_percent, 94, "正在启动 Glide-Dock…");
@@ -869,8 +904,32 @@ fn valid_token(token: &str) -> bool {
             .all(|byte| byte.is_ascii_digit() || byte == b'-')
 }
 
+#[cfg(test)]
+pub(crate) fn test_data_dir() -> PathBuf {
+    // Keep test files inside the workspace so restrictive build sandboxes
+    // (which deny writes to %TEMP%) can still run the suite.
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("workspace root exists")
+        .join("target")
+        .join("test-data");
+    let _ = fs::create_dir_all(&dir);
+    dir
+}
+
+fn status_dir() -> PathBuf {
+    #[cfg(test)]
+    {
+        test_data_dir()
+    }
+    #[cfg(not(test))]
+    {
+        std::env::temp_dir()
+    }
+}
+
 fn status_path(token: &str) -> PathBuf {
-    std::env::temp_dir().join(format!("Glide-Dock-Setup-{token}.json"))
+    status_dir().join(format!("Glide-Dock-Setup-{token}.json"))
 }
 
 fn write_status(token: &str, status: OperationStatus) -> io::Result<()> {
@@ -909,7 +968,7 @@ mod routing_tests {
     use super::*;
 
     fn request(scope: InstallScope) -> OperationRequest {
-        let directory = std::env::temp_dir().join("Glide-Dock-operation-test-target");
+        let directory = test_data_dir().join("Glide-Dock-operation-test-target");
         if UNINSTALL_ONLY {
             OperationRequest::Uninstall(UninstallRequest {
                 record: InstallRecord {
@@ -1087,7 +1146,7 @@ mod routing_tests {
     #[test]
     fn uninstaller_rejects_install_worker_even_with_direct_arguments() {
         let token = format!("{}-{}", std::process::id(), unique_nanos());
-        let directory = std::env::temp_dir().join(format!("Glide-Dock-rejected-install-{token}"));
+        let directory = test_data_dir().join(format!("Glide-Dock-rejected-install-{token}"));
         assert!(!directory.exists());
         for update in [false, true] {
             let options = InstallOptions {

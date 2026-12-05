@@ -7,8 +7,8 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use dock_core::FontCatalogEntry;
 use dock_core::settings_ipc::SettingsFontManageView;
+use dock_core::{FontCatalogEntry, LockRecover, ReleaseRouteMode};
 use dock_platform_windows::font_release::{
     FontWorkerAction, RemoteFontManifest, apply_with_optional_elevation,
     download_and_extract_font_with_route, fetch_remote_font_manifest_with_route,
@@ -27,7 +27,7 @@ enum FontTask {
 struct FontManageInner {
     view: SettingsFontManageView,
     manifest: Option<RemoteFontManifest>,
-    route_mode: String,
+    route_mode: ReleaseRouteMode,
     catalog_dirty: bool,
     removed_id: Option<String>,
 }
@@ -40,7 +40,7 @@ pub(super) struct FontManageService {
 }
 
 impl FontManageService {
-    pub(super) fn new(owner: isize, route_mode: &str) -> Self {
+    pub(super) fn new(owner: isize, route_mode: ReleaseRouteMode) -> Self {
         let (tx, rx) = mpsc::channel();
         let requires_uac = Self::check_requires_uac();
         let inner = Arc::new(Mutex::new(FontManageInner {
@@ -56,7 +56,7 @@ impl FontManageService {
                 requires_uac,
             },
             manifest: None,
-            route_mode: route_mode.to_string(),
+            route_mode,
             catalog_dirty: false,
             removed_id: None,
         }));
@@ -67,25 +67,25 @@ impl FontManageService {
         Self { inner, tx, owner }
     }
 
-    pub(super) fn set_route_mode(&self, route_mode: &str) {
-        let mut guard = self.inner.lock().unwrap();
+    pub(super) fn set_route_mode(&self, route_mode: ReleaseRouteMode) {
+        let mut guard = self.inner.lock_recover();
         if guard.route_mode == route_mode {
             return;
         }
-        guard.route_mode = route_mode.to_string();
+        guard.route_mode = route_mode;
         guard.manifest = None;
     }
 
     pub(super) fn snapshot(&self) -> SettingsFontManageView {
         let requires_uac = Self::check_requires_uac();
-        let mut guard = self.inner.lock().unwrap();
+        let mut guard = self.inner.lock_recover();
         guard.view.requires_uac = requires_uac;
         guard.view.clone()
     }
 
     pub(super) fn take_updates(&self) -> (SettingsFontManageView, bool, Option<String>) {
         let requires_uac = Self::check_requires_uac();
-        let mut guard = self.inner.lock().unwrap();
+        let mut guard = self.inner.lock_recover();
         guard.view.requires_uac = requires_uac;
         let dirty = std::mem::take(&mut guard.catalog_dirty);
         let removed_id = guard.removed_id.take();
@@ -94,7 +94,7 @@ impl FontManageService {
 
     pub(super) fn start_download(&self, entry: FontCatalogEntry) {
         {
-            let mut guard = self.inner.lock().unwrap();
+            let mut guard = self.inner.lock_recover();
             if guard.view.busy {
                 return;
             }
@@ -109,7 +109,7 @@ impl FontManageService {
 
     pub(super) fn start_remove(&self, entry: FontCatalogEntry) {
         {
-            let mut guard = self.inner.lock().unwrap();
+            let mut guard = self.inner.lock_recover();
             if guard.view.busy {
                 return;
             }
@@ -147,21 +147,21 @@ fn run_worker(rx: Receiver<FontTask>, inner: Arc<Mutex<FontManageInner>>, owner:
 
 fn handle_download(entry: FontCatalogEntry, inner: &Arc<Mutex<FontManageInner>>, owner: isize) {
     let (cached, route_mode) = {
-        let guard = inner.lock().unwrap();
-        (guard.manifest.clone(), guard.route_mode.clone())
+        let guard = inner.lock_recover();
+        (guard.manifest.clone(), guard.route_mode)
     };
     let remote = {
         if let Some(manifest) = cached {
             Ok(manifest)
         } else {
             update_progress(inner, owner, 5, "正在获取 Release 字体清单…".into());
-            fetch_remote_font_manifest_with_route(env!("CARGO_PKG_VERSION"), &route_mode)
+            fetch_remote_font_manifest_with_route(env!("CARGO_PKG_VERSION"), route_mode)
         }
     };
 
     let remote = match remote {
         Ok(manifest) => {
-            inner.lock().unwrap().manifest = Some(manifest.clone());
+            inner.lock_recover().manifest = Some(manifest.clone());
             manifest
         }
         Err(error) => {
@@ -190,7 +190,7 @@ fn handle_download(entry: FontCatalogEntry, inner: &Arc<Mutex<FontManageInner>>,
         &remote,
         &entry,
         &staging_root,
-        &route_mode,
+        route_mode,
         |source, pct| {
             let mapped = 8 + (u16::from(pct) * 78 / 100) as u8;
             if mapped >= last_notified_pct.saturating_add(3) || pct == 100 {
@@ -291,7 +291,7 @@ fn update_progress(
     status: String,
 ) {
     {
-        let mut guard = inner.lock().unwrap();
+        let mut guard = inner.lock_recover();
         guard.view.progress = progress;
         guard.view.status = status;
     }
@@ -307,7 +307,7 @@ fn finish_task(
     removed_id: Option<String>,
 ) {
     {
-        let mut guard = inner.lock().unwrap();
+        let mut guard = inner.lock_recover();
         guard.view.busy = false;
         guard.view.active_id.clear();
         guard.view.progress = progress;

@@ -2,7 +2,7 @@
 
 除 `11`/`12`/`13`/`14`/`25`/`26`/`27` 外，其余图片由同一个 `dock-render` 渲染器离线生成，再合成到
 一张程序生成的深色/浅色壁纸上，不需要桌面会话即可评审。Dock 图尺寸均为 1440×900；
-特写图从合成结果中裁切。`11`/`12` 是 Dock 进程内 Slint 设置中心的实机截图，尺寸为 1225×900（Windows 缩放 125%）；
+特写图从合成结果中裁切。`11`/`12` 是 Slint 设置中心（`settings-ui`）的实机截图，尺寸为 1225×900（Windows 缩放 125%）；
 `13`/`14` 是 Windows.UI.Composition 毛玻璃的实机截图，尺寸 1000×130。`15`–`24` 使用
 与实时 Dock 相同的 `MotionEngine` 采样，分别展示 6 套悬停峰值与 4 套启动关键帧。
 `25`/`26` 为 Fluent UI 安装器首次设置页的浅深主题浏览器截图，尺寸 840×620，应用扫描数据由测试后端提供。`27` 为最终安装包以普通权限打开的原生管理页面截图，Windows 缩放 125%。
@@ -13,8 +13,7 @@
 cargo run -p glide-dock -- --render-preview preview
 ```
 
-设置中心截图使用 `cargo run --release -p glide-dock -- --settings` 打开当前界面后截取。
-旧版 `settings-app` / `setup-app` 已删除，不参与当前发布流程。
+设置中心截图使用 `glide-dock.exe --settings`（或 `cargo run --release -p glide-dock -- --settings`）打开当前界面后截取。
 
 | 文件 | 说明 |
 | --- | --- |

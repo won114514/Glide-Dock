@@ -52,6 +52,7 @@ fn main() {
                     "default_destination",
                     "check_destination",
                     "browse_destination",
+                    "app_icons",
                     "start_install",
                     "start_uninstall",
                     "operation_status",

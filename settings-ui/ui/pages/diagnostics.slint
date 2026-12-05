@@ -1,0 +1,72 @@
+import { BodyText, ContentCard, DiagRow, DockButton, SectionLabel, StatusBadge } from "../components.slint";
+import { SettingsStyle } from "../styles.slint";
+
+export component DiagnosticsPage inherits VerticalLayout {
+    in property <string> app-version;
+    in property <string> diag-version;
+    in property <string> diag-pid;
+    in property <string> diag-memory;
+    in property <string> diag-privilege;
+    in property <string> diag-uac;
+    in property <string> diag-guard;
+    in property <string> diag-explorer-pid;
+    in property <string> diag-startup;
+    in property <string> diag-compatibility;
+    in property <string> diag-dock-zh-font;
+    in property <string> diag-dock-en-font;
+    in property <string> diag-exe-path;
+    in property <string> diag-config-path;
+    in property <string> diag-log-dir;
+    in property <string> diag-shortcut;
+
+    callback action(string);
+
+    spacing: 8px;
+    SectionLabel { text: "维护工具"; }
+    ContentCard {
+        HorizontalLayout {
+            spacing: 12px;
+            alignment: space-between;
+            Text {
+                text: "运行诊断与目录维护";
+                color: SettingsStyle.text;
+                font-size: 14px;
+                font-weight: 600;
+                vertical-alignment: center;
+            }
+            StatusBadge {
+                text: "实时自动同步";
+                tone: "good";
+            }
+        }
+        BodyText { text: "进入本页后各项运行指标会自动实时更新。关闭设置窗口后即自动释放界面内存与字体资源，Dock 主程序会继续在后台轻量运行。"; }
+        HorizontalLayout {
+            spacing: 8px;
+            DockButton { text: "打开配置目录"; clicked => { root.action("open-config"); } }
+            DockButton { text: "打开日志目录"; clicked => { root.action("open-logs"); } }
+            DockButton { text: "复制诊断报告"; primary: true; clicked => { root.action("copy-diagnostics"); } }
+        }
+    }
+    SectionLabel { text: "运行状态"; }
+    ContentCard {
+        DiagRow { label: "当前版本"; value: "v" + (root.diag-version != "" ? root.diag-version : root.app-version); }
+        DiagRow { label: "主进程 / 内存"; value: "PID " + root.diag-pid + "  ·  工作集 " + root.diag-memory; }
+        DiagRow { label: "守护 / Explorer"; value: "守护进程：" + root.diag-guard + "  ·  Explorer PID：" + root.diag-explorer-pid; }
+        DiagRow { label: "运行权限"; value: root.diag-privilege; divider: false; }
+    }
+    SectionLabel { text: "环境与字体"; }
+    ContentCard {
+        DiagRow { label: "UAC 状态"; value: root.diag-uac; }
+        DiagRow { label: "开机自启"; value: root.diag-startup; }
+        DiagRow { label: "兼容性标记"; value: root.diag-compatibility; }
+        DiagRow { label: "Dock 中文字体"; value: root.diag-dock-zh-font; }
+        DiagRow { label: "Dock 英文字体"; value: root.diag-dock-en-font; divider: false; }
+    }
+    SectionLabel { text: "路径与快捷方式"; }
+    ContentCard {
+        DiagRow { label: "程序路径"; value: root.diag-exe-path; }
+        DiagRow { label: "配置文件"; value: root.diag-config-path; }
+        DiagRow { label: "日志目录"; value: root.diag-log-dir; }
+        DiagRow { label: "开始菜单快捷方式"; value: root.diag-shortcut; divider: false; }
+    }
+}

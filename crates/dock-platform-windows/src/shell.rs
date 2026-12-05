@@ -703,9 +703,8 @@ mod tests {
     #[test]
     fn resolved_lnk_uses_direct_exe_launch() {
         let _com = ComGuard::sta();
-        let directory = Path::new("target/temp");
-        let _ = std::fs::create_dir_all(directory);
-        let path = directory.join(format!("glide-dock-launch-type-{}.lnk", std::process::id()));
+        let test_dir = crate::test_data_dir();
+        let path = test_dir.join(format!("glide-dock-launch-type-{}.lnk", std::process::id()));
         let link: IShellLinkW =
             unsafe { CoCreateInstance(&CLSID_SHELL_LINK, None, CLSCTX_INPROC_SERVER) }
                 .expect("shell link");

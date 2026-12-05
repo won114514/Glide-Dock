@@ -1,3 +1,5 @@
+import { SettingsStyle } from "styles.slint";
+
 component CaptionGlyph inherits Path {
     in property <color> foreground;
     width: 16px;
@@ -6,8 +8,9 @@ component CaptionGlyph inherits Path {
     viewbox-height: 16;
     fill: transparent;
     stroke: root.foreground;
-    stroke-width: 1px;
+    stroke-width: 1.15px;
     accessible-role: none;
+    animate stroke { duration: SettingsStyle.fast-duration; easing: ease-out; }
 }
 
 export component CaptionButton inherits Rectangle {
@@ -24,9 +27,12 @@ export component CaptionButton inherits Rectangle {
     border-radius: 6px;
     border-width: keyboard.has-focus ? 1px : 0px;
     border-color: root.foreground.with-alpha(0.5);
-    background: touch.pressed ? (root.destructive ? #b5222a : root.foreground.with-alpha(0.12))
-        : touch.has-hover ? (root.destructive ? #c42b32 : root.foreground.with-alpha(0.07)) : transparent;
-    animate background { duration: 100ms; }
+    background: touch.pressed
+        ? (root.destructive ? #b22618 : root.foreground.with-alpha(0.12))
+        : touch.has-hover
+            ? (root.destructive ? #c42b1c : root.foreground.with-alpha(0.07))
+            : transparent;
+    animate background { duration: SettingsStyle.fast-duration; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
     forward-focus: keyboard;
     accessible-role: button;
     accessible-label: root.label;
@@ -43,7 +49,10 @@ export component CaptionButton inherits Rectangle {
         if root.icon == "restore": CaptionGlyph { foreground: root.icon-color; commands: "M 5.5 5.5 V 2.5 H 13.5 V 10.5 H 10.5 M 2.5 5.5 H 10.5 V 13.5 H 2.5 Z"; }
         if root.icon == "close": CaptionGlyph { foreground: root.icon-color; commands: "M 3.5 3.5 L 12.5 12.5 M 12.5 3.5 L 3.5 12.5"; }
     }
-    touch := TouchArea { clicked => { root.clicked(); } }
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
     keyboard := FocusScope {
         width: 0px;
         key-pressed(event) => {

@@ -14,6 +14,7 @@
     "allow-default-destination",
     "allow-check-destination",
     "allow-browse-destination",
+    "allow-app-icons",
     "allow-start-install",
     "allow-start-uninstall",
     "allow-operation-status",

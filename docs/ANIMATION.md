@@ -7,9 +7,9 @@
 - 布局与放大基数：`crates/dock-core/src/layout.rs`
 - 共享绘制命令与命中几何在 `crates/dock-render/src/frame.rs`
 - Direct2D 绘制、DirectComposition 提交、输入掩码及回退在 `app/src/presenter/`
-- 输入、启动与窗口跟踪接线在 `app/src/app.rs`、`app/src/launcher.rs`
+- 输入、启动与窗口跟踪接线在 `app/src/app/`、`app/src/launcher.rs`
 - 帧调度在 `app/src/render_loop.rs`，刷新率查询在 `crates/dock-platform-windows/src/monitor.rs`
-- 设置中心在 `app/src/app/settings.rs`、`app/ui/settings.slint`
+- 设置中心在 `app/src/app/settings.rs`、`settings-ui/`
 
 ## 1. 配置
 
@@ -199,7 +199,7 @@ current += (1-exp(-dt/τ))·(target-current)   τ = 35ms 放大 / 50ms 缩小
 
 ## 8. 设置中心
 
-内置 Slint 设置中心的“动画”页提供以下控件。
+`settings-ui` 设置中心的“动画”页提供以下控件。
 
 - 6 个悬停预设与 4 个启动预设的下拉选择；
 - 最大放大倍率、动画时长、弹性强度、影响范围滑杆；
@@ -207,7 +207,7 @@ current += (1-exp(-dt/τ))·(target-current)   τ = 35ms 放大 / 50ms 缩小
 - 推荐搭配提示（不强制）；
 - “复制动画配置”：把 `motion` 对象序列化为缩进 JSON 写入剪贴板。
 
-设置改动通过进程内命令队列实时发送给 Dock。Dock 写入 `config.json`，配置落盘使用 300 ms 防抖。
+设置改动通过 `WM_COPYDATA` IPC 实时发送给 Dock（`glide-dock.exe` 作为配置唯一写者写入 `config.json`，配置落盘使用 300 ms 防抖）。
 动画预览以桌面 Dock 的实时效果为准。
 
 ## 9. 验证

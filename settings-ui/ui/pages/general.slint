@@ -1,0 +1,120 @@
+import { ComboBox } from "std-widgets.slint";
+import {
+    AccentSwitch, BodyText, ContentCard, DockButton, FontCatalogItem, FontLibraryCard,
+    FontPairCard, SectionLabel, SettingCard,
+} from "../components.slint";
+
+export component GeneralPage inherits VerticalLayout {
+    in-out property <string> theme;
+    in-out property <[string]> dock-zh-labels;
+    in-out property <int> dock-zh-index;
+    in-out property <[string]> dock-en-labels;
+    in-out property <int> dock-en-index;
+    in-out property <[string]> settings-zh-labels;
+    in-out property <int> settings-zh-index;
+    in-out property <[string]> settings-en-labels;
+    in-out property <int> settings-en-index;
+    in property <[FontCatalogItem]> font-library-items;
+    in property <bool> font-manage-busy;
+    in property <string> font-manage-active-id;
+    in property <float> font-manage-progress;
+    in property <string> font-manage-status;
+    in property <bool> font-manage-requires-uac;
+    in-out property <bool> startup-enabled;
+    in-out property <string> startup-mode;
+    in-out property <string> layer;
+
+    callback settings-changed();
+    callback action(string);
+    callback dock-zh-selected(int);
+    callback dock-en-selected(int);
+    callback settings-zh-selected(int);
+    callback settings-en-selected(int);
+    callback font-download(string);
+    callback font-remove(string);
+
+    spacing: 8px;
+    SectionLabel { text: "个性化"; }
+    SettingCard {
+        title: "颜色主题";
+        description: "跟随 Windows，或固定使用浅色、深色。";
+        ComboBox {
+            height: 34px;
+            model: ["跟随系统", "浅色", "深色"];
+            current-index: root.theme == "system" ? 0 : root.theme == "light" ? 1 : 2;
+            selected => { root.theme = ["system", "light", "dark"][self.current-index]; root.settings-changed(); }
+        }
+    }
+    FontPairCard {
+        title: "Dock 字体（中英独立搭配）";
+        description: "分别控制 Dock 悬停提示、右键菜单与托盘菜单中的中文及英文/数字字体，与下方设置窗口字体相互独立。";
+        zh-labels: root.dock-zh-labels;
+        zh-index: root.dock-zh-index;
+        en-labels: root.dock-en-labels;
+        en-index: root.dock-en-index;
+        zh-selected(idx) => { root.dock-zh-selected(idx); }
+        en-selected(idx) => { root.dock-en-selected(idx); }
+    }
+    FontPairCard {
+        title: "设置窗口字体（中英独立搭配）";
+        description: "分别控制设置中心与提示弹窗中的中文及英文/数字字体，实时生效。";
+        zh-labels: root.settings-zh-labels;
+        zh-index: root.settings-zh-index;
+        en-labels: root.settings-en-labels;
+        en-index: root.settings-en-index;
+        zh-selected(idx) => { root.settings-zh-selected(idx); }
+        en-selected(idx) => { root.settings-en-selected(idx); }
+    }
+    FontLibraryCard {
+        items: root.font-library-items;
+        busy: root.font-manage-busy;
+        active-id: root.font-manage-active-id;
+        progress: root.font-manage-progress;
+        status: root.font-manage-status;
+        requires-uac: root.font-manage-requires-uac;
+        download-font(id) => { root.font-download(id); }
+        remove-font(id) => { root.font-remove(id); }
+    }
+    SectionLabel { text: "启动与窗口"; }
+    SettingCard {
+        title: "开机自启动";
+        description: "登录 Windows 后自动打开 Dock。";
+        control-width: 52px;
+        stacked: false;
+        AccentSwitch {
+            accessible-label: "开机自启动";
+            checked <=> root.startup-enabled;
+            toggled => { root.action(self.checked ? "startup-enable" : "startup-disable"); }
+        }
+    }
+    SettingCard {
+        title: "启动方式";
+        description: "计划任务启动更快；未授权时自动改用兼容方式。";
+        ComboBox {
+            height: 34px;
+            model: ["计划任务（推荐）", "兼容方式（注册表）"];
+            current-index: root.startup-mode == "task" ? 0 : 1;
+            selected => { root.startup-mode = self.current-index == 0 ? "task" : "run"; root.action(root.startup-enabled ? "startup-update" : "startup-mode"); }
+        }
+    }
+    SettingCard {
+        title: "Dock 层级";
+        description: "控制 Dock 与其他窗口的前后顺序。";
+        ComboBox {
+            height: 34px;
+            model: ["桌面同级", "交互时置顶", "始终置顶"];
+            current-index: root.layer == "desktop" ? 0 : root.layer == "dynamic" ? 1 : 2;
+            selected => { root.layer = ["desktop", "dynamic", "topmost"][self.current-index]; root.settings-changed(); }
+        }
+    }
+    SectionLabel { text: "配置管理"; }
+    ContentCard {
+        BodyText { text: "配置由 Dock 统一保存。恢复默认会重置外观、行为和动画，保留 Dock 条目。"; }
+        HorizontalLayout {
+            spacing: 8px;
+            DockButton { text: "打开配置文件夹"; clicked => { root.action("open-config"); } }
+            DockButton { text: "重新加载"; clicked => { root.action("reload"); } }
+            DockButton { text: "恢复默认"; clicked => { root.action("reset"); } }
+        }
+    }
+}

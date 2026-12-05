@@ -6,6 +6,7 @@ export component NoticeDialog inherits Window {
     in property <string> kind: "elevated"; // "builtin-admin" | "elevated" | "update-ready"
     in property <string> theme: "system";
     in property <bool> system-dark: false;
+    in property <bool> system-animations: true;
     in property <string> font-id: "noto-sans-sc";
     in property <string> font-family: "Segoe UI";
     in property <length> available-width: 1920px;
@@ -38,8 +39,10 @@ export component NoticeDialog inherits Window {
 
     init => { root.sync-palette(); }
     changed dark-mode => { root.sync-palette(); }
+    changed system-animations => { root.sync-palette(); }
     function sync-palette() {
         SettingsStyle.dark = root.dark-mode;
+        SettingsStyle.animations-enabled = root.system-animations;
         Palette.color-scheme = root.dark-mode ? ColorScheme.dark : ColorScheme.light;
     }
 
@@ -51,14 +54,18 @@ export component NoticeDialog inherits Window {
         background: SettingsStyle.canvas;
         border-color: SettingsStyle.line;
         border-width: 1px;
+        border-radius: 8px;
+        clip: true;
+        animate background, border-color { duration: SettingsStyle.color-duration; easing: ease-out; }
 
         VerticalLayout {
             spacing: 0px;
 
             // Custom frameless title bar
             Rectangle {
-                height: 42px;
+                height: 44px;
                 background: SettingsStyle.sidebar;
+                animate background { duration: SettingsStyle.color-duration; easing: ease-out; }
                 HorizontalLayout {
                     spacing: 0px;
                     WindowMoveArea {
@@ -137,7 +144,8 @@ export component NoticeDialog inherits Window {
                         background: SettingsStyle.surface;
                         border-color: SettingsStyle.line;
                         border-width: 1px;
-                        border-radius: 8px;
+                        border-radius: 10px;
+                        animate background, border-color { duration: SettingsStyle.color-duration; easing: ease-out; }
                         ScrollView {
                             width: 100%;
                             height: 100%;
@@ -213,7 +221,8 @@ export component NoticeDialog inherits Window {
                         background: SettingsStyle.surface;
                         border-color: SettingsStyle.line;
                         border-width: 1px;
-                        border-radius: 8px;
+                        border-radius: 10px;
+                        animate background, border-color { duration: SettingsStyle.color-duration; easing: ease-out; }
 
                         ScrollView {
                             width: 100%;

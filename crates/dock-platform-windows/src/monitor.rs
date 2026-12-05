@@ -51,6 +51,17 @@ pub struct MonitorMetrics {
 #[must_use]
 pub fn metrics_for_window(hwnd: HWND) -> MonitorMetrics {
     let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+    metrics_for_monitor(monitor, Some(hwnd))
+}
+
+/// Reads the work area and DPI for the monitor containing `point`.
+#[must_use]
+pub fn metrics_for_point(point: POINT) -> MonitorMetrics {
+    let monitor = unsafe { MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST) };
+    metrics_for_monitor(monitor, None)
+}
+
+fn metrics_for_monitor(monitor: HMONITOR, hwnd: Option<HWND>) -> MonitorMetrics {
     let mut info = MONITORINFO {
         cbSize: std::mem::size_of::<MONITORINFO>() as u32,
         rcMonitor: RECT::default(),
@@ -79,8 +90,10 @@ pub fn metrics_for_window(hwnd: HWND) -> MonitorMetrics {
     let measured = unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) };
     let dpi = if measured.is_ok() && dpi_x != 0 {
         dpi_x
-    } else {
+    } else if let Some(hwnd) = hwnd {
         unsafe { GetDpiForWindow(hwnd) }
+    } else {
+        96
     };
     let dpi_scale = if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 };
     MonitorMetrics {
@@ -184,6 +197,82 @@ pub fn clamp_window(x: i32, y: i32, width: u32, height: u32, work: WorkArea) -> 
     (x.clamp(work.left, max_x), y.clamp(work.top, max_y))
 }
 
+/// Screen placement for a shadowed popup menu window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MenuPlacement {
+    /// Window outer X coordinate (including transparent shadow margin).
+    pub x: i32,
+    /// Window outer Y coordinate (including transparent shadow margin).
+    pub y: i32,
+    /// `true` when the menu flipped below `anchor_bottom` due to top-edge space.
+    pub flipped: bool,
+}
+
+/// Places a shadowed menu bubble cleanly inside `work`, aligning its visible
+/// card (excluding transparent shadow margins) to the anchor and flipping below
+/// when space above is insufficient.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn place_menu_bubble(
+    anchor_x: i32,
+    anchor_top: i32,
+    anchor_bottom: i32,
+    bubble_offset: (f32, f32),
+    bubble_size: (f32, f32),
+    work: WorkArea,
+    edge_pad: f32,
+) -> MenuPlacement {
+    let pad = edge_pad.max(0.0).round() as i32;
+    let bw = bubble_size.0.ceil().max(1.0) as i32;
+    let bh = bubble_size.1.ceil().max(1.0) as i32;
+    let off_x = bubble_offset.0.round() as i32;
+    let off_y = bubble_offset.1.round() as i32;
+
+    let safe_left = if work.width() > bw + 2 * pad {
+        work.left + pad
+    } else {
+        work.left
+    };
+    let safe_right = if work.width() > bw + 2 * pad {
+        work.right - pad
+    } else {
+        work.right
+    };
+    let safe_top = if work.height() > bh + 2 * pad {
+        work.top + pad
+    } else {
+        work.top
+    };
+    let safe_bottom = if work.height() > bh + 2 * pad {
+        work.bottom - pad
+    } else {
+        work.bottom
+    };
+
+    let ideal_left = anchor_x - bw / 2;
+    let max_left = (safe_right - bw).max(safe_left);
+    let bubble_left = ideal_left.clamp(safe_left, max_left);
+
+    let above_top = anchor_top - bh;
+    let below_top = anchor_bottom;
+    let max_top = (safe_bottom - bh).max(safe_top);
+    let (bubble_top, flipped) = if above_top >= safe_top {
+        (above_top.min(max_top), false)
+    } else if below_top + bh <= safe_bottom {
+        (below_top.max(safe_top), true)
+    } else if (anchor_top - safe_top) >= (safe_bottom - anchor_bottom) {
+        (above_top.clamp(safe_top, max_top), false)
+    } else {
+        (below_top.clamp(safe_top, max_top), true)
+    };
+
+    MenuPlacement {
+        x: bubble_left - off_x,
+        y: bubble_top - off_y,
+        flipped,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -216,5 +305,20 @@ mod tests {
         assert_eq!((x, y), (0, 0));
         let (x, y) = clamp_window(3000, 3000, 200, 100, work());
         assert_eq!((x, y), (1720, 940));
+    }
+
+    #[test]
+    fn menu_bubble_aligns_visible_edges_and_flips_near_top() {
+        // 22px shadow margin, 180x140 visible bubble, 8px edge pad.
+        let placed = place_menu_bubble(10, 900, 960, (22.0, 22.0), (180.0, 140.0), work(), 8.0);
+        // Visible bubble left should stop at work.left + 8 = 8, so window x = 8 - 22 = -14.
+        assert_eq!(placed.x + 22, 8);
+        assert!(!placed.flipped);
+        assert_eq!(placed.y + 22 + 140, 900);
+
+        // Near top edge: insufficient room above (anchor_top = 80), flips below anchor_bottom (120).
+        let flipped = place_menu_bubble(500, 80, 120, (22.0, 22.0), (180.0, 140.0), work(), 8.0);
+        assert!(flipped.flipped);
+        assert_eq!(flipped.y + 22, 120);
     }
 }

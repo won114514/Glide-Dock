@@ -1,8 +1,19 @@
 fn main() {
-    println!("cargo:rerun-if-changed=ui/settings.slint");
-    println!("cargo:rerun-if-changed=ui/notice-dialog.slint");
-    println!("cargo:rerun-if-changed=ui/window-controls.slint");
-    println!("cargo:rerun-if-changed=ui/styles.slint");
+    for path in [
+        "ui/settings.slint",
+        "ui/components.slint",
+        "ui/notice-dialog.slint",
+        "ui/window-controls.slint",
+        "ui/styles.slint",
+        "ui/pages/general.slint",
+        "ui/pages/appearance.slint",
+        "ui/pages/behavior.slint",
+        "ui/pages/motion.slint",
+        "ui/pages/diagnostics.slint",
+        "ui/pages/about.slint",
+    ] {
+        println!("cargo:rerun-if-changed={path}");
+    }
     slint_build::compile("ui/settings.slint").expect("failed to compile Glide-Dock settings UI");
 
     #[cfg(windows)]

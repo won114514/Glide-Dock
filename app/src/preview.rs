@@ -12,13 +12,13 @@ use dock_core::layout::{FrameLayout, Metrics, target_scales};
 use dock_core::models::DockConfig;
 use dock_core::state::{DockState, MenuAction, MenuEntry, MenuIcon};
 use dock_core::{
-    DockGeometry, HoverPreset, LaunchPreset, MotionEngine, MotionTuning, Palette, Point, Rect,
+    DockGeometry, HoverPreset, LaunchPreset, MotionEngine, MotionTuning, Palette, Point,
     ResolvedTheme,
 };
 use dock_platform_windows::{expand_environment, extract_icon, resolve};
 use dock_render::icons::IconMap;
 use dock_render::preview;
-use dock_render::{DockScene, DragVisual, IconAnimation, MenuScene, Renderer};
+use dock_render::{DockScene, DragVisual, MenuScene, Renderer};
 use tiny_skia::{FilterQuality, IntSize, Pixmap, PixmapPaint, Transform};
 
 use crate::text::NativeText;
@@ -349,21 +349,6 @@ fn build_motion_dock(
     }
 
     let layout = FrameLayout::compute(&geometry, &metrics, &snapshot.layout_scales);
-    let animations: Vec<IconAnimation> = snapshot
-        .icons
-        .iter()
-        .map(|motion| IconAnimation {
-            scale: Some(motion.scale),
-            offset_x: motion.offset_x,
-            offset_y: motion.offset_y,
-            tilt_x_deg: motion.tilt_x_deg,
-            tilt_y_deg: motion.tilt_y_deg,
-            glow: motion.glow,
-            ripple: motion.ripple,
-            waiting: motion.waiting_opacity,
-            running_dot_allowed: motion.running_dot_allowed,
-        })
-        .collect();
     let mut state = DockState::default();
     if launch_elapsed.is_none() {
         state.hovered = Some(index);
@@ -381,7 +366,7 @@ fn build_motion_dock(
         metrics: &metrics,
         geometry: &geometry,
         layout: &layout,
-        animations: &animations,
+        animations: &snapshot.icons,
         state: &state,
         palette: palette_for(config, theme),
         icons,
@@ -391,7 +376,6 @@ fn build_motion_dock(
         error: None,
         error_progress: 0.0,
         drag: None,
-        glass: false,
     };
     renderer.render_dock(&scene)
 }
@@ -449,7 +433,6 @@ fn build_error_dock(
         error: Some("无法启动「损坏的快捷方式」：系统找不到指定的文件（错误码 2）"),
         error_progress: 1.0,
         drag: None,
-        glass: false,
     };
     renderer.render_dock(&scene)
 }
@@ -536,14 +519,7 @@ fn build_dock(
 
     let drag = drag_index.and_then(|index| {
         let icon = layout.icons.get(index)?;
-        let remaining: Vec<Rect> = layout
-            .icons
-            .iter()
-            .enumerate()
-            .filter(|(other, _)| *other != index)
-            .map(|(_, rect)| *rect)
-            .collect();
-        let insertion = dock_core::insertion_x(&remaining, 1, geometry.gap);
+        let insertion = dock_core::insertion_x_excluding(&layout.icons, index, 1, geometry.gap);
         Some(DragVisual {
             index,
             cursor: Point::new(icon.center().x + 24.0, layout.dock.top() - 26.0),
@@ -568,7 +544,6 @@ fn build_dock(
         error: None,
         error_progress: 0.0,
         drag,
-        glass: false,
     };
     renderer.render_dock(&scene)
 }
@@ -599,6 +574,7 @@ fn add_menu_overlay(
         entries: &entries,
         layout: &layout,
         hovered: Some(1),
+        pressed: None,
         palette,
     }) else {
         return Ok(());
@@ -621,7 +597,7 @@ fn add_menu_overlay(
         return Ok(());
     };
     let anchor_x = icon.center().x;
-    let mut anchor_bottom = frame_layout.dock.top() - 8.0;
+    let mut anchor_bottom = icon.top().min(frame_layout.dock.top()) - 8.0;
     let min_bottom = layout.bubble.bottom() + 2.0;
     if anchor_bottom < min_bottom {
         let extra_top = (min_bottom - anchor_bottom).ceil() as u32;

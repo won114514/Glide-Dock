@@ -60,6 +60,13 @@ impl LayeredSurface {
         self.height
     }
 
+    /// Returns `true` when the last `UpdateLayeredWindowIndirect` succeeded and
+    /// retains a valid hit-test alpha mask for the current surface size.
+    #[must_use]
+    pub fn has_valid_input_mask(&self) -> bool {
+        self.input_mask_valid
+    }
+
     /// Ensures the DIB matches the requested size.
     pub fn resize(&mut self, width: u32, height: u32) -> Result<()> {
         let width = width.max(1);

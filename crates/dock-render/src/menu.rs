@@ -1,0 +1,423 @@
+//! Context menu measurement and software card rendering.
+
+use dock_core::state::{MenuEntry, MenuIcon};
+use dock_core::theme::Palette;
+use dock_core::{Point, Rect, Size};
+use tiny_skia::{Color, Pixmap};
+
+use crate::cache::{MenuBackdropCache, MenuBackdropKey, RenderCaches};
+use crate::glyphs::MenuGlyph;
+use crate::painter;
+use crate::text::Weight;
+use crate::text_backend::TextBackend;
+
+/// A single row inside a context menu.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MenuRow {
+    /// Row rectangle in menu-window coordinates.
+    pub rect: Rect,
+    /// Index into the entries slice.
+    pub entry: usize,
+    /// Whether this row can be hovered and clicked.
+    pub clickable: bool,
+}
+
+/// Measured context menu layout (includes transparent room for the shadow).
+#[derive(Debug, Clone, PartialEq)]
+pub struct MenuLayout {
+    /// Window size including the shadow margin.
+    pub window: Size,
+    /// Menu bubble rectangle in window coordinates.
+    pub bubble: Rect,
+    /// Clickable rows.
+    pub rows: Vec<MenuRow>,
+    /// Corner radius of the bubble.
+    pub radius: f32,
+    /// Shadow margin.
+    pub margin: f32,
+    /// Display scale used to measure the layout.
+    pub scale: f32,
+}
+
+impl MenuLayout {
+    /// Hit tests a point against clickable menu rows.
+    #[must_use]
+    pub fn hit(&self, point: Point) -> Option<usize> {
+        self.rows
+            .iter()
+            .find(|row| row.clickable && row.rect.contains(point))
+            .map(|row| row.entry)
+    }
+
+    /// Returns `true` when the point is inside the bubble (including small padding).
+    #[must_use]
+    pub fn inside_bubble(&self, point: Point) -> bool {
+        self.bubble.inset(-4.0 * self.scale).contains(point)
+    }
+}
+
+/// A menu render input.
+pub struct MenuScene<'a> {
+    /// Menu entries.
+    pub entries: &'a [MenuEntry],
+    /// Pre-measured layout.
+    pub layout: &'a MenuLayout,
+    /// Hovered entry index.
+    pub hovered: Option<usize>,
+    /// Pressed entry index.
+    pub pressed: Option<usize>,
+    /// Palette.
+    pub palette: Palette,
+}
+
+/// A rendered menu frame plus its layout.
+pub struct MenuFrame {
+    /// Rendered pixels.
+    pub pixmap: Pixmap,
+    /// Layout used to draw them.
+    pub layout: MenuLayout,
+}
+
+/// Measures a context menu.
+#[must_use]
+pub fn menu_layout(fonts: &dyn TextBackend, entries: &[MenuEntry], scale: f32) -> MenuLayout {
+    let scale = scale.clamp(0.5, 4.0);
+    let font_size = 13.0 * scale;
+    let margin = 22.0 * scale;
+    let bubble_pad_x = 5.0 * scale;
+    let bubble_pad_y = 5.0 * scale;
+    let row_pad_left = 11.0 * scale;
+    let row_pad_right = 14.0 * scale;
+    let icon_size = 15.0 * scale;
+    let icon_gap = 9.0 * scale;
+    let row_height = 30.0 * scale;
+    let separator_height = 9.0 * scale;
+
+    let mut text_width: f32 = 0.0;
+    let mut content_height = 0.0;
+    for entry in entries {
+        match entry {
+            MenuEntry::Action { label, chevron, .. } => {
+                let reserve = if *chevron { 16.0 * scale } else { 0.0 };
+                text_width =
+                    text_width.max(fonts.measure(label, font_size, Weight::Regular) + reserve);
+                content_height += row_height;
+            }
+            MenuEntry::Separator => content_height += separator_height,
+        }
+    }
+    let bubble_width =
+        (bubble_pad_x * 2.0 + row_pad_left + icon_size + icon_gap + text_width + row_pad_right)
+            .max(168.0 * scale);
+    let bubble_height = content_height + bubble_pad_y * 2.0;
+
+    let bubble = Rect::new(margin, margin, bubble_width, bubble_height);
+    let mut rows = Vec::with_capacity(entries.len());
+    let mut y = bubble.top() + bubble_pad_y;
+    for (index, entry) in entries.iter().enumerate() {
+        let (height, clickable) = match entry {
+            MenuEntry::Action { .. } => (row_height, true),
+            MenuEntry::Separator => (separator_height, false),
+        };
+        let rect = Rect::new(
+            bubble.left() + bubble_pad_x,
+            y,
+            bubble.width - bubble_pad_x * 2.0,
+            height,
+        );
+        rows.push(MenuRow {
+            rect,
+            entry: index,
+            clickable,
+        });
+        y += height;
+    }
+
+    MenuLayout {
+        window: Size::new(bubble_width + margin * 2.0, bubble_height + margin * 2.0),
+        bubble,
+        rows,
+        radius: 11.0 * scale,
+        margin,
+        scale,
+    }
+}
+
+pub(crate) fn render_menu_scene(
+    text: &dyn TextBackend,
+    caches: &mut RenderCaches,
+    scene: &MenuScene<'_>,
+) -> Option<MenuFrame> {
+    let layout = scene.layout;
+    let width = layout.window.width.ceil().max(1.0) as u32;
+    let height = layout.window.height.ceil().max(1.0) as u32;
+    let scale = layout.scale.clamp(0.5, 4.0);
+    let bubble = layout.bubble;
+    let palette = scene.palette;
+
+    let separators: Vec<i32> = layout
+        .rows
+        .iter()
+        .filter(|row| !row.clickable)
+        .map(|row| row.rect.center().y.round() as i32)
+        .collect();
+    let backdrop_key = MenuBackdropKey {
+        width,
+        height,
+        scale_bits: scale.to_bits(),
+        palette,
+        separators,
+    };
+    let mut pixmap = if let Some(cached) = caches
+        .menu_backdrops
+        .iter()
+        .find(|cached| cached.key == backdrop_key)
+    {
+        cached.pixmap.clone()
+    } else {
+        let mut base = Pixmap::new(width, height)?;
+        // Dual-pass soft shadow: wide ambient lift + tight contact shadow.
+        painter::shadow(
+            &mut base,
+            bubble,
+            layout.radius,
+            18.0 * scale,
+            7.0 * scale,
+            palette.shadow.scale_alpha(0.85),
+        );
+        painter::shadow(
+            &mut base,
+            bubble,
+            layout.radius,
+            5.0 * scale,
+            1.5 * scale,
+            palette.shadow.scale_alpha(0.45),
+        );
+        // Frosted vertical gradient body.
+        painter::fill_rounded_vertical(
+            &mut base,
+            bubble,
+            layout.radius,
+            painter::color(palette.menu_bg),
+            painter::color(palette.menu_bg_bottom),
+        );
+        // Subtle glass sheen across the upper portion of the card.
+        let sheen_rect = Rect::new(bubble.x, bubble.y, bubble.width, bubble.height * 0.45);
+        painter::fill_rounded_vertical(
+            &mut base,
+            sheen_rect,
+            layout.radius,
+            Color::from_rgba8(255, 255, 255, 14),
+            Color::from_rgba8(255, 255, 255, 0),
+        );
+        // Crisp inner top highlight + outer 1px hairline border.
+        painter::stroke_rounded(
+            &mut base,
+            bubble.inset(1.25),
+            (layout.radius - 1.25).max(0.0),
+            1.0,
+            painter::color(palette.menu_highlight),
+        );
+        painter::stroke_rounded(
+            &mut base,
+            bubble.inset(0.5),
+            (layout.radius - 0.5).max(0.0),
+            1.0,
+            painter::color(palette.menu_border),
+        );
+        for row in &layout.rows {
+            if !row.clickable {
+                let y = row.rect.center().y;
+                painter::line(
+                    &mut base,
+                    (row.rect.left() + 10.0 * scale, y),
+                    (row.rect.right() - 10.0 * scale, y),
+                    1.0,
+                    painter::color(palette.separator),
+                );
+            }
+        }
+        if caches.menu_backdrops.len() >= 2 {
+            caches.menu_backdrops.remove(0);
+        }
+        caches.menu_backdrops.push(MenuBackdropCache {
+            key: backdrop_key,
+            pixmap: base.clone(),
+        });
+        base
+    };
+
+    let font_size = 13.0 * scale;
+    let row_radius = 6.5 * scale;
+    for row in &layout.rows {
+        let Some(entry) = scene.entries.get(row.entry) else {
+            continue;
+        };
+        let MenuEntry::Action {
+            label,
+            icon,
+            danger,
+            chevron,
+            checked,
+            ..
+        } = entry
+        else {
+            continue;
+        };
+        let hovered = scene.hovered == Some(row.entry);
+        let pressed = scene.pressed == Some(row.entry);
+        let pill_rect = row.rect.inset(0.5 * scale);
+        if pressed {
+            let fill = if *danger {
+                palette.danger_hover_bg.scale_alpha(1.0)
+            } else {
+                palette.menu_pressed
+            };
+            painter::fill_rounded(&mut pixmap, pill_rect, row_radius, painter::color(fill));
+            painter::stroke_rounded(
+                &mut pixmap,
+                pill_rect.inset(0.5),
+                (row_radius - 0.5).max(0.0),
+                1.0,
+                painter::color(palette.menu_hover_border),
+            );
+        } else if hovered {
+            let fill = if *danger {
+                palette.danger_hover_bg
+            } else {
+                palette.menu_hover
+            };
+            let border = if *danger {
+                palette.danger.with_alpha(48)
+            } else {
+                palette.menu_hover_border
+            };
+            painter::fill_rounded(&mut pixmap, pill_rect, row_radius, painter::color(fill));
+            painter::stroke_rounded(
+                &mut pixmap,
+                pill_rect.inset(0.5),
+                (row_radius - 0.5).max(0.0),
+                1.0,
+                painter::color(border),
+            );
+            // Fluent-style slim accent indicator along the left edge of the active row.
+            let indicator_color = if *danger {
+                palette.danger
+            } else {
+                palette.accent
+            };
+            let indicator_h = (pill_rect.height * 0.46).max(8.0 * scale);
+            let indicator_w = (2.5 * scale).max(2.0);
+            let indicator = Rect::new(
+                pill_rect.left() + 2.0 * scale,
+                pill_rect.center().y - indicator_h / 2.0,
+                indicator_w,
+                indicator_h,
+            );
+            painter::fill_rounded(
+                &mut pixmap,
+                indicator,
+                indicator_w / 2.0,
+                painter::color(indicator_color),
+            );
+        }
+
+        let text_color = if *danger && (hovered || pressed) {
+            palette.danger
+        } else {
+            palette.menu_text
+        };
+        let glyph_color = if *danger {
+            if hovered || pressed {
+                palette.danger
+            } else {
+                palette.danger.scale_alpha(0.84)
+            }
+        } else if *checked {
+            palette.accent
+        } else if hovered || pressed {
+            palette.menu_text
+        } else {
+            palette.menu_icon
+        };
+
+        let icon_size = 15.0 * scale;
+        let icon_box = Rect::new(
+            row.rect.left() + 11.0 * scale,
+            row.rect.center().y - icon_size / 2.0,
+            icon_size,
+            icon_size,
+        );
+        painter::menu_glyph(
+            &mut pixmap,
+            if *checked {
+                MenuGlyph::Check
+            } else {
+                glyph_for(*icon)
+            },
+            icon_box,
+            painter::color(glyph_color),
+        );
+        let text_x = icon_box.right() + 9.0 * scale;
+        let chevron_space = if *chevron { 16.0 * scale } else { 0.0 };
+        let max_text = (row.rect.right() - 10.0 * scale - chevron_space - text_x).max(10.0);
+        let label = text.ellipsize(label, max_text, font_size, Weight::Regular);
+        text.draw(
+            &mut pixmap,
+            &label,
+            text_x,
+            text.centered_baseline(row.rect.center().y, font_size),
+            font_size,
+            text_color,
+            Weight::Regular,
+        );
+        if *chevron {
+            let x = row.rect.right() - 12.0 * scale;
+            let y = row.rect.center().y;
+            painter::line(
+                &mut pixmap,
+                (x - 2.6 * scale, y - 3.6 * scale),
+                (x + 1.0 * scale, y),
+                1.3 * scale,
+                painter::color(glyph_color),
+            );
+            painter::line(
+                &mut pixmap,
+                (x + 1.0 * scale, y),
+                (x - 2.6 * scale, y + 3.6 * scale),
+                1.3 * scale,
+                painter::color(glyph_color),
+            );
+        }
+    }
+
+    Some(MenuFrame {
+        pixmap,
+        layout: layout.clone(),
+    })
+}
+
+fn glyph_for(icon: MenuIcon) -> MenuGlyph {
+    match icon {
+        MenuIcon::Open => MenuGlyph::Open,
+        MenuIcon::Folder => MenuGlyph::Folder,
+        MenuIcon::Trash => MenuGlyph::Trash,
+        MenuIcon::Settings => MenuGlyph::Settings,
+        MenuIcon::Refresh => MenuGlyph::Refresh,
+        MenuIcon::Edit => MenuGlyph::Edit,
+        MenuIcon::Power => MenuGlyph::Power,
+        MenuIcon::Appearance => MenuGlyph::Appearance,
+        MenuIcon::Layers => MenuGlyph::Layers,
+        MenuIcon::Tips => MenuGlyph::Tips,
+        MenuIcon::Check => MenuGlyph::Check,
+        MenuIcon::Blank => MenuGlyph::Blank,
+        MenuIcon::Desktop => MenuGlyph::Desktop,
+        MenuIcon::Window => MenuGlyph::Window,
+        MenuIcon::Maximize => MenuGlyph::Maximize,
+        MenuIcon::Start => MenuGlyph::Start,
+        MenuIcon::Search => MenuGlyph::Search,
+        MenuIcon::TaskView => MenuGlyph::TaskView,
+        MenuIcon::Separator => MenuGlyph::Separator,
+        MenuIcon::StoreApp => MenuGlyph::StoreApp,
+    }
+}

@@ -6,19 +6,14 @@
 
 use std::mem::size_of;
 
-use dock_core::models::DockLayer;
-use dock_core::theme::ThemeMode;
-use windows::Win32::Foundation::{GetLastError, HWND, LPARAM, POINT};
+use windows::Win32::Foundation::{GetLastError, HWND, LPARAM};
 use windows::Win32::UI::Shell::{
     ExtractIconExW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIIF_WARNING, NIM_ADD,
     NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW, Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, DestroyIcon, DestroyMenu, GetCursorPos, HICON, HMENU,
-    IDI_APPLICATION, LoadIconW, MENU_ITEM_FLAGS, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING,
-    PostMessageW, RegisterWindowMessageW, SetForegroundWindow, TPM_LEFTALIGN, TPM_RETURNCMD,
-    TPM_RIGHTBUTTON, TPM_TOPALIGN, TPM_WORKAREA, TrackPopupMenuEx, WM_APP, WM_LBUTTONDBLCLK,
-    WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP,
+    DestroyIcon, HICON, IDI_APPLICATION, LoadIconW, RegisterWindowMessageW, WM_APP,
+    WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP,
 };
 use windows::core::PCWSTR;
 
@@ -29,38 +24,6 @@ use crate::window::wide;
 pub const WM_APP_TRAY: u32 = WM_APP + 6;
 
 const TRAY_ID: u32 = 1;
-const CMD_SETTINGS: usize = 1;
-const CMD_THEME_SYSTEM: usize = 2;
-const CMD_THEME_LIGHT: usize = 3;
-const CMD_THEME_DARK: usize = 4;
-const CMD_LAYER_DESKTOP: usize = 5;
-const CMD_LAYER_DYNAMIC: usize = 6;
-const CMD_LAYER_TOPMOST: usize = 7;
-const CMD_TIPS: usize = 8;
-const CMD_EXIT: usize = 9;
-
-/// Actions exposed by the tray menu.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TrayCommand {
-    /// Open the settings center.
-    Settings,
-    /// Follow the Windows app theme.
-    ThemeSystem,
-    /// Force the light theme.
-    ThemeLight,
-    /// Force the dark theme.
-    ThemeDark,
-    /// Keep the dock above the desktop.
-    LayerDesktop,
-    /// Raise the dock while interacting.
-    LayerDynamic,
-    /// Keep the dock above normal windows.
-    LayerTopmost,
-    /// Show usage tips.
-    Tips,
-    /// Exit the dock.
-    Exit,
-}
 
 /// Events produced by the tray callback.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -154,102 +117,6 @@ impl TrayIcon {
         tray_event_for_message(self.taskbar_created, msg, lparam)
     }
 
-    /// Shows the native context menu and returns the selected command.
-    #[must_use]
-    pub fn show_menu(&self, hwnd: HWND, theme: ThemeMode, layer: DockLayer) -> Option<TrayCommand> {
-        let menu = unsafe { CreatePopupMenu() }.ok()?;
-        let appearance = unsafe { CreatePopupMenu() }.ok()?;
-        let layer_menu = unsafe { CreatePopupMenu() }.ok()?;
-
-        append_item(
-            appearance,
-            checked(theme == ThemeMode::System),
-            CMD_THEME_SYSTEM,
-            "跟随系统",
-        );
-        append_item(
-            appearance,
-            checked(theme == ThemeMode::Light),
-            CMD_THEME_LIGHT,
-            "浅色",
-        );
-        append_item(
-            appearance,
-            checked(theme == ThemeMode::Dark),
-            CMD_THEME_DARK,
-            "深色",
-        );
-
-        append_item(
-            layer_menu,
-            checked(layer == DockLayer::Desktop),
-            CMD_LAYER_DESKTOP,
-            "桌面同级",
-        );
-        append_item(
-            layer_menu,
-            checked(layer == DockLayer::Dynamic),
-            CMD_LAYER_DYNAMIC,
-            "动态层级",
-        );
-        append_item(
-            layer_menu,
-            checked(layer == DockLayer::Topmost),
-            CMD_LAYER_TOPMOST,
-            "始终置顶",
-        );
-
-        append_item(menu, MF_STRING, CMD_SETTINGS, "⚙  打开设置");
-        append_item(menu, MF_SEPARATOR, 0, "");
-        append_popup(menu, appearance, "◐  外观");
-        append_popup(menu, layer_menu, "▦  Dock 层级");
-        append_item(menu, MF_SEPARATOR, 0, "");
-        append_item(menu, MF_STRING, CMD_TIPS, "💡  提示和技巧");
-        append_item(menu, MF_STRING, CMD_EXIT, "⏻  退出");
-
-        let mut point = POINT::default();
-        if unsafe { GetCursorPos(&mut point) }.is_err() {
-            unsafe {
-                let _ = DestroyMenu(menu);
-            }
-            return None;
-        }
-        unsafe {
-            let _ = SetForegroundWindow(hwnd);
-        }
-        let selected = unsafe {
-            TrackPopupMenuEx(
-                menu,
-                (TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_LEFTALIGN | TPM_TOPALIGN | TPM_WORKAREA).0,
-                point.x,
-                point.y,
-                hwnd,
-                None,
-            )
-        };
-        unsafe {
-            let _ = DestroyMenu(menu);
-            let _ = PostMessageW(
-                Some(hwnd),
-                WM_NULL,
-                windows::Win32::Foundation::WPARAM(0),
-                LPARAM(0),
-            );
-        }
-        match selected.0 as usize {
-            CMD_SETTINGS => Some(TrayCommand::Settings),
-            CMD_THEME_SYSTEM => Some(TrayCommand::ThemeSystem),
-            CMD_THEME_LIGHT => Some(TrayCommand::ThemeLight),
-            CMD_THEME_DARK => Some(TrayCommand::ThemeDark),
-            CMD_LAYER_DESKTOP => Some(TrayCommand::LayerDesktop),
-            CMD_LAYER_DYNAMIC => Some(TrayCommand::LayerDynamic),
-            CMD_LAYER_TOPMOST => Some(TrayCommand::LayerTopmost),
-            CMD_TIPS => Some(TrayCommand::Tips),
-            CMD_EXIT => Some(TrayCommand::Exit),
-            _ => None,
-        }
-    }
-
     /// Shows a balloon notification from the tray icon.
     pub fn notify(&mut self, title: &str, text: &str, warning: bool) {
         if !self.installed {
@@ -304,33 +171,6 @@ impl Drop for TrayIcon {
     }
 }
 
-fn checked(selected: bool) -> MENU_ITEM_FLAGS {
-    if selected {
-        MF_STRING | MF_CHECKED
-    } else {
-        MF_STRING
-    }
-}
-
-fn append_item(menu: HMENU, flags: MENU_ITEM_FLAGS, id: usize, text: &str) {
-    let label = wide(text);
-    unsafe {
-        let _ = AppendMenuW(menu, flags, id, PCWSTR::from_raw(label.as_ptr()));
-    }
-}
-
-fn append_popup(menu: HMENU, submenu: HMENU, text: &str) {
-    let label = wide(text);
-    unsafe {
-        let _ = AppendMenuW(
-            menu,
-            MF_POPUP,
-            submenu.0 as usize,
-            PCWSTR::from_raw(label.as_ptr()),
-        );
-    }
-}
-
 fn icon_for_current_exe() -> (HICON, bool) {
     let mut icon = HICON::default();
     if let Ok(path) = std::env::current_exe() {
@@ -382,6 +222,6 @@ mod tests {
             tray_event_for_message(0xB123, WM_APP_TRAY, LPARAM(WM_RBUTTONUP as isize)),
             Some(TrayEvent::ShowMenu)
         );
-        assert_eq!(tray_event_for_message(0xB123, WM_NULL, LPARAM(0)), None);
+        assert_eq!(tray_event_for_message(0xB123, 0, LPARAM(0)), None);
     }
 }
