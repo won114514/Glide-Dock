@@ -95,7 +95,7 @@ jobs:
           path: |
             assets/fonts/*
             !assets/fonts/catalog.json
-          key: v1-fonts-${{ hashFiles('assets/fonts/catalog.json') }}
+          key: v1-fonts-${{ hashFiles('assets/fonts/catalog.json', 'scripts/fetch-fonts.ps1') }}
           restore-keys: |
             v1-fonts-
       - name: Ensure font assets for tests
@@ -139,14 +139,31 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           prefix-key: v1-release
+      - name: Lookup packaged fonts cache
+        id: lookup-packaged-fonts
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/cache/restore@v4
+        with:
+          path: dist/font-cache
+          key: v1-packaged-fonts-${{ hashFiles('assets/fonts/catalog.json', 'scripts/fetch-fonts.ps1', 'scripts/package-fonts.ps1') }}
+          lookup-only: true
+      - name: Restore packaged fonts cache
+        id: restore-packaged-fonts
+        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch' || steps.lookup-packaged-fonts.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: dist/font-cache
+          key: v1-packaged-fonts-${{ hashFiles('assets/fonts/catalog.json', 'scripts/fetch-fonts.ps1', 'scripts/package-fonts.ps1') }}
+          restore-keys: |
+            v1-packaged-fonts-
       - name: Cache fonts
-        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+        if: (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch' || steps.lookup-packaged-fonts.outputs.cache-hit != 'true') && steps.restore-packaged-fonts.outputs.cache-hit != 'true'
         uses: actions/cache@v4
         with:
           path: |
             assets/fonts/*
             !assets/fonts/catalog.json
-          key: v1-fonts-${{ hashFiles('assets/fonts/catalog.json') }}
+          key: v1-fonts-${{ hashFiles('assets/fonts/catalog.json', 'scripts/fetch-fonts.ps1') }}
           restore-keys: |
             v1-fonts-
       - name: Download installer frontend
@@ -155,9 +172,21 @@ jobs:
           name: installer-ui-dist
           path: target/installer-ui
       - name: Ensure font assets for Release
-        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch' || steps.lookup-packaged-fonts.outputs.cache-hit != 'true'
         shell: pwsh
-        run: .\scripts\fetch-fonts.ps1
+        run: |
+          if ('${{ steps.restore-packaged-fonts.outputs.cache-hit }}' -eq 'true') {
+            .\scripts\package-fonts.ps1 -CacheDirectory "$env:GITHUB_WORKSPACE\dist\font-cache" -VerifyCacheOnly
+            $cacheOk = ($LASTEXITCODE -eq 0)
+            $global:LASTEXITCODE = 0
+            if ($cacheOk) {
+              Write-Host 'All packaged font archives verified in cache; skipping raw font fetch.'
+              exit 0
+            }
+            Write-Host '::warning::Packaged font cache verification failed; falling back to fetch-fonts.ps1.'
+          }
+          .\scripts\fetch-fonts.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Verify release tag version
         if: startsWith(github.ref, 'refs/tags/v')
         shell: pwsh
@@ -170,9 +199,17 @@ jobs:
         shell: pwsh
         run: .\scripts\build-installer.ps1 -SkipFrontendBuild -OutputDirectory "$env:GITHUB_WORKSPACE\dist\installer"
       - name: Package downloadable fonts for Release
-        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch' || steps.lookup-packaged-fonts.outputs.cache-hit != 'true'
         shell: pwsh
-        run: .\scripts\package-fonts.ps1 -OutputDirectory "$env:GITHUB_WORKSPACE\dist\installer"
+        run: |
+          $tagArg = if ($env:GITHUB_REF_NAME -like 'v*') { $env:GITHUB_REF_NAME } else { '' }
+          .\scripts\package-fonts.ps1 -OutputDirectory "$env:GITHUB_WORKSPACE\dist\installer" -CacheDirectory "$env:GITHUB_WORKSPACE\dist\font-cache" -Tag $tagArg -AllowCacheWithoutSource -RequireAll
+      - name: Save packaged fonts cache
+        if: (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch' || steps.lookup-packaged-fonts.outputs.cache-hit != 'true') && steps.restore-packaged-fonts.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: dist/font-cache
+          key: v1-packaged-fonts-${{ hashFiles('assets/fonts/catalog.json', 'scripts/fetch-fonts.ps1', 'scripts/package-fonts.ps1') }}
       - name: Upload release assets
         if: startsWith(github.ref, 'refs/tags/v')
         uses: actions/upload-artifact@v7
