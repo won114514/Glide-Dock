@@ -31,6 +31,7 @@ use windows::Win32::UI::HiDpi::{
 mod fonts;
 mod ipc;
 mod notice;
+mod preview;
 mod settings_window;
 
 use fonts::{
@@ -201,6 +202,13 @@ fn main() -> ExitCode {
     if args.iter().any(|arg| arg == "--selftest") {
         return run_selftest();
     }
+    if let Some(dir) = parse_render_preview_dir(&args) {
+        if let Err(error) = preview::render_settings_previews(std::path::Path::new(&dir)) {
+            eprintln!("failed to render settings previews: {error}");
+            return ExitCode::FAILURE;
+        }
+        return ExitCode::SUCCESS;
+    }
 
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -343,6 +351,21 @@ fn parse_dock_hwnd(args: &[String]) -> Option<isize> {
     while let Some(arg) = iter.next() {
         if arg == "--dock-hwnd" {
             return iter.next().and_then(|value| value.parse::<isize>().ok());
+        }
+    }
+    None
+}
+
+fn parse_render_preview_dir(args: &[String]) -> Option<String> {
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--render-preview" {
+            let dir = iter
+                .next()
+                .filter(|value| !value.starts_with('-'))
+                .cloned()
+                .unwrap_or_else(|| "preview".to_string());
+            return Some(dir);
         }
     }
     None

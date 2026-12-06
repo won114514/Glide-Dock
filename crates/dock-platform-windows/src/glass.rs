@@ -1,34 +1,54 @@
-//! Windows.UI.Composition host-backdrop window.
+//! Windows.UI.Composition host-backdrop window with Direct2D Gaussian blur.
 //!
-//! A borderless `WS_EX_NOREDIRECTIONBITMAP` window hosts a composition visual
-//! whose brush is `CreateHostBackdropBrush`. With `DWMWA_USE_HOSTBACKDROPBRUSH`
-//! enabled, DWM samples and blurs the desktop behind the window. This gives the
-//! dock a live acrylic backdrop without a second process or CPU blur.
+//! A borderless `WS_EX_NOREDIRECTIONBITMAP | WS_EX_TRANSPARENT` window hosts a
+//! composition visual whose brush feeds `CreateHostBackdropBrush` through a
+//! `CLSID_D2D1GaussianBlur` + `CLSID_D2D1Saturation` effect graph, topped by
+//! an acrylic tint brush. Keeping the root visual opaque and scaling only the
+//! tint alpha ensures sharp unblurred desktop pixels never bleed through.
 
 use std::ffi::c_void;
 use std::ptr;
 
+use dock_core::theme::ResolvedTheme;
+use windows::Foundation::{IPropertyValue, PropertyValue};
+use windows::Graphics::Effects::{
+    IGraphicsEffect, IGraphicsEffect_Impl, IGraphicsEffectSource, IGraphicsEffectSource_Impl,
+};
 use windows::UI::Color;
 use windows::UI::Composition::Desktop::DesktopWindowTarget;
 use windows::UI::Composition::{
-    CompositionColorBrush, CompositionRoundedRectangleGeometry, Compositor, ContainerVisual,
-    SpriteVisual,
+    CompositionBackdropBrush, CompositionBrush, CompositionColorBrush,
+    CompositionEffectFactoryLoadStatus, CompositionEffectSourceParameter,
+    CompositionRoundedRectangleGeometry, Compositor, ContainerVisual, SpriteVisual,
 };
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
-use windows::Win32::Graphics::Dwm::{DWMWINDOWATTRIBUTE, DwmFlush, DwmSetWindowAttribute};
+use windows::Win32::Foundation::{E_INVALIDARG, E_POINTER, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Graphics::Direct2D::Common::D2D1_BORDER_MODE_HARD;
+use windows::Win32::Graphics::Direct2D::{
+    CLSID_D2D1GaussianBlur, CLSID_D2D1Saturation, D2D1_GAUSSIANBLUR_OPTIMIZATION_BALANCED,
+    D2D1_GAUSSIANBLUR_PROP_BORDER_MODE, D2D1_GAUSSIANBLUR_PROP_OPTIMIZATION,
+    D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION, D2D1_SATURATION_PROP_SATURATION,
+};
+use windows::Win32::Graphics::Dwm::{
+    DWMWA_TRANSITIONS_FORCEDISABLED, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
+    DWMWINDOWATTRIBUTE, DwmFlush, DwmSetWindowAttribute,
+};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateRectRgn, CreateRoundRectRgn, DeleteObject, EndPaint, HGDIOBJ, PAINTSTRUCT,
     SetWindowRgn,
 };
 use windows::Win32::System::WinRT::Composition::ICompositorDesktopInterop;
+use windows::Win32::System::WinRT::Graphics::Direct2D::{
+    GRAPHICS_EFFECT_PROPERTY_MAPPING, GRAPHICS_EFFECT_PROPERTY_MAPPING_DIRECT,
+    IGraphicsEffectD2D1Interop, IGraphicsEffectD2D1Interop_Impl,
+};
 use windows::Win32::System::WinRT::{RO_INIT_SINGLETHREADED, RoInitialize};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, HTTRANSPARENT, MA_NOACTIVATE, SW_HIDE,
     SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos, ShowWindow, WINDOW_EX_STYLE,
     WM_ERASEBKGND, WM_MOUSEACTIVATE, WM_NCHITTEST, WM_PAINT, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_POPUP,
+    WS_EX_TRANSPARENT, WS_POPUP,
 };
-use windows::core::{IUnknown, Interface, PCWSTR};
+use windows::core::{BOOL, GUID, HSTRING, IUnknown, Interface, PCWSTR, Result, implement};
 use windows_numerics::Vector2;
 
 use crate::window::{register_class, wide};
@@ -40,6 +60,29 @@ const DWMWA_USE_HOSTBACKDROPBRUSH: DWMWINDOWATTRIBUTE = DWMWINDOWATTRIBUTE(17);
 const DWMWA_BORDER_COLOR: DWMWINDOWATTRIBUTE = DWMWINDOWATTRIBUTE(34);
 const DWMWA_COLOR_NONE: u32 = 0xFFFF_FFFE;
 const WS_EX_NOREDIRECTION: WINDOW_EX_STYLE = WINDOW_EX_STYLE(0x0020_0000);
+const ACRYLIC_SATURATION: f32 = 1.06;
+const BACKDROP_SOURCE_NAME: &str = "Backdrop";
+
+/// Geometry, theme, opacity, and DPI parameters for [`GlassBackdrop`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GlassSpec {
+    /// Window X coordinate in physical screen pixels.
+    pub x: i32,
+    /// Window Y coordinate in physical screen pixels.
+    pub y: i32,
+    /// Capsule width in physical pixels.
+    pub width: u32,
+    /// Capsule height in physical pixels.
+    pub height: u32,
+    /// Corner radius in physical pixels.
+    pub radius: f32,
+    /// Whether the active resolved theme is dark.
+    pub dark: bool,
+    /// Configured dock background opacity in `0.0..=1.0`.
+    pub opacity: f32,
+    /// Monitor DPI scale factor (`1.0` = 96 DPI).
+    pub dpi_scale: f32,
+}
 
 #[repr(C)]
 struct DispatcherQueueOptions {
@@ -76,6 +119,229 @@ unsafe extern "system" fn glass_wndproc(
     }
 }
 
+#[implement(IGraphicsEffect, IGraphicsEffectSource, IGraphicsEffectD2D1Interop)]
+struct GaussianBlurEffect {
+    name: HSTRING,
+    blur_sigma: f32,
+    source: IGraphicsEffectSource,
+}
+
+impl IGraphicsEffectSource_Impl for GaussianBlurEffect_Impl {}
+
+impl IGraphicsEffect_Impl for GaussianBlurEffect_Impl {
+    fn Name(&self) -> Result<HSTRING> {
+        Ok(self.name.clone())
+    }
+
+    fn SetName(&self, _name: &HSTRING) -> Result<()> {
+        Ok(())
+    }
+}
+
+impl IGraphicsEffectD2D1Interop_Impl for GaussianBlurEffect_Impl {
+    fn GetEffectId(&self) -> Result<GUID> {
+        Ok(CLSID_D2D1GaussianBlur)
+    }
+
+    fn GetNamedPropertyMapping(
+        &self,
+        name: &PCWSTR,
+        index: *mut u32,
+        mapping: *mut GRAPHICS_EFFECT_PROPERTY_MAPPING,
+    ) -> Result<()> {
+        if index.is_null() || mapping.is_null() || name.is_null() {
+            return Err(E_POINTER.into());
+        }
+        let prop_name = String::from_utf16_lossy(unsafe { name.as_wide() });
+        let prop_index = match prop_name.as_str() {
+            "BlurAmount" | "StandardDeviation" => {
+                D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION.0 as u32
+            }
+            "Optimization" => D2D1_GAUSSIANBLUR_PROP_OPTIMIZATION.0 as u32,
+            "BorderMode" => D2D1_GAUSSIANBLUR_PROP_BORDER_MODE.0 as u32,
+            _ => return Err(E_INVALIDARG.into()),
+        };
+        unsafe {
+            *index = prop_index;
+            *mapping = GRAPHICS_EFFECT_PROPERTY_MAPPING_DIRECT;
+        }
+        Ok(())
+    }
+
+    fn GetPropertyCount(&self) -> Result<u32> {
+        Ok(3)
+    }
+
+    fn GetProperty(&self, index: u32) -> Result<IPropertyValue> {
+        let boxed = match index {
+            0 => PropertyValue::CreateSingle(self.blur_sigma)?,
+            1 => PropertyValue::CreateUInt32(D2D1_GAUSSIANBLUR_OPTIMIZATION_BALANCED.0 as u32)?,
+            2 => PropertyValue::CreateUInt32(D2D1_BORDER_MODE_HARD.0 as u32)?,
+            _ => return Err(E_INVALIDARG.into()),
+        };
+        boxed.cast()
+    }
+
+    fn GetSource(&self, index: u32) -> Result<IGraphicsEffectSource> {
+        if index == 0 {
+            Ok(self.source.clone())
+        } else {
+            Err(E_INVALIDARG.into())
+        }
+    }
+
+    fn GetSourceCount(&self) -> Result<u32> {
+        Ok(1)
+    }
+}
+
+#[implement(IGraphicsEffect, IGraphicsEffectSource, IGraphicsEffectD2D1Interop)]
+struct SaturationEffect {
+    name: HSTRING,
+    saturation: f32,
+    source: IGraphicsEffectSource,
+}
+
+impl IGraphicsEffectSource_Impl for SaturationEffect_Impl {}
+
+impl IGraphicsEffect_Impl for SaturationEffect_Impl {
+    fn Name(&self) -> Result<HSTRING> {
+        Ok(self.name.clone())
+    }
+
+    fn SetName(&self, _name: &HSTRING) -> Result<()> {
+        Ok(())
+    }
+}
+
+impl IGraphicsEffectD2D1Interop_Impl for SaturationEffect_Impl {
+    fn GetEffectId(&self) -> Result<GUID> {
+        Ok(CLSID_D2D1Saturation)
+    }
+
+    fn GetNamedPropertyMapping(
+        &self,
+        name: &PCWSTR,
+        index: *mut u32,
+        mapping: *mut GRAPHICS_EFFECT_PROPERTY_MAPPING,
+    ) -> Result<()> {
+        if index.is_null() || mapping.is_null() || name.is_null() {
+            return Err(E_POINTER.into());
+        }
+        let prop_name = String::from_utf16_lossy(unsafe { name.as_wide() });
+        if prop_name != "Saturation" {
+            return Err(E_INVALIDARG.into());
+        }
+        unsafe {
+            *index = D2D1_SATURATION_PROP_SATURATION.0 as u32;
+            *mapping = GRAPHICS_EFFECT_PROPERTY_MAPPING_DIRECT;
+        }
+        Ok(())
+    }
+
+    fn GetPropertyCount(&self) -> Result<u32> {
+        Ok(1)
+    }
+
+    fn GetProperty(&self, index: u32) -> Result<IPropertyValue> {
+        if index == 0 {
+            PropertyValue::CreateSingle(self.saturation)?.cast()
+        } else {
+            Err(E_INVALIDARG.into())
+        }
+    }
+
+    fn GetSource(&self, index: u32) -> Result<IGraphicsEffectSource> {
+        if index == 0 {
+            Ok(self.source.clone())
+        } else {
+            Err(E_INVALIDARG.into())
+        }
+    }
+
+    fn GetSourceCount(&self) -> Result<u32> {
+        Ok(1)
+    }
+}
+
+/// Computes the Gaussian blur standard deviation matching the 3-pass box blur
+/// used by offline preview synthesis (`sigma = sqrt(R * (R + 1))`).
+pub(crate) fn blur_sigma_for_scale(dpi_scale: f32) -> f32 {
+    let r = (18.0 * dpi_scale.clamp(0.5, 4.0)).round().clamp(4.0, 48.0);
+    (r * (r + 1.0)).sqrt()
+}
+
+fn compile_effect_brush(
+    compositor: &Compositor,
+    effect: &IGraphicsEffect,
+    host_brush: &CompositionBackdropBrush,
+) -> Option<CompositionBrush> {
+    let factory = match compositor.CreateEffectFactory(effect) {
+        Ok(factory) => factory,
+        Err(error) => {
+            tracing::warn!(?error, "CreateEffectFactory failed for glass backdrop");
+            return None;
+        }
+    };
+    if let Ok(status) = factory.LoadStatus()
+        && status != CompositionEffectFactoryLoadStatus::Success
+        && status != CompositionEffectFactoryLoadStatus::Pending
+    {
+        let extended = factory.ExtendedError().ok();
+        tracing::warn!(
+            ?status,
+            ?extended,
+            "composition effect factory did not load cleanly"
+        );
+        return None;
+    }
+    let brush = match factory.CreateBrush() {
+        Ok(brush) => brush,
+        Err(error) => {
+            tracing::warn!(?error, "CompositionEffectFactory::CreateBrush failed");
+            return None;
+        }
+    };
+    let host_as_brush: CompositionBrush = host_brush.cast().ok()?;
+    if let Err(error) =
+        brush.SetSourceParameter(&HSTRING::from(BACKDROP_SOURCE_NAME), &host_as_brush)
+    {
+        tracing::warn!(?error, "SetSourceParameter failed for HostBackdropBrush");
+        return None;
+    }
+    brush.cast().ok()
+}
+
+fn create_frosted_brush(
+    compositor: &Compositor,
+    host_brush: &CompositionBackdropBrush,
+    blur_sigma: f32,
+) -> Option<CompositionBrush> {
+    let source_param =
+        CompositionEffectSourceParameter::Create(&HSTRING::from(BACKDROP_SOURCE_NAME)).ok()?;
+    let source: IGraphicsEffectSource = source_param.cast().ok()?;
+    let blur: IGraphicsEffect = GaussianBlurEffect {
+        name: HSTRING::from("Blur"),
+        blur_sigma,
+        source: source.clone(),
+    }
+    .into();
+    let blur_as_source: IGraphicsEffectSource = blur.cast().ok()?;
+    let saturated: IGraphicsEffect = SaturationEffect {
+        name: HSTRING::from("Saturation"),
+        saturation: ACRYLIC_SATURATION,
+        source: blur_as_source,
+    }
+    .into();
+
+    if let Some(brush) = compile_effect_brush(compositor, &saturated, host_brush) {
+        return Some(brush);
+    }
+
+    tracing::warn!("acrylic saturation+blur chain failed; retrying pure Gaussian blur");
+    compile_effect_brush(compositor, &blur, host_brush)
+}
+
 /// A live host-backdrop glass rectangle.
 pub struct GlassBackdrop {
     hwnd: HWND,
@@ -83,25 +349,20 @@ pub struct GlassBackdrop {
     _root: ContainerVisual,
     geometry: CompositionRoundedRectangleGeometry,
     tint: CompositionColorBrush,
+    host_brush: CompositionBackdropBrush,
+    blur_sigma: f32,
     input_bounds: (u32, u32, u32),
-    _backdrop: SpriteVisual,
+    backdrop: SpriteVisual,
     _tint_visual: SpriteVisual,
-    _compositor: Compositor,
+    compositor: Compositor,
     _dispatcher: IUnknown,
 }
 
 impl GlassBackdrop {
-    /// Creates the glass window. Returns `None` when composition or host
-    /// backdrop brushes are unavailable; the caller uses a theme gradient.
-    pub fn create(
-        x: i32,
-        y: i32,
-        width: u32,
-        height: u32,
-        radius: f32,
-        dark: bool,
-        opacity: f32,
-    ) -> Option<Self> {
+    /// Creates the glass window. Returns `None` when composition, host
+    /// backdrop brushes, or Direct2D Gaussian blur compilation are unavailable;
+    /// the caller renders borderless clear glass instead.
+    pub fn create(spec: GlassSpec) -> Option<Self> {
         unsafe {
             let _ = RoInitialize(RO_INIT_SINGLETHREADED);
         }
@@ -110,14 +371,14 @@ impl GlassBackdrop {
         let title = wide("Glide-Dock Glass");
         let hwnd = unsafe {
             CreateWindowExW(
-                WS_EX_NOREDIRECTION | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                WS_EX_NOREDIRECTION | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
                 PCWSTR::from_raw(class.as_ptr()),
                 PCWSTR::from_raw(title.as_ptr()),
                 WS_POPUP,
                 0,
                 0,
-                width.max(1) as i32,
-                height.max(1) as i32,
+                spec.width.max(1) as i32,
+                spec.height.max(1) as i32,
                 None,
                 None,
                 Some(instance),
@@ -142,14 +403,14 @@ impl GlassBackdrop {
         }
         let dispatcher = unsafe { IUnknown::from_raw(controller) };
 
-        let glass = Self::build(hwnd, dispatcher, x, y, width, height, radius, dark, opacity);
+        let glass = Self::build(hwnd, dispatcher, spec);
         if let Some(glass) = &glass {
             unsafe {
                 let _ = ShowWindow(glass.hwnd(), SW_SHOWNOACTIVATE);
             }
         }
         if glass.is_none() {
-            tracing::info!("Windows.UI.Composition host backdrop unavailable");
+            tracing::info!("Windows.UI.Composition Gaussian frosted backdrop unavailable");
             unsafe {
                 let _ = DestroyWindow(hwnd);
             }
@@ -157,54 +418,7 @@ impl GlassBackdrop {
         glass
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn build(
-        hwnd: HWND,
-        dispatcher: IUnknown,
-        x: i32,
-        y: i32,
-        width: u32,
-        height: u32,
-        radius: f32,
-        dark: bool,
-        opacity: f32,
-    ) -> Option<Self> {
-        let compositor = Compositor::new().ok()?;
-        let interop: ICompositorDesktopInterop = compositor.cast().ok()?;
-        let target = unsafe { interop.CreateDesktopWindowTarget(hwnd, false) }.ok()?;
-
-        let root = compositor.CreateContainerVisual().ok()?;
-        root.SetRelativeSizeAdjustment(Vector2::new(1.0, 1.0))
-            .ok()?;
-        let geometry = compositor.CreateRoundedRectangleGeometry().ok()?;
-        geometry
-            .SetSize(Vector2::new(width as f32, height as f32))
-            .ok()?;
-        let corner = (radius * 2.0).max(0.0);
-        geometry
-            .SetCornerRadius(Vector2::new(corner / 2.0, corner / 2.0))
-            .ok()?;
-        let clip = compositor.CreateGeometricClipWithGeometry(&geometry).ok()?;
-        root.SetClip(&clip).ok()?;
-
-        let backdrop = compositor.CreateSpriteVisual().ok()?;
-        backdrop
-            .SetRelativeSizeAdjustment(Vector2::new(1.0, 1.0))
-            .ok()?;
-        let host_brush = compositor.CreateHostBackdropBrush().ok()?;
-        backdrop.SetBrush(&host_brush).ok()?;
-        root.Children().ok()?.InsertAtTop(&backdrop).ok()?;
-        let tint_visual = compositor.CreateSpriteVisual().ok()?;
-        tint_visual
-            .SetRelativeSizeAdjustment(Vector2::new(1.0, 1.0))
-            .ok()?;
-        let tint = compositor
-            .CreateColorBrushWithColor(tint_color(dark))
-            .ok()?;
-        tint_visual.SetBrush(&tint).ok()?;
-        root.Children().ok()?.InsertAtTop(&tint_visual).ok()?;
-        target.SetRoot(&root).ok()?;
-
+    fn build(hwnd: HWND, dispatcher: IUnknown, spec: GlassSpec) -> Option<Self> {
         let enable: i32 = 1;
         let attribute = unsafe {
             DwmSetWindowAttribute(
@@ -219,15 +433,74 @@ impl GlassBackdrop {
             return None;
         }
         let no_border = DWMWA_COLOR_NONE;
-        let border_result = unsafe {
-            DwmSetWindowAttribute(
+        let corner = DWMWCP_DONOTROUND;
+        let disable_transitions = BOOL::from(true);
+        unsafe {
+            let _ = DwmSetWindowAttribute(
                 hwnd,
                 DWMWA_BORDER_COLOR,
                 (&no_border as *const u32).cast(),
                 std::mem::size_of::<u32>() as u32,
-            )
-        };
-        tracing::info!(?border_result, "glass border attribute");
+            );
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                std::ptr::from_ref(&corner).cast(),
+                std::mem::size_of_val(&corner) as u32,
+            );
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_TRANSITIONS_FORCEDISABLED,
+                std::ptr::from_ref(&disable_transitions).cast(),
+                std::mem::size_of_val(&disable_transitions) as u32,
+            );
+        }
+
+        let compositor = Compositor::new().ok()?;
+        let interop: ICompositorDesktopInterop = compositor.cast().ok()?;
+        let target = unsafe { interop.CreateDesktopWindowTarget(hwnd, false) }.ok()?;
+
+        let root = compositor.CreateContainerVisual().ok()?;
+        root.SetRelativeSizeAdjustment(Vector2::new(1.0, 1.0))
+            .ok()?;
+        // Keep the root visual fully opaque so unblurred background pixels never bleed through.
+        root.SetOpacity(1.0).ok()?;
+
+        let geometry = compositor.CreateRoundedRectangleGeometry().ok()?;
+        geometry
+            .SetSize(Vector2::new(
+                spec.width.max(1) as f32,
+                spec.height.max(1) as f32,
+            ))
+            .ok()?;
+        let corner_radius = spec.radius.max(0.0);
+        geometry
+            .SetCornerRadius(Vector2::new(corner_radius, corner_radius))
+            .ok()?;
+        let clip = compositor.CreateGeometricClipWithGeometry(&geometry).ok()?;
+        root.SetClip(&clip).ok()?;
+
+        let host_brush = compositor.CreateHostBackdropBrush().ok()?;
+        let blur_sigma = blur_sigma_for_scale(spec.dpi_scale);
+        let frosted_brush = create_frosted_brush(&compositor, &host_brush, blur_sigma)?;
+
+        let backdrop = compositor.CreateSpriteVisual().ok()?;
+        backdrop
+            .SetRelativeSizeAdjustment(Vector2::new(1.0, 1.0))
+            .ok()?;
+        backdrop.SetBrush(&frosted_brush).ok()?;
+        root.Children().ok()?.InsertAtTop(&backdrop).ok()?;
+
+        let tint_visual = compositor.CreateSpriteVisual().ok()?;
+        tint_visual
+            .SetRelativeSizeAdjustment(Vector2::new(1.0, 1.0))
+            .ok()?;
+        let tint = compositor
+            .CreateColorBrushWithColor(tint_color(spec.dark, spec.opacity))
+            .ok()?;
+        tint_visual.SetBrush(&tint).ok()?;
+        root.Children().ok()?.InsertAtTop(&tint_visual).ok()?;
+        target.SetRoot(&root).ok()?;
 
         let mut glass = Self {
             hwnd,
@@ -235,13 +508,15 @@ impl GlassBackdrop {
             _root: root,
             geometry,
             tint,
+            host_brush,
+            blur_sigma,
             input_bounds: (0, 0, 0),
-            _backdrop: backdrop,
+            backdrop,
             _tint_visual: tint_visual,
-            _compositor: compositor,
+            compositor,
             _dispatcher: dispatcher,
         };
-        glass.update(x, y, width, height, radius, dark, opacity);
+        glass.update(spec);
         Some(glass)
     }
 
@@ -258,26 +533,16 @@ impl GlassBackdrop {
         }
     }
 
-    /// Updates bounds, radius and tint.
-    #[allow(clippy::too_many_arguments)]
-    pub fn update(
-        &mut self,
-        x: i32,
-        y: i32,
-        width: u32,
-        height: u32,
-        radius: f32,
-        dark: bool,
-        opacity: f32,
-    ) {
-        let width = width.max(1);
-        let height = height.max(1);
+    /// Updates bounds, radius, tint, and DPI-scaled blur sigma.
+    pub fn update(&mut self, spec: GlassSpec) {
+        let width = spec.width.max(1);
+        let height = spec.height.max(1);
         unsafe {
             let _ = SetWindowPos(
                 self.hwnd,
                 None,
-                x,
-                y,
+                spec.x,
+                spec.y,
                 width as i32,
                 height as i32,
                 SWP_NOACTIVATE | SWP_NOZORDER,
@@ -286,34 +551,46 @@ impl GlassBackdrop {
         let _ = self
             .geometry
             .SetSize(Vector2::new(width as f32, height as f32));
-        let corner = (radius * 2.0).clamp(0.0, width.min(height) as f32);
+        let corner = (spec.radius * 2.0).clamp(0.0, width.min(height) as f32);
         self.clip_input_bounds(width, height, corner.ceil() as u32);
         let _ = self
             .geometry
             .SetCornerRadius(Vector2::new(corner / 2.0, corner / 2.0));
-        let _ = self.tint.SetColor(tint_color(dark));
-        let _ = self._root.SetOpacity(opacity.clamp(0.0, 1.0));
+        let _ = self.tint.SetColor(tint_color(spec.dark, spec.opacity));
+        let _ = self._root.SetOpacity(1.0);
+
+        let next_sigma = blur_sigma_for_scale(spec.dpi_scale);
+        if (next_sigma - self.blur_sigma).abs() > 0.25
+            && let Some(brush) =
+                create_frosted_brush(&self.compositor, &self.host_brush, next_sigma)
+        {
+            let _ = self.backdrop.SetBrush(&brush);
+            self.blur_sigma = next_sigma;
+        }
     }
 
-    // Win32 can test the backdrop before its window procedure runs. Clip
-    // its otherwise rectangular corners to the real bar, so a click outside
-    // the Dock cannot land on an invisible corner of the glass HWND.
+    // Win32 can hit-test the glass HWND outside its rounded visual capsule.
+    // `CreateRoundRectRgn` excludes right/bottom edges (+1 fixes the 1px clip),
+    // and shrinking the 1-bit GDI ellipse diameter by 6 px keeps it ~1.24 px
+    // outside the anti-aliased composition curve so corners stay smooth without
+    // jagged staircase artifacts.
     fn clip_input_bounds(&mut self, width: u32, height: u32, diameter: u32) {
-        let key = (width, height, diameter);
+        let region_diameter = diameter.saturating_sub(6);
+        let key = (width, height, region_diameter);
         if self.input_bounds == key {
             return;
         }
         unsafe {
-            let region = if diameter == 0 {
+            let region = if region_diameter == 0 {
                 CreateRectRgn(0, 0, width as i32, height as i32)
             } else {
                 CreateRoundRectRgn(
                     0,
                     0,
-                    width as i32,
-                    height as i32,
-                    diameter as i32,
-                    diameter as i32,
+                    width as i32 + 1,
+                    height as i32 + 1,
+                    region_diameter as i32,
+                    region_diameter as i32,
                 )
             };
             if !region.is_invalid() {
@@ -365,20 +642,114 @@ impl Drop for GlassBackdrop {
     }
 }
 
-fn tint_color(dark: bool) -> Color {
-    if dark {
-        Color {
-            A: 112,
-            R: 30,
-            G: 36,
-            B: 60,
-        }
+fn tint_color(dark: bool, opacity: f32) -> Color {
+    let theme = if dark {
+        ResolvedTheme::Dark
     } else {
-        Color {
-            A: 123,
-            R: 244,
-            G: 245,
-            B: 250,
+        ResolvedTheme::Light
+    };
+    let c = theme.glass_tint(opacity);
+    Color {
+        A: c.a,
+        R: c.r,
+        G: c.g,
+        B: c.b,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Foundation::PropertyType;
+
+    #[test]
+    fn blur_sigma_scales_with_dpi() {
+        let s1 = blur_sigma_for_scale(1.0);
+        let s15 = blur_sigma_for_scale(1.5);
+        let s2 = blur_sigma_for_scale(2.0);
+        assert!((s1 - (18.0_f32 * 19.0).sqrt()).abs() < 0.01);
+        assert!((s15 - (27.0_f32 * 28.0).sqrt()).abs() < 0.01);
+        assert!((s2 - (36.0_f32 * 37.0).sqrt()).abs() < 0.01);
+        assert!(s1 < s15 && s15 < s2);
+    }
+
+    #[test]
+    fn tint_color_uses_shared_theme_tokens() {
+        let dark_full = tint_color(true, 1.0);
+        assert_eq!(
+            (dark_full.R, dark_full.G, dark_full.B, dark_full.A),
+            (30, 36, 60, 112)
+        );
+        let dark_default = tint_color(true, 0.78);
+        assert_eq!(dark_default.A, 87);
+
+        let light_full = tint_color(false, 1.0);
+        assert_eq!(
+            (light_full.R, light_full.G, light_full.B, light_full.A),
+            (244, 245, 250, 123)
+        );
+        let light_default = tint_color(false, 0.78);
+        assert_eq!(light_default.A, 96);
+    }
+
+    #[implement(IGraphicsEffectSource)]
+    struct DummySource;
+
+    impl IGraphicsEffectSource_Impl for DummySource_Impl {}
+
+    #[test]
+    fn interop_effects_expose_expected_d2d_ids_and_properties() {
+        let dummy_source: IGraphicsEffectSource = DummySource.into();
+
+        let blur_interop: IGraphicsEffectD2D1Interop = GaussianBlurEffect {
+            name: HSTRING::from("Blur"),
+            blur_sigma: 18.5,
+            source: dummy_source.clone(),
+        }
+        .into();
+
+        unsafe {
+            assert_eq!(
+                blur_interop.GetEffectId().expect("blur id"),
+                CLSID_D2D1GaussianBlur
+            );
+            assert_eq!(blur_interop.GetPropertyCount().expect("prop count"), 3);
+            assert_eq!(blur_interop.GetSourceCount().expect("src count"), 1);
+
+            let p0 = blur_interop.GetProperty(0).expect("sigma");
+            assert_eq!(p0.Type().expect("type"), PropertyType::Single);
+            assert!((p0.GetSingle().expect("val") - 18.5).abs() < 1e-4);
+
+            let p1 = blur_interop.GetProperty(1).expect("opt");
+            assert_eq!(p1.Type().expect("type"), PropertyType::UInt32);
+            assert_eq!(
+                p1.GetUInt32().expect("val"),
+                D2D1_GAUSSIANBLUR_OPTIMIZATION_BALANCED.0 as u32
+            );
+
+            let p2 = blur_interop.GetProperty(2).expect("border");
+            assert_eq!(p2.Type().expect("type"), PropertyType::UInt32);
+            assert_eq!(p2.GetUInt32().expect("val"), D2D1_BORDER_MODE_HARD.0 as u32);
+        }
+
+        let blur_as_source: IGraphicsEffectSource = blur_interop.cast().expect("source");
+        let sat_interop: IGraphicsEffectD2D1Interop = SaturationEffect {
+            name: HSTRING::from("Sat"),
+            saturation: ACRYLIC_SATURATION,
+            source: blur_as_source,
+        }
+        .into();
+
+        unsafe {
+            assert_eq!(
+                sat_interop.GetEffectId().expect("sat id"),
+                CLSID_D2D1Saturation
+            );
+            assert_eq!(sat_interop.GetPropertyCount().expect("prop count"), 1);
+            assert_eq!(sat_interop.GetSourceCount().expect("src count"), 1);
+            let p0 = sat_interop.GetProperty(0).expect("sat");
+            assert_eq!(p0.Type().expect("type"), PropertyType::Single);
+            assert!((p0.GetSingle().expect("val") - ACRYLIC_SATURATION).abs() < 1e-4);
         }
     }
 }

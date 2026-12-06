@@ -123,6 +123,14 @@ impl DockPresenter {
         self.gpu = None;
     }
 
+    /// Releases transient GPU scratch buffers and trims DXGI driver caches
+    /// without destroying the active D3D11 device or swap chain.
+    pub(crate) fn trim(&mut self) {
+        if let Some(gpu) = &mut self.gpu {
+            gpu.trim();
+        }
+    }
+
     pub(crate) fn gpu_active(&self) -> bool {
         self.gpu.is_some()
     }

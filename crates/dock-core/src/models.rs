@@ -354,12 +354,12 @@ pub struct Appearance {
     pub layer: DockLayer,
     /// Distance from the work-area edge in DIP.
     pub edge_margin: f32,
-    /// Use the Windows.UI.Composition host-backdrop material behind the dock
-    /// glass.
+    /// Use the Windows.UI.Composition Gaussian-blurred host-backdrop material
+    /// (`HostBackdropBrush` + Direct2D `GaussianBlur`/`Saturation`) behind the
+    /// dock glass.
     ///
-    /// Falls back to the regular translucent gradient when the system does not
-    /// support `HostBackdropBrush` (for example Windows 10). The fallback never
-    /// captures the screen.
+    /// When disabled or unavailable, renders clean borderless translucent tinted
+    /// glass with no gradient, drop shadow, or border stroke.
     #[serde(default = "default_true")]
     pub frosted_glass: bool,
     /// Prefer hardware rendering for the main Dock window.

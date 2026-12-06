@@ -15,34 +15,20 @@ use windows::core::{Error, Result};
 use windows_numerics::{Matrix3x2, Vector2};
 
 pub(super) struct D2dPainter {
+    device: ID2D1Device,
     context: ID2D1DeviceContext,
-    shadow_context: ID2D1DeviceContext,
+    shadow_context: Option<ID2D1DeviceContext>,
     target: Option<ID2D1Bitmap1>,
     factory: ID2D1Factory,
     solid: ID2D1SolidColorBrush,
     round_cap: ID2D1StrokeStyle,
-    gradients: Vec<([Color; 2], ID2D1LinearGradientBrush)>,
     glow: Option<([u8; 3], ID2D1RadialGradientBrush)>,
-    shadow: ID2D1Effect,
-    dock_shadow_effect: ID2D1Effect,
+    shadow: Option<ID2D1Effect>,
     shadow_source: Option<(D2D_SIZE_U, ID2D1Bitmap1)>,
-    dock_shadow: Option<DockShadowCache>,
     shadow_pending: bool,
     polygons: Vec<([i32; 8], u8, ID2D1PathGeometry)>,
     textures: HashMap<usize, Texture>,
     upload: Vec<u8>,
-}
-
-struct DockShadowCache {
-    width_bits: u32,
-    height_bits: u32,
-    radius_bits: u32,
-    blur_bits: u32,
-    color: Color,
-    pad: f32,
-    bitmap_width: f32,
-    bitmap_height: f32,
-    bitmap: ID2D1Bitmap1,
 }
 
 struct Texture {
@@ -55,9 +41,7 @@ impl D2dPainter {
         unsafe {
             let device = D2D1CreateDevice(dxgi, None)?;
             let context = device.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
-            let shadow_context = device.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
             context.SetDpi(96.0, 96.0);
-            shadow_context.SetDpi(96.0, 96.0);
             let solid = context.CreateSolidColorBrush(&color(Color::TRANSPARENT), None)?;
             let factory = context.GetFactory()?;
             let round_cap = factory.CreateStrokeStyle(
@@ -68,21 +52,17 @@ impl D2dPainter {
                 },
                 None,
             )?;
-            let shadow = context.CreateEffect(&CLSID_D2D1GaussianBlur)?;
-            let dock_shadow_effect = shadow_context.CreateEffect(&CLSID_D2D1GaussianBlur)?;
             Ok(Self {
+                device,
                 context,
-                shadow_context,
+                shadow_context: None,
                 target: None,
                 factory,
                 solid,
                 round_cap,
-                gradients: Vec::new(),
                 glow: None,
-                shadow,
-                dock_shadow_effect,
+                shadow: None,
                 shadow_source: None,
-                dock_shadow: None,
                 shadow_pending: false,
                 polygons: Vec::new(),
                 textures: HashMap::new(),
@@ -130,9 +110,25 @@ impl D2dPainter {
         let end = unsafe { context.EndDraw(None, None) };
         unsafe {
             context.SetTarget(None::<&ID2D1Image>);
-            self.shadow.SetInput(0, None::<&ID2D1Image>, true);
+            if let Some(shadow) = &self.shadow {
+                shadow.SetInput(0, None::<&ID2D1Image>, true);
+            }
         }
         result.and(end)
+    }
+
+    /// Releases transient scratch buffers and expired texture entries on idle
+    /// while preserving live icon bitmaps, polygons, and cached dock shadow.
+    pub(super) fn trim(&mut self) {
+        self.shadow_source = None;
+        self.upload = Vec::new();
+        self.textures
+            .retain(|_, texture| texture.source.strong_count() != 0);
+        if let Some(shadow) = &self.shadow {
+            unsafe {
+                shadow.SetInput(0, None::<&ID2D1Image>, true);
+            }
+        }
     }
 
     fn draw_command(&mut self, command: &DrawCommand) -> Result<()> {
@@ -146,18 +142,6 @@ impl D2dPainter {
                     self.solid.SetColor(&color(fill));
                     self.context
                         .FillRoundedRectangle(&round_rect(rect, radius), &self.solid);
-                }
-                DrawCommand::Vertical {
-                    rect,
-                    radius,
-                    top,
-                    bottom,
-                } => {
-                    let brush = self.gradient(top, bottom)?;
-                    brush.SetStartPoint(Vector2::new(rect.x, rect.y));
-                    brush.SetEndPoint(Vector2::new(rect.x, rect.bottom()));
-                    self.context
-                        .FillRoundedRectangle(&round_rect(rect, radius), &brush);
                 }
                 DrawCommand::Stroke {
                     rect,
@@ -232,14 +216,9 @@ impl D2dPainter {
                     blur,
                     offset,
                     color: fill,
-                    dock,
                 } => {
                     let translated = rect.translate(0.0, offset);
-                    if dock {
-                        self.draw_dock_shadow(translated, radius, blur, fill)?;
-                    } else {
-                        self.shadow(translated, radius, blur, fill)?;
-                    }
+                    self.shadow(translated, radius, blur, fill)?;
                 }
                 DrawCommand::Bitmap {
                     ref pixels,
@@ -251,30 +230,6 @@ impl D2dPainter {
             }
         }
         Ok(())
-    }
-
-    fn gradient(&mut self, top: Color, bottom: Color) -> Result<ID2D1LinearGradientBrush> {
-        let key = [top, bottom];
-        if let Some((_, brush)) = self.gradients.iter().find(|(colors, _)| *colors == key) {
-            return Ok(brush.clone());
-        }
-        let stops = [gradient_stop(0.0, top), gradient_stop(1.0, bottom)];
-        let brush = unsafe {
-            let stops = gradient_stops(&self.context, &stops)?;
-            self.context.CreateLinearGradientBrush(
-                &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-                    startPoint: Vector2::new(0.0, 0.0),
-                    endPoint: Vector2::new(0.0, 1.0),
-                },
-                None,
-                &stops,
-            )?
-        };
-        if self.gradients.len() >= 8 {
-            self.gradients.remove(0);
-        }
-        self.gradients.push((key, brush.clone()));
-        Ok(brush)
     }
 
     fn polygon(&mut self, points: &[(f32, f32)], fill: Color) -> Result<()> {
@@ -408,110 +363,28 @@ impl D2dPainter {
         Ok(())
     }
 
-    fn draw_dock_shadow(&mut self, rect: Rect, radius: f32, blur: f32, fill: Color) -> Result<()> {
-        if fill.a == 0 || rect.width <= 0.0 || rect.height <= 0.0 {
-            return Ok(());
+    fn ensure_shadow_context(&mut self) -> Result<ID2D1DeviceContext> {
+        if let Some(context) = &self.shadow_context {
+            return Ok(context.clone());
         }
-        let width_bits = rect.width.to_bits();
-        let height_bits = rect.height.to_bits();
-        let radius_bits = radius.to_bits();
-        let blur_bits = blur.to_bits();
-        let cache_hit = self.dock_shadow.as_ref().is_some_and(|cache| {
-            cache.width_bits == width_bits
-                && cache.height_bits == height_bits
-                && cache.radius_bits == radius_bits
-                && cache.blur_bits == blur_bits
-                && cache.color == fill
-        });
-        if !cache_hit {
-            if self.shadow_pending {
-                unsafe { self.context.Flush(None, None) }?;
-                self.shadow_pending = false;
-            }
-            let sigma = blur.max(1.0) / 2.0;
-            let pad = (sigma * 3.0).ceil() + 4.0;
-            let width = (rect.width.ceil() + 2.0 * pad).max(1.0) as u32;
-            let height = (rect.height.ceil() + 2.0 * pad).max(1.0) as u32;
-            let size = D2D_SIZE_U { width, height };
-            let source = self.ensure_shadow_source(size)?;
-            let target_props = bitmap_properties(D2D1_BITMAP_OPTIONS_TARGET);
-            let cached = unsafe {
-                self.shadow_context
-                    .CreateBitmap(size, None, 0, &target_props)
-            }?;
-            let local = Rect::new(pad, pad, rect.width, rect.height);
-            let brush = &self.solid;
-            let offscreen = &self.shadow_context;
-            unsafe {
-                offscreen.SetTarget(&source);
-                offscreen.BeginDraw();
-                offscreen.Clear(None);
-                brush.SetColor(&color(fill));
-                offscreen.FillRoundedRectangle(&round_rect(local, radius), brush);
-                let pass1 = offscreen.EndDraw(None, None);
-                offscreen.SetTarget(None::<&ID2D1Image>);
-                pass1?;
+        let context = unsafe {
+            let context = self
+                .device
+                .CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
+            context.SetDpi(96.0, 96.0);
+            context
+        };
+        self.shadow_context = Some(context.clone());
+        Ok(context)
+    }
 
-                self.dock_shadow_effect.SetInput(0, &source, true);
-                self.dock_shadow_effect.SetValue(
-                    D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION.0 as u32,
-                    D2D1_PROPERTY_TYPE_FLOAT,
-                    &sigma.to_ne_bytes(),
-                )?;
-                let output = self.dock_shadow_effect.GetOutput()?;
-                let src_bounds = D2D_RECT_F {
-                    left: 0.0,
-                    top: 0.0,
-                    right: width as f32,
-                    bottom: height as f32,
-                };
-                offscreen.SetTarget(&cached);
-                offscreen.BeginDraw();
-                offscreen.Clear(None);
-                offscreen.DrawImage(
-                    &output,
-                    Some(&Vector2::new(0.0, 0.0)),
-                    Some(&src_bounds),
-                    D2D1_INTERPOLATION_MODE_LINEAR,
-                    D2D1_COMPOSITE_MODE_SOURCE_OVER,
-                );
-                let pass2 = offscreen.EndDraw(None, None);
-                offscreen.SetTarget(None::<&ID2D1Image>);
-                self.dock_shadow_effect
-                    .SetInput(0, None::<&ID2D1Image>, true);
-                pass2?;
-            }
-            self.dock_shadow = Some(DockShadowCache {
-                width_bits,
-                height_bits,
-                radius_bits,
-                blur_bits,
-                color: fill,
-                pad,
-                bitmap_width: width as f32,
-                bitmap_height: height as f32,
-                bitmap: cached,
-            });
+    fn ensure_shadow_effect(&mut self) -> Result<ID2D1Effect> {
+        if let Some(effect) = &self.shadow {
+            return Ok(effect.clone());
         }
-        if let Some(cache) = &self.dock_shadow {
-            let dest = D2D_RECT_F {
-                left: rect.x - cache.pad,
-                top: rect.y - cache.pad,
-                right: rect.x - cache.pad + cache.bitmap_width,
-                bottom: rect.y - cache.pad + cache.bitmap_height,
-            };
-            unsafe {
-                self.context.DrawBitmap(
-                    &cache.bitmap,
-                    Some(&dest),
-                    1.0,
-                    D2D1_INTERPOLATION_MODE_LINEAR,
-                    None,
-                    None,
-                );
-            }
-        }
-        Ok(())
+        let effect = unsafe { self.context.CreateEffect(&CLSID_D2D1GaussianBlur)? };
+        self.shadow = Some(effect.clone());
+        Ok(effect)
     }
 
     fn ensure_shadow_source(&mut self, min_size: D2D_SIZE_U) -> Result<ID2D1Bitmap1> {
@@ -525,11 +398,9 @@ impl D2dPainter {
         {
             return Ok(source.clone());
         }
+        let offscreen = self.ensure_shadow_context()?;
         let properties = bitmap_properties(D2D1_BITMAP_OPTIONS_TARGET);
-        let source = unsafe {
-            self.shadow_context
-                .CreateBitmap(alloc_size, None, 0, &properties)
-        }?;
+        let source = unsafe { offscreen.CreateBitmap(alloc_size, None, 0, &properties) }?;
         self.shadow_source = Some((alloc_size, source.clone()));
         Ok(source)
     }
@@ -546,8 +417,9 @@ impl D2dPainter {
             height: rect.height.ceil() as u32 + 2,
         };
         let source = self.ensure_shadow_source(size)?;
+        let target = self.ensure_shadow_context()?;
+        let shadow_effect = self.ensure_shadow_effect()?;
         let brush = &self.solid;
-        let target = &self.shadow_context;
         let absolute = Vector2::new(rect.x.floor() - 1.0, rect.y.floor() - 1.0);
         let local = rect.translate(-absolute.X, -absolute.Y);
         let sigma = blur.max(1.0) / 2.0;
@@ -561,13 +433,13 @@ impl D2dPainter {
             target.SetTarget(None::<&ID2D1Image>);
             result?;
 
-            self.shadow.SetInput(0, &source, true);
-            self.shadow.SetValue(
+            shadow_effect.SetInput(0, &source, true);
+            shadow_effect.SetValue(
                 D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION.0 as u32,
                 D2D1_PROPERTY_TYPE_FLOAT,
                 &sigma.to_ne_bytes(),
             )?;
-            let output = self.shadow.GetOutput()?;
+            let output = shadow_effect.GetOutput()?;
             let bounds = self.context.GetImageLocalBounds(&output)?;
             let origin = Vector2::new(absolute.X + bounds.left, absolute.Y + bounds.top);
             self.context.DrawImage(

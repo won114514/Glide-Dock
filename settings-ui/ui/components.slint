@@ -1,4 +1,4 @@
-import { ComboBox, ProgressIndicator, ScrollView } from "std-widgets.slint";
+import { ComboBox, ScrollView } from "std-widgets.slint";
 import { SettingsStyle } from "styles.slint";
 
 export struct FontCatalogItem {
@@ -21,9 +21,9 @@ export component AccentSwitch inherits Rectangle {
     opacity: root.enabled ? 1.0 : 0.45;
     background: root.checked
         ? (touch.pressed ? SettingsStyle.accent-pressed : touch.has-hover ? SettingsStyle.accent-hover : SettingsStyle.accent)
-        : (touch.pressed ? SettingsStyle.nav-pressed : touch.has-hover ? SettingsStyle.nav-hover : transparent);
-    border-width: root.checked ? 0px : 1.5px;
-    border-color: keyboard.has-focus ? SettingsStyle.accent : SettingsStyle.muted;
+        : (touch.pressed ? SettingsStyle.nav-pressed : touch.has-hover ? SettingsStyle.nav-hover : SettingsStyle.surface-subtle);
+    border-width: root.checked ? (keyboard.has-focus ? 1.5px : 0px) : 1.5px;
+    border-color: keyboard.has-focus ? SettingsStyle.accent : (touch.has-hover ? SettingsStyle.line-hover : SettingsStyle.muted);
     animate background, border-color { duration: SettingsStyle.fast-duration; easing: ease-out; }
 
     forward-focus: keyboard;
@@ -84,7 +84,7 @@ export component AccentSlider inherits Rectangle {
     private property <float> candidate: root.value;
     private property <length> usable-width: max(1px, root.width - 18px);
 
-    height: 28px;
+    height: 26px;
     background: transparent;
     opacity: root.enabled ? 1.0 : 0.45;
     forward-focus: keyboard;
@@ -194,6 +194,77 @@ export component AccentSlider inherits Rectangle {
     }
 }
 
+export component AccentProgressBar inherits HorizontalLayout {
+    in property <float> progress: 0.0;
+    in property <bool> indeterminate: false;
+    in property <bool> show-percent: false;
+
+    private property <float> clamped: clamp(root.progress, 0.0, 1.0);
+    private property <float> sweep-phase: (root.indeterminate && SettingsStyle.animations-enabled)
+        ? mod(animation-tick() / 1ms, 1400) / 1400.0
+        : 0.35;
+
+    spacing: 10px;
+    alignment: stretch;
+    vertical-stretch: 0;
+    accessible-role: progress-indicator;
+    accessible-value: root.indeterminate ? 0 : round(root.clamped * 100);
+    accessible-value-minimum: 0;
+    accessible-value-maximum: 100;
+
+    VerticalLayout {
+        horizontal-stretch: 1;
+        alignment: center;
+
+        track := Rectangle {
+            height: 8px;
+            border-radius: 4px;
+            background: SettingsStyle.surface-subtle;
+            border-width: 1px;
+            border-color: SettingsStyle.line;
+            clip: true;
+            animate background, border-color { duration: SettingsStyle.color-duration; easing: ease-out; }
+
+            if !root.indeterminate: Rectangle {
+                x: 0px;
+                y: 0px;
+                height: parent.height;
+                width: root.clamped * parent.width;
+                border-radius: 4px;
+                background: SettingsStyle.accent;
+                animate width { duration: SettingsStyle.fast-duration; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
+                animate background { duration: SettingsStyle.color-duration; easing: ease-out; }
+            }
+
+            if root.indeterminate: Rectangle {
+                private property <length> bar-w: max(36px, parent.width * 0.32);
+                x: -self.bar-w + root.sweep-phase * (parent.width + self.bar-w);
+                y: 0px;
+                width: self.bar-w;
+                height: parent.height;
+                border-radius: 4px;
+                background: SettingsStyle.accent;
+            }
+        }
+    }
+
+    if root.show-percent && !root.indeterminate: Rectangle {
+        horizontal-stretch: 0;
+        width: max(44px, pct-label.preferred-width + 12px);
+        height: 22px;
+        border-radius: SettingsStyle.pill-radius;
+        background: SettingsStyle.accent-soft;
+        pct-label := Text {
+            text: round(root.clamped * 100) + "%";
+            color: SettingsStyle.accent;
+            font-size: 11.5px;
+            font-weight: 600;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+}
+
 export component DockButton inherits Rectangle {
     in property <string> text;
     in property <bool> primary: false;
@@ -201,9 +272,11 @@ export component DockButton inherits Rectangle {
     in property <length> horizontal-padding: 14px;
     callback clicked();
 
-    height: 34px;
+    height: SettingsStyle.control-height;
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
     min-width: label.preferred-width + root.horizontal-padding * 2;
-    border-radius: 7px;
+    border-radius: SettingsStyle.control-radius;
     opacity: root.enabled ? 1.0 : 0.45;
     background: root.primary
         ? (touch.pressed ? SettingsStyle.accent-pressed : touch.has-hover ? SettingsStyle.accent-hover : SettingsStyle.accent)
@@ -258,7 +331,8 @@ export component AccentSwatchButton inherits Rectangle {
 
     height: 36px;
     min-width: 0px;
-    border-radius: 8px;
+    horizontal-stretch: 1;
+    border-radius: SettingsStyle.control-radius;
     background: root.selected
         ? SettingsStyle.accent-soft
         : (touch.pressed ? SettingsStyle.nav-pressed : touch.has-hover ? SettingsStyle.surface-hover : SettingsStyle.surface-subtle);
@@ -280,6 +354,7 @@ export component AccentSwatchButton inherits Rectangle {
         padding-right: 8px;
         VerticalLayout {
             alignment: center;
+            horizontal-stretch: 0;
             Rectangle {
                 width: 12px;
                 height: 12px;
@@ -295,6 +370,7 @@ export component AccentSwatchButton inherits Rectangle {
             font-size: 12.5px;
             font-weight: root.selected ? 600 : 500;
             vertical-alignment: center;
+            overflow: elide;
             animate color { duration: SettingsStyle.fast-duration; easing: ease-out; }
         }
     }
@@ -335,7 +411,7 @@ export component SidebarNavItem inherits Rectangle {
     in property <bool> active: false;
     callback clicked();
 
-    border-radius: 8px;
+    border-radius: SettingsStyle.control-radius;
     background: root.active
         ? SettingsStyle.accent-soft
         : (touch.pressed ? SettingsStyle.nav-pressed : touch.has-hover ? SettingsStyle.nav-hover : transparent);
@@ -415,55 +491,95 @@ export component SidebarNavItem inherits Rectangle {
     }
 }
 
-export component SettingCard inherits Rectangle {
-    in property <string> title;
-    in property <string> description;
-    in property <length> control-width: 210px;
-    in property <bool> stacked: self.width < 530px;
+export component RowDivider inherits Rectangle {
+    in property <length> inset: SettingsStyle.card-padding;
+    height: 1px;
+    vertical-stretch: 0;
+    background: transparent;
+    Rectangle {
+        x: root.inset;
+        y: 0px;
+        width: max(0px, parent.width - root.inset * 2);
+        height: 1px;
+        background: SettingsStyle.line-subtle;
+        animate background { duration: SettingsStyle.color-duration; easing: ease-out; }
+    }
+}
+
+export component SettingsGroup inherits Rectangle {
     min-width: 0px;
-    preferred-height: self.stacked ? info.preferred-height + 82px : max(78px, info.preferred-height + 32px);
+    preferred-height: group-body.preferred-height;
     height: self.preferred-height;
     vertical-stretch: 0;
     background: SettingsStyle.surface;
     border-color: SettingsStyle.line;
     border-width: 1px;
-    border-radius: 10px;
+    border-radius: SettingsStyle.card-radius;
+    clip: true;
     animate background, border-color { duration: SettingsStyle.color-duration; easing: ease-out; }
 
-    info := VerticalLayout {
-        x: 16px;
-        y: root.stacked ? 16px : (root.height - self.height) / 2;
-        width: root.stacked ? root.width - 32px : max(0px, root.width - root.control-width - 52px);
-        height: self.preferred-height;
-        spacing: 4px;
-        Text {
-            text: root.title;
-            color: SettingsStyle.text;
-            font-size: 14px;
-            font-weight: 600;
-            wrap: word-wrap;
-            animate color { duration: SettingsStyle.color-duration; easing: ease-out; }
-        }
-        Text {
-            text: root.description;
-            color: SettingsStyle.muted;
-            font-size: 12px;
-            wrap: word-wrap;
-            animate color { duration: SettingsStyle.color-duration; easing: ease-out; }
-        }
-    }
-    HorizontalLayout {
-        x: root.stacked ? 16px : root.width - root.control-width - 16px;
-        y: root.stacked ? info.y + info.height + 12px : (root.height - 34px) / 2;
-        width: root.stacked ? root.width - 32px : root.control-width;
-        height: 34px;
-        spacing: 8px;
-        alignment: end;
+    group-body := VerticalLayout {
+        spacing: 0px;
         @children
     }
 }
 
-export component SliderCard inherits Rectangle {
+export component SettingRow inherits VerticalLayout {
+    in property <string> title;
+    in property <string> description;
+    in property <bool> divider: false;
+    in property <bool> stacked: self.width < 520px;
+
+    min-width: 0px;
+    vertical-stretch: 0;
+    spacing: 0px;
+
+    HorizontalLayout {
+        min-height: 58px;
+        padding-left: SettingsStyle.card-padding;
+        padding-right: SettingsStyle.card-padding;
+        padding-top: 12px;
+        padding-bottom: 12px;
+        spacing: 16px;
+
+        VerticalLayout {
+            horizontal-stretch: 1;
+            min-width: 0px;
+            alignment: center;
+            spacing: 3px;
+
+            Text {
+                text: root.title;
+                color: SettingsStyle.text;
+                font-size: 13.5px;
+                font-weight: 600;
+                wrap: word-wrap;
+                animate color { duration: SettingsStyle.color-duration; easing: ease-out; }
+            }
+            if root.description != "": Text {
+                text: root.description;
+                color: SettingsStyle.muted;
+                font-size: 12px;
+                wrap: word-wrap;
+                animate color { duration: SettingsStyle.color-duration; easing: ease-out; }
+            }
+        }
+
+        HorizontalLayout {
+            horizontal-stretch: 0;
+            alignment: end;
+            spacing: 8px;
+            VerticalLayout {
+                alignment: center;
+                @children
+            }
+        }
+    }
+
+    if root.divider: RowDivider {}
+}
+
+export component SliderRow inherits VerticalLayout {
     in property <string> title;
     in property <string> description;
     in property <string> value-label;
@@ -472,58 +588,64 @@ export component SliderCard inherits Rectangle {
     in property <float> step: 1;
     in-out property <float> value;
     in property <bool> enabled: true;
+    in property <bool> divider: false;
     callback edited();
-    min-width: 0px;
-    preferred-height: content.preferred-height;
-    height: self.preferred-height;
-    vertical-stretch: 0;
-    background: SettingsStyle.surface;
-    border-color: SettingsStyle.line;
-    border-width: 1px;
-    border-radius: 10px;
-    animate background, border-color { duration: SettingsStyle.color-duration; easing: ease-out; }
 
-    content := VerticalLayout {
-        padding: 16px;
+    min-width: 0px;
+    vertical-stretch: 0;
+    spacing: 0px;
+
+    VerticalLayout {
+        padding-left: SettingsStyle.card-padding;
+        padding-right: SettingsStyle.card-padding;
+        padding-top: 14px;
+        padding-bottom: 14px;
         spacing: 8px;
-        HorizontalLayout {
-            spacing: 12px;
-            Text {
-                text: root.title;
-                color: SettingsStyle.text;
-                font-size: 14px;
-                font-weight: 600;
-                horizontal-stretch: 1;
-                vertical-alignment: center;
+
+        VerticalLayout {
+            spacing: 3px;
+            HorizontalLayout {
+                spacing: 12px;
+                Text {
+                    text: root.title;
+                    color: SettingsStyle.text;
+                    font-size: 13.5px;
+                    font-weight: 600;
+                    horizontal-stretch: 1;
+                    min-width: 0px;
+                    vertical-alignment: center;
+                    wrap: word-wrap;
+                    animate color { duration: SettingsStyle.color-duration; easing: ease-out; }
+                }
+                Rectangle {
+                    horizontal-stretch: 0;
+                    height: 24px;
+                    width: max(68px, val-text.preferred-width + 16px);
+                    border-radius: SettingsStyle.pill-radius;
+                    background: root.enabled ? SettingsStyle.accent-soft : SettingsStyle.surface-subtle;
+                    border-width: 1px;
+                    border-color: root.enabled ? SettingsStyle.accent.with-alpha(0.24) : SettingsStyle.line;
+                    animate background, border-color { duration: SettingsStyle.color-duration; easing: ease-out; }
+                    val-text := Text {
+                        text: root.value-label;
+                        color: root.enabled ? SettingsStyle.accent : SettingsStyle.muted;
+                        font-size: 12px;
+                        font-weight: 600;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                        animate color { duration: SettingsStyle.color-duration; easing: ease-out; }
+                    }
+                }
+            }
+            if root.description != "": Text {
+                text: root.description;
+                color: SettingsStyle.muted;
+                font-size: 12px;
                 wrap: word-wrap;
                 animate color { duration: SettingsStyle.color-duration; easing: ease-out; }
             }
-            Rectangle {
-                height: 24px;
-                width: val-text.preferred-width + 16px;
-                border-radius: 6px;
-                background: SettingsStyle.surface-subtle;
-                border-width: 1px;
-                border-color: SettingsStyle.line;
-                animate background, border-color { duration: SettingsStyle.color-duration; easing: ease-out; }
-                val-text := Text {
-                    text: root.value-label;
-                    color: root.enabled ? SettingsStyle.accent : SettingsStyle.muted;
-                    font-size: 12px;
-                    font-weight: 600;
-                    horizontal-alignment: center;
-                    vertical-alignment: center;
-                    animate color { duration: SettingsStyle.color-duration; easing: ease-out; }
-                }
-            }
         }
-        Text {
-            text: root.description;
-            color: SettingsStyle.muted;
-            font-size: 12px;
-            wrap: word-wrap;
-            animate color { duration: SettingsStyle.color-duration; easing: ease-out; }
-        }
+
         AccentSlider {
             minimum: root.minimum;
             maximum: root.maximum;
@@ -533,6 +655,45 @@ export component SliderCard inherits Rectangle {
             accessible-label: root.title;
             edited => { root.edited(); }
         }
+    }
+
+    if root.divider: RowDivider {}
+}
+
+export component SettingCard inherits SettingsGroup {
+    in property <string> title;
+    in property <string> description;
+    in property <length> control-width: SettingsStyle.control-width;
+    in property <bool> stacked: false;
+
+    SettingRow {
+        title: root.title;
+        description: root.description;
+        @children
+    }
+}
+
+export component SliderCard inherits SettingsGroup {
+    in property <string> title;
+    in property <string> description;
+    in property <string> value-label;
+    in property <float> minimum;
+    in property <float> maximum;
+    in property <float> step: 1;
+    in-out property <float> value;
+    in property <bool> enabled: true;
+    callback edited();
+
+    SliderRow {
+        title: root.title;
+        description: root.description;
+        value-label: root.value-label;
+        minimum: root.minimum;
+        maximum: root.maximum;
+        step: root.step;
+        value <=> root.value;
+        enabled: root.enabled;
+        edited => { root.edited(); }
     }
 }
 
@@ -544,41 +705,155 @@ export component ContentCard inherits Rectangle {
     background: SettingsStyle.surface;
     border-color: SettingsStyle.line;
     border-width: 1px;
-    border-radius: 10px;
+    border-radius: SettingsStyle.card-radius;
     animate background, border-color { duration: SettingsStyle.color-duration; easing: ease-out; }
-    content := VerticalLayout { padding: 16px; spacing: 12px; @children }
+    content := VerticalLayout {
+        padding: SettingsStyle.card-padding;
+        spacing: 12px;
+        @children
+    }
 }
 
-component FontPairRow inherits Rectangle {
-    in property <string> label;
-    in property <[string]> model;
-    in property <int> current-index;
-    in property <length> control-width: 280px;
-    in property <bool> stacked;
-    callback selected(int);
-    min-width: 0px;
-    preferred-height: root.stacked ? 66px : 34px;
-    height: self.preferred-height;
-
-    Text {
-        x: 0px;
-        y: root.stacked ? 0px : (parent.height - self.height) / 2;
-        width: root.stacked ? parent.width : max(0px, parent.width - root.control-width - 16px);
-        text: root.label;
-        color: SettingsStyle.text;
-        font-size: 13px;
+export component StatusBadge inherits Rectangle {
+    in property <string> text;
+    in property <string> tone: "neutral";
+    height: 24px;
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+    width: label.preferred-width + 18px;
+    border-radius: SettingsStyle.pill-radius;
+    background: root.tone == "good"
+        ? SettingsStyle.success-bg
+        : root.tone == "warn"
+            ? SettingsStyle.warn-bg
+            : SettingsStyle.accent-soft;
+    animate background, width { duration: SettingsStyle.fast-duration; easing: ease-out; }
+    label := Text {
+        text: root.text;
+        font-size: 11.5px;
+        font-weight: 600;
+        horizontal-alignment: center;
         vertical-alignment: center;
+        color: root.tone == "good"
+            ? SettingsStyle.success-fg
+            : root.tone == "warn"
+                ? SettingsStyle.warn-fg
+                : SettingsStyle.accent;
+    }
+}
+
+export component CardHeader inherits VerticalLayout {
+    in property <string> title;
+    in property <string> description;
+    in property <string> badge-text;
+    in property <string> badge-tone: "neutral";
+
+    spacing: 4px;
+    min-width: 0px;
+    vertical-stretch: 0;
+
+    HorizontalLayout {
+        spacing: 12px;
+        Text {
+            text: root.title;
+            color: SettingsStyle.text;
+            font-size: 14px;
+            font-weight: 600;
+            horizontal-stretch: 1;
+            min-width: 0px;
+            vertical-alignment: center;
+            wrap: word-wrap;
+            animate color { duration: SettingsStyle.color-duration; easing: ease-out; }
+        }
+        if root.badge-text != "": VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 0;
+            StatusBadge {
+                text: root.badge-text;
+                tone: root.badge-tone;
+            }
+        }
+    }
+
+    if root.description != "": Text {
+        text: root.description;
+        color: SettingsStyle.muted;
+        font-size: 12px;
         wrap: word-wrap;
         animate color { duration: SettingsStyle.color-duration; easing: ease-out; }
     }
-    ComboBox {
-        x: root.stacked ? 0px : parent.width - root.control-width;
-        y: root.stacked ? 26px : 0px;
-        width: root.stacked ? parent.width : root.control-width;
-        height: 34px;
-        model: root.model;
-        current-index: root.current-index;
-        selected(_) => { root.selected(self.current-index); }
+}
+
+export component ActionBar inherits HorizontalLayout {
+    alignment: start;
+    spacing: 8px;
+    vertical-stretch: 0;
+    @children
+}
+
+component FontPairRow inherits VerticalLayout {
+    in property <string> label;
+    in property <[string]> model;
+    in property <int> current-index;
+    in property <bool> stacked: false;
+    in property <bool> divider: false;
+    callback selected(int);
+
+    min-width: 0px;
+    spacing: 0px;
+
+    if !root.stacked: HorizontalLayout {
+        min-height: 48px;
+        padding-top: 7px;
+        padding-bottom: 7px;
+        spacing: 16px;
+        Text {
+            horizontal-stretch: 1;
+            min-width: 0px;
+            text: root.label;
+            color: SettingsStyle.text-secondary;
+            font-size: 13px;
+            font-weight: 500;
+            vertical-alignment: center;
+            wrap: word-wrap;
+            animate color { duration: SettingsStyle.color-duration; easing: ease-out; }
+        }
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 0;
+            ComboBox {
+                width: SettingsStyle.control-width-wide;
+                height: SettingsStyle.control-height;
+                model: root.model;
+                current-index: root.current-index;
+                selected(_) => { root.selected(self.current-index); }
+            }
+        }
+    }
+
+    if root.stacked: VerticalLayout {
+        padding-top: 8px;
+        padding-bottom: 8px;
+        spacing: 6px;
+        Text {
+            text: root.label;
+            color: SettingsStyle.text-secondary;
+            font-size: 13px;
+            font-weight: 500;
+            wrap: word-wrap;
+            animate color { duration: SettingsStyle.color-duration; easing: ease-out; }
+        }
+        ComboBox {
+            height: SettingsStyle.control-height;
+            model: root.model;
+            current-index: root.current-index;
+            selected(_) => { root.selected(self.current-index); }
+        }
+    }
+
+    if root.divider: Rectangle {
+        height: 1px;
+        background: SettingsStyle.line-subtle;
     }
 }
 
@@ -591,7 +866,8 @@ export component FontPairCard inherits Rectangle {
     in property <int> en-index: 0;
     callback zh-selected(int);
     callback en-selected(int);
-    property <bool> stacked: self.width < 580px;
+
+    property <bool> stacked: self.width < 560px;
     min-width: 0px;
     preferred-height: content.preferred-height;
     height: self.preferred-height;
@@ -599,35 +875,34 @@ export component FontPairCard inherits Rectangle {
     background: SettingsStyle.surface;
     border-color: SettingsStyle.line;
     border-width: 1px;
-    border-radius: 10px;
+    border-radius: SettingsStyle.card-radius;
     animate background, border-color { duration: SettingsStyle.color-duration; easing: ease-out; }
 
     content := VerticalLayout {
-        padding: 16px;
+        padding: SettingsStyle.card-padding;
         spacing: 10px;
+        CardHeader {
+            title: root.title;
+            description: root.description;
+        }
         VerticalLayout {
-            spacing: 4px;
-            Text { text: root.title; color: SettingsStyle.text; font-size: 14px; font-weight: 600; wrap: word-wrap; }
-            Text {
-                text: root.description;
-                color: SettingsStyle.muted;
-                font-size: 12px;
-                wrap: word-wrap;
+            spacing: 0px;
+            FontPairRow {
+                label: "中文字体";
+                model: root.zh-labels;
+                current-index: root.zh-index;
+                stacked: root.stacked;
+                divider: true;
+                selected(idx) => { root.zh-selected(idx); }
             }
-        }
-        FontPairRow {
-            label: "中文字体";
-            model: root.zh-labels;
-            current-index: root.zh-index;
-            stacked: root.stacked;
-            selected(idx) => { root.zh-selected(idx); }
-        }
-        FontPairRow {
-            label: "英文字体";
-            model: root.en-labels;
-            current-index: root.en-index;
-            stacked: root.stacked;
-            selected(idx) => { root.en-selected(idx); }
+            FontPairRow {
+                label: "英文字体";
+                model: root.en-labels;
+                current-index: root.en-index;
+                stacked: root.stacked;
+                divider: false;
+                selected(idx) => { root.en-selected(idx); }
+            }
         }
     }
 }
@@ -641,6 +916,7 @@ export component FontLibraryCard inherits Rectangle {
     in property <bool> requires-uac: false;
     callback download-font(string);
     callback remove-font(string);
+
     min-width: 0px;
     preferred-height: content.preferred-height;
     height: self.preferred-height;
@@ -648,27 +924,22 @@ export component FontLibraryCard inherits Rectangle {
     background: SettingsStyle.surface;
     border-color: SettingsStyle.line;
     border-width: 1px;
-    border-radius: 10px;
+    border-radius: SettingsStyle.card-radius;
     animate background, border-color { duration: SettingsStyle.color-duration; easing: ease-out; }
 
     content := VerticalLayout {
-        padding: 16px;
-        spacing: 10px;
-        VerticalLayout {
-            spacing: 4px;
-            Text { text: "字体资源库（在线下载 / 管理）"; color: SettingsStyle.text; font-size: 14px; font-weight: 600; wrap: word-wrap; }
-            Text {
-                text: root.requires-uac
-                    ? "当前安装目录需要管理员权限；点击下载或删除字体时会请求 Windows UAC 授权。已下载的字体会自动加入上方下拉列表。"
-                    : "从官方 Release 按需下载或移除开源中英文字体包，下载后自动加入上方下拉列表。";
-                color: SettingsStyle.muted;
-                font-size: 12px;
-                wrap: word-wrap;
-            }
+        padding: SettingsStyle.card-padding;
+        spacing: 12px;
+        CardHeader {
+            title: "字体资源库（在线下载 / 管理）";
+            description: root.requires-uac
+                ? "当前安装目录需要管理员权限；点击下载或删除字体时会请求 Windows UAC 授权。已下载的字体会自动加入上方下拉列表。"
+                : "从官方 Release 按需下载或移除开源中英文字体包，下载后自动加入上方下拉列表。";
         }
-        if root.busy : ProgressIndicator {
-            height: 6px;
+        if root.busy : AccentProgressBar {
             progress: root.progress;
+            indeterminate: root.progress <= 0;
+            show-percent: true;
         }
         if root.status != "" : Text {
             text: root.status;
@@ -677,77 +948,92 @@ export component FontLibraryCard inherits Rectangle {
             wrap: word-wrap;
         }
         ScrollView {
-            height: 240px;
+            height: 236px;
+            horizontal-scrollbar-policy: always-off;
             VerticalLayout {
                 spacing: 6px;
-                padding-right: 6px;
+                padding-right: 8px;
                 for item in root.items : Rectangle {
-                    height: 42px;
-                    border-radius: 8px;
+                    min-height: 44px;
+                    border-radius: SettingsStyle.control-radius;
                     border-width: 1px;
                     border-color: SettingsStyle.line;
                     background: SettingsStyle.surface-subtle;
                     animate background, border-color { duration: SettingsStyle.color-duration; easing: ease-out; }
                     HorizontalLayout {
                         padding-left: 12px;
-                        padding-right: 8px;
-                        spacing: 8px;
-                        alignment: space-between;
+                        padding-right: 10px;
+                        padding-top: 7px;
+                        padding-bottom: 7px;
+                        spacing: 10px;
+                        Text {
+                            horizontal-stretch: 1;
+                            min-width: 0px;
+                            text: item.name;
+                            color: SettingsStyle.text;
+                            font-size: 12.5px;
+                            font-weight: 500;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
                         HorizontalLayout {
-                            spacing: 8px;
-                            alignment: start;
-                            Text {
-                                text: item.name;
-                                color: SettingsStyle.text;
-                                font-size: 12.5px;
-                                vertical-alignment: center;
-                                overflow: elide;
-                            }
-                            Rectangle {
-                                width: 38px;
-                                height: 20px;
-                                y: 11px;
-                                border-radius: 5px;
-                                background: SettingsStyle.dark ? #26303d : #e8eef6;
-                                Text {
-                                    text: item.badge;
-                                    color: SettingsStyle.muted;
-                                    font-size: 11px;
-                                    horizontal-alignment: center;
-                                    vertical-alignment: center;
+                            horizontal-stretch: 0;
+                            spacing: 6px;
+                            VerticalLayout {
+                                alignment: center;
+                                Rectangle {
+                                    width: lang-badge.preferred-width + 14px;
+                                    height: 22px;
+                                    border-radius: SettingsStyle.pill-radius;
+                                    background: SettingsStyle.dark ? #26303d : #e6edf5;
+                                    lang-badge := Text {
+                                        text: item.badge;
+                                        color: SettingsStyle.muted;
+                                        font-size: 11px;
+                                        font-weight: 600;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                    }
                                 }
                             }
-                            if item.installed : Rectangle {
-                                width: 48px;
-                                height: 20px;
-                                y: 11px;
-                                border-radius: 5px;
-                                background: SettingsStyle.dark ? #1c3829 : #e6f4ea;
-                                Text {
-                                    text: "已安装";
-                                    color: SettingsStyle.dark ? #7ce2a5 : #137333;
-                                    font-size: 11px;
-                                    horizontal-alignment: center;
-                                    vertical-alignment: center;
+                            if item.installed : VerticalLayout {
+                                alignment: center;
+                                Rectangle {
+                                    width: inst-badge.preferred-width + 14px;
+                                    height: 22px;
+                                    border-radius: SettingsStyle.pill-radius;
+                                    background: SettingsStyle.success-bg;
+                                    inst-badge := Text {
+                                        text: "已安装";
+                                        color: SettingsStyle.success-fg;
+                                        font-size: 11px;
+                                        font-weight: 600;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                    }
                                 }
                             }
                         }
-                        if item.installed : DockButton {
-                            text: root.busy && root.active-id == item.id ? "处理中…" : "移除";
-                            height: 28px;
-                            y: 7px;
-                            horizontal-padding: 12px;
-                            enabled: !root.busy;
-                            clicked => { root.remove-font(item.id); }
-                        }
-                        if !item.installed : DockButton {
-                            text: root.busy && root.active-id == item.id ? "下载中…" : "下载安装";
-                            height: 28px;
-                            y: 7px;
-                            horizontal-padding: 12px;
-                            primary: true;
-                            enabled: !root.busy;
-                            clicked => { root.download-font(item.id); }
+                        VerticalLayout {
+                            alignment: center;
+                            horizontal-stretch: 0;
+                            if item.installed : DockButton {
+                                text: root.busy && root.active-id == item.id ? "处理中…" : "移除";
+                                height: 28px;
+                                min-width: 82px;
+                                horizontal-padding: 12px;
+                                enabled: !root.busy;
+                                clicked => { root.remove-font(item.id); }
+                            }
+                            if !item.installed : DockButton {
+                                text: root.busy && root.active-id == item.id ? "下载中…" : "下载安装";
+                                height: 28px;
+                                min-width: 82px;
+                                horizontal-padding: 12px;
+                                primary: true;
+                                enabled: !root.busy;
+                                clicked => { root.download-font(item.id); }
+                            }
                         }
                     }
                 }
@@ -756,19 +1042,26 @@ export component FontLibraryCard inherits Rectangle {
     }
 }
 
-export component SectionLabel inherits Text {
-    color: SettingsStyle.muted;
-    font-size: 12px;
-    font-weight: 600;
-    height: 26px;
-    vertical-alignment: center;
+export component SectionLabel inherits VerticalLayout {
+    in property <string> text;
+    in property <bool> first: false;
+    padding-top: root.first ? 2px : 10px;
+    padding-bottom: 2px;
     vertical-stretch: 0;
-    animate color { duration: SettingsStyle.color-duration; easing: ease-out; }
+    Text {
+        text: root.text;
+        color: SettingsStyle.muted;
+        font-size: 12px;
+        font-weight: 600;
+        height: 22px;
+        vertical-alignment: center;
+        animate color { duration: SettingsStyle.color-duration; easing: ease-out; }
+    }
 }
 
 export component PageTitle inherits Text {
     color: SettingsStyle.text;
-    font-size: 27px;
+    font-size: 26px;
     font-weight: 700;
     wrap: word-wrap;
     animate color { duration: SettingsStyle.color-duration; easing: ease-out; }
@@ -776,51 +1069,35 @@ export component PageTitle inherits Text {
 
 export component BodyText inherits Text {
     color: SettingsStyle.muted;
-    font-size: 12px;
+    font-size: 12.5px;
     wrap: word-wrap;
     min-width: 0px;
     animate color { duration: SettingsStyle.color-duration; easing: ease-out; }
-}
-
-export component StatusBadge inherits Rectangle {
-    in property <string> text;
-    in property <string> tone: "neutral";
-    height: 24px;
-    width: label.preferred-width + 20px;
-    border-radius: 6px;
-    background: root.tone == "good"
-        ? (SettingsStyle.dark ? #1c3829 : #e6f4ea)
-        : root.tone == "warn"
-            ? (SettingsStyle.dark ? #3d2e18 : #fef3c7)
-            : SettingsStyle.accent-soft;
-    animate background, width { duration: SettingsStyle.fast-duration; easing: ease-out; }
-    label := Text {
-        text: root.text;
-        font-size: 11.5px;
-        font-weight: 600;
-        horizontal-alignment: center;
-        vertical-alignment: center;
-        color: root.tone == "good"
-            ? (SettingsStyle.dark ? #7ce2a5 : #137333)
-            : root.tone == "warn"
-                ? (SettingsStyle.dark ? #fcd34d : #b45309)
-                : SettingsStyle.accent;
-    }
 }
 
 export component DiagRow inherits VerticalLayout {
     in property <string> label;
     in property <string> value;
     in property <bool> divider: true;
-    spacing: 8px;
+    in property <length> horizontal-padding: SettingsStyle.card-padding;
+    spacing: 0px;
+    vertical-stretch: 0;
+
     HorizontalLayout {
-        spacing: 12px;
+        padding-left: root.horizontal-padding;
+        padding-right: root.horizontal-padding;
+        padding-top: 11px;
+        padding-bottom: 11px;
+        spacing: 14px;
         alignment: start;
+
         Text {
-            width: 118px;
+            width: SettingsStyle.diag-label-width;
+            horizontal-stretch: 0;
             text: root.label;
             color: SettingsStyle.muted;
             font-size: 12.5px;
+            font-weight: 500;
             vertical-alignment: top;
         }
         Text {
@@ -832,8 +1109,6 @@ export component DiagRow inherits VerticalLayout {
             wrap: word-wrap;
         }
     }
-    if root.divider : Rectangle {
-        height: 1px;
-        background: SettingsStyle.line;
-    }
+
+    if root.divider : RowDivider { inset: root.horizontal-padding; }
 }

@@ -1,13 +1,28 @@
 //! Win32 process and elevation helpers.
 
-use std::{os::windows::ffi::OsStrExt, path::Path};
-use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
-use windows::Win32::System::Threading::{GetExitCodeProcess, INFINITE, WaitForSingleObject};
+use std::{
+    os::windows::{ffi::OsStrExt, process::CommandExt},
+    path::Path,
+    process::{Command, Stdio},
+};
+use windows::Win32::Foundation::{CloseHandle, ERROR_NOT_FOUND, HANDLE, WAIT_OBJECT_0};
+use windows::Win32::Security::{
+    DuplicateTokenEx, SecurityImpersonation, TOKEN_ADJUST_DEFAULT, TOKEN_ADJUST_SESSIONID,
+    TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_QUERY, TokenPrimary,
+};
+use windows::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
+use windows::Win32::System::Threading::{
+    CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, CreateProcessWithTokenW, GetExitCodeProcess,
+    INFINITE, LOGON_WITH_PROFILE, OpenProcess, OpenProcessToken, PROCESS_INFORMATION,
+    PROCESS_QUERY_LIMITED_INFORMATION, STARTF_USESHOWWINDOW, STARTUPINFOW, WaitForSingleObject,
+};
 use windows::Win32::UI::Shell::{
     SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW,
 };
-use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
-use windows::core::{PCWSTR, w};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetShellWindow, GetWindowThreadProcessId, SW_HIDE, SW_SHOWNORMAL,
+};
+use windows::core::{PCWSTR, PWSTR, w};
 
 /// Runs a fixed executable through UAC, then returns its exit code.
 /// `arguments` is an already encoded Windows command line without argv[0].
@@ -109,6 +124,128 @@ pub fn quote_argument(argument: &str) -> String {
 /// Whether a UAC prompt was dismissed.
 pub fn elevation_canceled(error: &windows::core::Error) -> bool {
     error.code() == windows::Win32::Foundation::ERROR_CANCELLED.to_hresult()
+}
+
+/// Launches `exe` in `working_dir` without Administrator privileges.
+///
+/// When the caller is already unelevated, spawns directly. When the caller is
+/// elevated, duplicates the desktop shell's standard-user primary token and
+/// starts the child with `CreateProcessWithTokenW` so it never inherits Admin
+/// privileges (falling back to a direct spawn only if built-in Admin Approval
+/// Mode is disabled and no separated token exists).
+pub fn spawn_unelevated(exe: &Path, working_dir: &Path) -> windows::core::Result<()> {
+    if !crate::system::is_elevated() {
+        return spawn_direct(exe, working_dir);
+    }
+    match spawn_via_shell_token(exe, working_dir) {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            if crate::system::is_builtin_admin_without_approval() {
+                tracing::warn!(%error, "no unelevated desktop shell token; falling back to direct spawn");
+                spawn_direct(exe, working_dir)
+            } else {
+                Err(error)
+            }
+        }
+    }
+}
+
+fn spawn_direct(exe: &Path, working_dir: &Path) -> windows::core::Result<()> {
+    Command::new(exe)
+        .current_dir(working_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW.0)
+        .spawn()
+        .map(|_| ())
+        .map_err(windows::core::Error::from)
+}
+
+fn spawn_via_shell_token(exe: &Path, working_dir: &Path) -> windows::core::Result<()> {
+    let shell_hwnd = unsafe { GetShellWindow() };
+    if shell_hwnd.0.is_null() {
+        return Err(windows::core::Error::from(ERROR_NOT_FOUND));
+    }
+    let mut shell_pid = 0u32;
+    unsafe {
+        GetWindowThreadProcessId(shell_hwnd, Some(&mut shell_pid));
+    }
+    if shell_pid == 0 {
+        return Err(windows::core::Error::from(ERROR_NOT_FOUND));
+    }
+    let shell_process =
+        OwnedHandle(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, shell_pid)? });
+    let mut raw_shell_token = HANDLE::default();
+    unsafe {
+        OpenProcessToken(shell_process.0, TOKEN_DUPLICATE, &mut raw_shell_token)?;
+    }
+    let shell_token = OwnedHandle(raw_shell_token);
+    let mut raw_primary_token = HANDLE::default();
+    unsafe {
+        DuplicateTokenEx(
+            shell_token.0,
+            TOKEN_ASSIGN_PRIMARY
+                | TOKEN_DUPLICATE
+                | TOKEN_QUERY
+                | TOKEN_ADJUST_DEFAULT
+                | TOKEN_ADJUST_SESSIONID,
+            None,
+            SecurityImpersonation,
+            TokenPrimary,
+            &mut raw_primary_token,
+        )?;
+    }
+    let primary_token = OwnedHandle(raw_primary_token);
+    let mut env_block = std::ptr::null_mut();
+    let has_env =
+        unsafe { CreateEnvironmentBlock(&mut env_block, Some(primary_token.0), false).is_ok() };
+    let _env_guard = has_env.then_some(OwnedEnvironment(env_block));
+
+    let exe_wide: Vec<u16> = exe.as_os_str().encode_wide().chain([0]).collect();
+    let cmd_str = format!("\"{}\"", exe.display());
+    let mut cmd_wide: Vec<u16> = cmd_str.encode_utf16().chain([0]).collect();
+    let dir_wide: Vec<u16> = working_dir.as_os_str().encode_wide().chain([0]).collect();
+
+    let startup = STARTUPINFOW {
+        cb: size_of::<STARTUPINFOW>() as u32,
+        dwFlags: STARTF_USESHOWWINDOW,
+        wShowWindow: SW_SHOWNORMAL.0 as u16,
+        ..Default::default()
+    };
+    let mut proc_info = PROCESS_INFORMATION::default();
+    let creation_flags = CREATE_NO_WINDOW
+        | if has_env {
+            CREATE_UNICODE_ENVIRONMENT
+        } else {
+            Default::default()
+        };
+    unsafe {
+        CreateProcessWithTokenW(
+            primary_token.0,
+            LOGON_WITH_PROFILE,
+            PCWSTR::from_raw(exe_wide.as_ptr()),
+            Some(PWSTR(cmd_wide.as_mut_ptr())),
+            creation_flags,
+            has_env.then_some(env_block.cast_const()),
+            PCWSTR::from_raw(dir_wide.as_ptr()),
+            &startup,
+            &mut proc_info,
+        )?;
+        let _ = CloseHandle(proc_info.hThread);
+        let _ = CloseHandle(proc_info.hProcess);
+    }
+    Ok(())
+}
+
+struct OwnedEnvironment(*mut std::ffi::c_void);
+
+impl Drop for OwnedEnvironment {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = DestroyEnvironmentBlock(self.0.cast_const());
+        }
+    }
 }
 
 pub(crate) struct OwnedHandle(pub HANDLE);

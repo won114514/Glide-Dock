@@ -9,7 +9,7 @@ use dock_core::{DockGeometry, DockItem, DockState, FrameLayout, IconMotion, Metr
 use tiny_skia::{Pixmap, Transform};
 
 use crate::cache::{RasterKey, RenderCaches};
-use crate::frame::{DockFrame, DrawCommand, MenuOverlay};
+use crate::frame::{DockFrame, MenuOverlay};
 use crate::icons::{self, IconSource};
 use crate::painter;
 use crate::text::Weight;
@@ -91,37 +91,13 @@ pub(crate) fn prepare_dock_frame(
     if scene.native_glass {
         frame.native_glass_dock = Some((dock, radius));
     } else {
-        let scale = scene.metrics.scale;
-        frame.commands.push(DrawCommand::Shadow {
-            rect: dock,
-            radius,
-            blur: 15.0 * scale,
-            offset: 5.0 * scale,
-            color: scene.palette.shadow,
-            dock: true,
-        });
-        let (top, bottom) = scene
-            .palette
-            .dock_background(scene.config.appearance.opacity);
-        frame.fill_rounded_vertical(dock, radius, top, bottom);
-        frame.fill_rounded_vertical(
-            dock.inset(1.0),
-            (radius - 1.0).max(0.0),
-            ThemeColor::TRANSPARENT,
-            scene.palette.dock_inner_shadow,
-        );
-        frame.stroke_rounded(
-            dock.inset(0.5),
-            (radius - 0.5).max(0.0),
-            1.0,
-            scene.palette.dock_border,
-        );
+        let tint = scene.palette.dock_glass(scene.config.appearance.opacity);
+        frame.fill_rounded(dock, radius, tint);
     }
 
     if scene.geometry.is_empty() {
         draw_empty_state(text, caches, &mut frame, scene, dock);
     } else {
-        draw_hover_backdrop(&mut frame, scene);
         draw_items(text, caches, start_style, &mut frame, scene);
         draw_drag(text, caches, start_style, &mut frame, scene);
         draw_tooltip(text, caches, &mut frame, scene);
@@ -163,42 +139,6 @@ fn draw_status_dot(frame: &mut DockFrame, icon: Rect, dpi_scale: f32, color: The
     frame.filled_circle(center, radius, color);
 }
 
-fn draw_hover_backdrop(frame: &mut DockFrame, scene: &DockScene<'_>) {
-    let scale = scene.metrics.scale;
-    let Some(index) = scene.state.hovered else {
-        return;
-    };
-    if scene
-        .config
-        .items
-        .get(index)
-        .is_some_and(|item| item.kind == dock_core::ItemKind::Separator)
-    {
-        return;
-    }
-    if scene.drag.is_some_and(|drag| drag.active) {
-        return;
-    }
-    let Some(icon) = scene.layout.icons.get(index) else {
-        return;
-    };
-    let progress = scene.hover_progress.clamp(0.0, 1.0);
-    if progress <= 0.01 {
-        return;
-    }
-    let icon = animated_icon_rect(
-        *icon,
-        scene.animations.get(index).copied().unwrap_or_default(),
-    );
-    let backdrop = icon.inset(-3.5 * scale);
-    let alpha = (f32::from(scene.palette.hover.a) * progress).round() as u8;
-    frame.fill_rounded(
-        backdrop,
-        13.0 * scale,
-        scene.palette.hover.with_alpha(alpha),
-    );
-}
-
 fn draw_items(
     text: &dyn TextBackend,
     caches: &mut RenderCaches,
@@ -217,13 +157,7 @@ fn draw_items(
         frame.hit_shape(base, 0.0);
         let opacity = if drag_index == Some(index) { 0.32 } else { 1.0 };
         if item.kind == dock_core::ItemKind::Separator {
-            draw_separator(
-                frame,
-                rect,
-                scene.palette.dock_border.with_alpha(110),
-                scale,
-                opacity,
-            );
+            draw_separator(frame, rect, scene.palette.dock_separator, scale, opacity);
             continue;
         }
         if item.kind == dock_core::ItemKind::Widget {
@@ -371,7 +305,7 @@ fn draw_icon(
         draw_separator(
             frame,
             rect,
-            scene.palette.dock_border.with_alpha(110),
+            scene.palette.dock_separator,
             scene.metrics.scale,
             opacity,
         );

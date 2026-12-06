@@ -1,81 +1,229 @@
-# Glide-Dock 代码规范
+# Glide-Dock 代码开发规范
 
-本规范基于当前 `v0.4.8` 工作区结构与现有实现整理，用于约束新增代码、重构拆分与提测前检查，确保性能、内存占用、Win32 资源生命周期与安装更新安全性保持一致。
+本规范依据当前工作区（`v0.5.0`，Rust Edition `2024`，`rust-version = "1.95"`）的实际架构与源码约束制定，用于指导功能开发、模块重构、代码评审与提测验收。
+
+---
 
 ## 1. 工作区分层与依赖边界
 
-整个项目采用 Rust Workspace（`edition = "2024"`，`rust-version = "1.95"`），各 crate 职责与依赖隔离规则如下：
+工作区严格分为**纯领域内核**、**平台与基础设施库**、**可执行组合根**三层，禁止逆向依赖或把 Windows API 泄露到平台无关库中。
 
-| Crate / 目录 | 定位 | 强制边界 |
+```mermaid
+flowchart TD
+    subgraph L3["L3 · 可执行组合根"]
+        App["app (glide-dock)"]
+        Settings["settings-ui (glide-settings)"]
+        Installer["installer (glide-setup)"]
+        Uninstaller["uninstaller (glide-uninstall)"]
+    end
+
+    subgraph L2["L2 · 基础设施与系统边界库"]
+        Storage["dock-storage (0 unsafe / 无 Win32)"]
+        Render["dock-render (0 unsafe / 无 Win32)"]
+        Platform["dock-platform-windows (Win32 / COM / DWrite / WUC / WinHTTP)"]
+    end
+
+    subgraph L1["L1 · 纯领域内核"]
+        Core["dock-core (#![forbid(unsafe_code)] / 仅依赖 serde)"]
+    end
+
+    App --> Core
+    App --> Storage
+    App --> Render
+    App --> Platform
+    Settings --> Core
+    Settings --> Platform
+    Installer --> Core
+    Installer --> Storage
+    Installer --> Platform
+    Uninstaller --> Core
+    Uninstaller --> Storage
+    Uninstaller --> Platform
+    Storage --> Core
+    Render --> Core
+    Platform --> Core
+```
+
+### 各成员强制约束
+
+| 成员 | Crate 属性 | 强制依赖与职责边界 |
 | --- | --- | --- |
-| `crates/dock-core` | 数据模型、几何与布局、动画求解、IPC 协议、`LockRecover` | 启用 `#![forbid(unsafe_code)]` 与 `#![warn(missing_docs)]`；禁止引入 `windows` crate 或 UI 依赖 |
-| `crates/dock-storage` | `config.json` 加载、损坏备份、Schema 迁移、原子写入 | 启用 `#![warn(missing_docs)]`；禁止引入 `windows` crate；迁移必须基于 `serde_json::Value` |
-| `crates/dock-render` | 与平台无关的场景/菜单/阴影命令构建与 `tiny-skia` 软件渲染 | 启用 `#![warn(missing_docs)]`；禁止引入 `windows` crate；缓存必须有固定容量上限 |
-| `crates/dock-platform-windows` | Win32 / COM / DirectWrite / WUC / WinHTTP FFI 唯一系统边界 | 启用 `#![warn(missing_docs)]`；上层不直接散落调用裸 Win32 句柄管理，优先在此封装 RAII 类型 |
-| `app` (`glide-dock`) | 组合根：主消息循环、输入处理、可选 D3D11/D2D/DComp 呈现、系统托盘、设置宿主、更新与守护 | 唯一有权持久化 `config.json` 的进程；图形后端出错必须可回退到 `tiny-skia` CPU 渲染 |
-| `settings-ui` (`glide-settings`) | 按需启动的独立 Slint 设置与通知弹窗子进程 | 禁止直接写 `config.json`；所有配置更改通过 `WM_COPYDATA` 发回主进程 |
-| `installer` (`glide-setup`) | Tauri 2 + React 19 + Fluent UI v9 安装、更新与管理向导 | 工作流与系统变更收口在 `installer/src/engine/`，并保持对虚拟沙箱测试的兼容 |
-| `uninstaller` (`glide-uninstall`) | 独立卸载可执行文件 | 通过 `#[cfg(glide_uninstaller)]` 复用 `installer/src/engine/`，安装/升级路径必须在编译期裁剪掉 |
+| `crates/dock-core` | `#![forbid(unsafe_code)]`、`#![warn(missing_docs)]` | 仅允许纯数据模型、布局几何、动效算法、IPC 类型与 `LockRecover`；**严禁**引入 `windows`、图形库、文件系统 I/O 或 UI 框架 |
+| `crates/dock-storage` | `#![warn(missing_docs)]` | 负责 `config.json` 读写、迁移与目录定位；**严禁**引入 `windows` 与 `unsafe`；Schema 迁移必须在 `serde_json::Value` 层完成 |
+| `crates/dock-render` | `#![warn(missing_docs)]` | 负责平台无关的 `DockFrame` / `DrawCommand` 生成与 `tiny-skia` 光栅化；**严禁**引入 `windows` 与 `unsafe`；所有内部缓存必须设定容量上限 |
+| `crates/dock-platform-windows` | `#![warn(missing_docs)]` | Win32 / COM / DirectWrite / Windows.UI.Composition / WinHTTP 的系统封装层；优先在此沉淀可复用的 RAII 封装与安全原语 |
+| `app` (`glide-dock`) | 组合根 | **唯一**有权落盘 `config.json` 的进程；图形后端异常必须可单向回退至 `tiny-skia` CPU 路径 |
+| `settings-ui` (`glide-settings`) | 独立 Slint 进程 | **严禁**直接写 `config.json`；所有变更通过 `WM_COPYDATA` 发送给主进程 |
+| `installer` (`glide-setup`) | Tauri 2 + Fluent UI v9 | 业务与系统状态变更统一收口在 `installer/src/engine/`，并保持对 `flow_tests` 虚拟沙箱的兼容 |
+| `uninstaller` (`glide-uninstall`) | 条件编译卸载程序 | 通过 `#[cfg(glide_uninstaller)]` 复用 `installer/src/engine/`，安装/升级命令与载荷必须在编译期裁剪 |
 
-## 2. 模块组织与文档注释
+---
 
-- **按职责拆分单文件**：避免将输入、菜单、渲染、设置 IPC、安装步骤堆入单一巨型文件；遵循当前拆分结构（如 `app/src/app/{mod,input,items,menu,tray_menu,render,diagnostics,settings,frame_stats}.rs`、`app/src/update/{mod,provider,storage}.rs`、`installer/src/engine/{mod,apps,install,registry,shortcuts,uninstall,validation}.rs`）。
-- **公共文档完整**：`crates/*` 均启用 `#![warn(missing_docs)]`，所有 `pub` 模块、结构体、枚举、变体与方法必须配有简洁清晰的 rustdoc 注释（说明职责与约束，不复述字段字面名）。
-- **注释解释“为什么”**：关键常量、防重入顺序、降级路径、Win32 兼容 quirk 必须写明原因（例如为什么延后刷新显示器、为什么回退 CPU）。
+## 2. 模块拆分、命名与注释规范
 
-## 3. `unsafe`、Win32 资源与异常安全
+1. **按职责纵向拆分，避免巨型单文件**：
+   - `app/src/app/` 拆分为 `mod`、`input`、`items`、`menu`、`tray_menu`、`render`、`settings`、`diagnostics`、`frame_stats`。
+   - `app/src/presenter/` 拆分为 `mod`、`gpu`、`d2d`、`mask`。
+   - `app/src/update/` 拆分为 `mod`、`provider`、`storage`。
+   - `crates/dock-core/src/motion/` 拆分为 `mod`、`tuning`、`hover`、`press`、`launch`、`status`、`compose`；`magnification/` 拆分为 `mod`、`anchors`、`controller`、`influence`、`settings`、`smoothing`。
+   - `crates/dock-render/src/` 拆分为 `lib`、`scene`、`frame`、`painter`、`cache`、`icons`、`menu`、`shadow`、`text`、`text_backend`、`glyphs`、`preview/{mod,wallpaper,glass,icons}`。
+   - `settings-ui/src/` 拆分为 `main`、`ipc`、`settings_window`、`notice`、`fonts`；`ui/` 拆分为 `styles`、`components`、`window-controls`、`notice-dialog`、`settings` 与 `pages/*.slint`。
+   - `installer/src/engine/` 拆分为 `mod`、`apps`、`install`、`uninstall`、`registry`、`shortcuts`、`validation`。
+2. **公共 API 文档完整**：所有 `crates/*` 均启用 `#![warn(missing_docs)]` 且 CI 强制 `clippy ... -- -D warnings`。新增 `pub` 模块、结构体、枚举、变体与方法必须配有准确的 rustdoc，说明职责、单位（DIP vs 物理像素）与前置约束，不要机械复述字段名。
+3. **注释解释“为什么”而非“做什么”**：关键防重入顺序（例如延迟处理 `WM_DPICHANGED`）、降级条件、Win32/DWM 兼容 quirk、延迟初始化动机（例如为什么懒初始化 STA COM 与 D2D 阴影效果）必须写明原因。
+4. **命名与文件约定**：
+   - 后台工作线程统一使用 `glide-*` 前缀命名（通过 `std::thread::Builder::new().name(...)` 创建）。
+   - 系统互斥量统一使用 `Local\Glide-Dock.*` 命名空间（`SingleInstance`、`Guard`、`Setup.Operation`）。
+   - 窗口类名统一使用 `Glide-Dock.*` 前缀（`DockWindow`、`MenuWindow`、`GlassBackdrop`、`SettingsIpc`）。
 
-- **`unsafe` 最小化**：
-  - `dock-core` 禁止任何 `unsafe`。
-  - `dock-render`、`dock-storage`、`app/src/app/{mod,input,items,menu,tray_menu,render,diagnostics,settings}.rs`、`app/src/update/*.rs`、`installer/src/engine/*.rs`、`installer/src/elevation.rs` 保持零 `unsafe` 业务实现；Win32/D2D/IPC 交互统一收口在 `dock-platform-windows` 及对应系统边界模块（`app/src/presenter/`、`app/src/render_loop.rs`、`app/src/wndproc.rs`、`installer/src/main.rs`、`settings-ui/src/main.rs`）。
-- **RAII 管理句柄**：所有 Win32/COM/WinHTTP/剪贴板/进程/窗口句柄必须实现 `Drop`（参考 `GlassBackdrop`、`LayeredSurface`、`TrayIcon`、`WinHttpHandle`、`ProcessHandle`、`ClipboardSession`、`ClipboardMemory`、`ComGuard`、`MenuWindowPool`），禁止依赖手工配对释放。
-- **跨边界与 `Send` / `Sync`**：自定义 `unsafe impl Send` / `unsafe impl Sync` 必须紧邻 `// SAFETY:` 注释，明确所有权转移或单线程所有约束。
-- **UTF-16 转换**：向 Win32 API 传递宽字符串统一复用 `wide()` 生成以 `\0` 结尾的 `Vec<u16>`，确保缓冲区生命周期覆盖整个 FFI 调用。
-- **窗口过程异常防线**：Win32 回调（如 `dock_wndproc`）外层使用 `std::panic::catch_unwind(AssertUnwindSafe(...))` 拦截 panic，禁止 panic 跨越 FFI 边界。涉及回调重入的事件（如显示配置变化）应先结束 `RefCell` 借用后再派发处理。
+---
 
-## 4. 消息循环、并发与内存控制
+## 3. `unsafe` 边界、RAII 与异常安全
 
-- **主线程纯事件驱动**：主消息循环基于 Win32 消息等待与分发，禁止引入 `tokio` 等重型异步运行时，空闲时不得挂起常驻动画定时器或轮询时钟。
-- **高精度帧调度**：仅在悬停/启动/拖拽动效激活期间运行 `FrameScheduler`（优先使用 `CreateWaitableTimerExW` 与 `WM_TIMER` 回退），动画收敛后立即停止并重置空闲裁剪计时器（`TIMER_IDLE_TRIM`，30 秒后释放临时表面/缓存并整理工作集）。
-- **命名后台线程 + 有界队列**：耗时操作（图标提取、快捷方式解析、商店应用枚举、进程启动、版本/字体下载）必须在 `std::thread::Builder` 创建的命名线程（`glide-*`）执行，通过 `mpsc` + `PostMessageW` 回传 UI 线程；高扇出队列（如 `LauncherService`：2 线程、队列上限 16）必须设明确上限。
-- **COM 套间模型**：需要 Shell / KnownFolder / 快捷方式 / WIC 的工作线程统一在入口建立 `ComGuard::sta()`，正确处理同一线程已有套间模式的情况。
-- **锁恢复而非硬崩溃**：共享 `Mutex` 统一通过 `LockRecover::lock_recover()` 获取；正常运行时路径与外部输入路径禁止使用 `.unwrap()`，渲染异常时记录日志并退化（例如 GPU → CPU、DirectWrite/系统字体兜底、毛玻璃 → 主题半透明渐变）。
+### 3.1 `unsafe` 最小化与分级边界
 
-## 5. 状态规范化、持久化与兼容性
+- **零 `unsafe` 区域（严格保持）**：
+  - `crates/dock-core`（编译期 `#![forbid(unsafe_code)]` 强制）
+  - `crates/dock-storage`、`crates/dock-render`
+  - `app/src/` 中的纯业务逻辑文件：`preview.rs`、`text.rs`、`app/settings.rs`、`presenter/mod.rs`、`presenter/mask.rs`、`update/provider.rs`、`update/storage.rs`
+  - `settings-ui/src/` 中的窗口与字体逻辑：`settings_window.rs`、`notice.rs`、`fonts.rs`
+  - `installer/src/` 中的策略与事务编排：`elevation.rs`、`version.rs`、`flow_tests.rs`、`engine/{apps,install,registry,uninstall}.rs`
+- **受控 `unsafe` 区域**：仅限系统边界模块（`crates/dock-platform-windows`、D3D11/D2D/DComp 呈现 `app/src/presenter/{gpu,d2d}.rs`、消息循环与窗口过程 `app/src/{main,wndproc,render_loop}.rs`、`settings-ui/src/{main,ipc}.rs`、`installer/src/{main,engine/mod,engine/shortcuts,engine/validation}.rs` 以及 `app/` 中少量窄作用域 Win32 定时器/`PostMessageW`/剪贴板/进程查询调用）。
+- **新增原则**：凡可沉淀到 `dock-platform-windows` 形成安全 RAII API 的 Win32/COM 调用，禁止在 `app/`、`settings-ui/` 或 `installer/` 中重复编写裸句柄操作。
 
-- **域模型归一化**：所有来自配置或 IPC 的结构必须经由归一化方法（如 `DockConfig::normalize()`）校验：`f32` 字段先校验 `is_finite()` 再 `clamp` 到有效区间，`Option` 与字符串字段去空白并回退默认值。
-- **渐进式 Schema 迁移**：`dock-storage` 读写 `config.json` 时：
-  - 字段统一使用 `#[serde(default)]` 与可选字段 `#[serde(skip_serializing_if = "Option::is_none")]`。
-  - 旧版本（`v0` -> `v1` -> `v2` -> `v3`）在 `serde_json::Value` 层就地迁移，保留未知字段以便将来扩展。
-  - 若文件 `version` 高于当前支持版本或为非整数格式，自动切入只读模式，不得静默覆盖用户新版配置。
-  - 写配置统一走“临时文件 `config.json.tmp` → `sync_all` → 替换原文件”；损坏文件先备份为 `.corrupt-<ms>.json` 再重建默认配置。
-- **有界缓存**：文本排版、图像光栅化与菜单背景等热路径缓存必须有固定容量上限（例如 `TextLayoutCache` 64、`RasterCache` 32、`MenuBackdropCache` 2），防止长时间运行内存膨胀。
+### 3.2 `unsafe` 编写细则
 
-## 6. 安全校验：IPC、网络与安装路径
+1. **`Send` / `Sync` 与 `pub unsafe fn` 必须写 `// SAFETY:` / `# Safety`**：
+   - 任何 `unsafe impl Send` / `unsafe impl Sync`（如 `dock-platform-windows/src/text.rs` 的 `SharedFactory`、`CustomFont`、`CachedTextFormat`）必须紧邻 `// SAFETY:` 注释说明线程安全不变量。
+   - 暴露的 `pub unsafe fn`（如 `dock-platform-windows::window::copydata_payload`）必须在 rustdoc 中明确 `# Safety` 调用前提。
+2. **句柄一律 RAII 托管（实现 `Drop`）**：禁止依靠手工配对调用 `CloseHandle` / `DestroyWindow` / `DeleteObject` / `RegCloseKey` / `CoUninitialize`。当前代表性 RAII 类型清单：
+   - `dock-platform-windows`：`ComGuard`、`GlassBackdrop`、`WinHttpHandle`、`OwnedHandle`、`Key`（注册表）、`LayeredSurface`、`SingleInstance`、`WindowTracker`、`TrayIcon`。
+   - `app`：`GpuSurface`、`FrameScheduler`、`LauncherService`、`ProcessHandle`、`ClipboardSession`、`ClipboardMemory`、`MenuWindowPool`、`TrayMenuView`。
+   - `installer`：`engine::ProcessHandle`、`OperationLock`。
+3. **UTF-16 字符串生命周期**：向 Win32 API 传递宽字符串统一使用 `dock_platform_windows::window::wide()` 生成以 `\0` 结尾的 `Vec<u16>`，确保该 `Vec<u16>` 在整个 FFI 调用期间保持存活。
+4. **禁止 Panic 跨越 FFI 边界与重入借用冲突**：
+   - `extern "system" fn dock_wndproc` 内必须以 `std::panic::catch_unwind(AssertUnwindSafe(...))` 兜底，捕获 panic 后记录日志并转交 `DefWindowProcW`。
+   - 通过 `RefCell::try_borrow_mut()` 防范 Win32 同步重入；可能触发嵌套消息的显示变更事件（`WM_DPICHANGED`、`WM_DISPLAYCHANGE`、`WM_SETTINGCHANGE(SPI_SETWORKAREA)`）只置位 `Cell<bool>` 并投递 `WM_NULL`，待借用释放后在主循环统一执行 `apply_display_change()`。
 
-- **跨进程通信校验**：`WM_COPYDATA` 消息必须同时核对魔法标记（`COPYDATA_UI_MAGIC`）、载荷上限（1 MiB）以及 `window_process_id` 匹配的期望对端 PID，拒绝来源不明或超限数据包。
-- **受限 HTTP 客户端**：下载更新与字体包的客户端（`dock-platform-windows/src/http.rs`）强制仅允许 HTTPS 与 `is_allowed_host` 白名单域名，开启 `WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP` 禁止协议降级，并在请求结束后再次调用 `validate_final_url` 复核最终重定向主机；安装包、压缩包与字体包使用前必须通过流式 SHA-256 校验（`release.rs`、`font_release.rs`、`update/mod.rs`）。
-- **安装路径与提权边界**：
-  - 安装/卸载与配置目录校验（`installer/src/engine/validation.rs`、`elevation.rs`）必须拒绝相对路径、盘符根目录、系统受保护目录、路径逃逸及重解析点。
-  - 按需提权工作进程只接受受控参数令牌，并二次校验来源目录与可执行文件版本策略；受影响操作失败时基于注册表/文件快照自动回滚。
+---
 
-## 7. 前端与 UI 规范（Slint & Tauri）
+## 4. 事件循环、并发、COM 与内存治理
 
-- **Slint (`settings-ui/`)**：
-  - 样式常量与配色令牌统一置于 `ui/styles.slint`，复用控件置于 `ui/components.slint` 与 `ui/window-controls.slint`，各设置分区按页面拆分在 `ui/pages/*.slint`。
-  - 页面内不保留冗余轮询定时器：当前仅“诊断与维护”与“关于”页在展示时启用 2 秒刷新，切换离开或窗口关闭立即停止。
-- **Tauri + React + Fluent UI v9 (`installer/ui/`)**：
-  - 界面交互严格基于 `@fluentui/react-components` 与 `@fluentui/react-icons`，与 Fluent 深浅主题令牌保持一致。
-  - 新增或调整 `#[tauri::command]` 时，同步更新 `installer/capabilities/setup.json` 能力白名单，并保持 `installer/permissions/autogenerated/*.toml` 同步；前端构建产物输出至 `target/installer-ui`。
-  - 后端调用抽象集中在 `src/backend.ts` 与 `src/useInstaller.ts`，确保可通过 `tests/mock.ts` 独立执行 TypeScript 类型检查与 Playwright UI 测试。
+1. **纯事件驱动主线程，禁止重型运行时**：
+   - `glide-dock` 主循环采用 `MsgWaitForMultipleObjectsEx` 等待高精度可等待定时器与消息队列，**禁止**引入 `tokio`、`async-std` 等异步运行时。
+   - 动效静止时必须停止 `FrameScheduler`，不得挂起常驻轮询定时器。
+2. **高精度帧调度与步长保护**：
+   - 动效激活期间使用 `FrameScheduler`（`CreateWaitableTimerExW` 优先，失败自动回退 `WM_TIMER`），从空闲唤醒的首帧零延迟启动。
+   - 单帧时间步长 `dt` 统一截断至 `<= 0.034 s`（`MAX_FRAME_DT`），弹簧积分采用固定子步 `1 / 240 s`。
+3. **两阶段空闲内存回收**：
+   - 动效收敛进入静止后依次触发 `TIMER_CACHE_TRIM`（**5 s**，调用 `Renderer::trim_auxiliary_caches()` + `DockPresenter::trim()` 释放辅助缓存、D2D 临时阴影源/上传缓冲及 `IDXGIDevice3::Trim()`）与 `TIMER_IDLE_TRIM`（**15 s**，调用 `Renderer::trim_caches()` 释放主画布 + `DockPresenter::trim()` + `EmptyWorkingSet`）。
+   - 后台事件触发的非交互重绘（如 `animate_background()` 更新运行圆点）**不得**取消或重置空闲回收计时器。
+   - 守护进程（`guard.rs`）在每轮等待主进程前主动调用 `trim_working_set()`。
+4. **命名后台线程与有界队列**：
+   - 所有阻塞操作（图标提取、快捷方式解析、商店应用枚举、进程启动、更新与字体下载）必须在命名工作线程（`glide-*`）执行，通过 `mpsc` 队列 + `PostMessageW(WM_APP + N)` 回传 UI 线程。
+   - 易受用户连点放大的任务队列必须设置上限（如 `LauncherService`：2 线程 `glide-launch-0/1`，队列上限 `16`）。
+   - 异步图标结果必须携带单调递增的 `generation` 代数校验，丢弃配置/DPI 变化前的陈旧结果。
+5. **延迟 STA COM 与按需卸载**：
+   - 需要 Shell / WIC / 快捷方式的工作线程（`IconService`、`ResolveService`、`StoreAppService`）应按需延迟初始化 `Option<ComGuard>`（`ComGuard::sta()`），避免冷启动在缓存全命中时加载重型 Shell DLL。
+   - `IconService` 在 COM 激活后通过 2 秒超时等待触发 `CoFreeUnusedLibrariesEx(0, Some(0))` 及时释放闲置 DLL。
+6. **无硬崩溃与可降级**：
+   - 共享 `Mutex` 统一通过 `dock_core::LockRecover::lock_recover()` 获取，避免毒化锁导致级联 panic。
+   - 运行时代码与外部输入路径禁止 `.unwrap()` / `.expect()`；渲染、字体、毛玻璃、网络异常须记录 `tracing` 日志并走明确退化路径。
+   - 所有热路径缓存必须有固定容量上限（参见 [系统架构总览 §5](ARCHITECTURE.md#核心有界缓存清单)）。
+
+---
+
+## 5. 领域模型归一化与持久化规范
+
+1. **入口即归一化**：所有反序列化或通过 IPC 抵达的配置必须经过 `DockConfig::normalize()`：
+   - 所有 `f32` 字段先检查 `is_finite()` 再 `clamp` 到合法区间（非有限值回退默认值）。
+   - 未知枚举预设字符串（`HoverPreset`、`LaunchPreset`）自动回退默认值，不得判定整份配置损坏。
+   - `LaunchType::Auto` 仅用于反序列化缺省值，归一化时必须解析为具体类型；路径去重（大小写不敏感，分隔线豁免）并修复唯一非零 `id` 与 `next_item_id`。
+2. **向后/向前兼容的 Schema 演化（`dock-storage`）**：
+   - 持久化字段使用 `#[serde(default)]`，可选字段使用 `#[serde(skip_serializing_if = "Option::is_none")]`。
+   - 升级 Schema 时在 `migrate_value` 中按步递增（当前 `v0 → v1 → v2 → v3`）并保留未知 JSON 字段。
+   - 遇到 `version > CONFIG_VERSION` 或非整数 `version` 时，自动切入 `read_only = true` 模式，**严禁**静默覆盖用户的新版配置。
+3. **原子落盘与损坏保全**：
+   - 写入必须遵循“同目录 `config.json.tmp` → `write_all` → `sync_all()` → `fs::rename()`”原子替换，且在主进程做 300 ms 防抖。
+   - 无法解析或结构损坏的文件先复制备份为 `config.json.corrupt-<unix_ms>.json`，再重建默认配置继续启动。
+   - 磁盘图标缓存（`.gdi`）写入同样采用 `<stem>.<pid>-<seq>.tmp` → `flush()` → `rename()`，校验 48 字节头部、精确文件长度、路径时间戳与 FNV-1a 校验和。
+
+---
+
+## 6. 安全边界规范（IPC / 网络 / 路径 / 提权）
+
+1. **跨进程通信（`WM_COPYDATA`）**：
+   - 发送与接收双向必须同时核验：`dwData == COPYDATA_UI_MAGIC`（`0x4744_5549`）、载荷长度 `<= MAX_COPYDATA_BYTES`（`1 MiB`）、以及 `window_process_id(sender_hwnd)` 严格等于期望对端 PID。
+   - 不满足任一条件立即丢弃并返回，不得反序列化不可信字节。
+2. **受限 WinHTTP 下载客户端（`dock-platform-windows/src/http.rs`）**：
+   - 仅允许 `https://` 协议；主机名经 `is_valid_dns_host`（拒绝 `@`、`:port`、控制字符、`..`）及 `is_allowed_host` 白名单（GitHub / CNB 及其官方内容分发后缀）双重校验。
+   - 强制开启 `WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP`，并在 `WinHttpReceiveResponse` 后通过 `validate_final_url` 复核最终重定向 URL。
+   - 所有下载必须设置超时（默认 10 s）与字节上限（元数据 2 MiB、校验文件 1 KiB、安装包 128 MiB、字体包 160 MiB、单字体解压 80 MiB），流式落盘同步计算 SHA-256，校验失败立即删除不完整文件。
+   - CI/本地发布脚本严禁将 `CNB_TOKEN` 或 `GITHUB_TOKEN` 透传到预签名对象存储或公开下载 URL。
+3. **安装路径、压缩包与 UAC 提权工作进程**：
+   - 路径校验（`installer/src/engine/validation.rs`）必须拒绝相对路径、盘符根目录、系统保留设备名、尾部点/空格、`Windows` 与 `AppData\Glide-Dock` 目录、任意祖先路径的重解析点（symlink/junction），以及全新安装时的非空目录。
+   - ZIP 解压必须校验 `enclosed_name()` 防止目录穿越，拒绝符号链接并验证声明字节数与条目上限。
+   - 提权工作进程（`--glide-startup-worker`、`--glide-font-worker`、`--glide-worker`）仅接受十六进制编码 JSON 载荷（带上限限制），进入后必须二次验证 `is_elevated()`、目标路径归属（如字体目标必须等于 `<exe_dir>\assets\fonts` 且在内置目录清单内）及版本号升级合法性；失败时基于目录与注册表快照自动回滚。
+
+---
+
+## 7. 前端与 UI 规范（Slint & Tauri / Fluent UI v9）
+
+### 7.1 `settings-ui/`（Rust + Slint 1.19）
+
+- 颜色、圆角、字号与动画时长令牌统一收口于 `ui/styles.slint`（`global SettingsStyle`）；复用控件统一放于 `ui/components.slint` 与 `ui/window-controls.slint`；各设置分区独立拆分在 `ui/pages/{general,appearance,behavior,motion,diagnostics,about}.slint`。
+- 新增或修改 `.slint` 文件时，同步更新 `settings-ui/build.rs` 中的 `cargo:rerun-if-changed` 清单。
+- **按需轮询**：禁止常驻全局定时器。`UiAppState::sync_live_timer` 仅在设置窗口打开且位于第 4 页（诊断与维护）或第 5 页（关于）时启用 2 秒定时刷新，切页或关窗即停。
+- 窗口关闭检查设置页与通知窗双状态，全部关闭或 500 ms 宿主看门狗检测到 Dock 退出后立即结束进程。
+
+### 7.2 `installer/ui/`（Tauri 2 + React 19 + Fluent UI v9）
+
+- 交互控件严格基于 `@fluentui/react-components` 与 `@fluentui/react-icons`，主题通过 `FluentProvider` 跟随系统深浅色；`setup.css` 仅控制窗口布局与间距。
+- 严格维护 `tauri.conf.json` 的 CSP（禁止远程脚本/对象/外链）与禁用刷新/右键策略（前端捕获 F5/Ctrl+R 与后端 WebView2 `AcceleratorKeyPressed` 双重拦截）。
+- 增删或修改 `#[tauri::command]` 时必须同步：
+  1. `installer/build.rs` 中 `glide-setup`（9 命令）与 `glide-uninstall`（4 命令）的 `AppManifest::commands(...)` 白名单；
+  2. `installer/capabilities/setup.json` 与 `uninstaller/capabilities/setup.json` 能力声明；
+  3. 重新构建同步 `installer/permissions/autogenerated/*.toml` 与 `uninstaller/permissions/autogenerated/*.toml`；
+  4. `installer/ui/src/backend.ts`、`src/useInstaller.ts` 与 `tests/mock.ts` 测试桩。
+- 前端生产产物输出到 `target/installer-ui`，并由 `third-party-notices.mjs` 自动生成 `THIRD-PARTY-NOTICES.txt`。
+
+---
 
 ## 8. 测试与提测门槛
 
-- **测试沙箱隔离**：需要落盘的单元测试优先写入工作区内 `target/test-data`（参考 `test_data_dir()`），并在测试结束时清理，禁止假设宿主 `%TEMP%` 必定可写。
-- **系统状态虚拟化**：涉及注册表、`Program Files` 或开始菜单快捷方式的安装/升级/回滚/卸载流程测试（`installer/src/flow_tests.rs`），使用 `RegRoot` / `RegKey` / `RegValue` 与目录沙箱替代修改宿主真实系统状态。
-- **每次改动提交前须确认**：
-  1. `cargo fmt --all -- --check`
-  2. `cargo clippy --locked --workspace --all-targets -- -D warnings`
-  3. `cargo test --locked --workspace`
-  4. `cargo run --locked -p glide-dock -- --selftest`（及 `GLIDE_DOCK_RENDERER=cpu`）与 `cargo run --locked -p glide-settings -- --selftest`
-  5. 若改动 `installer/ui` 或 `scripts/`：`npm run build`、`npm test` 与 `node --test scripts/tests/publish-cnb.test.mjs scripts/tests/mirror-github-release.test.mjs`
+### 8.1 测试编写约定
+
+- **沙箱隔离**：需要写文件的单元测试统一写入工作区内 `target/test-data`（参考 `dock_platform_windows::test_data_dir()`），测试结束清理临时目录，不假设宿主 `%TEMP%` 或全局环境可写。
+- **系统状态虚拟化**：安装/升级/回滚/卸载流程集成测试（`installer/src/flow_tests.rs`）必须通过虚拟注册表（`RegRoot` / `RegKey` / `RegValue`）与重定向 Known Folder 沙箱运行，禁止污染宿主真实注册表或开始菜单。
+- **前端离线测试**：`installer/ui/tests/installer.spec.ts` 基于 `tests/mock.ts` 注入模拟 `window.__TAURI__`，覆盖深浅主题、4 组视口/DPI 缩放、无障碍焦点陷阱、竞态路径校验与防误关逻辑。
+
+### 8.2 提交与合并前必过清单
+
+```powershell
+# 1. Rust 代码格式与零警告 Clippy（与 CI 参数对齐）
+cargo fmt --all -- --check
+cargo clippy --locked --workspace --all-targets --profile ci -- -D warnings
+
+# 2. 全工作区单元测试（CI 使用单线程确保涉及全局/进程环境的测试确定性）
+$env:RUST_TEST_THREADS = '1'
+cargo test --locked --workspace --profile ci
+Remove-Item Env:RUST_TEST_THREADS
+
+# 3. 主程序与设置进程自检（验证默认与强制 CPU 两条渲染路径）
+cargo run --locked -p glide-dock -- --selftest
+$env:GLIDE_DOCK_RENDERER = 'cpu'
+cargo run --locked -p glide-dock -- --selftest
+Remove-Item Env:GLIDE_DOCK_RENDERER
+cargo run --locked -p glide-settings -- --selftest
+
+# 4. 改动 installer/ui 时：前端构建与 Playwright 端到端测试
+.\scripts\build-installer-ui.ps1
+Push-Location installer\ui
+npm test
+Pop-Location
+
+# 5. 改动 scripts/ 或发版逻辑时：Node 内置测试套件
+node --test scripts/tests/publish-cnb.test.mjs scripts/tests/mirror-github-release.test.mjs
+```
+
+- 涉及动效、渲染或外观改动时，还应执行 `cargo run --locked -p glide-dock -- --render-preview preview` 复核视觉输出，并使用 `GLIDE_DOCK_GPU_TEST_FAULT`（`init` / `present` / `busy`）及 `GLIDE_DOCK_FRAME_STATS=1` 验证 GPU 回退与帧率功耗指标。

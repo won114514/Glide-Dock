@@ -56,8 +56,9 @@ impl StoreAppService {
         let spawn_result = thread::Builder::new()
             .name("glide-dock-store-apps".to_string())
             .spawn(move || {
-                let _com = ComGuard::sta();
+                let mut com: Option<ComGuard> = None;
                 while request_receiver.recv().is_ok() {
+                    let _ = com.get_or_insert_with(ComGuard::sta);
                     let apps = match scan_store_apps() {
                         Ok(apps) => apps,
                         Err(error) => {

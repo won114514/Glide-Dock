@@ -1,4 +1,5 @@
-import { Button, Palette, ScrollView } from "std-widgets.slint";
+import { Palette, ScrollView } from "std-widgets.slint";
+import { DockButton } from "components.slint";
 import { SettingsStyle } from "styles.slint";
 import { CaptionButton } from "window-controls.slint";
 
@@ -77,20 +78,21 @@ export component NoticeDialog inherits Window {
                                 alignment: center;
                                 Image {
                                     source: @image-url("../../assets/brand/01-Logo/Glide-Dock-Logo-Symbol.svg");
-                                    width: 18px;
-                                    height: 18px;
+                                    width: 17px;
+                                    height: 17px;
                                 }
                             }
                             Text {
                                 text: root.title;
                                 color: SettingsStyle.text;
                                 font-size: 12px;
+                                font-weight: 600;
                                 vertical-alignment: center;
                             }
                         }
                     }
                     HorizontalLayout {
-                        padding: 5px;
+                        padding: 6px;
                         CaptionButton {
                             icon: "close";
                             label: "关闭";
@@ -117,7 +119,7 @@ export component NoticeDialog inherits Window {
                     text: root.title;
                     color: SettingsStyle.text;
                     font-size: 20px;
-                    font-weight: 600;
+                    font-weight: 700;
                     wrap: word-wrap;
                 }
 
@@ -144,14 +146,14 @@ export component NoticeDialog inherits Window {
                         background: SettingsStyle.surface;
                         border-color: SettingsStyle.line;
                         border-width: 1px;
-                        border-radius: 10px;
+                        border-radius: SettingsStyle.card-radius;
                         animate background, border-color { duration: SettingsStyle.color-duration; easing: ease-out; }
                         ScrollView {
                             width: 100%;
                             height: 100%;
                             content-width: self.width;
                             VerticalLayout {
-                                padding: 12px;
+                                padding: 14px;
                                 Text {
                                     text: root.update-notes != "" ? root.update-notes : "更新内容请查看发布页。";
                                     color: SettingsStyle.muted;
@@ -164,12 +166,12 @@ export component NoticeDialog inherits Window {
                     HorizontalLayout {
                         alignment: end;
                         spacing: 8px;
-                        Button {
+                        DockButton {
                             text: "知道了";
                             height: 36px;
                             clicked => { root.action("close"); }
                         }
-                        Button {
+                        DockButton {
                             text: "确认并开始更新";
                             primary: true;
                             height: 36px;
@@ -195,7 +197,7 @@ export component NoticeDialog inherits Window {
                     HorizontalLayout {
                         alignment: end;
                         spacing: 8px;
-                        Button {
+                        DockButton {
                             text: "退出 Glide-Dock";
                             primary: true;
                             height: 36px;
@@ -221,7 +223,7 @@ export component NoticeDialog inherits Window {
                         background: SettingsStyle.surface;
                         border-color: SettingsStyle.line;
                         border-width: 1px;
-                        border-radius: 10px;
+                        border-radius: SettingsStyle.card-radius;
                         animate background, border-color { duration: SettingsStyle.color-duration; easing: ease-out; }
 
                         ScrollView {
@@ -266,7 +268,7 @@ export component NoticeDialog inherits Window {
                                     wrap: word-wrap;
                                 }
 
-                                Rectangle { height: 1px; background: SettingsStyle.line; }
+                                Rectangle { height: 1px; background: SettingsStyle.line-subtle; }
 
                                 Text {
                                     text: "方法二：Windows 家庭版（无组策略编辑器时）";
@@ -294,18 +296,18 @@ export component NoticeDialog inherits Window {
 
                     HorizontalLayout {
                         spacing: 8px;
-                        Button {
+                        DockButton {
                             text: "打开本地安全策略";
                             height: 36px;
                             clicked => { root.action("open-secpol"); }
                         }
-                        Button {
+                        DockButton {
                             text: "复制命令";
                             height: 36px;
                             clicked => { root.action("copy-command"); }
                         }
                         Rectangle { horizontal-stretch: 1; background: transparent; }
-                        Button {
+                        DockButton {
                             text: "我知道了";
                             primary: true;
                             height: 36px;

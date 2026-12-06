@@ -82,6 +82,7 @@ pub fn run(
     let config = config.map(absolute_path).transpose()?;
     let mut policy = RestartPolicy::new(Instant::now());
     loop {
+        dock_platform_windows::trim_working_set();
         let code = wait_for_process(pid)?;
         let decision = policy.decide(code, Instant::now());
         let delay = match decision {

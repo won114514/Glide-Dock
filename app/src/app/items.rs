@@ -60,7 +60,7 @@ impl DockApp {
                 self.reload_config();
             }
             DockCommand::RefreshItems => {
-                self.request_all_icons();
+                self.refresh_all_icons();
                 self.animate();
             }
             DockCommand::Shutdown => self.quit(),
@@ -197,11 +197,7 @@ impl DockApp {
         self.state.hovered = None;
         self.state.tooltip.index = None;
         self.relayout_window(self.window_visible);
-        for id in &added {
-            if let Some(item) = self.config.items.iter().find(|item| item.id == *id) {
-                self.request_item_icons(item);
-            }
-        }
+        self.request_icons_by_ids(&added);
         self.mark_dirty();
         self.animate();
         tracing::info!(count = added.len(), "items added");
@@ -413,6 +409,7 @@ impl DockApp {
                 &self.font_catalog,
             )));
         self.renderer.trim_caches();
+        self.presenter.trim();
         self.active_dock_font = next_zh.clone();
         self.active_dock_font_en = next_en.clone();
         if next_zh.is_system() && (next_en.is_system() || next_en.is_follow_zh()) {

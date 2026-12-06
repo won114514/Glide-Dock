@@ -1,5 +1,8 @@
 import { ComboBox } from "std-widgets.slint";
-import { AccentSwitch, DockButton, SectionLabel, SettingCard, SliderCard } from "../components.slint";
+import {
+    AccentSwitch, ActionBar, DockButton, SectionLabel, SettingRow, SettingsGroup, SliderRow,
+} from "../components.slint";
+import { SettingsStyle } from "../styles.slint";
 
 export component MotionPage inherits VerticalLayout {
     in-out property <bool> motion-enabled;
@@ -16,37 +19,45 @@ export component MotionPage inherits VerticalLayout {
     callback settings-changed();
     callback action(string);
 
-    spacing: 8px;
-    SectionLabel { text: "动画偏好"; }
-    SettingCard { title: "启用动效"; description: "控制 Dock 及设置窗口的动画效果。"; control-width: 52px; stacked: false; AccentSwitch { accessible-label: "启用动效"; checked <=> root.motion-enabled; toggled => { root.settings-changed(); } } }
-    SettingCard { title: "跟随系统减少动态效果"; description: "尊重 Windows 的辅助功能设置。"; control-width: 52px; stacked: false; AccentSwitch { accessible-label: "跟随系统减少动态效果"; checked <=> root.respect-reduced-motion; toggled => { root.settings-changed(); } } }
-    SettingCard {
-        title: "悬停动效"; description: "鼠标移入图标时的视觉反馈。"; control-width: 240px;
-        ComboBox {
-            height: 34px;
-            enabled: root.motion-enabled && root.magnification;
-            model: ["Glide Zoom · 平滑放大", "Bounce · 轻柔弹起", "Wave · 依次传递", "Fluid Press · 按压反馈", "Glow · 柔和光晕", "Perspective · 轻微倾斜"];
-            current-index: root.hover-preset == "glide_zoom" ? 0 : root.hover-preset == "bounce" ? 1 : root.hover-preset == "wave" ? 2 : root.hover-preset == "fluid_press" ? 3 : root.hover-preset == "glow" ? 4 : 5;
-            selected => { root.hover-preset = ["glide_zoom", "bounce", "wave", "fluid_press", "glow", "perspective"][self.current-index]; root.settings-changed(); }
+    spacing: 10px;
+    SectionLabel { text: "动画偏好"; first: true; }
+    SettingsGroup {
+        SettingRow { title: "启用动效"; description: "控制 Dock 及设置窗口的动画效果。"; divider: true; AccentSwitch { accessible-label: "启用动效"; checked <=> root.motion-enabled; toggled => { root.settings-changed(); } } }
+        SettingRow { title: "跟随系统减少动态效果"; description: "尊重 Windows 的辅助功能设置。"; divider: true; AccentSwitch { accessible-label: "跟随系统减少动态效果"; checked <=> root.respect-reduced-motion; toggled => { root.settings-changed(); } } }
+        SettingRow {
+            title: "悬停动效";
+            description: "鼠标移入图标时的视觉反馈。";
+            divider: true;
+            ComboBox {
+                width: SettingsStyle.control-width;
+                height: SettingsStyle.control-height;
+                enabled: root.motion-enabled && root.magnification;
+                model: ["Glide Zoom · 平滑放大", "Bounce · 轻柔弹起", "Wave · 依次传递", "Fluid Press · 按压反馈", "Glow · 柔和光晕", "Perspective · 轻微倾斜"];
+                current-index: root.hover-preset == "glide_zoom" ? 0 : root.hover-preset == "bounce" ? 1 : root.hover-preset == "wave" ? 2 : root.hover-preset == "fluid_press" ? 3 : root.hover-preset == "glow" ? 4 : 5;
+                selected => { root.hover-preset = ["glide_zoom", "bounce", "wave", "fluid_press", "glow", "perspective"][self.current-index]; root.settings-changed(); }
+            }
         }
-    }
-    SettingCard {
-        title: "启动动效"; description: "点击应用图标后播放的动画。"; control-width: 240px;
-        ComboBox {
-            height: 34px;
-            enabled: root.motion-enabled && root.launch-animation;
-            model: ["Glide Launch · 快速上浮", "Triple Bounce · 三次弹跳", "Ripple Launch · 光环扩散", "Pulse Launch · 脉冲光晕"];
-            current-index: root.launch-preset == "glide_launch" ? 0 : root.launch-preset == "triple_bounce" ? 1 : root.launch-preset == "ripple_launch" ? 2 : 3;
-            selected => { root.launch-preset = ["glide_launch", "triple_bounce", "ripple_launch", "pulse_launch"][self.current-index]; root.settings-changed(); }
+        SettingRow {
+            title: "启动动效";
+            description: "点击应用图标后播放的动画。";
+            ComboBox {
+                width: SettingsStyle.control-width;
+                height: SettingsStyle.control-height;
+                enabled: root.motion-enabled && root.launch-animation;
+                model: ["Glide Launch · 快速上浮", "Triple Bounce · 三次弹跳", "Ripple Launch · 光环扩散", "Pulse Launch · 脉冲光晕"];
+                current-index: root.launch-preset == "glide_launch" ? 0 : root.launch-preset == "triple_bounce" ? 1 : root.launch-preset == "ripple_launch" ? 2 : 3;
+                selected => { root.launch-preset = ["glide_launch", "triple_bounce", "ripple_launch", "pulse_launch"][self.current-index]; root.settings-changed(); }
+            }
         }
     }
     SectionLabel { text: "效果参数"; }
-    SliderCard { title: "最大放大倍率"; description: "控制悬停图标放大的上限。"; minimum: 1.05; maximum: 3.5; step: 0.05; value <=> root.max-scale; value-label: round(root.max-scale * 100) / 100 + " ×"; enabled: root.motion-enabled && root.magnification; edited => { root.settings-changed(); } }
-    SliderCard { title: "动画响应时间"; description: "数值越小，响应越快。"; minimum: 80; maximum: 400; step: 5; value: root.hover-ms; value-label: root.hover-ms + " ms"; enabled: root.motion-enabled; edited => { root.hover-ms = round(self.value); root.settings-changed(); } }
-    SliderCard { title: "弹性强度"; description: "控制动画的回弹幅度。"; minimum: 0; maximum: 100; value <=> root.elasticity; value-label: round(root.elasticity) + " %"; enabled: root.motion-enabled; edited => { root.settings-changed(); } }
-    SliderCard { title: "悬停影响范围"; description: "控制多少个相邻图标参与悬停动画。"; minimum: 0.5; maximum: 8; step: 0.1; value <=> root.range-slots; value-label: round(root.range-slots * 10) / 10 + " 个图标"; enabled: root.motion-enabled && root.magnification; edited => { root.settings-changed(); } }
-    HorizontalLayout {
-        alignment: start;
+    SettingsGroup {
+        SliderRow { title: "最大放大倍率"; description: "控制悬停图标放大的上限。"; minimum: 1.05; maximum: 3.5; step: 0.05; value <=> root.max-scale; value-label: round(root.max-scale * 100) / 100 + " ×"; enabled: root.motion-enabled && root.magnification; divider: true; edited => { root.settings-changed(); } }
+        SliderRow { title: "动画响应时间"; description: "数值越小，响应越快。"; minimum: 80; maximum: 400; step: 5; value: root.hover-ms; value-label: root.hover-ms + " ms"; enabled: root.motion-enabled; divider: true; edited => { root.hover-ms = round(self.value); root.settings-changed(); } }
+        SliderRow { title: "弹性强度"; description: "控制动画的回弹幅度。"; minimum: 0; maximum: 100; value <=> root.elasticity; value-label: round(root.elasticity) + " %"; enabled: root.motion-enabled; divider: true; edited => { root.settings-changed(); } }
+        SliderRow { title: "悬停影响范围"; description: "控制多少个相邻图标参与悬停动画。"; minimum: 0.5; maximum: 8; step: 0.1; value <=> root.range-slots; value-label: round(root.range-slots * 10) / 10 + " 个图标"; enabled: root.motion-enabled && root.magnification; edited => { root.settings-changed(); } }
+    }
+    ActionBar {
         DockButton { text: "复制动画配置"; clicked => { root.action("copy-motion"); } }
     }
 }

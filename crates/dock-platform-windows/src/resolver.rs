@@ -51,8 +51,9 @@ impl ResolveService {
         let spawn_result = thread::Builder::new()
             .name("glide-dock-resolver".to_string())
             .spawn(move || {
-                let _com = ComGuard::sta();
+                let mut com: Option<ComGuard> = None;
                 while let Ok(request) = request_receiver.recv() {
+                    let _ = com.get_or_insert_with(ComGuard::sta);
                     let entries = request
                         .paths
                         .iter()

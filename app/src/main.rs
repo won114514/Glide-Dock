@@ -84,6 +84,7 @@ struct Options {
     guard: bool,
     guard_pid: Option<u32>,
     preview: Option<PathBuf>,
+    preview_icons: preview::PreviewIconMode,
     config: Option<PathBuf>,
 }
 
@@ -124,6 +125,25 @@ impl Options {
                         options.preview = Some(PathBuf::from("preview"));
                     }
                 }
+                "--preview-icons" => {
+                    let value = args
+                        .get(index + 1)
+                        .filter(|value| !value.starts_with('-'))
+                        .ok_or_else(|| {
+                            "--preview-icons requires `auto`, `showcase`, or `system`".to_string()
+                        })?;
+                    options.preview_icons = match value.as_str() {
+                        "auto" => preview::PreviewIconMode::Auto,
+                        "showcase" => preview::PreviewIconMode::Showcase,
+                        "system" => preview::PreviewIconMode::System,
+                        other => {
+                            return Err(format!(
+                                "invalid --preview-icons `{other}` (expected `auto`, `showcase`, or `system`)"
+                            ));
+                        }
+                    };
+                    index += 1;
+                }
                 "--config" => {
                     let path = args
                         .get(index + 1)
@@ -149,6 +169,7 @@ fn print_usage() {
          Options:\n\
            --selftest             render one frame, verify idle state, exit\n\
            --render-preview [dir] render PNG previews into dir (default: preview)\n\
+           --preview-icons <mode> icon source for --render-preview: auto (default) | showcase | system\n\
            --demo                 start with a curated sample dock\n\
            --settings             open the settings center on launch\n\
            --autostart            wait briefly for Explorer before showing\n\
@@ -175,7 +196,7 @@ fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
     let _com = ComGuard::sta();
 
     if let Some(directory) = &options.preview {
-        preview::render_previews(directory)?;
+        preview::render_previews_with_mode(directory, options.preview_icons)?;
         return Ok(());
     }
 
@@ -453,6 +474,42 @@ mod tests {
                 "nope".to_string(),
             ])
             .is_err()
+        );
+    }
+
+    #[test]
+    fn parses_preview_icons_modes() {
+        let default_opts = Options::parse(vec!["--render-preview".to_string()])
+            .expect("parse")
+            .expect("options");
+        assert_eq!(default_opts.preview, Some(PathBuf::from("preview")));
+        assert_eq!(default_opts.preview_icons, preview::PreviewIconMode::Auto);
+
+        let showcase_opts = Options::parse(vec![
+            "--render-preview".to_string(),
+            "--preview-icons".to_string(),
+            "showcase".to_string(),
+        ])
+        .expect("parse")
+        .expect("options");
+        assert_eq!(
+            showcase_opts.preview_icons,
+            preview::PreviewIconMode::Showcase
+        );
+
+        let system_opts = Options::parse(vec![
+            "--render-preview".to_string(),
+            "out".to_string(),
+            "--preview-icons".to_string(),
+            "system".to_string(),
+        ])
+        .expect("parse")
+        .expect("options");
+        assert_eq!(system_opts.preview, Some(PathBuf::from("out")));
+        assert_eq!(system_opts.preview_icons, preview::PreviewIconMode::System);
+
+        assert!(
+            Options::parse(vec!["--preview-icons".to_string(), "unknown".to_string(),]).is_err()
         );
     }
 }

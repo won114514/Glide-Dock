@@ -65,12 +65,6 @@ pub enum DrawCommand {
         radius: f32,
         color: Color,
     },
-    Vertical {
-        rect: Rect,
-        radius: f32,
-        top: Color,
-        bottom: Color,
-    },
     Stroke {
         rect: Rect,
         radius: f32,
@@ -106,7 +100,6 @@ pub enum DrawCommand {
         blur: f32,
         offset: f32,
         color: Color,
-        dock: bool,
     },
     Bitmap {
         pixels: Arc<Pixmap>,
@@ -143,21 +136,6 @@ impl DockFrame {
             rect,
             radius,
             color,
-        });
-    }
-
-    pub(crate) fn fill_rounded_vertical(
-        &mut self,
-        rect: Rect,
-        radius: f32,
-        top: Color,
-        bottom: Color,
-    ) {
-        self.commands.push(DrawCommand::Vertical {
-            rect,
-            radius,
-            top,
-            bottom,
         });
     }
 
@@ -236,7 +214,6 @@ impl DockFrame {
             blur,
             offset,
             color,
-            dock: false,
         });
     }
 

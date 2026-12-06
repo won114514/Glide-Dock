@@ -8,17 +8,17 @@ use dock_core::layout::{DockGeometry, FrameLayout, Metrics, insertion_x_excludin
 use dock_core::models::{DockItem, ItemKind, LaunchType};
 use dock_core::theme::ResolvedTheme;
 use dock_platform_windows::{
-    GlassBackdrop, MonitorMetrics, metrics_for_window, paths_match, place_dock, release_mouse,
-    set_bounds, trim_working_set, visible_window_paths,
+    GlassBackdrop, GlassSpec, MonitorMetrics, metrics_for_window, paths_match, place_dock,
+    release_mouse, set_bounds, trim_working_set, visible_window_paths,
 };
 use dock_render::{DockFrame, DockScene, DragVisual};
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::UI::WindowsAndMessaging::{KillTimer, SetTimer};
 
 use super::{
-    DockApp, ERROR_LIFETIME_MS, IDLE_TRIM_DELAY_MS, TIMER_ERROR, TIMER_IDLE_TRIM, TIMER_MENU,
-    TIMER_RUNNING, TIMER_SAVE, TIMER_TOOLTIP, TIMER_TRAY_RETRY, TOOLTIP_DELAY_MS, icon_to_pixmap,
-    palette_for, resolve_theme,
+    CACHE_TRIM_DELAY_MS, DockApp, ERROR_LIFETIME_MS, IDLE_TRIM_DELAY_MS, TIMER_CACHE_TRIM,
+    TIMER_ERROR, TIMER_IDLE_TRIM, TIMER_MENU, TIMER_RUNNING, TIMER_SAVE, TIMER_TOOLTIP,
+    TIMER_TRAY_RETRY, TOOLTIP_DELAY_MS, icon_to_pixmap, palette_for, resolve_theme,
 };
 use crate::presenter::Submission;
 use crate::render_loop::TIMER_FRAME;
@@ -103,18 +103,25 @@ impl DockApp {
             self.requested_icon_size = needed_icon_size;
             self.icon_generation = self.icon_generation.wrapping_add(1);
             self.icon_service.set_generation(self.icon_generation);
-            self.request_all_icons();
+            if self.request_all_icons() {
+                self.dock_dirty = true;
+            }
         }
         self.close_menu_immediately();
     }
 
-    fn glass_rect(&self) -> (i32, i32, u32, u32, f32) {
+    fn glass_spec(&self) -> GlassSpec {
         let base = self.geometry.dock_base;
-        let x = self.window_origin.0 + base.x.round() as i32;
-        let y = self.window_origin.1 + base.y.round() as i32;
-        let width = base.width.round().max(1.0) as u32;
-        let height = base.height.round().max(1.0) as u32;
-        (x, y, width, height, self.metrics.radius)
+        GlassSpec {
+            x: self.window_origin.0 + base.x.round() as i32,
+            y: self.window_origin.1 + base.y.round() as i32,
+            width: base.width.round().max(1.0) as u32,
+            height: base.height.round().max(1.0) as u32,
+            radius: self.metrics.radius,
+            dark: self.theme == ResolvedTheme::Dark,
+            opacity: self.config.appearance.opacity,
+            dpi_scale: self.monitor.dpi_scale,
+        }
     }
 
     pub(super) fn ensure_native_glass(&mut self) {
@@ -128,22 +135,18 @@ impl DockApp {
             self.update_native_glass();
             return;
         }
-        let (x, y, width, height, radius) = self.glass_rect();
-        let dark = self.theme == ResolvedTheme::Dark;
-        match GlassBackdrop::create(
-            x,
-            y,
-            width,
-            height,
-            radius,
-            dark,
-            self.config.appearance.opacity,
-        ) {
+        let spec = self.glass_spec();
+        match GlassBackdrop::create(spec) {
             Some(glass) => {
                 self.glass = Some(glass);
                 self.native_glass = true;
                 self.place_glass_below_dock();
-                tracing::info!(width, height, "Windows.UI.Composition glass enabled");
+                tracing::info!(
+                    width = spec.width,
+                    height = spec.height,
+                    dpi = spec.dpi_scale,
+                    "Windows.UI.Composition frosted glass enabled"
+                );
             }
             None => {
                 self.glass_failed = true;
@@ -155,18 +158,9 @@ impl DockApp {
         if !self.native_glass {
             return;
         }
-        let (x, y, width, height, radius) = self.glass_rect();
-        let dark = self.theme == ResolvedTheme::Dark;
+        let spec = self.glass_spec();
         if let Some(glass) = &mut self.glass {
-            glass.update(
-                x,
-                y,
-                width,
-                height,
-                radius,
-                dark,
-                self.config.appearance.opacity,
-            );
+            glass.update(spec);
             glass.place_below(self.hwnd);
         }
     }
@@ -181,7 +175,9 @@ impl DockApp {
             return;
         }
         self.glass_failed = false;
-        self.ensure_native_glass();
+        if self.window_visible {
+            self.ensure_native_glass();
+        }
     }
 
     fn update_motion_layout(&mut self, dt: f32) -> (MotionSnapshot, FrameLayout) {
@@ -196,9 +192,7 @@ impl DockApp {
         );
         let mut layout =
             FrameLayout::compute(&self.geometry, &self.metrics, &snapshot.layout_scales);
-        if self.native_glass {
-            layout.dock = self.geometry.dock_base;
-        }
+        layout.dock = self.geometry.dock_base;
         (snapshot, layout)
     }
 
@@ -314,6 +308,11 @@ impl DockApp {
 
     fn stop_frames(&mut self) {
         self.frames.stop();
+        if !self.cache_trim_timer {
+            let created =
+                unsafe { SetTimer(Some(self.hwnd), TIMER_CACHE_TRIM, CACHE_TRIM_DELAY_MS, None) };
+            self.cache_trim_timer = created != 0;
+        }
         if !self.idle_trim_timer {
             let created =
                 unsafe { SetTimer(Some(self.hwnd), TIMER_IDLE_TRIM, IDLE_TRIM_DELAY_MS, None) };
@@ -325,6 +324,10 @@ impl DockApp {
     }
 
     fn cancel_idle_trim(&mut self) {
+        if self.cache_trim_timer {
+            self.kill_timer(TIMER_CACHE_TRIM);
+            self.cache_trim_timer = false;
+        }
         if self.idle_trim_timer {
             self.kill_timer(TIMER_IDLE_TRIM);
             self.idle_trim_timer = false;
@@ -334,6 +337,13 @@ impl DockApp {
     pub(super) fn animate(&mut self) {
         self.dock_dirty = true;
         self.cancel_idle_trim();
+        self.frames.start();
+    }
+
+    /// Triggers a single static dock repaint for background state updates
+    /// without resetting an already-armed idle trim countdown.
+    fn animate_background(&mut self) {
+        self.dock_dirty = true;
         self.frames.start();
     }
 
@@ -360,6 +370,7 @@ impl DockApp {
             TIMER_MENU,
             TIMER_RUNNING,
             TIMER_TRAY_RETRY,
+            TIMER_CACHE_TRIM,
             TIMER_IDLE_TRIM,
         ] {
             self.kill_timer(id);
@@ -369,6 +380,7 @@ impl DockApp {
         self.error_timer = false;
         self.running_timer = false;
         self.tray_retry_timer = false;
+        self.cache_trim_timer = false;
         self.idle_trim_timer = false;
         self.tray_retry_index = 0;
     }
@@ -410,11 +422,24 @@ impl DockApp {
                 self.refresh_running();
             }
             TIMER_TRAY_RETRY => self.on_tray_retry(),
+            TIMER_CACHE_TRIM => {
+                self.kill_timer(TIMER_CACHE_TRIM);
+                self.cache_trim_timer = false;
+                if !self.frames.active() && !self.state.menu_open {
+                    self.renderer.trim_auxiliary_caches();
+                    self.presenter.trim();
+                }
+            }
             TIMER_IDLE_TRIM => {
                 self.kill_timer(TIMER_IDLE_TRIM);
                 self.idle_trim_timer = false;
-                if !self.frames.active() {
+                if self.cache_trim_timer {
+                    self.kill_timer(TIMER_CACHE_TRIM);
+                    self.cache_trim_timer = false;
+                }
+                if !self.frames.active() && !self.state.menu_open {
                     self.renderer.trim_caches();
+                    self.presenter.trim();
                     trim_working_set();
                 }
             }
@@ -462,41 +487,74 @@ impl DockApp {
         }
     }
 
-    pub(super) fn request_all_icons(&self) {
-        for item in &self.config.items {
-            self.request_item_icons(item);
-        }
+    pub(super) fn request_all_icons(&mut self) -> bool {
+        self.request_all_icons_with_mode(false)
     }
 
-    pub(super) fn request_item_icons(&self, item: &DockItem) {
-        if item.kind == ItemKind::Separator || item.kind == ItemKind::Widget {
-            return;
-        }
-        let mut paths = Vec::new();
-        if item.launch_type == LaunchType::PackagedApp {
-            let aumid = item.target_path.trim();
-            if !aumid.is_empty() {
-                paths.push(format!("shell:AppsFolder\\{aumid}"));
-            }
-        } else {
-            if let Some(shortcut) = &item.shortcut_path
-                && !shortcut.trim().is_empty()
+    pub(super) fn refresh_all_icons(&mut self) {
+        self.icon_generation = self.icon_generation.wrapping_add(1);
+        self.icon_service.set_generation(self.icon_generation);
+        self.request_all_icons_with_mode(true);
+    }
+
+    fn request_all_icons_with_mode(&mut self, force_refresh: bool) -> bool {
+        let requests: Vec<(u32, Vec<String>)> = self
+            .config
+            .items
+            .iter()
+            .filter_map(|item| {
+                let paths = item_icon_paths(item);
+                (!paths.is_empty()).then_some((item.id, paths))
+            })
+            .collect();
+        self.dispatch_icon_requests(requests, force_refresh)
+    }
+
+    pub(super) fn request_icons_by_ids(&mut self, ids: &[u32]) {
+        let requests: Vec<(u32, Vec<String>)> = ids
+            .iter()
+            .filter_map(|id| {
+                let item = self.config.items.iter().find(|item| item.id == *id)?;
+                let paths = item_icon_paths(item);
+                (!paths.is_empty()).then_some((item.id, paths))
+            })
+            .collect();
+        self.dispatch_icon_requests(requests, false);
+    }
+
+    fn dispatch_icon_requests(
+        &mut self,
+        requests: Vec<(u32, Vec<String>)>,
+        force_refresh: bool,
+    ) -> bool {
+        let mut loaded = false;
+        for (item_id, paths) in requests {
+            if !force_refresh
+                && let Some(cache) = &self.icon_cache
+                && let Some(image) = cache.load(&paths, self.requested_icon_size)
+                && let Some(pixmap) = icon_to_pixmap(image)
             {
-                paths.push(shortcut.clone());
+                self.icons.insert(item_id, pixmap);
+                loaded = true;
+                continue;
             }
-            if !item.target_path.trim().is_empty() {
-                paths.push(item.target_path.clone());
+            if force_refresh {
+                self.icon_service.refresh(
+                    item_id,
+                    paths,
+                    self.requested_icon_size,
+                    self.icon_generation,
+                );
+            } else {
+                self.icon_service.request(
+                    item_id,
+                    paths,
+                    self.requested_icon_size,
+                    self.icon_generation,
+                );
             }
         }
-        if paths.is_empty() {
-            return;
-        }
-        self.icon_service.request(
-            item.id,
-            paths,
-            self.requested_icon_size,
-            self.icon_generation,
-        );
+        loaded
     }
 
     pub(super) fn refresh_running(&mut self) {
@@ -523,7 +581,7 @@ impl DockApp {
             self.state.running = running;
             // A running-dot change is a static state change; no frame timer is
             // needed. Launch/waiting animations keep their own timer alive.
-            self.animate();
+            self.animate_background();
         }
     }
 
@@ -626,4 +684,27 @@ impl DockApp {
         );
         ok
     }
+}
+
+fn item_icon_paths(item: &DockItem) -> Vec<String> {
+    if item.kind == ItemKind::Separator || item.kind == ItemKind::Widget {
+        return Vec::new();
+    }
+    let mut paths = Vec::new();
+    if item.launch_type == LaunchType::PackagedApp {
+        let aumid = item.target_path.trim();
+        if !aumid.is_empty() {
+            paths.push(format!("shell:AppsFolder\\{aumid}"));
+        }
+    } else {
+        if let Some(shortcut) = &item.shortcut_path
+            && !shortcut.trim().is_empty()
+        {
+            paths.push(shortcut.clone());
+        }
+        if !item.target_path.trim().is_empty() {
+            paths.push(item.target_path.clone());
+        }
+    }
+    paths
 }

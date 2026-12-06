@@ -22,12 +22,10 @@ pub use scene::{DockScene, DragVisual, StartMenuStyle};
 pub use text::Weight;
 pub use text_backend::TextBackend;
 
-use dock_core::Rect;
 use dock_core::state::MenuEntry;
-use dock_core::theme::Color as ThemeColor;
-use tiny_skia::{Color, FilterQuality, Pixmap, PixmapPaint, Transform};
+use tiny_skia::{Color, FilterQuality, Pixmap, PixmapPaint};
 
-use crate::cache::{RenderCaches, ShadowCache, ShadowKey};
+use crate::cache::RenderCaches;
 use crate::text::FontStack;
 
 /// The Glide-Dock renderer. Owns the active text backend and render caches.
@@ -82,6 +80,11 @@ impl Renderer {
             start_style: StartMenuStyle::Windows11,
             canvas: None,
         }
+    }
+
+    /// Releases cached shadow and glyph rasters while keeping the pooled frame buffer.
+    pub fn trim_auxiliary_caches(&mut self) {
+        self.caches.trim();
     }
 
     /// Releases cached shadow and glyph rasters when settling into idle.
@@ -160,18 +163,6 @@ impl Renderer {
                     radius,
                     color,
                 } => painter::fill_rounded(pixmap, rect, radius, painter::color(color)),
-                DrawCommand::Vertical {
-                    rect,
-                    radius,
-                    top,
-                    bottom,
-                } => painter::fill_rounded_vertical(
-                    pixmap,
-                    rect,
-                    radius,
-                    painter::color(top),
-                    painter::color(bottom),
-                ),
                 DrawCommand::Stroke {
                     rect,
                     radius,
@@ -213,14 +204,7 @@ impl Renderer {
                     blur,
                     offset,
                     color,
-                    dock,
-                } => {
-                    if dock {
-                        self.draw_dock_shadow(pixmap, rect, radius, blur, offset, color);
-                    } else {
-                        painter::shadow(pixmap, rect, radius, blur, offset, color);
-                    }
-                }
+                } => painter::shadow(pixmap, rect, radius, blur, offset, color),
                 DrawCommand::Bitmap {
                     ref pixels,
                     transform,
@@ -241,56 +225,6 @@ impl Renderer {
         }
     }
 
-    fn draw_dock_shadow(
-        &mut self,
-        pixmap: &mut Pixmap,
-        dock: Rect,
-        radius: f32,
-        blur: f32,
-        offset: f32,
-        color: ThemeColor,
-    ) {
-        let key = ShadowKey {
-            width: pixmap.width(),
-            height: pixmap.height(),
-            x: (dock.x / 2.0).round() as i32,
-            y: (dock.y / 2.0).round() as i32,
-            rect_width: (dock.width / 2.0).round().max(1.0) as u32,
-            rect_height: (dock.height / 2.0).round().max(1.0) as u32,
-            radius: (radius / 2.0).round() as u32,
-            blur: (blur / 2.0).round() as u32,
-            offset: (offset / 2.0).round() as i32,
-            color: u32::from_be_bytes([color.r, color.g, color.b, color.a]),
-        };
-        if self
-            .caches
-            .shadow
-            .as_ref()
-            .is_none_or(|cache| cache.key != key)
-        {
-            self.caches.shadow = shadow::shadow_layer_cropped(
-                pixmap.width(),
-                pixmap.height(),
-                dock,
-                radius,
-                blur,
-                offset,
-                color,
-            )
-            .map(|shadow| ShadowCache { key, shadow });
-        }
-        if let Some(cache) = &self.caches.shadow {
-            pixmap.draw_pixmap(
-                cache.shadow.x,
-                cache.shadow.y,
-                cache.shadow.pixmap.as_ref(),
-                &PixmapPaint::default(),
-                Transform::identity(),
-                None,
-            );
-        }
-    }
-
     /// Measures the context menu for the given entries.
     #[must_use]
     pub fn menu_layout(&self, entries: &[MenuEntry], scale: f32) -> MenuLayout {
@@ -307,9 +241,10 @@ impl Renderer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dock_core::Rect;
     use dock_core::models::DockConfig;
     use dock_core::state::{MenuEntry, MenuIcon};
-    use dock_core::theme::Palette;
+    use dock_core::theme::{Color as ThemeColor, Palette};
     use dock_core::{DockGeometry, DockItem, DockState, FrameLayout, Metrics};
     use icons::NoIcons;
 
@@ -574,5 +509,46 @@ mod tests {
         let fresh = renderer.render_frame(&frame).expect("fresh");
         let reused = renderer.render_frame_reusing(&frame).expect("reused");
         assert_eq!(reused.pixels(), fresh.pixels());
+    }
+
+    #[test]
+    fn clear_glass_mode_draws_borderless_shadowless_tint() {
+        let config = scene_config();
+        let metrics = Metrics::new(&config.appearance, &config.behavior, &config.motion, 1.0);
+        let geometry = DockGeometry::new(config.items.len(), &metrics);
+        let layout = FrameLayout::compute(&geometry, &metrics, &[1.0; 5]);
+        let state = DockState::default();
+        let mut renderer = Renderer::new();
+        let palette = Palette::dark();
+        let scene = DockScene {
+            config: &config,
+            metrics: &metrics,
+            geometry: &geometry,
+            layout: &layout,
+            animations: &[],
+            state: &state,
+            palette,
+            icons: &NoIcons,
+            native_glass: false,
+            tooltip_progress: 0.0,
+            hover_progress: 0.0,
+            error: None,
+            error_progress: 0.0,
+            drag: None,
+        };
+        let frame = renderer.prepare_frame(&scene, None);
+        assert!(frame.native_glass_dock.is_none());
+        assert!(
+            !frame
+                .commands
+                .iter()
+                .any(|cmd| matches!(cmd, DrawCommand::Shadow { .. } | DrawCommand::Stroke { .. }))
+        );
+        match frame.commands.first() {
+            Some(DrawCommand::Fill { color, .. }) => {
+                assert_eq!(*color, palette.dock_glass(config.appearance.opacity));
+            }
+            _ => panic!("expected single borderless DrawCommand::Fill for clear glass mode"),
+        }
     }
 }

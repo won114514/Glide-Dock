@@ -11,10 +11,10 @@ use dock_core::models::{DockConfig, DockFont, DockLayer, ItemKind, LaunchType};
 use dock_core::theme::{Palette, ResolvedTheme, ThemeMode};
 use dock_core::{DockState, FontCatalogEntry, MotionEngine, MotionTuning};
 use dock_platform_windows::{
-    GlassBackdrop, IconImage, IconService, MonitorMetrics, PlatformError, ResolveService,
-    StoreAppService, TrayIcon, WindowTracker, accept_files, animations_enabled, is_low_integrity,
-    load_font_catalog, metrics_for_window, prefers_light_theme, release_mouse, show_no_activate,
-    windows_build,
+    GlassBackdrop, IconCache, IconImage, IconService, MonitorMetrics, PlatformError,
+    ResolveService, StoreAppService, TrayIcon, WindowTracker, accept_files, animations_enabled,
+    is_low_integrity, load_font_catalog, metrics_for_window, prefers_light_theme, release_mouse,
+    show_no_activate, windows_build,
 };
 use dock_render::icons::IconMap;
 use dock_render::{HitShape, Renderer, StartMenuStyle};
@@ -52,7 +52,9 @@ const TIMER_MENU: usize = 5;
 const TIMER_RUNNING: usize = 6;
 const TIMER_TRAY_RETRY: usize = 8;
 const TIMER_IDLE_TRIM: usize = 9;
-const IDLE_TRIM_DELAY_MS: u32 = 30_000;
+const TIMER_CACHE_TRIM: usize = 10;
+const CACHE_TRIM_DELAY_MS: u32 = 5_000;
+const IDLE_TRIM_DELAY_MS: u32 = 15_000;
 
 const MENU_POLL_MS: u32 = 60;
 /// Coalesces the burst of WinEvent notifications produced while an
@@ -102,6 +104,7 @@ pub struct DockApp {
     active_dock_font_en: DockFont,
     font_catalog: Vec<FontCatalogEntry>,
     icons: IconMap,
+    icon_cache: Option<IconCache>,
     icon_service: IconService,
     icon_generation: u64,
     requested_icon_size: u32,
@@ -114,6 +117,7 @@ pub struct DockApp {
     error_timer: bool,
     running_timer: bool,
     tray_retry_timer: bool,
+    cache_trim_timer: bool,
     idle_trim_timer: bool,
     dock_dirty: bool,
     tray_retry_index: usize,
@@ -186,7 +190,11 @@ impl DockApp {
         let launcher = crate::launcher::LauncherService::new(hwnd);
         let store_apps = StoreAppService::spawn(hwnd);
         let presenter = crate::presenter::DockPresenter::new(hwnd)?;
-        let icon_service = IconService::spawn(hwnd);
+        let icon_cache = persist.then(|| IconCache::new(dock_storage::icon_cache_dir()));
+        let icon_service = IconService::with_cache_dir(
+            hwnd,
+            icon_cache.as_ref().map(|cache| cache.dir().to_path_buf()),
+        );
         let resolve_service = ResolveService::spawn(hwnd);
         let window_tracker = WindowTracker::install(hwnd);
         let updater = crate::update::UpdateService::new(persist, hwnd.0 as isize);
@@ -228,6 +236,7 @@ impl DockApp {
             active_dock_font_en: dock_font_en,
             font_catalog,
             icons: IconMap::new(),
+            icon_cache,
             icon_service,
             icon_generation: 0,
             requested_icon_size: Self::desired_icon_size(&metrics),
@@ -240,6 +249,7 @@ impl DockApp {
             error_timer: false,
             running_timer: false,
             tray_retry_timer: false,
+            cache_trim_timer: false,
             idle_trim_timer: false,
             dock_dirty: true,
             tray_retry_index: 0,

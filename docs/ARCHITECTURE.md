@@ -1,0 +1,344 @@
+# Glide-Dock 系统架构总览
+
+本文档基于当前工作区源码梳理 Glide-Dock 的模块分层、进程拓扑、事件驱动主循环、CPU/GPU 混合渲染管线、图标磁盘缓存、持久化迁移、双源更新/字体交付及事务化安装/卸载引擎。
+
+---
+
+## 1. 设计原则
+
+Glide-Dock 面向 Windows 10 1809+ / Windows 11 x64，围绕五项核心工程约束演进：
+
+1. **按需启用、低常驻内存**：主程序空栏起步，不主动扫盘；设置中心（`glide-settings.exe`）按需拉起、关闭即退出；空闲期无常驻动画定时器，并采用 `5 s` + `15 s` 两阶段缓存与工作集回收；后台工作线程按需延迟初始化 STA COM 并在闲置后主动卸载未用库。
+2. **纯算法与系统边界分层**：`dock-core`、`dock-storage`、`dock-render` 保持零 `unsafe` 且无 Windows API 依赖，可在任意单元测试与离屏渲染环境独立验证。
+3. **单一配置写者**：只有主进程 `glide-dock.exe` 有权写入 `config.json`（300 ms 防抖 + 原子替换）；设置进程仅通过带 PID 校验的 `WM_COPYDATA` 上报变更，消除多进程写竞争。
+4. **可降级、不断流**：GPU 加速（D3D11 + Direct2D + DirectComposition）默认为可选开关（`appearance.gpu_acceleration = false`），开启后任一阶段异常均可单向无感回退至 `tiny-skia` CPU 渲染；毛玻璃不可用时回退主题渐变；Low Integrity 下 UWP 激活失败时回退 `shell:AppsFolder\`。
+5. **最小权限与可验证安全边界**：所有外部下载经由白名单 HTTPS WinHTTP 客户端与流式 SHA-256 校验；安装器/卸载器在普通权限启动，仅目标目录或计划任务需要系统权限时按需提权，并在失败时基于文件与注册表快照回滚。
+
+---
+
+## 2. 工作区 Crate 依赖架构
+
+工作区由 4 个库 crate 与 4 个可执行程序组成（`Cargo.toml`，Rust Edition `2024`，`rust-version = "1.95"`）。
+
+```mermaid
+flowchart TD
+    subgraph Executables["可执行目标 (Binaries)"]
+        App["app (glide-dock.exe)\n组合根 / 主消息循环 / GPU-CPU 呈现 / 托盘 / 更新 / 守护"]
+        Settings["settings-ui (glide-settings.exe)\nSlint 1.19 独立设置与通知弹窗进程"]
+        Installer["installer (glide-setup / Setup.exe)\nTauri 2 + React 19 + Fluent UI v9 安装与维护向导"]
+        Uninstaller["uninstaller (glide-uninstall)\n条件编译 #[cfg(glide_uninstaller)] 复用 installer/src/engine"]
+    end
+
+    subgraph Platform["平台与基础设施层"]
+        Win["crates/dock-platform-windows\nWin32 / COM / DirectWrite / WUC / WinHTTP / IconCache"]
+        Render["crates/dock-render\nDockFrame / DrawCommand / tiny-skia / 有界缓存 (0 unsafe)"]
+        Storage["crates/dock-storage\nconfig.json 原子落盘 / Schema v0→v3 / 损坏备份 (0 unsafe)"]
+    end
+
+    subgraph Domain["纯领域内核"]
+        Core["crates/dock-core\n模型 / 布局 / MotionEngine / Magnification / IPC\n#![forbid(unsafe_code)]"]
+    end
+
+    App --> Core
+    App --> Storage
+    App --> Render
+    App --> Win
+
+    Settings --> Core
+    Settings --> Win
+
+    Installer --> Core
+    Installer --> Storage
+    Installer --> Win
+
+    Uninstaller -.->|"编译期复用源码\n裁剪安装/升级命令"| Installer
+    Uninstaller --> Core
+    Uninstaller --> Storage
+    Uninstaller --> Win
+
+    Win --> Core
+    Render --> Core
+    Storage --> Core
+```
+
+### 各成员核心职责对照
+
+| 成员 | 产物名 | `unsafe` 策略 | 关键职责与子模块 |
+| --- | --- | --- | --- |
+| `crates/dock-core` | library | `#![forbid(unsafe_code)]` | `models`、`state`、`layout`、`geometry`、`animation`、`events`、`fonts`、`settings_ipc`、`sync`、`theme`、`motion/*`、`magnification/*` |
+| `crates/dock-storage` | library | 0 `unsafe` | `ConfigStore` 原子写入、Schema `v0→v1→v2→v3` 迁移、只读高版本保护、损坏备份、`config_dir`/`log_dir`/`icon_cache_dir` |
+| `crates/dock-render` | library | 0 `unsafe` | `scene`、`frame`（`DockFrame`/`DrawCommand`/`HitShape`）、`painter`、`cache`、`icons`、`menu`、`shadow`、`text`、`text_backend`、`glyphs`、`preview` |
+| `crates/dock-platform-windows` | library | Win32/COM/WUC/WinHTTP 封装层 | `window`、`surface`、`glass`、`monitor`、`text`、`icons`、`icon_cache`、`resolver`、`shell`、`store`、`tracker`、`tray`、`dragdrop`、`startup`、`http`、`release`、`font_release`、`fonts`、`registry`、`process`、`system`、`com`、`error` |
+| `app` | `glide-dock.exe` | 系统胶水 + D3D11/D2D/DComp 边界 | `main`、`wndproc`、`render_loop`、`guard`、`launcher`、`font_manager`、`text`、`preview`、`presenter/{mod,gpu,d2d,mask}`、`update/{mod,provider,storage}`、`app/{mod,input,items,menu,tray_menu,render,settings,diagnostics,frame_stats}` |
+| `settings-ui` | `glide-settings.exe` | 仅 `main.rs`（DPI）与 `ipc.rs`（Win32 消息窗） | `main`、`ipc`、`settings_window`、`notice`、`fonts` 与 `ui/*.slint`（6 页设置 + `NoticeDialog`） |
+| `installer` | `glide-setup` (`Setup.exe`) | 仅 `main.rs`、`engine/{mod,shortcuts,validation}.rs` | `main`、`elevation`、`version`、`flow_tests`、`engine/{mod,apps,install,uninstall,registry,shortcuts,validation}` + `installer/ui/` |
+| `uninstaller` | `glide-uninstall` | 与 `installer` 共享源码，裁剪安装逻辑 | `uninstaller/Cargo.toml` 指向 `../installer/src/main.rs`，仅暴露 4 个卸载 Tauri 命令 |
+
+---
+
+## 3. 多进程运行时与 IPC 架构
+
+运行时最多涉及 4 类进程，除主进程外均按需创建或在安装维护阶段短期存活。
+
+```mermaid
+flowchart LR
+    Dock["glide-dock.exe\n(主进程 · 唯一配置写者)\n单实例互斥量 Local\\Glide-Dock.SingleInstance"]
+    Guard["glide-dock.exe --guard\n(隐藏守护进程 · CREATE_NO_WINDOW)\n互斥量 Local\\Glide-Dock.Guard"]
+    Settings["glide-settings.exe\n(按需拉起 · 关闭即退出)\n独立 Slint 软件渲染窗口"]
+    UacWorker["受控提权工作进程\n--glide-startup-worker / --glide-font-worker"]
+    Setup["Setup.exe / 卸载程序.exe\n(Tauri 2 + WebView2)\n互斥量 Local\\Glide-Dock.Setup.Operation"]
+
+    Guard -->|"监控主进程句柄\n非 0 退出按 1/2/4/8/15s 重启\n每轮循环 trim_working_set"| Dock
+    Dock -->|"1. stdin 写入 UiBootstrap JSON\n2. WM_COPYDATA (DockToUiEvent)"| Settings
+    Settings -->|"WM_COPYDATA (SettingsCommand)\n连续 Apply 自动合并"| Dock
+    Dock -.->|"UAC runas (仅需要权限时)"| UacWorker
+    Setup -.->|"WM_CLOSE 优雅停机 (10s)\n或 --auto-update 自动接管"| Dock
+```
+
+### 设置中心 IPC 握手与生命周期时序
+
+```mermaid
+sequenceDiagram
+    participant Dock as glide-dock.exe (UI 线程)
+    participant Settings as glide-settings.exe (主线程 + 2 IPC 线程)
+
+    Dock->>Settings: 启动子进程 (--dock-hwnd) 并通过 stdin 写入 UiBootstrap JSON
+    Settings->>Settings: 创建隐藏消息窗 Glide-Dock.SettingsIpc + 启动 500ms 宿主存活看门狗
+    Settings->>Dock: WM_COPYDATA (COPYDATA_UI_MAGIC=0x47445549): RegisterUiWindow(ipc_hwnd)
+    Dock->>Dock: SettingsHost 校验发送方 PID == 子进程 PID 且载荷 <= 1 MiB
+    loop 实时双向同步
+        Settings->>Settings: 发送线程合并连续 SettingsCommand::Apply
+        Settings->>Dock: WM_COPYDATA: SettingsCommand (Apply / RefreshDiagnostics / CheckForUpdates / ...)
+        Dock->>Dock: DockConfig::normalize() + 重排重绘 + 300ms 防抖写入 config.json
+        Dock->>Settings: WM_COPYDATA: DockToUiEvent::UpdateSettings / UpdateNotice
+    end
+    Note over Settings: 仅在「诊断与维护」(页 4) 或「关于」(页 5) 打开时启用 2s 轮询定时器
+    alt 用户关闭所有设置与通知窗口，或 Dock 退出被 500ms 看门狗发现
+        Settings->>Settings: 关闭 IPC 窗口并退出事件循环，彻底释放界面与字体资源
+    end
+```
+
+---
+
+## 4. 主线程事件循环与后台服务模型
+
+主进程严格遵守**纯消息驱动单线程 UI + 命名后台线程**模式，不引入 `tokio` 等异步运行时。
+
+```mermaid
+flowchart TD
+    Loop["main.rs::message_loop\nMsgWaitForMultipleObjectsEx(frame_timer, QS_ALLINPUT)"]
+
+    Loop -->|"WaitableTimer 触发\n(或回退 WM_TIMER=1)"| Tick["DockApp::on_frame_tick()\n单调时钟 dt <= 34ms"]
+    Loop -->|"Win32 输入/系统消息"| WndProc["wndproc.rs::dock_wndproc\ncatch_unwind + try_borrow_mut"]
+
+    WndProc -->|"WM_DPICHANGED / WM_DISPLAYCHANGE /\nWM_SETTINGCHANGE(SPI_SETWORKAREA)"| Defer["标记 display_changed = true\nPostMessageW(WM_NULL)\n退出 RefCell 借用后执行重排"]
+    WndProc -->|"鼠标 / 拖放 / 托盘 / COPYDATA"| Input["app/input.rs & app/menu.rs & app/tray_menu.rs"]
+    WndProc -->|"定时器消息"| Timers["TIMER_TOOLTIP(420ms) / TIMER_SAVE(300ms)\nTIMER_ERROR(2600ms) / TIMER_RUNNING(80ms)\nTIMER_CACHE_TRIM(5s) / TIMER_IDLE_TRIM(15s)"]
+
+    subgraph Workers["命名后台工作线程 (std::thread::Builder)"]
+        WIcon["glide-dock-icons (1 线程)\nIconService · 延迟 STA COM\n闲置 2s 调 CoFreeUnusedLibrariesEx"]
+        WResolve["glide-dock-resolver (1 线程)\nResolveService · 延迟 STA COM"]
+        WStore["glide-dock-store-apps (1 线程)\nStoreAppService · 延迟 STA COM"]
+        WLaunch["glide-launch-0 / glide-launch-1 (2 线程)\nLauncherService · 有界队列上限 16 · STA COM"]
+        WUpdate["glide-update-worker (1 线程 + 2 探测线程)\nUpdateService · CNB/GitHub 竞速 + SHA-256"]
+        WFont["glide-font-manager (1 线程 + 2 竞速线程)\nFontManageService · 字体包下载/解压/提权"]
+    end
+
+    WIcon -->|"WM_ICON_READY (WM_APP+1)"| WndProc
+    WResolve -->|"WM_PATHS_RESOLVED (WM_APP+4)"| WndProc
+    WStore -->|"WM_APP_STORE_APPS (WM_APP+5)"| WndProc
+    WLaunch -->|"WM_APP_LAUNCH_RESULT (WM_APP+3)"| WndProc
+    WUpdate -->|"WM_APP_SETTINGS_COMMAND (WM_APP+7)"| WndProc
+    WFont -->|"WM_APP_FONT_MANAGE (WM_APP+10)"| WndProc
+
+    Hook["WindowTracker (UI 线程 SetWinEventHook)\nEVENT_OBJECT_CREATE..HIDE"] -->|"WM_APP_WINDOW_EVENT (WM_APP+2)\n经 TIMER_RUNNING 80ms 防抖"| WndProc
+```
+
+### 自定义 `WM_APP` 消息与定时器一览
+
+| 类别 | 标识符 | 值 / 周期 | 用途 |
+| --- | --- | --- | --- |
+| 自定义消息 | `WM_ICON_READY` | `WM_APP + 1` | 图标提取完成通知 |
+| 自定义消息 | `WM_APP_WINDOW_EVENT` | `WM_APP + 2` | `WindowTracker` 顶层窗口变化通知 |
+| 自定义消息 | `WM_APP_LAUNCH_RESULT` | `WM_APP + 3` | `LauncherService` 启动成功/失败结果 |
+| 自定义消息 | `WM_PATHS_RESOLVED` | `WM_APP + 4` | `ResolveService` 拖放路径解析完成 |
+| 自定义消息 | `WM_APP_STORE_APPS` | `WM_APP + 5` | `StoreAppService` 商店应用列表就绪 |
+| 自定义消息 | `WM_APP_TRAY` | `WM_APP + 6` | 系统托盘图标交互事件 |
+| 自定义消息 | `WM_APP_SETTINGS_COMMAND` | `WM_APP + 7` | 后台更新线程唤醒主线程同步设置视图 |
+| 自定义消息 | `WM_APP_OPEN_SETTINGS` | `WM_APP + 8` | 二次运行 `--settings` 唤醒已有实例打开设置 |
+| 自定义消息 | `WM_APP_ENSURE_TRAY` | `WM_APP + 9` | `--autostart` 唤醒已有实例补建托盘 |
+| 自定义消息 | `WM_APP_FONT_MANAGE` | `WM_APP + 10` | `FontManageService` 字体安装/卸载进度回传 |
+| 定时器 | `TIMER_FRAME` (`1`) | 随显示器刷新率 | `FrameScheduler` 回退帧定时 |
+| 定时器 | `TIMER_TOOLTIP` (`2`) | `420 ms` | 悬停提示气泡延迟显示 |
+| 定时器 | `TIMER_SAVE` (`3`) | `300 ms` | `config.json` 写盘防抖 |
+| 定时器 | `TIMER_ERROR` (`4`) | `2600 ms` | 错误提示气泡自动消失 |
+| 定时器 | `TIMER_MENU` (`5`) | `60 ms`（30 s 兜底） | 右键菜单失焦关闭检测 |
+| 定时器 | `TIMER_RUNNING` (`6`) | `80 ms` | 合并窗口事件突发后的运行状态刷新 |
+| 定时器 | `TIMER_TRAY_MENU` (`7`) | `40 ms` | 托盘自定义弹出菜单外部点击检测 |
+| 定时器 | `TIMER_TRAY_RETRY` (`8`) | `1/2/4/8/16/29 s` | 开机壳层未就绪时的托盘注册退避重试 |
+| 定时器 | `TIMER_IDLE_TRIM` (`9`) | `15 000 ms` | 深度空闲回收（全缓存 + 画布 + `EmptyWorkingSet`） |
+| 定时器 | `TIMER_CACHE_TRIM` (`10`) | `5 000 ms` | 轻度空闲回收（辅助缓存 + GPU/D2D 临时资源 + `IDXGIDevice3::Trim`） |
+
+---
+
+## 5. 混合渲染、输入掩码与两阶段空闲回收架构
+
+场景生成与像素呈现在 `DockFrame` 处解耦：无论 CPU 还是 GPU 路径，都消费同一套 `Vec<DrawCommand>` 与 `Vec<HitShape>`，保证视觉与命中几何完全一致。
+
+```mermaid
+flowchart LR
+    State["DockState + MotionSnapshot\n+ FrameLayout + IconMap"] --> Prepare["dock_render::Renderer::prepare_frame()\n生成 DockFrame"]
+    Prepare --> Cmds["DrawCommand 列表 (8 种命令)\nFill / Stroke / Line / Circle\nPolygon / Glow / Shadow / Bitmap"]
+    Prepare --> Hits["HitShape 列表\n(扫描线精确圆角命中几何)"]
+
+    subgraph Presenter["app/src/presenter/DockPresenter"]
+        Gate{"gpu_acceleration == true\n且 !gpu_blocked\n且 RENDERER != cpu ?"}
+        CPU["CPU 路径 (默认)\ntiny-skia 光栅化复用 Canvas\n→ LayeredSurface::present()\n(UpdateLayeredWindow)"]
+        GPU["GPU 路径 (可选)\nD3D11 + Direct2D (D2dPainter)\n→ DXGI Flip-Sequential SwapChain\n→ DirectComposition Visual"]
+        Mask["InputMask 增量扫描行差分\n→ UpdateLayeredWindowIndirect\n写入 alpha=1 命中区 / alpha=0 穿透区"]
+        Glass["GlassBackdrop (底层独立 HWND)\nWUC HostBackdropBrush + D2D1GaussianBlur + Saturation\n关闭或不支持时绘制无边框半透明玻璃"]
+    end
+
+    Cmds --> Gate
+    Gate -->|"否 (默认或已回退)"| CPU
+    Gate -->|"是"| GPU
+    Hits --> Mask
+    GPU --> Mask
+    GPU -.->|"初始化 / Present / 附着 / WM_PAINT 设备丢失失败\n置 gpu_blocked = true 并立即 CPU 重绘"| CPU
+    Glass -.->|"Z 序紧贴主 Dock 下方"| GPU
+    Glass -.->|"Z 序紧贴主 Dock 下方"| CPU
+```
+
+### GPU/CPU 回退与两阶段空闲回收状态机
+
+```mermaid
+stateDiagram-v2
+    [*] --> ActiveAnimation: 输入 / 悬停 / 启动 / 拖拽触发 animate()
+    ActiveAnimation --> SettledIdle: 动效收敛，提交静止帧并启动 5s 与 15s 空闲定时器
+
+    SettledIdle --> ActiveAnimation: 用户交互 animate() / animate_menu()，取消空闲定时器
+    SettledIdle --> SettledIdle: 后台运行点刷新 animate_background()，不重置空闲计时器
+
+    SettledIdle --> Stage1Trimmed: 满 5 秒 (TIMER_CACHE_TRIM)，执行 trim_auxiliary_caches + presenter.trim
+    Stage1Trimmed --> ActiveAnimation: 用户交互唤醒（首帧零延迟）
+    Stage1Trimmed --> Stage2Trimmed: 满 15 秒 (TIMER_IDLE_TRIM)，释放主画布 + presenter.trim + EmptyWorkingSet
+    Stage2Trimmed --> ActiveAnimation: 用户交互唤醒
+```
+
+### 核心有界缓存清单
+
+| 所属模块 | 缓存结构 | 上限 / 策略 | 清理时机 |
+| --- | --- | --- | --- |
+| `dock-render` | `RenderCaches::menu_backdrops` | `2`（FIFO） | 5 s 阶段清空 |
+| `dock-render` | `RenderCaches::raster` | `32`（FIFO，文本条 + 128×128 占位图） | 5 s 阶段 / 字体切换清空 |
+| `dock-render` | `RenderCaches::layout` | `64`（FIFO，省略文本与测宽） | 5 s 阶段 / 字体切换清空 |
+| `dock-render` | `Renderer::canvas` | `1`（主帧像素缓冲） | 仅 15 s 深度回收释放 |
+| `dock-render` | `IconMap` | 默认 `64`（FIFO） | 图标刷新/重载时更新 |
+| `dock-platform-windows` | `TextRenderer` 文本格式缓存 | `16`（DirectWrite `IDWriteTextFormat`） | 字体变化重建 |
+| `dock-platform-windows` | `IconCache`（磁盘 `.gdi`） | `256` 触发裁剪至 `192`（按 mtime 淘汰） | 每 16 次写入自动巡检 |
+| `app` (`d2d.rs`) | `D2dPainter::polygons` | `8`（FIFO） | 随 `GpuSurface` 生命周期 |
+| `app` (`d2d.rs`) | `D2dPainter::textures` | 按 `Weak<Pixmap>` 存活自动淘汰 | 每帧起始清理 + 5 s/15 s `trim()` |
+| `app` (`d2d.rs`) | `D2dPainter::{shadow_source, upload}` | 临时模糊源与 staging 缓冲（`> 64 KiB` 释放） | `trim()` 释放 + `IDXGIDevice3::Trim()` |
+
+---
+
+## 6. 图标提取与 `.gdi` 磁盘缓存架构
+
+为避免冷启动加载 Shell / WIC / 缩略图 DLL 拖慢首帧并抬高工作集，图标加载采用“UI 线程同步命中 `.gdi` 磁盘缓存 → 未命中交由延迟 COM 后台线程提取 → 闲置 2 秒卸载 COM 库”的三级策略。
+
+```mermaid
+sequenceDiagram
+    participant UI as DockApp (UI 线程)
+    participant Disk as IconCache (%LOCALAPPDATA%\Glide-Dock\icon-cache\*.gdi)
+    participant Worker as IconService (glide-dock-icons 线程)
+    participant Shell as Shell COM (IShellItemImageFactory)
+
+    UI->>Disk: dispatch_icon_requests() 同步校验 48B GDIC 头 + 路径时间戳 + FNV-1a 校验
+    alt 磁盘缓存命中 (且非强制刷新)
+        Disk-->>UI: 返回预乘 RGBA IconImage (首帧直接渲染，零 COM 初始化)
+    else 未命中或已失效
+        UI->>Worker: 发送 IconRequest(id, generation, paths, size)
+        Worker->>Worker: 跳过过期 generation；首次 miss 才延迟初始化 ComGuard::sta()
+        Worker->>Shell: IShellItemImageFactory::GetImage → GetDIBits → 原地预乘归一化
+        Shell-->>Worker: Premultiplied RGBA
+        Worker->>Disk: 原子写 .tmp → rename .gdi（每 16 次写入超 256 项裁剪至 192）
+        Worker-->>UI: PostMessageW(WM_ICON_READY)
+        Note over Worker: 队列空闲 2 秒后调用 CoFreeUnusedLibrariesEx(0, 0) 卸载闲置 DLL
+    end
+```
+
+---
+
+## 7. 配置持久化与 Schema 演进架构
+
+`crates/dock-storage` 负责 `config.json` 的读取、迁移、只读降级、损坏备份与原子落盘，严格运行在 `serde_json::Value` 之上以保留未知字段。
+
+```mermaid
+flowchart LR
+    Read["读取 %APPDATA%\\Glide-Dock\\config.json"]
+    Read --> Exists{"文件存在?"}
+    Exists -->|"否"| Fresh["返回 DockConfig::default()\n(不主动落盘)"]
+    Exists -->|"是"| Parse{"合法 JSON Object\n且版本合法?"}
+
+    Parse -->|"语法损坏 / 非对象 / 结构无法反序列化"| Corrupt["复制备份为\nconfig.json.corrupt-ms.json\n重建默认配置"]
+    Parse -->|"version > 3 或非整数版本"| ReadOnly["尽最大努力解析 + normalize()\n标记 read_only = true\n禁止静默覆盖新版配置"]
+    Parse -->|"0 <= version <= 3"| Migrate["Value 层顺序迁移\nv0 → v1 → v2 → v3\n保留未知字段"]
+
+    Migrate --> Norm["DockConfig::normalize()\n校验 finite/clamp / 推断 launch_type\n去重路径 / 分配唯一 ID"]
+    Norm --> Save["主进程防抖 300ms 原子写入\nconfig.json.tmp → sync_all() → rename()"]
+```
+
+---
+
+## 8. 双源自动更新与按需字体交付架构
+
+自动更新与可选字体包共用 `dock_core::ReleaseRouteMode`（`Smart` / `Cnb` / `Github`）、`dock_platform_windows::http`（白名单 HTTPS WinHTTP）和流式 SHA-256 校验基础设施。
+
+```mermaid
+sequenceDiagram
+    participant Dock as UpdateService / FontManageService
+    participant CNB as CNB Release (cnb.cool)
+    participant GH as GitHub Release (api.github.com)
+    participant Local as 本地磁盘 (%LOCALAPPDATA% / %TEMP%)
+
+    par Smart 路由并发探测
+        Dock->>CNB: HTTPS GET (allowlist + 禁 HTTPS→HTTP 降级 + 10s 超时)
+        Dock->>GH: HTTPS GET (allowlist + 重定向终点复核 validate_final_url)
+    end
+    Note over Dock: 更新检测：CNB 享 350ms 延迟偏好；字体清单：CNB 享 400ms 优先宽限期
+    Dock->>Local: 流式下载至本地文件并同步计算 SHA-256（更新上限 128 MiB / 字体上限 160 MiB）
+    Dock->>Dock: 比对官方 .sha256 / Glide-Dock-fonts-manifest.json，不匹配立即删除
+    alt 更新安装 (仅 managed 安装版可用)
+        Dock->>Dock: 启动前再次对磁盘安装包全量 file_sha256 复核
+        Dock->>Local: 启动 Setup.exe --auto-update
+    else 字体包安装/移除
+        Dock->>Local: 解压到 %TEMP% 并校验单层安全文件名 (.ttf/.otf/LICENSE.txt)
+        Note over Dock: 若安装目录只读，拉起 --glide-font-worker 请求 UAC 写入 exe_dir\assets\fonts
+    end
+```
+
+---
+
+## 9. 事务化安装器与编译期隔离卸载器架构
+
+`installer`（`glide-setup`）与 `uninstaller`（`glide-uninstall`）共享 `installer/src/engine/`，通过 `installer/build.rs` 根据 `CARGO_PKG_NAME` 注入 `#[cfg(glide_uninstaller)]` 在编译期物理隔离安装与升级路径。
+
+```mermaid
+flowchart TD
+    UI["installer/ui (React 19 + Fluent UI v9 + Vite)\n构建至 target/installer-ui"] --> Tauri["Tauri 2 主进程 (installer/src/main.rs)\n严格 CSP / 禁刷新与右键 / 校验 Medium 完整性"]
+
+    Tauri --> Mode{"编译模式\n#[cfg(glide_uninstaller)]?"}
+    Mode -->|"否: glide-setup\n9 个 Tauri 命令\n嵌入 payload.zip + 卸载程序"| EngineAll["完整引擎\n安装 / 升级 / 首次配置 / 常用应用与字体 / 卸载"]
+    Mode -->|"是: glide-uninstall\n仅 4 个 Tauri 命令\n空嵌入载荷"| EngineUn["纯卸载引擎\n仅保留 setup_info / start_uninstall\noperation_status / finish_operation"]
+
+    subgraph TxInstall["事务化安装 / 升级 (engine/install.rs)"]
+        Lock["互斥锁 Local\\Glide-Dock.Setup.Operation\n+ validation.rs 路径/重解析点/容量校验"]
+        Stage["解压载荷至同盘 .Glide-Dock-stage-{token}\n+ 优雅关闭运行中 Dock (WM_CLOSE 10s)"]
+        Swap["旧目录移至 .Glide-Dock-backup-{token}\n保留既有字体 → 原子切换 stage → 写快捷方式与注册表"]
+        Commit["成功: 清理 backup 与旧版 Inno Setup 注册表\n失败: 基于目录与注册表快照自动回滚"]
+        Lock --> Stage --> Swap --> Commit
+    end
+
+    EngineAll --> TxInstall
+    EngineUn --> Un["engine/uninstall.rs\n从 %TEMP% 临时副本运行以解除目录占用\n10×150ms 重试删除 / 默认保留 config.json"]
+```

@@ -97,6 +97,7 @@ pub struct InstallOptions {
     pub create_desktop_shortcut: bool,
     pub enable_startup: bool,
     pub startup_mode: dock_platform_windows::startup::StartupMode,
+    #[serde(default)]
     pub launch_after_install: bool,
     pub theme: dock_core::theme::ThemeMode,
     pub selected_apps: Vec<RecommendedApp>,

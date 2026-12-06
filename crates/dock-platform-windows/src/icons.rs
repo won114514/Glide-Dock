@@ -5,17 +5,19 @@
 //! an `mpsc` channel plus a posted `WM_ICON_READY` message.
 
 use std::ffi::c_void;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread;
+use std::time::Duration;
 
 use windows::Win32::Foundation::{HWND, LPARAM, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BITMAP, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, DeleteObject, GetDC, GetDIBits,
     GetObjectW, HBITMAP, HGDIOBJ, ReleaseDC,
 };
-use windows::Win32::System::Com::IBindCtx;
+use windows::Win32::System::Com::{CoFreeUnusedLibrariesEx, IBindCtx};
 use windows::Win32::UI::Shell::{
     IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF, SIIGBF_BIGGERSIZEOK,
     SIIGBF_RESIZETOFIT,
@@ -25,6 +27,7 @@ use windows::core::PCWSTR;
 
 use crate::com::ComGuard;
 use crate::error::{PlatformError, Result};
+use crate::icon_cache::IconCache;
 use crate::window::wide;
 
 /// Posted to the dock window whenever an icon result is ready.
@@ -67,6 +70,8 @@ pub struct IconRequest {
     pub size: u32,
     /// Configuration generation; stale results are discarded by the caller.
     pub generation: u64,
+    /// When `true`, skips reading the disk cache and re-extracts via Shell.
+    pub force_refresh: bool,
 }
 
 /// The worker's answer.
@@ -92,9 +97,15 @@ pub struct IconService {
 }
 
 impl IconService {
-    /// Spawns the worker. `hwnd` is used to wake the UI thread.
+    /// Spawns the worker without disk caching. `hwnd` is used to wake the UI thread.
     #[must_use]
     pub fn spawn(hwnd: HWND) -> Self {
+        Self::with_cache_dir(hwnd, None)
+    }
+
+    /// Spawns the worker backed by an optional disk cache directory.
+    #[must_use]
+    pub fn with_cache_dir(hwnd: HWND, cache_dir: Option<PathBuf>) -> Self {
         let (request_sender, request_receiver) = mpsc::channel::<IconRequest>();
         let (result_sender, result_receiver) = mpsc::channel::<IconResult>();
         let current_generation = Arc::new(AtomicU64::new(0));
@@ -103,12 +114,38 @@ impl IconService {
         let spawn_result = thread::Builder::new()
             .name("glide-dock-icons".to_string())
             .spawn(move || {
-                let _com = ComGuard::sta();
-                while let Ok(request) = request_receiver.recv() {
+                let cache = cache_dir.map(IconCache::new);
+                let mut com: Option<ComGuard> = None;
+                let mut loaded_from_com = false;
+                loop {
+                    let next = if loaded_from_com {
+                        match request_receiver.recv_timeout(Duration::from_secs(2)) {
+                            Ok(req) => Some(req),
+                            Err(RecvTimeoutError::Timeout) => {
+                                unsafe {
+                                    CoFreeUnusedLibrariesEx(0, Some(0));
+                                }
+                                loaded_from_com = false;
+                                continue;
+                            }
+                            Err(RecvTimeoutError::Disconnected) => break,
+                        }
+                    } else {
+                        match request_receiver.recv() {
+                            Ok(req) => Some(req),
+                            Err(_) => break,
+                        }
+                    };
+                    let Some(request) = next else {
+                        continue;
+                    };
                     if request.generation < worker_generation.load(Ordering::Acquire) {
                         continue;
                     }
-                    let result = process_request(&request);
+                    let (result, used_com) = process_request(&request, cache.as_ref(), &mut com);
+                    if used_com {
+                        loaded_from_com = true;
+                    }
                     let _ = result_sender.send(result);
                     unsafe {
                         let _ = PostMessageW(
@@ -139,11 +176,28 @@ impl IconService {
     /// Queues an icon extraction. Failures are silently ignored when the worker
     /// has already exited; the renderer falls back to placeholder tiles.
     pub fn request(&self, item_id: u32, paths: Vec<String>, size: u32, generation: u64) {
+        self.enqueue(item_id, paths, size, generation, false);
+    }
+
+    /// Queues a forced re-extraction bypassing any disk cache read.
+    pub fn refresh(&self, item_id: u32, paths: Vec<String>, size: u32, generation: u64) {
+        self.enqueue(item_id, paths, size, generation, true);
+    }
+
+    fn enqueue(
+        &self,
+        item_id: u32,
+        paths: Vec<String>,
+        size: u32,
+        generation: u64,
+        force_refresh: bool,
+    ) {
         let _ = self.sender.send(IconRequest {
             item_id,
             paths,
             size,
             generation,
+            force_refresh,
         });
     }
 
@@ -154,39 +208,69 @@ impl IconService {
     }
 }
 
-fn process_request(request: &IconRequest) -> IconResult {
+fn process_request(
+    request: &IconRequest,
+    cache: Option<&IconCache>,
+    com: &mut Option<ComGuard>,
+) -> (IconResult, bool) {
+    if !request.force_refresh
+        && let Some(cache) = cache
+        && let Some(image) = cache.load(&request.paths, request.size)
+    {
+        return (
+            IconResult {
+                item_id: request.item_id,
+                generation: request.generation,
+                image: Some(image),
+                source: request.paths.iter().find(|p| !p.trim().is_empty()).cloned(),
+                error: None,
+            },
+            false,
+        );
+    }
+
+    let _ = com.get_or_insert_with(ComGuard::sta);
     for path in &request.paths {
         if path.trim().is_empty() {
             continue;
         }
         match extract_icon(path, request.size) {
             Ok(image) => {
+                if let Some(cache) = cache {
+                    cache.save(&request.paths, request.size, &image);
+                }
                 tracing::debug!(
                     item = request.item_id,
                     path,
                     size = request.size,
                     "icon extracted"
                 );
-                return IconResult {
-                    item_id: request.item_id,
-                    generation: request.generation,
-                    image: Some(image),
-                    source: Some(path.clone()),
-                    error: None,
-                };
+                return (
+                    IconResult {
+                        item_id: request.item_id,
+                        generation: request.generation,
+                        image: Some(image),
+                        source: Some(path.clone()),
+                        error: None,
+                    },
+                    true,
+                );
             }
             Err(error) => {
                 tracing::debug!(item = request.item_id, path, %error, "icon extraction failed");
             }
         }
     }
-    IconResult {
-        item_id: request.item_id,
-        generation: request.generation,
-        image: None,
-        source: None,
-        error: Some("no candidate path produced an icon".to_string()),
-    }
+    (
+        IconResult {
+            item_id: request.item_id,
+            generation: request.generation,
+            image: None,
+            source: None,
+            error: Some("no candidate path produced an icon".to_string()),
+        },
+        true,
+    )
 }
 
 /// Extracts a single icon through `IShellItemImageFactory`.
@@ -503,5 +587,52 @@ mod tests {
         let url = image.to_png_data_url();
         assert!(url.starts_with("data:image/png;base64,iVBORw0KGgo"));
         assert_eq!(url.len() % 4, "data:image/png;base64,".len() % 4);
+    }
+
+    #[test]
+    fn process_request_skips_com_on_cache_hit_and_populates_on_miss() {
+        let dir = crate::test_data_dir().join(format!("icons-worker-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cache = IconCache::new(dir.clone());
+        let cached_image = IconImage {
+            width: 2,
+            height: 2,
+            rgba: vec![
+                255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255,
+            ],
+        };
+        let virtual_path = "shell:AppsFolder\\CacheTest.App_1!App".to_string();
+        let req = IconRequest {
+            item_id: 7,
+            paths: vec![virtual_path.clone()],
+            size: 96,
+            generation: 1,
+            force_refresh: false,
+        };
+        cache.save(&req.paths, req.size, &cached_image);
+
+        let mut com = None;
+        let (result, used_com) = process_request(&req, Some(&cache), &mut com);
+        assert!(!used_com);
+        assert!(com.is_none());
+        assert_eq!(result.image.as_ref(), Some(&cached_image));
+
+        let real_exe = "C:\\Windows\\System32\\notepad.exe";
+        if std::path::Path::new(real_exe).exists() {
+            let miss_req = IconRequest {
+                item_id: 8,
+                paths: vec![real_exe.to_string()],
+                size: 64,
+                generation: 1,
+                force_refresh: false,
+            };
+            let (miss_res, miss_used_com) = process_request(&miss_req, Some(&cache), &mut com);
+            assert!(miss_used_com);
+            assert!(com.is_some());
+            if let Some(extracted) = miss_res.image {
+                assert_eq!(cache.load(&miss_req.paths, 64), Some(extracted));
+            }
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

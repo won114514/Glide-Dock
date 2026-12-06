@@ -12,8 +12,10 @@ pub mod font_release;
 pub mod fonts;
 pub mod glass;
 pub mod http;
+pub mod icon_cache;
 pub mod icons;
 pub mod monitor;
+pub mod preview;
 pub mod process;
 pub mod registry;
 pub mod release;
@@ -35,11 +37,17 @@ pub use fonts::{
     builtin_font_catalog, find_catalog_entry, find_font_by_id, fonts_dir_writable, fonts_root,
     load_font_catalog, load_font_catalog_from, resolve_font_files, resolve_font_files_from,
 };
-pub use glass::GlassBackdrop;
+pub use glass::{GlassBackdrop, GlassSpec};
+pub use icon_cache::IconCache;
 pub use icons::{IconImage, IconResult, IconService, WM_ICON_READY, extract_icon};
 pub use monitor::{
     MenuPlacement, MonitorMetrics, WorkArea, clamp_window, metrics_for_point, metrics_for_window,
     place_dock, place_menu_bubble, primary_work_area,
+};
+pub use preview::{
+    DecodedImage, LivePreviewStage, ShortcutCandidate, StageArrangeSpec, StageGlassSpec,
+    StageMenuOverlay, enumerate_shortcut_candidates, load_image_cover, load_theme_wallpaper,
+    system_wallpaper_path, theme_wallpaper_candidates,
 };
 pub use resolver::{ResolveResult, ResolveService, WM_PATHS_RESOLVED};
 pub use shell::{

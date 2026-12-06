@@ -17,7 +17,7 @@ use windows::Win32::Graphics::Dxgi::{
     DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_WAS_STILL_DRAWING, DXGI_PRESENT_DO_NOT_WAIT,
     DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
     DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIAdapter, IDXGIDevice,
-    IDXGIDevice1, IDXGIFactory2, IDXGIOutput, IDXGISurface, IDXGISwapChain1,
+    IDXGIDevice1, IDXGIDevice3, IDXGIFactory2, IDXGIOutput, IDXGISurface, IDXGISwapChain1,
 };
 use windows::core::{Error, IUnknown, Interface, Result};
 
@@ -187,6 +187,15 @@ impl GpuSurface {
             }
         }
         Ok(())
+    }
+
+    pub(super) fn trim(&mut self) {
+        self.painter.trim();
+        if let Ok(dxgi3) = self.device.cast::<IDXGIDevice3>() {
+            unsafe {
+                dxgi3.Trim();
+            }
+        }
     }
 }
 

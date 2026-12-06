@@ -5,7 +5,7 @@ Windows 11 桌面 Dock 工具，主体由 Rust 编写，设置界面采用独立
 核心设计目标是**按需启用、保持低驻留、不接管用户配置**：Dock 主程序初始为空栏，需要哪些应用或目录由用户自行拖入或通过菜单添加，仅在产生交互动效时推进高帧率重绘。
 
 <p align="center">
-  <img src="preview/01-dock-dark.png" alt="Glide-Dock 深色外观预览" width="760" />
+  <img src="preview/01-dock-dark.png" alt="Glide-Dock 深色外观预览" width="800" />
 </p>
 
 ## 目录
@@ -33,9 +33,9 @@ Windows 11 桌面 Dock 工具，主体由 Rust 编写，设置界面采用独立
 ### 渲染、外观与交互
 
 - **CPU 默认渲染与可选 GPU 加速**：默认采用 `tiny-skia` CPU 光栅化（`gpu_acceleration` 默认为 `false`）；在设置中心“外观”页开启“GPU 加速”后启用 D3D11 + Direct2D + DirectComposition 路径，若初始化或提交失败则自动单向回退到 CPU 渲染，无需重启。设置环境变量 `GLIDE_DOCK_RENDERER=cpu` 可强制使用 CPU 路径。
-- **毛玻璃与主题跟随**：支持浅色 / 深色 / 跟随 Windows 系统主题及多种强调色；开启毛玻璃时优先使用 Windows Composition `HostBackdropBrush`，系统环境不支持时自动退化为半透明渐变背景。
+- **毛玻璃与主题跟随**：支持浅色 / 深色 / 跟随 Windows 系统主题及多种强调色；开启毛玻璃时使用 Windows Composition `HostBackdropBrush` 结合 Direct2D 高斯模糊与饱和度效果链；关闭或系统不支持时切换为无边框半透明玻璃。
 - **屏幕位置与层级**：支持底部（默认）、顶部、左侧、右侧四个停靠边，以及桌面同级（默认）、动态层级、始终置顶三种层级，响应 DPI 与显示器变化事件并重新布局。
-- **动画与空闲省电**：内置 6 套悬停动画预设（默认 `GlideZoom`）与 4 套启动动画预设（默认 `GlideLaunch`），可调节放大倍率、时长、弹性与影响范围，并支持跟随系统“减少动态效果”。空闲期间不运行常驻动画循环，连续空闲 30 秒后会清理部分渲染缓存并整理进程工作集。
+- **动画与空闲省电**：内置 6 套悬停动画预设（默认 `GlideZoom`）与 4 套启动动画预设（默认 `GlideLaunch`），可调节放大倍率、时长、弹性与影响范围，并支持跟随系统“减少动态效果”。空闲期间不运行常驻动画循环，连续空闲 5 秒先清理辅助与 GPU 临时缓存，满 15 秒释放主画布并整理进程工作集。
 - **独立弹窗菜单**：图标右键菜单与托盘右键菜单使用独立的分层弹出窗口（`MenuWindowPool` / `TrayMenuView`），支持多选分隔、子菜单与 DPI 缩放，不与主 Dock 共用窗口表面。
 
 ### 设置中心、托盘、自动更新与守护
@@ -50,15 +50,39 @@ Windows 11 桌面 Dock 工具，主体由 Rust 编写，设置界面采用独立
 - **Tauri + Fluent UI 安装向导（`installer/`）**：支持全新安装、版本升级、修复/更改目录、快捷方式配置与可选字体安装，仅在目标目录或开机启动设置需要系统权限时触发 UAC。
 - **独立卸载程序（`uninstaller/`）**：通过 `#[cfg(glide_uninstaller)]` 编译隔离安装/升级路径生成单独的 `Glide-Dock 卸载程序.exe`，支持正常与静默卸载，并基于快照在失败时回滚；卸载默认保留用户的 `config.json` 配置。
 
+### 界面与动效预览
+
+#### Dock 外观、交互与动效
+
 <p align="center">
-  <img src="preview/02-dock-light.png" alt="浅色主题 Dock" width="380" />
-  <img src="preview/05-dock-menu.png" alt="Dock 右键菜单" width="380" />
+  <img src="preview/02-dock-light.png" alt="浅色主题 Dock" width="400" />
+  <img src="preview/04-dock-tooltip.png" alt="悬停名称气泡" width="400" />
   <br />
-  <img src="preview/11-settings-light.png" alt="设置中心浅色预览" width="380" />
-  <img src="preview/12-settings-dark.png" alt="设置中心深色预览" width="380" />
+  <img src="preview/05-dock-menu.png" alt="Dock 图标右键菜单" width="400" />
+  <img src="preview/07-dock-drag.png" alt="拖拽重排与插入指示" width="400" />
   <br />
-  <img src="preview/25-installer-fluent-light.png" alt="安装器浅色向导" width="380" />
-  <img src="preview/26-installer-fluent-dark.png" alt="安装器深色向导" width="380" />
+  <img src="preview/15-motion-glide-zoom.png" alt="Glide Zoom 悬停预设" width="400" />
+  <img src="preview/19-motion-glow.png" alt="Glow 悬浮光晕预设" width="400" />
+</p>
+
+#### 设置中心（Slint UI · 全部 6 个页面）
+
+<p align="center">
+  <img src="preview/11-settings-light.png" alt="设置中心 · 常规（浅色）" width="400" />
+  <img src="preview/12-settings-dark.png" alt="设置中心 · 外观（深色）" width="400" />
+  <br />
+  <img src="preview/30-settings-behavior-light.png" alt="设置中心 · 行为（浅色）" width="400" />
+  <img src="preview/31-settings-motion-dark.png" alt="设置中心 · 动画（深色）" width="400" />
+  <br />
+  <img src="preview/32-settings-diagnostics-dark.png" alt="设置中心 · 诊断与维护（深色）" width="400" />
+  <img src="preview/33-settings-about-light.png" alt="设置中心 · 关于与更新（浅色）" width="400" />
+</p>
+
+#### 安装与维护向导（Tauri 2 + Fluent UI v9）
+
+<p align="center">
+  <img src="preview/25-installer-fluent-light.png" alt="安装器浅色向导" width="400" />
+  <img src="preview/26-installer-fluent-dark.png" alt="安装器深色向导" width="400" />
 </p>
 
 ---
@@ -112,10 +136,12 @@ Glide-Dock/
 
 延伸文档：
 
-- [代码规范](docs/CODING_STANDARDS.md) — 分层约束、`unsafe` 与 RAII 规范、Win32/IPC/HTTP 安全要求与提测标准
-- [动画系统说明](docs/ANIMATION.md) — 物理弹簧参数、6 套悬停预设、4 套启动预设与帧调度机制
-- [启动器与商店应用](docs/LAUNCHER.md) — `LauncherService` 异步启动队列与 `AppsFolder` UWP 应用接入
-- [发版流程](docs/RELEASING.md) — Tag 检查、CI 构建矩阵及 GitHub / CNB 双平台发布机制
+- [文档中心](docs/README.md) — 全仓库文档导航与系统鸟瞰
+- [系统架构总览](docs/ARCHITECTURE.md) — Crate 分层依赖图、多进程与 IPC 拓扑、事件循环、混合渲染、`.gdi` 图标缓存与事务化安装引擎
+- [代码开发规范](docs/CODING_STANDARDS.md) — 分层约束、`unsafe` 边界与 RAII 规范、Win32/IPC/HTTP 安全要求与提测标准
+- [动效、帧调度与渲染管线](docs/ANIMATION.md) — 五层动效引擎、`Glide Zoom` 连续放大场、6 套悬停 / 4 套启动预设与 CPU/GPU 呈现
+- [应用启动、图标缓存与商店应用](docs/LAUNCHER.md) — `LauncherService` 异步启动队列、`AppsFolder` UWP 接入与 `.gdi` 图标磁盘缓存
+- [GitHub 与 CNB 双平台发布](docs/RELEASING.md) — CI 流水线、字体包缓存、Medium 完整性校验及双平台发布恢复机制
 - [预览图生成说明](preview/README.md) — 离线场景与实机截图的生成与验收方式
 - [安装器开发说明](installer/README.md) — Tauri 安装向导前后端架构与测试桩说明
 
@@ -171,13 +197,13 @@ powershell -ExecutionPolicy Bypass -File scripts\build-installer.ps1
 | `--autostart` | 开机自启模式 |
 | `--guard` / `--guard-pid <pid>` | 以守护进程模式运行，监控主进程异常退出并按指数退避策略重启 |
 | `--selftest` | 无头/离屏快速自检渲染与核心逻辑后退出（`glide-dock` / `glide-settings` 均支持） |
-| `--render-preview [dir]` | 使用 `dock-render` 离屏生成 Dock 与动画对比预览图 |
+| `--render-preview [dir]` | 生成预览图：`glide-dock` 优先调用实机 DWM `GlassBackdrop`（不可用时自动退化为无边离屏合成，可选 `--preview-icons auto\|showcase\|system`）；`glide-settings` 经 Slint 软件渲染器生成全部 6 个设置页面预览图 |
 
 ---
 
 ## 配置与数据位置
 
-- **配置文件**：`%APPDATA%\Glide-Dock\config.json`（使用 `config.json.tmp` + `sync_all` + 替换原子落盘；无法解析的文件自动备份为 `config.corrupt-<timestamp>.json`）
+- **配置文件**：`%APPDATA%\Glide-Dock\config.json`（使用 `config.json.tmp` + `sync_all` + 替换原子落盘；无法解析的文件自动备份为 `config.json.corrupt-<timestamp>.json`）；图标磁盘缓存位于 `%LOCALAPPDATA%\Glide-Dock\icon-cache\*.gdi`
 - **字体缓存目录**：随安装包或便携目录的 `assets\fonts\` 读取已下载的开源字体包；只读安装目录会在设置/安装时按需请求 UAC 写入
 - **安装注册表位置**：写入 `HKCU` 或 `HKLM` 下的 `Software\Microsoft\Windows\CurrentVersion\Uninstall\Glide-Dock`（仅注册 `DisplayName`、`InstallLocation`、`UninstallString`、`NoModify`、`NoRepair` 等标准卸载元数据）
 

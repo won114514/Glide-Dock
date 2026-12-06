@@ -1,260 +1,260 @@
-# Dock 动效、帧调度与 GPU 渲染
+# Dock 动效、帧调度与渲染管线
 
-实现位置：
+本文档说明 Glide-Dock 的五层动效引擎、`Glide Zoom` 连续放大场、高精度帧调度机制，以及 `DockFrame` 驱动的 CPU（`tiny-skia`）与可选 GPU（D3D11 + Direct2D + DirectComposition）双后端呈现与回退设计。
 
-- 五层动效引擎：`crates/dock-core/src/motion/`
-- 配置模型与 v3 schema：`crates/dock-core/src/models.rs`
-- 布局与放大基数：`crates/dock-core/src/layout.rs`
-- 共享绘制命令与命中几何在 `crates/dock-render/src/frame.rs`
-- Direct2D 绘制、DirectComposition 提交、输入掩码及回退在 `app/src/presenter/`
-- 输入、启动与窗口跟踪接线在 `app/src/app/`、`app/src/launcher.rs`
-- 帧调度在 `app/src/render_loop.rs`，刷新率查询在 `crates/dock-platform-windows/src/monitor.rs`
-- 设置中心在 `app/src/app/settings.rs`、`settings-ui/`
+**核心实现位置**：
 
-## 1. 配置
+- 五层动效引擎：`crates/dock-core/src/motion/{mod,tuning,hover,press,launch,status,compose}.rs`
+- 连续放大场：`crates/dock-core/src/magnification/{mod,anchors,controller,influence,settings,smoothing}.rs`
+- 布局与分隔线分组重排：`crates/dock-core/src/layout.rs`、`crates/dock-core/src/animation.rs`
+- 配置模型与 Schema v3：`crates/dock-core/src/models.rs`、`crates/dock-storage/src/lib.rs`
+- 共享绘制命令与命中几何：`crates/dock-render/src/{frame,scene,painter,shadow,cache}.rs`
+- GPU/CPU 呈现、输入掩码与回退：`app/src/presenter/{mod,gpu,d2d,mask}.rs`
+- 帧调度与刷新率查询：`app/src/render_loop.rs`、`crates/dock-platform-windows/src/monitor.rs`
+- 帧统计与设置接线：`app/src/app/{render,frame_stats,settings}.rs`、`settings-ui/ui/pages/motion.slint`
 
-`config.json` 的 `version` 为 3，动画参数集中在顶层 `motion`：
+---
+
+## 1. 配置模型与默认参数
+
+`config.json` 当前 Schema 版本为 `CONFIG_VERSION = 3`，与动效和渲染直接相关的配置项如下（数值经 `DockConfig::normalize()` 做 `is_finite()` + 区间截断）：
 
 ```json
-"behavior": {
-  "magnification": true,
-  "auto_hide": false,
-  "auto_hide_delay_ms": 450,
-  "launch_animation": true,
-  "show_tooltips": true,
-  "show_running_indicator": true
-},
-"motion": {
-  "enabled": true,
-  "respect_reduced_motion": true,
-  "hover_preset": "glide_zoom",
-  "launch_preset": "glide_launch",
-  "max_scale": 1.35,
-  "range_slots": 1.7,
-  "hover_ms": 180,
-  "elasticity": 0.75
+{
+  "version": 3,
+  "appearance": {
+    "icon_size": 48.0,
+    "spacing": 18.0,
+    "frosted_glass": true,
+    "gpu_acceleration": false
+  },
+  "behavior": {
+    "magnification": true,
+    "auto_hide": false,
+    "auto_hide_delay_ms": 450,
+    "launch_animation": true,
+    "show_tooltips": true,
+    "show_running_indicator": true
+  },
+  "motion": {
+    "enabled": true,
+    "respect_reduced_motion": true,
+    "hover_preset": "glide_zoom",
+    "launch_preset": "glide_launch",
+    "max_scale": 1.35,
+    "range_slots": 1.7,
+    "hover_ms": 180,
+    "elasticity": 0.75
+  }
 }
 ```
 
-- `hover_preset`：`glide_zoom` / `bounce` / `wave` / `fluid_press` / `glow` / `perspective`。
-- `launch_preset`：`glide_launch` / `triple_bounce` / `ripple_launch` / `pulse_launch`。
-- `max_scale`：1.05–3.50；`range_slots`：0.5–8.0；`hover_ms`：80–400；`elasticity`：0–1。
-- 新装默认基础图标 48 DIP、间距 18 DIP（中心间距 66 DIP）；`Glide Zoom` 峰值 1.35×、
-  影响半径 1.7 × 中心间距 = 112.2 DIP，进入 35ms / 退出 50ms。
-- `hover_ms` 只作用于非 Glide Zoom 预设；Glide Zoom 的 35/50ms 是固定响应常数。
-- 未知预设字符串回退默认值，不会导致整份配置被判损坏。
-- `enabled=false` 关闭所有视觉动效；`respect_reduced_motion=true` 时跟随 Windows 的
-  “动画效果”辅助功能开关。
-- `behavior.magnification=false` 只关闭悬停层；`behavior.launch_animation=false` 只关闭
-  启动时间轴。
+### 参数范围与规则
 
-### v1 / v2 → v3 迁移
+| 字段 | 默认值 | 合法范围 | 说明 |
+| --- | --- | --- | --- |
+| `appearance.gpu_acceleration` | `false` | `bool` | **默认关闭（使用 CPU `tiny-skia`）**；开启后启用 D3D11 + Direct2D + DirectComposition |
+| `appearance.icon_size` | `48.0` DIP | `[24.0, 128.0]` | 基础图标边长 |
+| `appearance.spacing` | `18.0` DIP | `[0.0, 48.0]` | 图标间距（默认中心间距 `48 + 18 = 66` DIP） |
+| `motion.hover_preset` | `"glide_zoom"` | 6 套枚举 | `glide_zoom` / `bounce` / `wave` / `fluid_press` / `glow` / `perspective`；未知值回退默认 |
+| `motion.launch_preset` | `"glide_launch"` | 4 套枚举 | `glide_launch` / `triple_bounce` / `ripple_launch` / `pulse_launch`；未知值回退默认 |
+| `motion.max_scale` | `1.35` | `[1.05, 3.50]` | 最大放大倍率 |
+| `motion.range_slots` | `1.7` | `[0.5, 8.0]` | 影响半径槽位数（默认 `1.7 × 66 = 112.2` DIP） |
+| `motion.hover_ms` | `180` ms | `[80, 400]` | 仅作用于非 `Glide Zoom` 悬停预设（`0` 归一化为 `180`）；`Glide Zoom` 使用固定 `35/50 ms` |
+| `motion.elasticity` | `0.75` | `[0.0, 1.0]` | 决定弹簧阻尼比 `zeta = (1.0 - 0.4 * elasticity).clamp(0.35, 1.0)` |
+| `motion.enabled` | `true` | `bool` | 设为 `false` 时全局禁用视觉动效 |
+| `motion.respect_reduced_motion` | `true` | `bool` | 跟随 Windows「动画效果」辅助功能设置 |
 
-- `behavior.magnification_factor` → `motion.max_scale`；
-- `behavior.magnification_range` → `motion.range_slots`；
-- `behavior.stiffness` / `damping` 反推 `motion.hover_ms` / `elasticity`；
-- 旧数值字段从 `behavior` 移除，未知字段继续保留；
-- v3 为每个 `items[]` 增加 `launch_type`；缺失时按目标/快捷方式推断，LNK→EXE
-  条目会变成 `exe`，之后直接 `CreateProcessW`；
-- 新装默认 1.35× / 1.7 slots / 180ms（非 Glide Zoom 预设）/ 75%；迁移文件保留旧手感。
+- `behavior.magnification = false` 仅关闭悬停层；`behavior.launch_animation = false` 仅关闭启动时间轴。
+- **v1 → v2 → v3 迁移**：`dock-storage` 在 `serde_json::Value` 层将旧版 `behavior.{magnification_factor, magnification_range, stiffness, damping}` 转换为 `motion.{max_scale, range_slots, hover_ms, elasticity}`（保留未知字段），并在 v3 归一化阶段为 `items[]` 推断持久化 `launch_type`。
 
-## 2. 五层结构
+---
 
-```text
-pointer / WindowTracker / LauncherService
-                 │
-                 ▼
-        MotionEngine（纯 Rust，无 OS 依赖）
-   Hover   Press   Launch   Status
-        └─────────┬─────────┘
-             Compose
-                 │ MotionSnapshot
-                 ▼
-         FrameLayout → DockScene → DockFrame
-                                       │
-                             Direct2D 或 tiny-skia
+## 2. 五层动效引擎架构
+
+`MotionEngine` 完全位于 `dock-core`（零 `unsafe`、无操作系统依赖），每帧仅推进一次，产出统一的 `MotionSnapshot` 供布局、绘制与休眠判定共享。
+
+```mermaid
+flowchart TD
+    In1["鼠标指针 / 点击事件"] --> Engine
+    In2["LauncherService 启动回调"] --> Engine
+    In3["WindowTracker 窗口确认/关闭"] --> Engine
+
+    subgraph Engine["MotionEngine (crates/dock-core/src/motion/)"]
+        Hover["1. Hover 层\nGlideZoom / Bounce / Wave /\nFluidPress / Glow / Perspective"]
+        Press["2. Press 层\n按压 0.94× / 释放 1.02×→1.00×\nBounceDouble / GlowWave 彩蛋"]
+        Launch["3. Launch 层\n4 套启动时间轴 + 邻位推开\nWaiting(12s) / Settling(140ms)"]
+        Status["4. Status 层\n等待呼吸点 / 运行圆点准入"]
+        Compose["5. Compose 合成层\n独立通道合并 → 每图标 IconMotion"]
+
+        Hover --> Compose
+        Press --> Compose
+        Launch --> Compose
+        Status --> Compose
+    end
+
+    Compose -->|"MotionSnapshot"| Layout["FrameLayout (分隔线分组防挤压重排)"]
+    Layout --> Frame["DockScene → DockFrame (DrawCommand + HitShape)"]
+    Frame --> Backend["DockPresenter (tiny-skia CPU 或 D3D11/D2D/DComp GPU)"]
 ```
 
-| 层 | 负责 | 输出 |
-| --- | --- | --- |
-| Hover | Glide Zoom 连续场 / Bounce / Wave / Fluid Press / Glow / Perspective | 布局缩放、悬停位移、倾斜、光晕 |
-| Press | Fluid Press、Bounce/Glow 点击彩蛋 | 按压倍率、点击位移、点击光环 |
-| Launch | 4 套启动时间轴、Waiting/Settling、窗口确认 | 启动倍率、启动位移、启动光晕/光环、邻位避让 |
-| Status | 等待呼吸点、运行点 | `waiting_opacity`、`running_dot_allowed` |
-| Compose | 独立通道合并 | 每图标 `IconMotion` |
+### 合成通道规则（`motion/compose.rs`）
 
-### Glide Zoom 连续场
+- **缩放**：`launch` 播放期间由启动层独占局部缩放，其余时刻取 `press.scale * launch.scale`，最终截断在 `[0.20, 3.0]`，再叠加布局层的 `layout_scale`（`[1.0, 3.5]`）。
+- **位移**：`offset_y = clamp(hover_lift + press.offset_y + launch.offset_y, -16 DIP, +16 DIP)`；`offset_x = clamp(neighbour_nudge, -16 DIP, +16 DIP)`。
+- **光晕与涟漪**：`glow = max(hover, press, launch)`（`[0, 1]`）；`ripple = launch.ripple.or(press.ripple)`（启动光环优先）。
+- **状态点优先级**：Status 层最后叠加，任何缩放、位移、光晕或涟漪均不可覆盖等待点或运行点；按压/启动/等待期间自动隐藏运行圆点。
+- **不中断语义**：启动时间轴一旦开始，鼠标离开、悬停切换或中途切换预设都不会取消或重定向正在运行的启动动效；重复点击重启同一启动时间轴，不叠加多个时间轴。
 
-`crates/dock-core/src/magnification/` 独立实现苹果式放大：
+---
 
-```text
-单一鼠标 x + 固定锚点 aᵢ
-      │
-      ▼
-u = clamp(1 - |x-aᵢ|/R, 0, 1)
-w = u²(3-2u)
-target = 1 + (Smax-1)w
-      │
-      ▼
-current += (1-exp(-dt/τ))·(target-current)   τ = 35ms 放大 / 50ms 缩小
+## 3. `Glide Zoom` 连续放大场与分组重排
+
+`crates/dock-core/src/magnification/` 实现苹果式连续指针场：所有图标共享单一鼠标横坐标与各自**固定静态锚点**，绝不使用放大后的视觉中心作为输入，彻底消除重排反馈抖动。
+
+```mermaid
+flowchart LR
+    Cursor["最新鼠标 X\n(单帧统一采样)"] --> Weight["Smoothstep 影响权重\nu = clamp(1 - |x - a_i| / R, 0, 1)\nw = u²(3 - 2u)"]
+    Anchors["固定锚点 a_i\nDockGeometry::slot_centers()"] --> Weight
+    Weight --> Target["目标倍率\ntarget = 1 + (Smax - 1) · w"]
+    Target --> Smooth["指数平滑 (无过冲)\nalpha = 1 - exp(-dt / τ)\n放大 τ = 35ms · 缩小 τ = 50ms"]
+    Smooth --> Reflow["FrameLayout::compute()\n按固定分隔线划分槽位组\n双向保序 reflow_group()"]
 ```
 
-- 每个图标没有独立 MouseEnter/MouseLeave 动画，也没有独立定时器；
-- 每帧只读取最新指针，所有图标统一更新；
-- 默认 1.35× 且 18 DIP 间距时使用固定槽位中心。出现挤压时，由固定分隔线划分各组，
-  图标连续、保序地使用组内间隙。空间仍不足时按同一比例缩减该组的放大增量；
-- 图标宽度/位置按 bottom-center 扩展，底部基准线固定；窗口尺寸不变；
-- 锚点来自 `DockGeometry::slot_centers()`，绝不使用缩放后的视觉中心；
-- 鼠标离开时目标设为 1.0，当前值保留并按 50ms 衰减；恢复中重新进入直接续接；
-- 关闭动画或系统减少动态效果时控制器立即归 1。
+- **分隔线隔离与防溢出**：分隔线固定宽度 `12 DIP` 且保持 `layout_scale = 1.0`；其两侧图标按组独立执行左右双向平均 `reflow_group`，空间不足时对组内 `(width - base)` 同比例收缩，保持底部基准线与窗口尺寸稳定。
+- **离开与续接**：指针离开感应带或移至分隔线时目标置为 `1.0`，按 `τ = 50 ms` 平滑衰减；恢复途中重新进入直接从当前值无缝续接。
+- **减少动态效果**：当 `motion.enabled = false` 或系统关闭动画且 `respect_reduced_motion = true` 时，放大控制器立即归 `1.0`。
 
-### 合成优先级
+---
 
-- `scale = layout_scale × press_scale × launch_scale`；
-- `offset = hover + press + launch`，整体 clamp 到 ±16 DIP；
-- `glow = max(hover, press, launch)`；
-- `ripple = launch_ripple` 优先，其次 `press_ripple`；
-- Status 最后绘制，任何缩放/位移/光环都不能清除等待点或运行点；
-- 启动时间轴一旦开始，鼠标离开、悬停切换、设置切换都不能取消或重定向它；
-- 重复点击重启同一个 Launch 时间轴，不叠加第二个启动动画；
-- 启动动画结束不等于应用已启动：`Waiting` 只能由 WindowTracker 确认、失败或 12s 超时结束。
+## 4. 悬停与启动预设规格
 
-## 3. 悬停动效
+### 4.1 6 套悬停预设
 
-默认 `hover_ms = 180`，作用于非 Glide Zoom 预设；Glide Zoom 使用固定 35/50ms
-连续场。所有其他悬停层时长按 `hover_ms / 180` 缩放并 clamp 0.5–2.5；
-按压/启动保持规格中的绝对时长。
+非 `Glide Zoom` 预设的时长按 `time_scale = (hover_ms / 180.0).clamp(0.5, 2.5)` 等比缩放；弹簧刚度按 `omega = 3.912 / (zeta * duration)` 动态推导并限制在 `[80.0, 6000.0]`。
 
-| 预设 | 行为 | 默认时间 |
-| --- | --- | --- |
-| **Glide Zoom**（默认） | 全 Dock 连续鼠标场：固定锚点 + smoothstep 权重 + 指数平滑，峰值 `max_scale`，半径 `range_slots × 中心间距`，无锚点延迟、无过冲 | 进入 35ms，退出 50ms |
-| **Bounce** | 悬停图标向上跳 `10 × (max_scale − 1)` DIP，带一次轻回弹 | 单次悬停 300ms，离开 220ms |
-| **Wave** | 从悬停图标向两侧依次放大；`delay = |i−anchor| × min(40ms, 260ms/(n−1))`；上升 120ms，离开后 220ms 衰减 | 传播 260ms，衰减 220ms |
-| **Fluid Press** | 悬停只鼓起 1.02×，重点在按压：按下 75ms 到 0.94×，释放 220ms 到 1.02× 再回 1.00× | 按下 75ms，释放 220ms |
-| **Glow** | 边缘柔光 180ms 进入，悬停期间 2.4s 周期 ±8% 呼吸；点击时 420ms 光环 | 光晕 180ms，光波 420ms |
-| **Perspective** | 按光标相对图标中心计算 ±5° 倾斜，距离衰减；离开后 200ms 回正；2D 仿射近似 | 进入 180ms，恢复 200ms |
+| 预设 | 枚举值 | 核心表现与数学公式 | 默认时间 |
+| --- | --- | --- | --- |
+| **Glide Zoom**（默认） | `glide_zoom` | 全 Dock 连续鼠标场：固定锚点 + smoothstep 权重 + 指数平滑，半径 `range_slots × (icon + spacing)`，无过冲 | 进入 `35 ms` / 退出 `50 ms`（固定） |
+| **Bounce** | `bounce` | 悬停图标向上跃起 `10 × (max_scale - 1)` DIP（弹簧回弹）；点击附带 520 ms `BounceDouble` 双跳彩蛋 | 跃起 `300 ms` 弹簧 / 退出 `hover_s × 0.78` |
+| **Wave** | `wave` | 从悬停槽位向两侧阶梯传播；延迟 `min(40ms, 260ms / (n - 1))`；权重按 `smoothstep` 衰减 | 传播 `260 ms` / 上升 `120 ms` / 衰减 `220 ms` |
+| **Fluid Press** | `fluid_press` | 悬停轻鼓 `1 + 0.04 × (max_scale - 1)`（1.35× 下约 `1.014×`）；重点在按压：`75 ms` 压至 `0.94×`，释放 `220 ms` 经 `1.02×` 回落 `1.00×` | 按下 `75 ms` / 释放 `220 ms` |
+| **Glow** | `glow` | 边缘柔光进入，悬停期按 `0.93 + 0.07 × cos(2πt / 2.4)`（`0.86..=1.00`）呼吸；点击附带 `420 ms` `GlowWave` 光环 | 进入 `180 ms` / 呼吸周期 `2.4 s` / 点击光环 `420 ms` |
+| **Perspective** | `perspective` | 依据指针相对图标中心偏移计算 `±5°` 仿射倾斜并按距离权重衰减；离开平滑回正 | 倾斜弹簧 `200 ms` |
 
-- Glide Zoom 使用统一鼠标位置、固定锚点和单一平滑状态，不再为每个图标建立
-  Enter/Leave 动画或 35ms/槽延迟；独立的 Wave 预设提供传播效果。
-- Bounce 点击的两次递减弹跳持续 520 ms，Glow 点击光波持续 420 ms。相同效果的启动搭配
-  （Bounce + Triple Bounce、Glow + Ripple Launch）由启动时间轴负责。
-- Glow 的呼吸只在悬停期间运行；鼠标离开后光晕收敛并停止帧定时器。
+- `Bounce` 搭配 `Triple Bounce` 或 `Glow` 搭配 `Ripple Launch` 时，Press 层彩蛋自动退让，避免与启动时间轴叠加重复特效。
 
-## 4. 启动动效
+### 4.2 4 套启动预设与状态机
 
-以鼠标释放为 T=0；第一段从当前按压采样倍率开始，用缓动补到第一个关键帧，避免
-0.94 → 1.00 跳变。表中倍率是相对布局基底的乘数。
+以鼠标释放为 `T = 0`，第一段从当前按压倍率平滑插值至首个关键帧（消除 `0.94 → 1.00` 跳变）。
 
-| 预设 | 关键帧 | 时长 |
-| --- | --- | --- |
-| **Glide Launch**（默认） | 0ms 按压值 → 100ms `1.16×, −8 DIP` → 210ms `1.04×, −2 DIP` → 340ms `1.00×, 0` | 340ms |
-| **Triple Bounce** | 0ms 按压值 → 100ms `1.15×` → 230ms `0.97×` → 350ms `1.04×` → 520ms `1.00×` | 520ms |
-| **Ripple Launch** | 0ms `1.00×` → 120ms `1.06×` → 420ms `1.00×`；蓝紫色圆环半径 `0.5D → 1.8D`、线宽 `2.5 → 0.5 DIP`、透明度 `0.55 → 0` | 420ms |
-| **Pulse Launch** | 0ms `1.00×, glow 0` → 120ms `1.10×, glow 0.9` → 240ms `1.03×, glow 0.45` → 400ms `1.00×, glow 0` | 400ms |
+| 预设 | 枚举值 | 关键帧（倍率相对布局基底） | 总时长 | 邻位推开（第一 / 第二邻位） |
+| --- | --- | --- | --- | --- |
+| **Glide Launch**（默认） | `glide_launch` | `0ms` 按压值 → `100ms (1.16×, -8 DIP)` → `210ms (1.04×, -2 DIP)` → `340ms (1.00×, 0)` | `340 ms` | `0.025D` / `0.010D`（`100ms` 峰，`340ms` 归零） |
+| **Triple Bounce** | `triple_bounce` | `0ms` 按压值 → `100ms 1.15×` → `230ms 0.97×` → `350ms 1.04×` → `520ms 1.00×` | `520 ms` | `0.018D` / `0.007D`（`300ms` 归零） |
+| **Ripple Launch** | `ripple_launch` | `0ms 1.00×` → `120ms 1.06×` → `420ms 1.00×`；蓝紫光环半径 `0.5D → 1.8D`、线宽 `2.5 → 0.5 DIP`、透明度 `0.55 → 0` | `420 ms` | 无 |
+| **Pulse Launch** | `pulse_launch` | `0ms (1.00×, glow 0)` → `120ms (1.10×, 0.90)` → `240ms (1.03×, 0.45)` → `400ms (1.00×, 0)` | `400 ms` | 无 |
 
-- 启动邻位：Glide Launch 第一邻位 `0.025D`、第二 `0.010D`，100ms 达峰，340ms 归零；
-  Triple Bounce `0.018D` / `0.007D`，300ms 归零；Ripple/Pulse 不影响邻居位置。
-- `Waiting` 呼吸点：直径 4 DIP，图标下 5 DIP，透明度 0.55–1.00，1s 周期余弦；
-  减少动态效果时固定 0.75。
-- 启动失败立即取消等待，从当前缩放与位移续接 140 ms 回落，并显示错误气泡。
-- 运行点：同位置固定强调色圆点，只在 WindowTracker 确认后显示，且按压/启动/等待期间隐藏。
+```mermaid
+stateDiagram-v2
+    [*] --> Idle
+    Idle --> Running: begin_launch(animate=true)
+    Idle --> Waiting: begin_launch(animate=false 且未确认窗口)
+    Running --> Idle: 时间轴结束 且 WindowTracker 已确认窗口
+    Running --> Waiting: 时间轴结束 且尚未检测到窗口
+    Running --> Settling: 启动失败（捕获当前 scale/offset_y，140ms 平滑回中）
+    Settling --> Idle: 140ms 回落结束
+    Waiting --> Idle: WindowTracker 确认窗口 / 启动失败 / 12s 超时
+```
 
-## 5. 交互与启动接线
+- **等待呼吸点**：图标下方直径 `4 DIP`，周期 `1.0 s` 余弦呼吸（透明度 `0.55..=1.00`）；减少动态效果时固定 `0.75`，仍保留 12 s 超时清理。
+- **运行状态唯一来源**：`LauncherService` 成功仅表示进程投递成功，不会结束 `Waiting` 或点亮运行点；必须由 `WindowTracker` 检测到匹配顶层窗口后点亮。
 
-- 点击图标：`WM_LBUTTONUP` 先调用 `MotionEngine::pointer_up`，再 `DockCommand::Activate`；
-  `DockApp::activate` 调用 `motion.begin_launch`，并交给 `LauncherService` 在后台线程启动。
-- `LauncherService` 只返回成功/失败；成功不会写 `running` 或结束 `Waiting`。
-- WindowTracker 的 `window_detected` / `window_closed` 是运行状态的唯一来源。
-- 启动失败时 `motion.launch_failed` 让图标 140ms 回中；仍在运行的应用不会被清掉运行点。
-- 启动等待超过 12s 超时回到 `Idle`，避免托盘/无窗口应用永久占用帧定时器。
+---
 
-## 6. 刷新率、DPI 与帧调度
+## 5. 刷新率检测、帧调度与两阶段空闲回收
 
-- 每帧推进一次 `MotionEngine`，布局、绘制和休眠判断共用一个 `MotionSnapshot`。
-- 优先查询 Dock 所在显示器的当前刷新率，随后依次回退到
-  `DwmGetCompositionTimingInfo(NULL).rateCompose` 与 60 Hz。显示变更由消息循环统一处理。
-  DPI 或工作区变化时保留原窗口和层级，重排后提交新尺寸的画面。
-- 界面线程通过高精度可等待定时器接收帧时隙，以 `Instant` 保持单调时钟节奏，迟到时跳过过期时隙。
-  定时器创建、设置或等待失败时使用 `WM_TIMER`。
-- 动画时间轴按实际时间采样，弹簧积分的单帧步长上限为 34 ms。
-  像素常量按 `Metrics::scale` 转换，Perspective 角度保持恒定。
-- `motion.enabled=false` 或系统启用减少动态效果时，等待点和运行点以静态状态显示。
-- 所有动效收敛后提交最终静止帧并停表。GPU 队列忙时，下一时隙重新生成并提交最新帧，
-  最终静止帧也会重试。
+- **刷新率获取顺序**（`crates/dock-platform-windows/src/monitor.rs`）：
+  1. `EnumDisplaySettingsW(ENUM_CURRENT_SETTINGS).dmDisplayFrequency`（`> 1`）；
+  2. `DwmGetCompositionTimingInfo(None).rateCompose`（`>= 20 Hz`）；
+  3. 兜底 `60 Hz`。
+- **帧调度器**（`app/src/render_loop.rs`）：
+  - 主路径通过 `CreateWaitableTimerExW(..., CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, ...)` 接入主循环 `MsgWaitForMultipleObjectsEx`，首帧从空闲唤醒时立即触发（零延迟），后续按 `Instant` 单调时钟对齐刷新周期并跳过过期时隙。
+  - 若创建、设置或等待高精度定时器失败，自动回退至 `SetTimer(hwnd, TIMER_FRAME=1, ...)`。
+  - 单帧步长上限 `34 ms`；DPI 或显示器变化由 `wndproc` 标记后在消息循环间隙统一重排，保留原 HWND 与 Z 序。
+- **两阶段空闲回收**（`app/src/app/render.rs`）：
+  - 动效收敛并提交最终静止帧后立即停止 `FrameScheduler`；
+  - 连续空闲 **5 秒**（`TIMER_CACHE_TRIM`）：调用 `Renderer::trim_auxiliary_caches()`（保留主画布）与 `DockPresenter::trim()`（释放 D2D 临时阴影源、超大 staging 缓冲、过期纹理弱引用及 `IDXGIDevice3::Trim()`）；
+  - 连续空闲 **15 秒**（`TIMER_IDLE_TRIM`）：调用 `Renderer::trim_caches()`（连同主画布一并释放）、`DockPresenter::trim()` 与 `EmptyWorkingSet()`。
+  - 后台运行点刷新（`animate_background()`）不打断空闲回收倒计时。
 
-## 7. 渲染后端与回退
+---
 
-- 在设置中心的“外观”页切换 GPU 加速，当前 Dock 会立即切换渲染后端。
-  开关默认开启，选择保存为 `appearance.gpu_acceleration`。
-- 主 Dock 默认尝试创建 D3D11 硬件设备。Direct2D 在预乘 Alpha 的 BGRA 交换链上绘制
-  背景、阴影、光晕、涟漪与图标变换，DirectComposition 将画面呈现在原有分层 HWND 上。
-- 布局、命中几何和帧命令由 CPU 生成。图标、文字与菜单位图在素材变化时上传，后续帧复用 GPU 纹理。
-  tiny-skia 消费同一份 `DockFrame`，并负责全部离线预览。
-- GPU 模式为 Dock、图标和菜单生成几何输入掩码，使用 `UpdateLayeredWindowIndirect` 更新脏区。
-  阴影和涟漪可延伸到输入区域外，掩码的零 Alpha 像素允许跨进程点击穿透。
-- 毛玻璃由位于 Dock 下方的 `HostBackdropBrush` 窗口提供。系统不支持时使用主题渐变。
-- GPU 资源归界面线程所有。交换链调整尺寸前解绑旧的 Direct2D 目标。
-  GPU 初始化、绘制或提交失败时，本次运行在同一 HWND 上使用 tiny-skia。
-  静止时收到 `WM_PAINT` 也会检查设备状态并在失效时安排 CPU 重绘。
+## 6. CPU / GPU 混合呈现、输入掩码与单向回退
 
-## 8. 设置中心
+```mermaid
+flowchart TD
+    Frame["DockFrame (commands + hit_shapes + native_glass_dock)"] --> Decide{"gpu_acceleration == true\n且 !gpu_blocked\n且 GLIDE_DOCK_RENDERER != cpu ?"}
+    Decide -->|"否 (默认 CPU)"| CpuPath["tiny-skia 渲染至复用 Pixmap\n→ LayeredSurface::present()"]
+    Decide -->|"是 (可选 GPU)"| GpuInit{"GpuSurface 已初始化?"}
+    GpuInit -->|"否"| CreateGpu["创建 D3D11 硬件设备 (无 WARP)\n+ DXGI Flip-Sequential 2 缓冲\n+ Direct2D Context + DirectComposition Visual"]
+    GpuInit -->|"是"| DrawGpu["D2dPainter 执行 8 类 DrawCommand\n(懒加载高斯模糊效果 + Weak 代数纹理缓存)"]
+    CreateGpu -->|"成功"| DrawGpu
+    CreateGpu -->|"失败"| Fallback["置 gpu_blocked = true\n卸载 DirectComposition 视觉对象"]
+    DrawGpu --> Present["Present(0, DXGI_PRESENT_DO_NOT_WAIT)"]
+    Present -->|"DXGI_ERROR_WAS_STILL_DRAWING"| Busy["返回 Submission::Busy\n下一帧时隙重试 (含最终静止帧)"]
+    Present -->|"成功"| InputMask["InputMask 行扫描差分\n→ UpdateLayeredWindowIndirect 脏区更新\n+ DirectComposition Commit"]
+    Present -->|"设备丢失 / 错误"| Fallback
+    Fallback --> CpuPath
+```
 
-`settings-ui` 设置中心的“动画”页提供以下控件。
+关键实现细节：
 
-- 6 个悬停预设与 4 个启动预设的下拉选择；
-- 最大放大倍率、动画时长、弹性强度、影响范围滑杆；
-- 启用动画、跟随系统减少动态效果开关；
-- 推荐搭配提示（不强制）；
-- “复制动画配置”：把 `motion` 对象序列化为缩进 JSON 写入剪贴板。
+- **默认 CPU，按需切换 GPU**：`appearance.gpu_acceleration` 默认 `false`；在设置中心“外观”页切换时实时生效，无需重启。由 GPU 切回 CPU 时先完成一帧 CPU `UpdateLayeredWindow` 提交后再释放 `GpuSurface`，避免闪白/闪烁。
+- **D2D 懒初始化与缓存**（`app/src/presenter/d2d.rs`）：阴影离屏上下文与高斯模糊效果（`shadow_context`、`shadow`）均为延迟按需创建；位图纹理缓存使用 `Arc` 指针 + `Weak<Pixmap>` 双重校验防止地址复用误命；缩放/倾斜图标采用 `HIGH_QUALITY_CUBIC` 插值。
+- **输入掩码透明穿透**（`app/src/presenter/mask.rs`）：GPU 模式下 `InputMask` 按行合并 `hit_shapes` 扫描区间并与上一帧差分，仅对变更边界矩形调用 `UpdateLayeredWindowIndirect`，命中区写 `alpha = 1`、阴影/透明区写 `alpha = 0` 实现跨进程点击穿透；几何未变化帧完全跳过扫描。
+- **毛玻璃独立底层窗**：`GlassBackdrop` 使用独立 `WS_EX_NOREDIRECTIONBITMAP | WS_EX_TRANSPARENT` 窗口将 `HostBackdropBrush` 接入 Direct2D `GaussianBlur` + `Saturation` 效果链位于主 Dock 下方；关闭或系统不支持时自动切换为无边框、无投影的半透明玻璃。
+- **静止期设备丢失恢复**：收到 `WM_PAINT` 时 `recover_on_paint()` 检查 D3D 设备与 DirectComposition 状态，失效则触发单向回退并安排 CPU 重绘。
 
-设置改动通过 `WM_COPYDATA` IPC 实时发送给 Dock（`glide-dock.exe` 作为配置唯一写者写入 `config.json`，配置落盘使用 300 ms 防抖）。
-动画预览以桌面 Dock 的实时效果为准。
+---
 
-## 9. 验证
+## 7. 验证与性能对照方法
+
+### 7.1 自动化测试与离线预览
 
 ```powershell
 cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
-cargo run -p glide-dock -- --selftest
-cargo run -p glide-dock -- --render-preview preview
+cargo clippy --locked --workspace --all-targets --profile ci -- -D warnings
+cargo test --locked --workspace --profile ci
+cargo run --locked -p glide-dock -- --selftest
+cargo run --locked -p glide-dock -- --render-preview preview
 ```
 
-覆盖点：
+- 离线预览图 `preview/15-motion-*.png` 至 `preview/24-launch-*.png` 直接采样实时 `MotionEngine`，覆盖 6 套悬停峰值与 4 套启动关键帧。
 
-- 6 套悬停的峰值/退出/延迟/角度；
-- 4 套启动的每个关键帧、时长、从按压值开始不跳变；
-- Hover 退出不取消 Launch、重复点击不叠加、中途切换预设不改变当前 Launch；
-- 组合倍率相乘、位移相加、光环优先级、Status 不被覆盖；
-- 减少动态效果、动画关闭、60/120/144 Hz、DPI 1.0/1.25/2.0；
-- v1/v2→v3 迁移、未知预设回退；
-- 15–24 号离线动效图覆盖 6 套悬停峰值和 4 套启动关键帧。
+### 7.2 环境变量诊断与故障注入
 
-GPU 诊断使用 `RUST_LOG=info`。`GLIDE_DOCK_RENDERER=cpu` 优先于设置中的开关，强制使用 tiny-skia。
-调试构建的 `GLIDE_DOCK_GPU_TEST_FAULT` 支持 `init`（初始化失败）、`present`（首帧后提交失败）和 `busy`（首次提交繁忙）。
-检查默认后端、两个故障回退路径及队列繁忙后的最终帧。运行中提交故障需使用可见 Dock，核对原 HWND 仍能绘制和接收鼠标输入。
+| 环境变量 | 生效范围 | 用途 |
+| --- | --- | --- |
+| `RUST_LOG=info` / `debug` | 全构建 | 输出渲染后端切换、回退原因与空闲回收日志 |
+| `GLIDE_DOCK_RENDERER=cpu` | 全构建 | 优先于 `config.json`，强制走 `tiny-skia` CPU 渲染 |
+| `GLIDE_DOCK_GPU_TEST_FAULT` | 仅 Debug | 支持 `init`（初始化失败）、`present`（首帧后提交失败）、`busy`（首次提交返回队列繁忙） |
+| `GLIDE_DOCK_FRAME_STATS=1` | 全构建 | 动效收敛时输出直方图统计（10,001 桶、0.1 ms 精度）：`wakes`、`submitted`、`busy`、`fps`、`p95_ms` 与 `cpu_ms_per_frame` |
+| `GLIDE_DOCK_FRAME_STATS=posted` | 仅 Debug | 开启统计并禁用 `TrackMouseEvent`，供固定轨迹投递 `WM_MOUSEMOVE` / `WM_MOUSELEAVE` 压测 |
 
-性能对照使用同机同配置的 20 个图标、2× 放大，连续扫动 30 秒。设置 `GLIDE_DOCK_FRAME_STATS=1` 输出
-每段动效的成功提交率、P95 提交间隔、进程 CPU 耗时和动画唤醒数。调试构建也支持
-`GLIDE_DOCK_FRAME_STATS=posted`，供按固定轨迹投递 `WM_MOUSEMOVE` 并在结束后投递 `WM_MOUSELEAVE` 的测试使用。
-每个刷新率要求 GPU 成功提交率 ≥90%、P95 提交间隔 ≤1.5 个刷新周期、每个成功帧的进程 CPU 耗时降低 ≥25%。
-最终帧后继续观察日志，确认静止期间没有动画唤醒。
+### 7.3 性能验收门槛与实机基线
 
-Windows 10 1809+ 和 Windows 11 x64 的发布验收覆盖 2× 跨槽位、固定分隔线、启动失败回落、拖放和菜单。
-对独立进程的下层窗口使用真实鼠标输入验证透明区穿透，覆盖毛玻璃开关、DPI 切换和三种 Dock 层级。
+验收标准（同机 20 图标、2× 放大、连续扫动 30 秒）：GPU 成功提交率 `>= 90%`、P95 提交间隔 `<= 1.5` 个刷新周期、每成功帧进程 CPU 耗时较 CPU 渲染降低 `>= 25%`、最终静止帧后无动画唤醒。
 
-### 2026-11-21 实机记录
+#### 2026-11-21 实机记录
 
-Windows 11 x64（build 26300）、RTX 4060 Ti、单台 2560×1440 显示器、125% 缩放。
-性能对照使用调试构建、20 个图标、2× 放大、关闭毛玻璃，以固定轨迹投递 `WM_MOUSEMOVE` 30 秒。
+测试环境：Windows 11 x64（build 26300）、RTX 4060 Ti、单台 2560×1440 显示器、125% 缩放；Debug 构建、20 图标、2× 放大、关闭毛玻璃、固定轨迹投递 `WM_MOUSEMOVE` 30 秒：
 
-| 显示器设置 | GPU 成功提交（帧/秒） | GPU 提交间隔 P95（ms） | 每个成功帧的进程 CPU 耗时（CPU → GPU，ms） |
-|---:|---:|---:|---:|
+| 显示器刷新率 | GPU 成功提交（帧/秒） | GPU 提交间隔 P95（ms） | 每成功帧进程 CPU 耗时（CPU → GPU，ms） |
+| ---: | ---: | ---: | ---: |
 | 60 Hz | 60.00 | 17.0 | 28.40 → 0.95 |
 | 120 Hz | 120.00 | 8.8 | 29.23 → 1.47 |
 | 144 Hz | 144.00 | 7.2 | 29.01 → 0.13 |
 
-三档均达到提交、间隔和 CPU 耗时目标。静止后的 2 秒观察期未记录动画唤醒。
-发布构建在三种层级和毛玻璃开关的六种组合中通过 125% → 150% → 125% 切换。原 HWND 上仍可绘制和命中菜单，
-透明区测试由独立窗口接收 `SendInput` 注入的实际点击。调试构建通过资源管理器文件拖入、跨分隔线排序、
-启动失败及 GPU 故障注入检查。Windows 10 1809+ 仍待实机验收。
+- 三档均达成目标，静止后 2 秒观察期零动画唤醒；Release 构建在三种层级 × 毛玻璃开关 6 种组合下通过 `125% → 150% → 125%` DPI 切换与独立进程点击穿透验收。
+- Windows 10 1809+ 实机兼容验收持续跟进中。

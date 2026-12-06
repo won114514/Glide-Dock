@@ -7,16 +7,32 @@ export global SettingsStyle {
     out property <duration> fast-duration: animations-enabled ? 130ms : 0ms;
     out property <duration> nav-duration: animations-enabled ? 220ms : 0ms;
 
-    out property <color> canvas: dark ? #161a20 : #f3f6fa;
-    out property <color> sidebar: dark ? #1c2128 : #eaeff5;
-    out property <color> surface: dark ? #222831 : #ffffff;
-    out property <color> surface-hover: dark ? #282f3a : #f8fafd;
-    out property <color> surface-subtle: dark ? #1b2027 : #f1f5f9;
-    out property <color> line: dark ? #313945 : #e1e7ef;
-    out property <color> line-hover: dark ? #445061 : #c8d3e0;
-    out property <color> text: dark ? #edf2f7 : #19222d;
-    out property <color> muted: dark ? #99a6b5 : #5f6f81;
+    // Layered neutral Slate / Fluent 2 surfaces
+    out property <color> canvas: dark ? #14171d : #f5f7fa;
+    out property <color> sidebar: dark ? #191d24 : #eef2f7;
+    out property <color> surface: dark ? #1f242d : #ffffff;
+    out property <color> surface-hover: dark ? #262c37 : #f8fafc;
+    out property <color> surface-subtle: dark ? #181c23 : #f1f4f9;
 
+    // Borders and inset hairline dividers
+    out property <color> line: dark ? #2c3340 : #e2e8f0;
+    out property <color> line-subtle: dark ? #252c38 : #edf2f7;
+    out property <color> line-hover: dark ? #3f4a5c : #cbd5e1;
+
+    // Typography hierarchy
+    out property <color> text: dark ? #f1f5f9 : #0f172a;
+    out property <color> text-secondary: dark ? #cbd5e1 : #334155;
+    out property <color> muted: dark ? #8b98a9 : #64748b;
+
+    // Semantic status tokens
+    out property <color> success-bg: dark ? #153124 : #e7f6ec;
+    out property <color> success-fg: dark ? #6ee7b7 : #15803d;
+    out property <color> warn-bg: dark ? #3b2a14 : #fef3c7;
+    out property <color> warn-fg: dark ? #fcd34d : #b45309;
+    out property <color> danger-bg: dark ? #3b1d22 : #fee2e2;
+    out property <color> danger-fg: dark ? #fca5a5 : #b91c1c;
+
+    // Accent palette
     out property <color> accent:
         accent-id == "teal"   ? (dark ? #2dd4bf : #0f766e) :
         accent-id == "violet" ? (dark ? #b69cff : #6d28d9) :
@@ -29,4 +45,15 @@ export global SettingsStyle {
     out property <color> accent-fg: dark ? #0e141b : #ffffff;
     out property <color> nav-hover: dark ? #ffffff.with-alpha(0.05) : #000000.with-alpha(0.04);
     out property <color> nav-pressed: dark ? #ffffff.with-alpha(0.08) : #000000.with-alpha(0.07);
+
+    // Unified layout and control rhythm tokens
+    out property <length> card-radius: 12px;
+    out property <length> control-radius: 8px;
+    out property <length> pill-radius: 6px;
+    out property <length> card-padding: 18px;
+    out property <length> control-width: 220px;
+    out property <length> control-width-wide: 260px;
+    out property <length> control-height: 34px;
+    out property <length> content-max-width: 760px;
+    out property <length> diag-label-width: 132px;
 }

@@ -6,7 +6,6 @@ use std::sync::Arc;
 use dock_core::theme::Palette;
 use tiny_skia::Pixmap;
 
-use crate::shadow::CroppedShadow;
 use crate::text::Weight;
 use crate::text_backend::TextBackend;
 
@@ -22,25 +21,6 @@ pub(crate) struct MenuBackdropKey {
 pub(crate) struct MenuBackdropCache {
     pub key: MenuBackdropKey,
     pub pixmap: Pixmap,
-}
-
-pub(crate) struct ShadowCache {
-    pub key: ShadowKey,
-    pub shadow: CroppedShadow,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct ShadowKey {
-    pub width: u32,
-    pub height: u32,
-    pub x: i32,
-    pub y: i32,
-    pub rect_width: u32,
-    pub rect_height: u32,
-    pub radius: u32,
-    pub blur: u32,
-    pub offset: i32,
-    pub color: u32,
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -145,7 +125,6 @@ impl RasterCache {
 
 #[derive(Default)]
 pub(crate) struct RenderCaches {
-    pub shadow: Option<ShadowCache>,
     pub menu_backdrops: Vec<MenuBackdropCache>,
     pub raster: RasterCache,
     pub layout: TextLayoutCache,
@@ -153,7 +132,6 @@ pub(crate) struct RenderCaches {
 
 impl RenderCaches {
     pub(crate) fn trim(&mut self) {
-        self.shadow = None;
         self.menu_backdrops.clear();
         self.raster.clear();
         self.layout.clear();

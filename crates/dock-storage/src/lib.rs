@@ -321,15 +321,25 @@ pub fn config_dir() -> PathBuf {
     PathBuf::from("Glide-Dock")
 }
 
-/// Returns `%LOCALAPPDATA%\Glide-Dock\logs`, falling back to the current dir.
-#[must_use]
-pub fn log_dir() -> PathBuf {
+fn local_data_dir() -> PathBuf {
     if let Ok(local) = std::env::var("LOCALAPPDATA")
         && !local.trim().is_empty()
     {
-        return PathBuf::from(local).join("Glide-Dock").join("logs");
+        return PathBuf::from(local).join("Glide-Dock");
     }
-    config_dir().join("logs")
+    config_dir()
+}
+
+/// Returns `%LOCALAPPDATA%\Glide-Dock\logs`, falling back to the config dir.
+#[must_use]
+pub fn log_dir() -> PathBuf {
+    local_data_dir().join("logs")
+}
+
+/// Returns `%LOCALAPPDATA%\Glide-Dock\icon-cache`, falling back to the config dir.
+#[must_use]
+pub fn icon_cache_dir() -> PathBuf {
+    local_data_dir().join("icon-cache")
 }
 
 /// Parses a configuration whose `version` field is unusable, preserving every
@@ -703,5 +713,17 @@ mod tests {
         assert_eq!(outcome.config.motion.hover_preset.id(), "glide_zoom");
         assert_eq!(outcome.config.motion.launch_preset.id(), "glide_launch");
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn icon_cache_dir_targets_glide_dock_icon_cache() {
+        let dir = icon_cache_dir();
+        assert_eq!(dir.file_name().and_then(|s| s.to_str()), Some("icon-cache"));
+        assert_eq!(
+            dir.parent()
+                .and_then(|p| p.file_name())
+                .and_then(|s| s.to_str()),
+            Some("Glide-Dock")
+        );
     }
 }

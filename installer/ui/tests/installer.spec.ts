@@ -23,20 +23,31 @@ async function confirm(page: Page) {
   await page.locator('#primary-button').click();
   await expect(page.locator('#confirm-page')).toBeVisible();
 }
-async function layout(page: Page) {
+async function layout(page: Page, options: { immersive?: boolean } = {}) {
   const geometry = await page.evaluate(() => {
-    const action = document.querySelector('#primary-button')!.getBoundingClientRect();
-    return { width: innerWidth, height: innerHeight, scrollWidth: document.documentElement.scrollWidth,
-      scrollHeight: document.documentElement.scrollHeight, action: { x: action.x, y: action.y, right: action.right, bottom: action.bottom } };
+    const primary = document.querySelector('#primary-button');
+    const visiblePrimary = primary && !primary.closest('[aria-hidden="true"]') ? primary : null;
+    const rect = visiblePrimary ? visiblePrimary.getBoundingClientRect() : null;
+    return {
+      width: innerWidth,
+      height: innerHeight,
+      scrollWidth: document.documentElement.scrollWidth,
+      scrollHeight: document.documentElement.scrollHeight,
+      action: rect ? { x: rect.x, y: rect.y, right: rect.right, bottom: rect.bottom } : null,
+    };
   });
-  const divider = await page.locator('.footer-divider').boundingBox();
-  expect(divider!.height).toBeLessThanOrEqual(1);
+  if (!options.immersive) {
+    const divider = await page.locator('.footer-divider').boundingBox();
+    expect(divider!.height).toBeLessThanOrEqual(1);
+  }
   expect(geometry.scrollWidth).toBeLessThanOrEqual(geometry.width + 1);
   expect(geometry.scrollHeight).toBeLessThanOrEqual(geometry.height + 1);
-  expect(geometry.action.x).toBeGreaterThanOrEqual(0);
-  expect(geometry.action.y).toBeGreaterThanOrEqual(0);
-  expect(geometry.action.right).toBeLessThanOrEqual(geometry.width + 1);
-  expect(geometry.action.bottom).toBeLessThanOrEqual(geometry.height + 1);
+  if (geometry.action) {
+    expect(geometry.action.x).toBeGreaterThanOrEqual(0);
+    expect(geometry.action.y).toBeGreaterThanOrEqual(0);
+    expect(geometry.action.right).toBeLessThanOrEqual(geometry.width + 1);
+    expect(geometry.action.bottom).toBeLessThanOrEqual(geometry.height + 1);
+  }
 }
 
 for (const colorScheme of ['light', 'dark'] as const) {
@@ -48,6 +59,9 @@ for (const colorScheme of ['light', 'dark'] as const) {
       page.on('pageerror', error => errors.push(error.message));
       await open(page);
       await layout(page);
+      if (width === 840 && colorScheme === 'light') {
+        await page.screenshot({ path: path.resolve('../../target/installer-ui-tests/location-light.png'), animations: 'disabled' });
+      }
       await preferences(page);
       await layout(page);
       await expect(page.locator('[data-completed-step]')).toHaveCount(1);
@@ -82,6 +96,11 @@ for (const colorScheme of ['light', 'dark'] as const) {
       await expect(page.locator('#step-confirm')).toHaveAttribute('aria-selected', 'true');
       await expect(page.locator('#main-content')).toHaveJSProperty('scrollTop', 0);
       await layout(page);
+      if (width === 840 && colorScheme === 'light') {
+        const overflow = await page.locator('#main-content').evaluate(element => element.scrollHeight - element.clientHeight);
+        expect(overflow).toBeLessThanOrEqual(1);
+        await page.screenshot({ path: path.resolve('../../target/installer-ui-tests/confirm-light.png'), animations: 'disabled' });
+      }
       await page.locator('#back-button').click();
       await expect(page.locator('#fonts-page')).toBeVisible();
       await expect(page.locator('#main-content')).toHaveJSProperty('scrollTop', 0);
@@ -106,9 +125,9 @@ test('rounded window frame surrounds a single centered close button', async ({ p
     };
   });
   expect(geometry.size).toEqual([40, 32]);
-  expect(geometry.iconSize).toEqual([28, 28]);
+  expect(geometry.iconSize).toEqual([16, 16]);
   expect(geometry.centerOffset).toEqual([0, 0]);
-  await expect(close).toHaveCSS('border-radius', '6px');
+  await expect(close).toHaveCSS('border-radius', '8px');
   await close.click();
   expect(await page.evaluate(() => (window as any).__calls.some((call: any) => call.command === 'window.close'))).toBe(true);
 });
@@ -334,12 +353,16 @@ test('starting and running operations prevent duplicate requests and window clos
 
 test('operation progress never moves backwards', async ({ page }) => {
   await open(page); await confirm(page); await page.locator('#primary-button').click();
+  const bar = page.getByRole('progressbar', { name: '操作进度' });
+  await expect(bar).toBeVisible();
   const values: number[] = [];
-  for (let index = 0; index < 12; index++) {
-    const value = await page.getByRole('progressbar').getAttribute('aria-valuenow');
+  for (let index = 0; index < 15; index++) {
+    if ((await bar.count()) === 0) break;
+    const value = await bar.getAttribute('aria-valuenow').catch(() => null);
     if (value !== null) values.push(Number(value));
     await page.waitForTimeout(100);
   }
+  expect(values.length).toBeGreaterThan(0);
   for (let index = 1; index < values.length; index++) expect(values[index]).toBeGreaterThanOrEqual(values[index - 1]);
   await expect(page.getByRole('heading', { name: '安装已完成' })).toBeVisible();
 });
@@ -348,14 +371,19 @@ test('worker launch error restores controls and keeps long error details accessi
   await page.setViewportSize({ width: 560, height: 400 });
   await open(page, { startError: true }); await confirm(page); await page.locator('#primary-button').click();
   await expect(page.locator('#primary-button')).toHaveText('重试安装');
+  await expect(page.locator('.sidebar')).toHaveAttribute('aria-hidden', 'false');
+  await expect(page.locator('.footer-shell')).toHaveAttribute('aria-hidden', 'false');
   await expect(page.locator('#close-button')).toBeEnabled();
   await expect(page.getByText(/无法启动工作进程：/)).toBeVisible();
+  await expect.poll(() => page.locator('#primary-button').evaluate(el => el.getBoundingClientRect().bottom)).toBeLessThanOrEqual(401);
   await layout(page);
 });
 
 test('failed operation can be retried without losing wizard selections', async ({ page }) => {
   await open(page, { failedOperation: true }); await confirm(page); await page.locator('#primary-button').click();
   await expect(page.locator('#primary-button')).toHaveText('重试安装');
+  await expect(page.locator('.sidebar')).toHaveAttribute('aria-hidden', 'false');
+  await expect(page.locator('.footer-shell')).toHaveAttribute('aria-hidden', 'false');
   await expect(page.locator('#close-button')).toBeEnabled();
   expect(await page.evaluate(() => (window as any).__calls.some((call: any) => call.command === 'finish_operation'))).toBe(true);
 });
@@ -375,9 +403,9 @@ for (const colorScheme of ['light', 'dark'] as const) {
     await open(page, { mode: 'update' });
     const close = page.getByRole('button', { name: '关闭', exact: true });
     const icon = close.locator('svg');
-    const normal = colorScheme === 'dark' ? 'rgb(170, 166, 182)' : 'rgb(141, 139, 155)';
-    const hovered = colorScheme === 'dark' ? 'rgb(238, 235, 245)' : 'rgb(95, 89, 110)';
-    const summary = page.locator('.summary-card');
+    const normal = colorScheme === 'dark' ? 'rgb(133, 133, 133)' : 'rgb(115, 115, 115)';
+    const hovered = colorScheme === 'dark' ? 'rgb(245, 245, 245)' : 'rgb(20, 20, 20)';
+    const summary = page.locator('.install-summary');
     await expect(summary).toBeVisible();
     await expect(icon).toHaveCSS('color', normal);
     const before = await summary.screenshot({ animations: 'disabled' });
@@ -391,20 +419,72 @@ for (const colorScheme of ['light', 'dark'] as const) {
   });
 }
 
-test('rounded cards keep their outlines aligned with the surface', async ({ page }) => {
-  await open(page);
-  await preferences(page);
-  for (const selector of ['.preference-settings', '.summary-card']) {
-    const card = page.locator(selector);
-    await expect(card).toBeVisible();
-    const radii = await card.evaluate(element => ({ surface: getComputedStyle(element).borderRadius, outline: getComputedStyle(element, '::after').borderRadius }));
-    expect(parseFloat(radii.surface)).toBeGreaterThan(0);
-    expect(radii.outline).toBe(radii.surface);
-    if (selector === '.preference-settings') {
-      await page.locator('#primary-button').click();
-      await page.locator('#primary-button').click();
-      await page.locator('#primary-button').click();
+test('design invariants: max 4 font sizes, zero gradients, and overlay-only shadows', async ({ page }) => {
+  const collectAudit = async () => page.evaluate(() => {
+    const fontSizes = new Set<number>();
+    const gradients: string[] = [];
+    const shadows: string[] = [];
+    const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+    let node: Node | null;
+    while ((node = walker.nextNode())) {
+      if (!node.nodeValue || !node.nodeValue.trim()) continue;
+      const el = node.parentElement;
+      if (!el) continue;
+      const style = getComputedStyle(el);
+      const rect = el.getBoundingClientRect();
+      if (style.display === 'none' || style.visibility === 'hidden' || rect.width === 0 || rect.height === 0) continue;
+      if (el.closest('[aria-hidden="true"]')) continue;
+      fontSizes.add(Math.round(parseFloat(style.fontSize)));
     }
+    for (const el of document.querySelectorAll('*')) {
+      const style = getComputedStyle(el);
+      if (style.backgroundImage && style.backgroundImage !== 'none' && /gradient\(/i.test(style.backgroundImage)) {
+        gradients.push(el.tagName + '.' + el.className + ':' + style.backgroundImage);
+      }
+      const inOverlay = !!el.closest('[role="listbox"], [role="dialog"]');
+      if (!inOverlay && style.boxShadow && style.boxShadow !== 'none') {
+        shadows.push(el.tagName + '.' + el.className + ':' + style.boxShadow);
+      }
+    }
+    const svgGradients = document.querySelectorAll('svg linearGradient, svg radialGradient').length;
+    return {
+      fontSizes: Array.from(fontSizes).sort((a, b) => a - b),
+      gradients,
+      shadows,
+      svgGradients,
+    };
+  });
+
+  await open(page, { holdOperation: true });
+  const allFontSizes = new Set<number>();
+  const checkStep = async () => {
+    const audit = await collectAudit();
+    audit.fontSizes.forEach(s => allFontSizes.add(s));
+    expect(audit.gradients).toEqual([]);
+    expect(audit.shadows).toEqual([]);
+    expect(audit.svgGradients).toBe(0);
+  };
+
+  await checkStep(); // location
+  await preferences(page);
+  await checkStep(); // preferences
+  await page.locator('#subtab-apps').click();
+  await checkStep(); // apps
+  await page.locator('#subtab-fonts').click();
+  await checkStep(); // fonts
+  await page.locator('#primary-button').click();
+  await expect(page.locator('#confirm-page')).toBeVisible();
+  await checkStep(); // confirm
+  await page.locator('#primary-button').click();
+  await expect(page.locator('#progress-page')).toBeVisible();
+  await checkStep(); // progress
+  await page.evaluate(() => { (window as any).__holdOperation = false; });
+  await expect(page.locator('#completion-view')).toBeVisible();
+  await checkStep(); // completion
+
+  expect(allFontSizes.size).toBeLessThanOrEqual(4);
+  for (const size of allFontSizes) {
+    expect([12, 14, 16, 24]).toContain(size);
   }
 });
 
@@ -495,9 +575,147 @@ test('wizard transitions remain clean under reduced-motion and complete cleanly'
   await page.emulateMedia({ reducedMotion: 'reduce' });
   await open(page);
   await confirm(page);
-  await expect(page.locator('#step-location .step-badge-wrap.is-completed')).toHaveCount(1);
-  await expect(page.locator('#step-setup .step-badge-wrap.is-completed')).toHaveCount(1);
+  await expect(page.locator('#step-location .step-marker-wrap.is-completed')).toHaveCount(1);
+  await expect(page.locator('#step-setup .step-marker-wrap.is-completed')).toHaveCount(1);
   await page.locator('#primary-button').click();
+  await expect(page.locator('#completion-view')).toBeVisible();
   await expect(page.locator('.completion-emblem')).toBeVisible();
+  await expect(page.locator('.completion-summary')).toHaveCount(0);
+  await expect(page.locator('.footer #launch-on-finish')).toBeChecked();
+  await expect(page.locator('.footer #primary-button')).toBeVisible();
   await layout(page);
+});
+
+for (const colorScheme of ['light', 'dark'] as const) {
+  test(colorScheme + ' progress page enters smoothly, delays launch, and centers without overflow', async ({ page }) => {
+    await page.emulateMedia({ colorScheme });
+    await open(page, { holdOperation: true });
+    await preferences(page);
+    await page.locator('#subtab-fonts').click();
+    await page.locator('#select-recommended-fonts').click();
+    await page.locator('#primary-button').click();
+    await expect(page.locator('#confirm-page')).toBeVisible();
+    await page.locator('#primary-button').click();
+
+    // Immediately after click, chrome is exiting and backend install has not launched yet.
+    expect(await page.evaluate(() => (window as any).__calls.filter((call: any) => call.command === 'start_install').length)).toBe(0);
+
+    await expect(page.locator('#progress-page')).toBeVisible();
+    await expect.poll(() => page.evaluate(() => (window as any).__calls.filter((call: any) => call.command === 'start_install').length)).toBe(1);
+    await expect(page.locator('.sidebar')).toHaveAttribute('aria-hidden', 'true');
+    await expect(page.locator('.footer-shell')).toHaveAttribute('aria-hidden', 'true');
+    await expect(page.locator('.progress-stage-item')).toHaveCount(0);
+    await expect(page.getByRole('progressbar', { name: '操作进度' })).toHaveCount(1);
+    await expect(page.locator('#progress-track')).toBeVisible();
+    await expect(page.locator('.progress-percent')).toHaveText(/\d+%/);
+    await expect(page.locator('.progress-spinner')).toBeVisible();
+    await expect(page.locator('#operation-message')).toBeVisible();
+    expect(await page.locator('body').innerText()).not.toMatch(/[✓✔]/);
+
+    // Wait for exit/entrance CSS transitions to finish before measuring collapsed chrome & capturing screenshot.
+    await page.waitForTimeout(400);
+    const chromeBox = await page.evaluate(() => {
+      const sidebar = document.querySelector('.sidebar')!.getBoundingClientRect();
+      const footer = document.querySelector('.footer-shell')!.getBoundingClientRect();
+      return { sidebarRight: sidebar.right, footerHeight: footer.height };
+    });
+    expect(chromeBox.sidebarRight).toBeLessThanOrEqual(1);
+    expect(chromeBox.footerHeight).toBeLessThanOrEqual(1);
+
+    const overflow = await page.locator('#main-content').evaluate(element => element.scrollHeight - element.clientHeight);
+    expect(overflow).toBeLessThanOrEqual(1);
+    await layout(page, { immersive: true });
+
+    await page.screenshot({
+      path: path.resolve('../../target/installer-ui-tests/progress-' + colorScheme + '.png'),
+      animations: 'disabled',
+    });
+
+    await page.locator('.operation-stage-page').evaluate(el => {
+      (el as unknown as Record<string, string>).__morphCheck = 'same-stage';
+    });
+    await page.evaluate(() => { (window as any).__holdOperation = false; });
+    await expect(page.locator('#completion-view')).toBeVisible();
+    await expect(page.locator('#completion-view')).toHaveJSProperty('__morphCheck', 'same-stage');
+    await expect(page.locator('.stage-progress-collapse')).toHaveAttribute('aria-hidden', 'true');
+    await expect.poll(() => page.locator('.stage-progress-collapse').evaluate(el => el.getBoundingClientRect().height)).toBeLessThanOrEqual(1);
+    await expect.poll(() => page.locator('.completion-check-badge').evaluate(el => getComputedStyle(el).opacity)).toBe('1');
+    await expect.poll(() => page.locator('.stage-heading.is-complete-title').evaluate(el => getComputedStyle(el).opacity)).toBe('1');
+    await expect(page.locator('.completion-emblem')).toBeVisible();
+    await expect(page.locator('.completion-summary')).toHaveCount(0);
+    await expect(page.locator('.footer #launch-on-finish')).toBeChecked();
+    await expect.poll(() => page.locator('#primary-button').evaluate(el => el.getBoundingClientRect().bottom)).toBeLessThanOrEqual(621);
+    await layout(page);
+    await page.screenshot({
+      path: path.resolve('../../target/installer-ui-tests/completion-' + colorScheme + '.png'),
+      animations: 'disabled',
+    });
+  });
+}
+
+test('completion page launches Glide-Dock when checkbox is checked and skips launch when unchecked', async ({ page }) => {
+  await open(page);
+  await preferences(page);
+  await expect(page.locator('#launch-after-install')).toHaveCount(0);
+  await page.locator('#subtab-fonts').click();
+  await page.locator('#primary-button').click();
+  await expect(page.locator('#confirm-page')).toBeVisible();
+  await page.locator('#primary-button').click();
+  await expect(page.locator('#completion-view')).toBeVisible();
+
+  const installCall = await page.evaluate(() => (window as any).__calls.find((entry: any) => entry.command === 'start_install'));
+  expect(installCall.args.options.launch_after_install).toBe(false);
+
+  await expect(page.locator('.completion-summary')).toHaveCount(0);
+  await expect(page.locator('#close-complete-button')).toHaveCount(0);
+  await expect(page.locator('#launch-on-finish')).toBeChecked();
+  await expect(page.locator('#primary-button')).toHaveText('完成');
+  await page.locator('#primary-button').click();
+  await expect.poll(() => page.evaluate(() => (window as any).__calls.filter((c: any) => c.command === 'launch_installed_app').length)).toBe(1);
+  await expect.poll(() => page.evaluate(() => (window as any).__calls.filter((c: any) => c.command === 'window.close').length)).toBe(1);
+
+  // Also verify unchecked skips launching and closes directly.
+  await open(page);
+  await confirm(page);
+  await page.locator('#primary-button').click();
+  await expect(page.locator('#completion-view')).toBeVisible();
+  await page.locator('#launch-on-finish').uncheck();
+  await expect(page.locator('#launch-on-finish')).not.toBeChecked();
+  await page.locator('#primary-button').click();
+  await expect.poll(() => page.evaluate(() => (window as any).__calls.filter((c: any) => c.command === 'window.close').length)).toBe(1);
+  expect(await page.evaluate(() => (window as any).__calls.some((c: any) => c.command === 'launch_installed_app'))).toBe(false);
+});
+
+test('completion page reports launch errors without closing the window', async ({ page }) => {
+  await open(page, { launchError: true });
+  await confirm(page);
+  await page.locator('#primary-button').click();
+  await expect(page.locator('#completion-view')).toBeVisible();
+  await page.locator('#primary-button').click();
+  await expect(page.locator('.feedback-details')).toContainText('无法启动 Glide-Dock：测试错误');
+  expect(await page.evaluate(() => (window as any).__calls.some((c: any) => c.command === 'window.close'))).toBe(false);
+  await layout(page, { immersive: true });
+});
+
+test('smooth progress interpolation steps monotonically through intermediate values', async ({ page }) => {
+  await open(page, { holdOperation: true });
+  await confirm(page);
+  await page.locator('#primary-button').click();
+  const bar = page.getByRole('progressbar', { name: '操作进度' });
+  await expect(bar).toBeVisible();
+
+  const samples: number[] = [];
+  for (let i = 0; i < 8; i++) {
+    const val = await bar.getAttribute('aria-valuenow');
+    if (val !== null) samples.push(Number(val));
+    await page.waitForTimeout(80);
+  }
+  expect(new Set(samples).size).toBeGreaterThan(1);
+  for (let i = 1; i < samples.length; i++) {
+    expect(samples[i]).toBeGreaterThanOrEqual(samples[i - 1]);
+  }
+  expect(Math.max(...samples)).toBeLessThan(99);
+
+  await page.evaluate(() => { (window as any).__holdOperation = false; });
+  await expect(page.locator('#completion-view')).toBeVisible();
 });

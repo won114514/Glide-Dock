@@ -16,10 +16,14 @@ use windows::Win32::System::DataExchange::{
 };
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
 use windows::Win32::System::Ole::CF_UNICODETEXT;
-use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+use windows::Win32::System::ProcessStatus::{
+    GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX, PSAPI_WORKING_SET_INFORMATION,
+    QueryWorkingSet,
+};
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE,
 };
+use windows::Win32::System::SystemInformation::{GetSystemInfo, SYSTEM_INFO};
 use windows::Win32::System::Threading::GetCurrentProcess;
 use windows::Win32::UI::WindowsAndMessaging::{GetShellWindow, GetWindowThreadProcessId};
 
@@ -63,17 +67,80 @@ fn describe_dock_font_pair(
     (zh_desc, en_desc)
 }
 
-fn process_memory_bytes() -> Option<usize> {
-    let mut counters = PROCESS_MEMORY_COUNTERS::default();
+struct ProcessMemorySnapshot {
+    private_working_set: Option<usize>,
+    working_set: usize,
+    private_commit: Option<usize>,
+}
+
+fn process_memory_snapshot() -> Option<ProcessMemorySnapshot> {
+    let process = unsafe { GetCurrentProcess() };
+    let mut counters = PROCESS_MEMORY_COUNTERS_EX::default();
     unsafe {
         GetProcessMemoryInfo(
-            GetCurrentProcess(),
-            &mut counters,
+            process,
+            (&raw mut counters).cast(),
             size_of_val(&counters) as u32,
         )
         .ok()?;
     }
-    Some(counters.WorkingSetSize)
+    let private_working_set = query_private_working_set_bytes(process);
+    Some(ProcessMemorySnapshot {
+        private_working_set,
+        working_set: counters.WorkingSetSize,
+        private_commit: (counters.PrivateUsage > 0).then_some(counters.PrivateUsage),
+    })
+}
+
+fn query_private_working_set_bytes(process: HANDLE) -> Option<usize> {
+    let mut sys_info = SYSTEM_INFO::default();
+    unsafe { GetSystemInfo(&mut sys_info) };
+    let page_size = usize::try_from(sys_info.dwPageSize).ok()?.max(4096);
+
+    let mut capacity_entries = 16_384usize;
+    for _ in 0..3 {
+        let header_size = std::mem::size_of::<usize>();
+        let block_size = std::mem::size_of::<usize>();
+        let byte_len = header_size + capacity_entries * block_size;
+        let mut buffer = vec![0usize; byte_len / std::mem::size_of::<usize>()];
+        let info = buffer.as_mut_ptr().cast::<PSAPI_WORKING_SET_INFORMATION>();
+        let ok = unsafe { QueryWorkingSet(process, info.cast(), byte_len as u32) };
+        let count = unsafe { (*info).NumberOfEntries };
+        if ok.is_ok() {
+            // Bit 8 of PSAPI_WORKING_SET_BLOCK is the `Shared` flag on Windows.
+            const SHARED_FLAG: usize = 1 << 8;
+            let entries = unsafe {
+                std::slice::from_raw_parts(buffer.as_ptr().add(1), count.min(capacity_entries))
+            };
+            let private_pages = entries
+                .iter()
+                .filter(|&&flags| (flags & SHARED_FLAG) == 0)
+                .count();
+            return Some(private_pages.saturating_mul(page_size));
+        }
+        if count > capacity_entries {
+            capacity_entries = count.saturating_add(2048);
+        } else {
+            return None;
+        }
+    }
+    None
+}
+
+fn format_memory_summary(snapshot: Option<ProcessMemorySnapshot>) -> String {
+    let Some(snapshot) = snapshot else {
+        return "不可用".into();
+    };
+    let ws_mib = snapshot.working_set as f64 / 1_048_576.0;
+    if let Some(private_ws) = snapshot.private_working_set {
+        let priv_mib = private_ws as f64 / 1_048_576.0;
+        format!("专用 {priv_mib:.1} MiB（工作集 {ws_mib:.1} MiB）")
+    } else if let Some(private_commit) = snapshot.private_commit {
+        let commit_mib = private_commit as f64 / 1_048_576.0;
+        format!("工作集 {ws_mib:.1} MiB（提交 {commit_mib:.1} MiB）")
+    } else {
+        format!("工作集 {ws_mib:.1} MiB")
+    }
 }
 
 struct ClipboardSession;
@@ -175,9 +242,7 @@ impl DockApp {
             .map(|path| path.display().to_string())
             .unwrap_or_else(|_| "不可用".into());
         let config = self.store.path().display().to_string();
-        let memory = process_memory_bytes()
-            .map(|bytes| format!("{:.1} MiB", bytes as f64 / 1_048_576.0))
-            .unwrap_or_else(|| "不可用".into());
+        let memory = format_memory_summary(process_memory_snapshot());
         let startup = startup::query(self.store.path().parent().unwrap_or_else(|| Path::new(".")))
             .map(|state| {
                 if state.enabled {
@@ -240,7 +305,7 @@ impl DockApp {
         };
         let log_dir_str = log_directory.display().to_string();
         let report = format!(
-            "版本：{}\n进程 ID：{}\n内存工作集：{}\nDock 中文字体：{}\nDock 英文字体：{}\n运行权限：{}\nExplorer 进程 ID：{}\n守护进程：{}\nUAC：{}\n开机启动：{}\n开始菜单快捷方式：{}\n兼容性标记：{}\n程序路径：{}\n配置文件：{}\n日志目录：{}\n",
+            "版本：{}\n进程 ID：{}\n内存占用：{}\nDock 中文字体：{}\nDock 英文字体：{}\n运行权限：{}\nExplorer 进程 ID：{}\n守护进程：{}\nUAC：{}\n开机启动：{}\n开始菜单快捷方式：{}\n兼容性标记：{}\n程序路径：{}\n配置文件：{}\n日志目录：{}\n",
             version,
             pid,
             memory,
@@ -275,5 +340,31 @@ impl DockApp {
             log_dir: log_dir_str,
             report,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn memory_snapshot_reports_bounded_private_working_set() {
+        let snapshot = process_memory_snapshot().expect("process memory info");
+        assert!(snapshot.working_set > 0);
+        let private_ws = snapshot
+            .private_working_set
+            .expect("QueryWorkingSet returns private working set");
+        assert!(private_ws > 0);
+        assert!(private_ws <= snapshot.working_set);
+    }
+
+    #[test]
+    fn format_memory_summary_prefers_private_and_total_working_set() {
+        let formatted = format_memory_summary(Some(ProcessMemorySnapshot {
+            private_working_set: Some(4 * 1_048_576),
+            working_set: 21 * 1_048_576,
+            private_commit: Some(8 * 1_048_576),
+        }));
+        assert_eq!(formatted, "专用 4.0 MiB（工作集 21.0 MiB）");
     }
 }

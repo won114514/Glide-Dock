@@ -1,81 +1,130 @@
-# GitHub 与 CNB 双平台发布
+# GitHub 与 CNB 双平台发布流程
 
-主仓库为 won114514/Glide-Dock，CNB 仓库为 https://cnb.cool/won114514/Glide-Dock。
-GitHub Actions 执行一次 Windows 构建，然后并行发布 GitHub Release 与 CNB Release，两端使用同一份 EXE 与 SHA-256 文件。
+Glide-Dock 以 GitHub（`won114514/Glide-Dock`）为主构建仓库，以 CNB（`https://cnb.cool/won114514/Glide-Dock`）为国内镜像加速源。GitHub Actions 执行一次 Windows 发布构建，随后并行发布 GitHub Release 与 CNB Release，确保两端分发**字节级一致**的安装包、`.sha256` 校验文件与可选字体包清单。
 
-## 一次性配置
+---
 
-GitHub 仓库的 Actions 配置中设置：
+## 1. CI/CD 流水线架构
 
-| 类型     | 名称           | 内容                                                             |
-| -------- | -------------- | ---------------------------------------------------------------- |
-| Secret   | CNB_TOKEN      | 具备目标仓库 repo-code:rw 与 repo-release:rw 权限的 CNB 访问令牌 |
-| Variable | CNB_REPOSITORY | won114514/Glide-Dock                                             |
+```mermaid
+flowchart LR
+    Trigger["触发: push (main / v*) / PR / workflow_dispatch"] --> FE["1. frontend (ubuntu-latest · Node 24)\nnpm ci && npm run build\n产出 artifact: installer-ui-dist"]
+    Trigger --> TestUI["2. test-ui (ubuntu-latest · Node 24)\nPlaywright Chromium 离线 UI 测试\n+ node --test 发布脚本单测"]
 
-CNB Git HTTPS 用户名为 cnb。GitHub 中的 CNB_TOKEN 负责同步代码、版本标签并发布 CNB Release。
-publish-cnb 任务显式使用 --publication release；权限不足或上传错误会直接失败，不会静默降级为提交附件。
-令牌通过环境变量传入，不放在 Git 远端地址、源文件或命令行参数中。
-CNB 的 .cnb.yml 只在 main 普通 push 时运行发布脚本测试，不再通过 tag_push 重复发布。
+    FE --> RustCheck["3. rust-checks (windows-latest)\ncargo fmt --check\ncargo clippy --profile ci -D warnings\ncargo test --profile ci (RUST_TEST_THREADS=1)"]
+    FE --> Release["4. release (windows-latest · main / v* / dispatch)\n校验 Cargo.toml 版本 == tag\nbuild-installer.ps1 (Medium 完整性验证)\npackage-fonts.ps1 (智能字体缓存)\n上传 artifact: glide-dock-installer"]
 
-官方资料：[Git 访问](https://docs.cnb.cool/zh/guide/git-access.html)、
-[访问令牌](https://docs.cnb.cool/zh/guide/access-token.html)、
-[OpenAPI](https://docs.cnb.cool/zh/develops/openapi.html)。
-发布实现依据 CNB 官方 https://api.cnb.cool/swagger.json 中的 Release 和 Commit Assets 接口。
+    RustCheck -->|"仅 refs/tags/v*"| PubGH["5. publish-github (ubuntu-latest)\nsoftprops/action-gh-release@v3\n正文: docs/releases/vX.Y.Z.md"]
+    TestUI -->|"仅 refs/tags/v*"| PubGH
+    Release -->|"仅 refs/tags/v*"| PubGH
+    RustCheck -->|"仅 refs/tags/v*"| PubCNB["6. publish-cnb (ubuntu-latest)\nscripts/publish-cnb.mjs --publication release\n同步 main + tag → 创建草稿 → 校验上传 → 公开"]
+    TestUI -->|"仅 refs/tags/v*"| PubCNB
+    Release -->|"仅 refs/tags/v*"| PubCNB
 
-## 发布新版本
+    Manual["应急手动触发\n.github/workflows/publish-cnb.yml\n(Republish CNB version files)"] -.->|"不重编译 · 校验 GitHub Release 摘要"| Mirror["scripts/mirror-github-release.mjs\n--publication auto (Release 或提交附件)"]
+```
 
-1. 更新工作区 Cargo.toml 的版本，同时更新安装器前端 package.json 和锁文件中的项目版本。
-2. 在 docs/releases/v<version>.md 编写发布说明。
-3. 提交代码，创建与该提交对应的版本标签，然后推送主分支和标签，例如：
+- **`.cnb.yml` 职责隔离**：CNB 侧仅在 `main` 普通 push 时使用 `node:24-bookworm` 运行 `publish-cnb.test.mjs` 与 `mirror-github-release.test.mjs` 测试，不再通过 `tag_push` 重复发版。
+
+---
+
+## 2. 一次性仓库配置
+
+在 GitHub 仓库的 Actions 配置中设置以下凭证与变量：
+
+| 类型 | 名称 | 说明 |
+| --- | --- | --- |
+| Secret | `CNB_TOKEN` | 具备目标仓库 `repo-code:rw` 与 `repo-release:rw` 权限的 CNB 访问令牌 |
+| Variable | `CNB_REPOSITORY` | CNB 仓库路径，默认 `won114514/Glide-Dock` |
+
+### 令牌与传输安全约束
+
+- CNB Git HTTPS 用户名为 `cnb`；`CNB_TOKEN` 与 `GITHUB_TOKEN` 仅通过环境变量传递，严禁出现在 Git 远端 URL、源码或命令行参数中。
+- 对象存储上传使用预签名 PUT URL，脚本严格确保**不向预签名或公开下载域名透传任何 Bearer 令牌**，并在确认上传前校验确认 URL 的 origin 与路径。
+- 常规发版任务 `publish-cnb` 显式传入 `--publication release`：权限不足或上传失败直接报错并保留草稿，绝不静默降级为提交附件。
+
+官方参考：[CNB Git 访问](https://docs.cnb.cool/zh/guide/git-access.html)、[CNB 访问令牌](https://docs.cnb.cool/zh/guide/access-token.html)、[CNB OpenAPI](https://docs.cnb.cool/zh/develops/openapi.html)（接口依据 `https://api.cnb.cool/swagger.json`）。
+
+---
+
+## 3. 发布新版本操作步骤
+
+1. **同步版本号**：
+   - 更新工作区根目录 `Cargo.toml` 中 `[workspace.package].version`（当前 `0.5.0`）；
+   - 同步更新 `installer/ui/package.json` 与 `installer/ui/package-lock.json` 中的项目版本；
+   - 确认 `Cargo.lock` 与工作区版本一致。
+2. **编写发布说明**：
+   - 新增 `docs/releases/v<version>.md`（例如 `docs/releases/v0.5.0.md`），作为 GitHub Release 与 CNB Release 的正式发布正文。
+3. **本地提测检查**：执行 [代码开发规范 §8.2](CODING_STANDARDS.md#82-提交与合并前必过清单) 的全部检查命令。
+4. **提交并原子推送分支与附注标签**：
 
    ```powershell
-   git tag -a v0.4.2 -m "Release v0.4.2"
-   git push --atomic origin main v0.4.2
+   git tag -a v0.5.0 -m "Release v0.5.0"
+   git push --atomic origin main v0.5.0
    ```
 
-Windows 任务执行格式、Clippy、Rust 测试、安装界面和发布脚本测试，然后构建安装器。
-publish-github 与 publish-cnb 任务并行：前者上传 GitHub Release，后者同步 main 与当前标签到 CNB 并发布正式 Release。
-两端使用 glide-dock-installer 产物中的同一份 EXE 和 SHA-256 文件；同步不使用 force、mirror 或删除远端引用。
-CNB main 的普通 push 只运行发布脚本测试，不执行发版。
+5. **核对 CI 流水线结果**：
+   - `release` 任务会校验 `v<Cargo.toml version> == GITHUB_REF_NAME`；
+   - `publish-github` 与 `publish-cnb` 在 `rust-checks`、`test-ui`、`release` 全部通过后并行发布，上传同一份 `Glide-Dock-v<version>-Setup.exe`、`Glide-Dock-v<version>-Setup.exe.sha256`、`Glide-Dock-fonts-manifest.json` 及 19 个 `Glide-Dock-font-<id>.zip` 字体包。
 
-## 上传与重试
+---
 
-脚本核对 GitHub 与 CNB 的标签提交、附件大小、GitHub 摘要及 SHA-256 文件，
-然后在独立 Git worktree 中读取该标签的发布说明；不会将 main 回退到旧提交。
-对象存储使用预签名 URL，不会收到 CNB Bearer 令牌。
-已有且能通过大小与 SHA-256 核验的附件会复用，不会替换不同的版本文件。
+## 4. 构建产物、完整性标签与字体包缓存
 
-publish-cnb 任务显式使用 --publication release。先创建草稿，附件齐全并校验后公开；失败保留草稿并报告错误。
-可在 GitHub Actions 重新运行失败的 publish-cnb 任务。脚本会复用大小与 SHA-256 均匹配的附件，不会替换不同的版本文件。
-首次接入或恢复当前 Cargo.toml 版本时，也可手动运行 Republish CNB version files 工作流。
+### 4.1 安装包与 Medium 完整性校验
 
-在已经安全设置具备 repo-release:rw 权限的 CNB_TOKEN 环境变量时，也可本地发布已有安装包：
+`scripts/build-installer.ps1` 依次完成：
+
+1. 构建 `installer/ui` 至 `target/installer-ui`（含 `THIRD-PARTY-NOTICES.txt`）；
+2. 编译 Release 版 `glide-dock`、`glide-settings`、`glide-uninstall`；
+3. 调用 `scripts/package.ps1 -SkipBuild` 组装载荷包 `Glide-Dock-v<version>-payload.zip`；
+4. 传入 `GLIDE_DOCK_PAYLOAD_ZIP` 与 `GLIDE_DOCK_UNINSTALL_EXE` 编译嵌入载荷的 `glide-setup`，输出 `Glide-Dock-v<version>-Setup.exe`；
+5. 使用 `icacls` 设置并通过 Win32 `GetNamedSecurityInfoW` 验证产物具备 **Medium 完整性标签（`S-1-16-8192`）**，校验失败立即中止，不生成 `.sha256`；
+6. 生成 `Glide-Dock-v<version>-Setup.exe.sha256` 并清理临时载荷副本。
+
+### 4.2 可选开源字体包打包机制
+
+- `scripts/fetch-fonts.ps1`：按 `assets/fonts/catalog.json` 下载并解压 19 款 SIL OFL 1.1 开源字体及 `LICENSE.txt`，以 `assets/fonts/fetch-state.json` 记录来源指纹避免重复拉取。
+- `scripts/package-fonts.ps1`：使用并行 PowerShell Runspace 池（最多 `min(8, CPU)`）打包 `Glide-Dock-font-<id>.zip`（支持 `7z -mx=9` 或 .NET `ZipFile`），写出 `Glide-Dock-fonts-manifest.json`（`version: 1`，含文件名、字节数与 SHA-256）。
+- **CI 智能缓存复用**：`release` 任务优先恢复 `dist/font-cache` 并执行 `-VerifyCacheOnly`，若全部 19 个字体包命中且元数据一致则直接跳过上游字体下载，仅在缺失或目录变化时触发 `fetch-fonts.ps1`。
+
+---
+
+## 5. 重试发布与应急恢复
+
+### 5.1 安全幂等重试
+
+`scripts/publish-cnb.mjs` 在上传前核验本地 `HEAD == refs/tags/<tag>^{commit}`、工作区干净、附件大小与 SHA-256，并在独立只读 Git worktree 中读取对应标签的 `docs/releases/<tag>.md`（不会改动当前 `main`）：
+
+- 先创建 CNB 草稿 Release，全部附件上传确认并核验大小与 SHA-256 后再 PATCH 公开；失败则保留草稿；
+- 若重新运行失败的 `publish-cnb` 任务，脚本会自动复用大小与 SHA-256 均匹配的已有附件，不覆盖已发布的不同文件；
+- 同步代码时不使用 `--force`、`--mirror` 或删除远端引用。
+
+本地手动发布（在已安全配置具备 `repo-release:rw` 的 `CNB_TOKEN` 环境变量后）：
 
 ```powershell
 $env:CNB_REPOSITORY = 'won114514/Glide-Dock'
-node scripts/publish-cnb.mjs --tag v0.4.2 --assets dist/installer --publication release
+node scripts/publish-cnb.mjs --tag v0.5.0 --assets dist/installer --publication release
 ```
 
-## 从 GitHub 已发布版本恢复 CNB 下载
+### 5.2 从 GitHub 已发布版本恢复 CNB 镜像
 
-GitHub Actions 中的 **Republish CNB version files → Run workflow** 可恢复指定版本的下载文件。
-它运行发布测试，从正式 GitHub Release 下载和验证文件，不重新编译，也不移动版本标签。
-工作流使用自带的 GITHUB_TOKEN 查询 GitHub API，避免匿名请求额度耗尽；两个平台的令牌均不会发送到公开下载或对象存储地址。
+在 GitHub Actions 手动运行 **Republish CNB version files → Run workflow**（`.github/workflows/publish-cnb.yml`）并填入目标 `tag`：
 
-此应急工作流默认使用 auto 模式：CNB_TOKEN 具备 repo-release:rw 时发布正式 Release；
-只有代码权限时，将相同文件发布为版本提交的永久附件，并在日志中显示对应入口。
-其他权限、网络或上传错误不会静默切换发布方式。正式 Release 的日常发布由 GitHub Actions 的 publish-cnb 任务负责。
+- 先运行全部发布脚本单测，随后通过 `GITHUB_TOKEN` 轮询正式 GitHub Release（默认最多 40 次 × 30 秒），校验 GitHub 与 CNB 标签提交一致、附件 `size`、`digest` 与本地流式 SHA-256 全部匹配，且不重新编译、不移动标签。
+- 该应急工作流默认采用 `--publication auto`：`CNB_TOKEN` 拥有 `repo-release:rw` 时发布正式 Release；仅有代码写权限时降级为该标签提交的永久附件（`/-/git/commit-assets/<sha>`）；其他网络或权限错误不会静默降级。
+
+本地应急镜像命令：
 
 ```powershell
 $env:CNB_REPOSITORY = 'won114514/Glide-Dock'
-node scripts/mirror-github-release.mjs --tag v0.4.2
+node scripts/mirror-github-release.mjs --tag v0.5.0
 ```
 
-本地可通过 GITHUB_TOKEN 或 GH_TOKEN 环境变量提供 GitHub 认证；未设置时使用匿名 API 额度。
-可显式选择 --publication release 或 --publication commit；显式选择不会自动切换类型。
+### 5.3 发布脚本离线测试
 
-测试使用模拟 API，不触发真实发布：
+以下测试使用全内存模拟 HTTP API，不会触发任何真实网络请求或发版操作：
 
-```sh
+```powershell
 node --test scripts/tests/publish-cnb.test.mjs scripts/tests/mirror-github-release.test.mjs
 ```

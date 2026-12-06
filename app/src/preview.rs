@@ -1,29 +1,66 @@
-//! Offline preview rendering with real application icons.
+//! Live DWM + real-renderer preview generation (`glide-dock --render-preview`).
 //!
-//! `glide-dock --render-preview [dir]` uses the same renderer as the live dock but
-//! composites the result over a generated wallpaper so it can be reviewed
-//! without a desktop session.
+//! Drives the actual runtime `DockGeometry::with_items`, `MotionEngine`,
+//! `DockScene`, `MenuScene`, `Renderer`, DirectWrite text backend,
+//! `DockPresenter` (D2D/DirectComposition or `LayeredSurface`), and
+//! `GlassBackdrop` (`Windows.UI.Composition` `HostBackdropBrush`) over real
+//! Windows desktop wallpapers, capturing the composited DWM desktop region.
+//! When no interactive desktop session is available, it falls back seamlessly
+//! to borderless/shadowless offline composition using the exact same scenes.
 
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
-use dock_core::layout::{FrameLayout, Metrics, target_scales};
-use dock_core::models::DockConfig;
+use dock_core::layout::{DockGeometry, FrameLayout, Metrics};
+use dock_core::models::{DockConfig, DockItem, ItemKind, LaunchType};
 use dock_core::state::{DockState, MenuAction, MenuEntry, MenuIcon};
 use dock_core::{
-    DockGeometry, HoverPreset, LaunchPreset, MotionEngine, MotionTuning, Palette, Point,
+    HoverPreset, LaunchPreset, MotionEngine, MotionSnapshot, MotionTuning, Palette, Point,
     ResolvedTheme,
 };
-use dock_platform_windows::{expand_environment, extract_icon, resolve};
+use dock_platform_windows::{
+    IconImage, LivePreviewStage, ShortcutCandidate, StageArrangeSpec, StageGlassSpec,
+    StageMenuOverlay, StoreApp, enumerate_shortcut_candidates, expand_environment, extract_icon,
+    load_theme_wallpaper, resolve, scan_store_apps,
+};
 use dock_render::icons::IconMap;
-use dock_render::preview;
-use dock_render::{DockScene, DragVisual, MenuScene, Renderer};
-use tiny_skia::{FilterQuality, IntSize, Pixmap, PixmapPaint, Transform};
+use dock_render::preview::{
+    FrostedDockPlacement, ShowcaseIcon, build_showcase_icons, compose_fallback_dock_over,
+    compose_frosted_dock_over, crop_pixmap, draw_stage_badge, placement_for_dock_base,
+    render_showcase_icon, wallpaper as fallback_wallpaper,
+};
+use dock_render::{
+    DockFrame, DockScene, DragVisual, MenuFrame, MenuScene, Renderer, StartMenuStyle,
+};
+use tiny_skia::{IntSize, Pixmap};
 
+use crate::presenter::{DockPresenter, Submission};
 use crate::text::NativeText;
 
-/// Curated demo applications (name, candidate paths in priority order).
+const PREVIEW_SCALE: f32 = 2.0;
+const DESKTOP_WIDTH: u32 = 1600;
+const DESKTOP_HEIGHT: u32 = 720;
+const DESKTOP_BOTTOM_MARGIN: u32 = 64;
+const MOTION_WIDTH: u32 = 1600;
+const MOTION_HEIGHT: u32 = 460;
+const MOTION_BOTTOM_MARGIN: u32 = 54;
+
+/// Selects which icon set `--render-preview` renders onto the dock.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PreviewIconMode {
+    /// Discover modern installed apps/shortcuts/Store apps first and fall back
+    /// per-slot to built-in freeform vector icons when missing (default).
+    #[default]
+    Auto,
+    /// Built-in 256px modern vector showcase icons only.
+    Showcase,
+    /// Host machine executables extracted via Windows Shell from `demo_config()`.
+    System,
+}
+
+/// Curated legacy/inbox host applications for `--demo` and `--preview-icons system`.
 const SAMPLE_APPS: &[(&str, &[&str])] = &[
     ("文件资源管理器", &["C:\\Windows\\explorer.exe"]),
     (
@@ -56,10 +93,62 @@ const SAMPLE_APPS: &[(&str, &[&str])] = &[
     ),
 ];
 
-/// Builds the sample configuration used by `--demo` and the previews.
+/// Builds the pure vector showcase configuration used when `--preview-icons showcase`
+/// is requested or when offline tests inspect the static layout.
+#[must_use]
+pub fn preview_config() -> (DockConfig, Vec<(u32, ShowcaseIcon)>) {
+    let mut config = DockConfig::default();
+
+    let start_id = config.allocate_id();
+    config
+        .items
+        .push(DockItem::widget(start_id, "开始菜单", "start_menu"));
+
+    let sep_left = config.allocate_id();
+    config.items.push(DockItem::separator(sep_left));
+
+    let apps: &[(&str, &str, ShowcaseIcon)] = &[
+        ("文件", "C:\\Showcase\\files.exe", ShowcaseIcon::Files),
+        ("浏览器", "C:\\Showcase\\browser.exe", ShowcaseIcon::Browser),
+        ("终端", "C:\\Showcase\\terminal.exe", ShowcaseIcon::Terminal),
+        ("代码编辑器", "C:\\Showcase\\code.exe", ShowcaseIcon::Code),
+        ("笔记", "C:\\Showcase\\notes.exe", ShowcaseIcon::Notes),
+        ("音乐", "C:\\Showcase\\music.exe", ShowcaseIcon::Music),
+        ("相册", "C:\\Showcase\\photos.exe", ShowcaseIcon::Photos),
+    ];
+
+    let mut icon_pairs = Vec::with_capacity(apps.len() + 1);
+    for &(name, path, kind) in apps {
+        let id = config.allocate_id();
+        config.items.push(DockItem::application(id, name, path));
+        icon_pairs.push((id, kind));
+    }
+
+    let sep_right = config.allocate_id();
+    config.items.push(DockItem::separator(sep_right));
+
+    let settings_id = config.allocate_id();
+    config.items.push(DockItem::application(
+        settings_id,
+        "设置",
+        "C:\\Showcase\\settings.exe",
+    ));
+    icon_pairs.push((settings_id, ShowcaseIcon::Settings));
+
+    (config, icon_pairs)
+}
+
+/// Builds the sample configuration used by `--demo` and `--preview-icons system`.
 #[must_use]
 pub fn demo_config() -> DockConfig {
     let mut config = DockConfig::default();
+    let start_id = config.allocate_id();
+    config
+        .items
+        .push(DockItem::widget(start_id, "开始菜单", "start_menu"));
+    let sep_id = config.allocate_id();
+    config.items.push(DockItem::separator(sep_id));
+
     for (name, candidates) in SAMPLE_APPS {
         let path = candidates
             .iter()
@@ -75,291 +164,874 @@ pub fn demo_config() -> DockConfig {
     config
 }
 
-/// Renders the full preview gallery into `directory`.
+/// Renders the full preview gallery into `directory` using the default auto icon mode.
+#[allow(dead_code)]
 pub fn render_previews(directory: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    render_previews_with_mode(directory, PreviewIconMode::Auto)
+}
+
+/// Renders the full preview gallery into `directory` using `mode`.
+pub fn render_previews_with_mode(
+    directory: &Path,
+    mode: PreviewIconMode,
+) -> Result<(), Box<dyn std::error::Error>> {
     std::fs::create_dir_all(directory)?;
-    let config = demo_config();
-    let icons = load_icons(&config);
+    let (config, icons) = match mode {
+        PreviewIconMode::Auto => build_auto_modern_dock(),
+        PreviewIconMode::Showcase => {
+            let (cfg, pairs) = preview_config();
+            let map = build_showcase_icons(&pairs, 256);
+            (cfg, map)
+        }
+        PreviewIconMode::System => {
+            let cfg = demo_config();
+            let map = load_system_icons(&cfg);
+            (cfg, map)
+        }
+    };
+
     let mut renderer = Renderer::with_text_backend(Arc::new(NativeText::system()));
+    renderer.set_start_style(StartMenuStyle::Windows11);
+    let mut host = PreviewStageHost::new()?;
 
     let dark = ResolvedTheme::Dark;
     let light = ResolvedTheme::Light;
+    let running = running_ids(&config);
+    let hover_index = primary_hover_index(&config);
+    let menu_index = secondary_hover_index(&config);
+    let drag_index = hover_index;
+    let drag_target = logical_drag_target(&config, drag_index);
 
-    // 1. Dark dock with hover magnification and running indicators.
-    let running = [config.items[0].id, config.items[1].id];
-    let dark_dock = build_dock(
+    // 1. Dark frosted-glass dock with hover magnification and running dots.
+    let (dark_desktop, _) = host.render_desktop_scene(
         &mut renderer,
         &config,
         &icons,
         dark,
-        Some(2),
-        false,
+        DESKTOP_WIDTH,
+        DESKTOP_HEIGHT,
+        DESKTOP_BOTTOM_MARGIN,
+        DockSample {
+            hover_index: Some(hover_index),
+            cursor_offset: Point::default(),
+            tooltip: false,
+            drag: None,
+            running: &running,
+            unresolved: None,
+            error: None,
+            motion: MotionSample::SettledHover,
+        },
         None,
-        &running,
-    )
-    .ok_or("failed to render dark dock")?;
-    let dark_desktop = compose(&dark_dock, dark)?;
+    )?;
     dark_desktop.save_png(directory.join("01-dock-dark.png"))?;
 
-    // 2. Light theme.
-    let light_dock = build_dock(
+    // 2. Light theme over Windows 11 Light Bloom wallpaper.
+    let (light_desktop, _) = host.render_desktop_scene(
         &mut renderer,
         &config,
         &icons,
         light,
-        Some(2),
-        false,
+        DESKTOP_WIDTH,
+        DESKTOP_HEIGHT,
+        DESKTOP_BOTTOM_MARGIN,
+        DockSample {
+            hover_index: Some(hover_index),
+            cursor_offset: Point::default(),
+            tooltip: false,
+            drag: None,
+            running: &running,
+            unresolved: None,
+            error: None,
+            motion: MotionSample::SettledHover,
+        },
         None,
-        &running,
-    )
-    .ok_or("failed to render light dock")?;
-    let light_desktop = compose(&light_dock, light)?;
+    )?;
     light_desktop.save_png(directory.join("02-dock-light.png"))?;
 
-    // 3. Empty state.
+    // 3. First-launch empty dock state.
     let empty = DockConfig::default();
-    let empty_dock = build_dock(
+    let (empty_desktop, _) = host.render_desktop_scene(
         &mut renderer,
         &empty,
         &IconMap::new(),
         dark,
+        DESKTOP_WIDTH,
+        DESKTOP_HEIGHT,
+        DESKTOP_BOTTOM_MARGIN,
+        DockSample::resting(&[]),
         None,
-        false,
-        None,
-        &[],
-    )
-    .ok_or("failed to render empty dock")?;
-    let empty_desktop = compose(&empty_dock, dark)?;
+    )?;
     empty_desktop.save_png(directory.join("03-dock-empty.png"))?;
 
-    // 4. Tooltip.
-    let tooltip_dock = build_dock(
+    // 4. Hover tooltip + 8. High-DPI close-up crop.
+    let (tooltip_desktop, tooltip_place) = host.render_desktop_scene(
         &mut renderer,
         &config,
         &icons,
         dark,
-        Some(1),
-        true,
+        DESKTOP_WIDTH,
+        DESKTOP_HEIGHT,
+        DESKTOP_BOTTOM_MARGIN,
+        DockSample {
+            hover_index: Some(menu_index),
+            cursor_offset: Point::default(),
+            tooltip: true,
+            drag: None,
+            running: &running,
+            unresolved: None,
+            error: None,
+            motion: MotionSample::SettledHover,
+        },
         None,
-        &running,
-    )
-    .ok_or("failed to render tooltip")?;
-    let tooltip_desktop = compose(&tooltip_dock, dark)?;
+    )?;
     tooltip_desktop.save_png(directory.join("04-dock-tooltip.png"))?;
-
-    // 5. Context menu.
-    let menu_index = 1;
-    let mut menu_dock = build_dock(
-        &mut renderer,
-        &config,
-        &icons,
-        dark,
-        Some(menu_index),
-        false,
-        None,
-        &running,
-    )
-    .ok_or("failed to render menu dock")?;
-    add_menu_overlay(&mut renderer, &mut menu_dock, &config, dark, menu_index)?;
-    let menu_desktop = compose(&menu_dock, dark)?;
-    menu_desktop.save_png(directory.join("05-dock-menu.png"))?;
-
-    // 6. Close-up of the menu, best for design review.
-    let (dock_x, dock_y) = desktop_dock_origin(&menu_dock);
-    let closeup = crop(
-        &menu_desktop,
-        (dock_x - 40).max(0),
-        (dock_y + menu_dock.height() as i32 - 360).max(0),
-        (menu_dock.width() + 80).min(menu_desktop.width()),
-        380.min(menu_desktop.height()),
-    );
-    if let Some(closeup) = closeup {
-        closeup.save_png(directory.join("06-menu-closeup.png"))?;
-    }
-
-    // 7. Drag reorder.
-    let drag_dock = build_dock(
-        &mut renderer,
-        &config,
-        &icons,
-        dark,
-        None,
-        false,
-        Some(2),
-        &running,
-    )
-    .ok_or("failed to render drag")?;
-    let drag_desktop = compose(&drag_dock, dark)?;
-    drag_desktop.save_png(directory.join("07-dock-drag.png"))?;
-
-    // 8. Tooltip close-up.
-    let (tooltip_x, tooltip_y) = desktop_dock_origin(&tooltip_dock);
-    let tooltip_closeup = crop(
-        &tooltip_desktop,
-        (tooltip_x - 30).max(0),
-        (tooltip_y + tooltip_dock.height() as i32 - 180).max(0),
-        (tooltip_dock.width() + 60).min(tooltip_desktop.width()),
-        210,
-    );
-    if let Some(closeup) = tooltip_closeup {
+    if let Some(closeup) = crop_around_dock(&tooltip_desktop, &tooltip_place, 1280, 390, 140) {
         closeup.save_png(directory.join("08-tooltip-closeup.png"))?;
     }
 
-    // 9. Failure feedback: unresolved badge plus error bubble.
-    if let Some(error_dock) = build_error_dock(&mut renderer, &config, &icons, dark) {
-        let error_desktop = compose(&error_dock, dark)?;
+    // 5. Item context menu + 6. Primary 2.0x HiDPI menu close-up.
+    let (menu_desktop, menu_place) = host.render_desktop_scene(
+        &mut renderer,
+        &config,
+        &icons,
+        dark,
+        DESKTOP_WIDTH,
+        DESKTOP_HEIGHT,
+        DESKTOP_BOTTOM_MARGIN,
+        DockSample {
+            hover_index: Some(menu_index),
+            cursor_offset: Point::default(),
+            tooltip: false,
+            drag: None,
+            running: &running,
+            unresolved: None,
+            error: None,
+            motion: MotionSample::SettledHover,
+        },
+        Some(MenuKind::Item(menu_index)),
+    )?;
+    menu_desktop.save_png(directory.join("05-dock-menu.png"))?;
+    if let Some(closeup) = crop_around_dock(&menu_desktop, &menu_place, 1280, 560, 410) {
+        closeup.save_png(directory.join("06-menu-closeup.png"))?;
+    }
+
+    // 7. Drag-and-drop reorder state with insertion marker.
+    let (drag_desktop, _) = host.render_desktop_scene(
+        &mut renderer,
+        &config,
+        &icons,
+        dark,
+        DESKTOP_WIDTH,
+        DESKTOP_HEIGHT,
+        DESKTOP_BOTTOM_MARGIN,
+        DockSample {
+            hover_index: Some(drag_index),
+            cursor_offset: Point::default(),
+            tooltip: false,
+            drag: Some((drag_index, drag_target)),
+            running: &running,
+            unresolved: None,
+            error: None,
+            motion: MotionSample::Resting,
+        },
+        None,
+    )?;
+    drag_desktop.save_png(directory.join("07-dock-drag.png"))?;
+
+    // 9. Unresolved badge + error bubble + 10. Error close-up.
+    if let Some((error_config, error_id, error_index)) = make_error_config(&config) {
+        let error_running = running_ids(&error_config);
+        let (error_desktop, error_place) = host.render_desktop_scene(
+            &mut renderer,
+            &error_config,
+            &icons,
+            dark,
+            DESKTOP_WIDTH,
+            DESKTOP_HEIGHT,
+            DESKTOP_BOTTOM_MARGIN,
+            DockSample {
+                hover_index: Some(error_index),
+                cursor_offset: Point::default(),
+                tooltip: false,
+                drag: None,
+                running: &error_running,
+                unresolved: Some(error_id),
+                error: Some("无法启动：目标路径已失效"),
+                motion: MotionSample::SettledHover,
+            },
+            None,
+        )?;
         error_desktop.save_png(directory.join("09-error-dark.png"))?;
-        let (error_x, error_y) = desktop_dock_origin(&error_dock);
-        let error_closeup = crop(
-            &error_desktop,
-            (error_x - 30).max(0),
-            (error_y + error_dock.height() as i32 - 300).max(0),
-            (error_dock.width() + 60).min(error_desktop.width()),
-            340,
-        );
-        if let Some(closeup) = error_closeup {
+        if let Some(closeup) = crop_around_dock(&error_desktop, &error_place, 1440, 420, 170) {
             closeup.save_png(directory.join("10-error-closeup.png"))?;
         }
     }
 
-    // 15-24. Motion presets, rendered through the same engine as the live dock.
-    render_motion_gallery(directory, &config, &icons, dark, &mut renderer)?;
+    // 28. Dock blank-area context menu.
+    let (bg_menu_desktop, _) = host.render_desktop_scene(
+        &mut renderer,
+        &config,
+        &icons,
+        dark,
+        DESKTOP_WIDTH,
+        DESKTOP_HEIGHT,
+        DESKTOP_BOTTOM_MARGIN,
+        DockSample::resting(&running),
+        Some(MenuKind::Background),
+    )?;
+    bg_menu_desktop.save_png(directory.join("28-dock-bg-menu.png"))?;
 
-    tracing::info!(directory = %directory.display(), items = config.items.len(), "previews rendered");
+    // 29. Clear-glass mode (`frosted_glass = false`, synced with `13-native-dark`).
+    let mut fallback_config = config.clone();
+    fallback_config.appearance.frosted_glass = false;
+    let (fallback_desktop, _) = host.render_desktop_scene(
+        &mut renderer,
+        &fallback_config,
+        &icons,
+        dark,
+        DESKTOP_WIDTH,
+        DESKTOP_HEIGHT,
+        DESKTOP_BOTTOM_MARGIN,
+        DockSample {
+            hover_index: Some(hover_index),
+            cursor_offset: Point::default(),
+            tooltip: false,
+            drag: None,
+            running: &running,
+            unresolved: None,
+            error: None,
+            motion: MotionSample::SettledHover,
+        },
+        None,
+    )?;
+    fallback_desktop.save_png(directory.join("29-dock-fallback-dark.png"))?;
+
+    // Motion & launch showcase gallery.
+    render_motion_gallery(
+        directory,
+        &mut host,
+        &mut renderer,
+        &config,
+        &icons,
+        dark,
+        &running,
+        hover_index,
+    )?;
+
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_motion_gallery(
     directory: &Path,
+    host: &mut PreviewStageHost,
+    renderer: &mut Renderer,
     config: &DockConfig,
     icons: &IconMap,
     theme: ResolvedTheme,
-    renderer: &mut Renderer,
+    running: &[u32],
+    hover_index: usize,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let palette = palette_for(config, theme);
     let hover_cases = [
-        (HoverPreset::GlideZoom, "15-motion-glide-zoom.png"),
-        (HoverPreset::Bounce, "16-motion-bounce.png"),
-        (HoverPreset::Wave, "17-motion-wave.png"),
-        (HoverPreset::FluidPress, "18-motion-fluid-press.png"),
-        (HoverPreset::Glow, "19-motion-glow.png"),
-        (HoverPreset::Perspective, "20-motion-perspective.png"),
+        (
+            HoverPreset::GlideZoom,
+            MotionSample::SettledHover,
+            Point::default(),
+            "15-motion-glide-zoom.png",
+            "Glide Zoom · 顺滑放大",
+        ),
+        (
+            HoverPreset::Bounce,
+            MotionSample::HoverFrames(15),
+            Point::default(),
+            "16-motion-bounce.png",
+            "Bounce · 轻弹跃升",
+        ),
+        (
+            HoverPreset::Wave,
+            MotionSample::HoverFrames(7),
+            Point::new(0.28, 0.0),
+            "17-motion-wave.png",
+            "Wave · 相邻波浪联动",
+        ),
+        (
+            HoverPreset::FluidPress,
+            MotionSample::Press(0.08),
+            Point::default(),
+            "18-motion-fluid-press.png",
+            "Fluid Press · 按压下沉回弹",
+        ),
+        (
+            HoverPreset::Glow,
+            MotionSample::SettledHover,
+            Point::default(),
+            "19-motion-glow.png",
+            "Glow · 悬浮光晕",
+        ),
+        (
+            HoverPreset::Perspective,
+            MotionSample::SettledHover,
+            Point::new(0.32, -0.22),
+            "20-motion-perspective.png",
+            "Perspective · 3D 透视倾斜",
+        ),
     ];
-    for (preset, name) in hover_cases {
+
+    let metrics = Metrics::new(
+        &config.appearance,
+        &config.behavior,
+        &config.motion,
+        PREVIEW_SCALE,
+    );
+
+    for (preset, sample_mode, offset_ratio, filename, title) in hover_cases {
         let mut preset_config = config.clone();
         preset_config.motion.hover_preset = preset;
-        preset_config.motion.launch_preset = LaunchPreset::GlideLaunch;
-        if let Some(dock) = build_motion_dock(renderer, &preset_config, icons, theme, None) {
-            let desktop = compose(&dock, theme)?;
-            desktop.save_png(directory.join(name))?;
-        }
+        let cursor_offset =
+            Point::new(metrics.icon * offset_ratio.x, metrics.icon * offset_ratio.y);
+        let (mut desktop, _) = host.render_desktop_scene(
+            renderer,
+            &preset_config,
+            icons,
+            theme,
+            MOTION_WIDTH,
+            MOTION_HEIGHT,
+            MOTION_BOTTOM_MARGIN,
+            DockSample {
+                hover_index: Some(hover_index),
+                cursor_offset,
+                tooltip: false,
+                drag: None,
+                running,
+                unresolved: None,
+                error: None,
+                motion: sample_mode,
+            },
+            None,
+        )?;
+        draw_stage_badge(
+            &mut desktop,
+            renderer.fonts(),
+            "HOVER PRESET",
+            title,
+            theme,
+            palette.accent,
+            PREVIEW_SCALE,
+        );
+        desktop.save_png(directory.join(filename))?;
     }
 
     let launch_cases = [
-        (LaunchPreset::GlideLaunch, 0.100, "21-launch-glide.png"),
+        (
+            LaunchPreset::GlideLaunch,
+            0.100,
+            "21-launch-glide.png",
+            "Glide Launch · 100 ms",
+        ),
         (
             LaunchPreset::TripleBounce,
             0.100,
             "22-launch-triple-bounce.png",
+            "Triple Bounce · 100 ms",
         ),
-        (LaunchPreset::RippleLaunch, 0.220, "23-launch-ripple.png"),
-        (LaunchPreset::PulseLaunch, 0.130, "24-launch-pulse.png"),
+        (
+            LaunchPreset::RippleLaunch,
+            0.105,
+            "23-launch-ripple.png",
+            "Ripple Launch · 105 ms",
+        ),
+        (
+            LaunchPreset::PulseLaunch,
+            0.130,
+            "24-launch-pulse.png",
+            "Pulse Launch · 130 ms",
+        ),
     ];
-    for (preset, elapsed, name) in launch_cases {
+
+    for (preset, elapsed, filename, title) in launch_cases {
         let mut preset_config = config.clone();
         preset_config.motion.hover_preset = HoverPreset::GlideZoom;
         preset_config.motion.launch_preset = preset;
-        if let Some(dock) = build_motion_dock(renderer, &preset_config, icons, theme, Some(elapsed))
-        {
-            let desktop = compose(&dock, theme)?;
-            desktop.save_png(directory.join(name))?;
-        }
+        let (mut desktop, _) = host.render_desktop_scene(
+            renderer,
+            &preset_config,
+            icons,
+            theme,
+            MOTION_WIDTH,
+            MOTION_HEIGHT,
+            MOTION_BOTTOM_MARGIN,
+            DockSample {
+                hover_index: Some(hover_index),
+                cursor_offset: Point::default(),
+                tooltip: false,
+                drag: None,
+                running: &[],
+                unresolved: None,
+                error: None,
+                motion: MotionSample::Launch(elapsed),
+            },
+            None,
+        )?;
+        draw_stage_badge(
+            &mut desktop,
+            renderer.fonts(),
+            "LAUNCH PRESET",
+            title,
+            theme,
+            palette.motion_accent,
+            PREVIEW_SCALE,
+        );
+        desktop.save_png(directory.join(filename))?;
     }
+
     Ok(())
 }
 
-/// Renders one deterministic motion frame through the live engine.
+/// Manages optional live DWM window presentation + cached theme wallpapers.
 ///
-/// `launch_elapsed` selects a launch snapshot; `None` renders the hover preset
-/// at its settled peak.
-fn build_motion_dock(
+/// Field order matters: `presenter` drops BEFORE `stage` so DirectComposition
+/// detaches from `dock_hwnd` prior to `DestroyWindow`.
+struct LiveSession {
+    presenter: DockPresenter,
+    stage: LivePreviewStage,
+}
+
+struct PreviewStageHost {
+    live: Option<LiveSession>,
+    dark_desktop: Pixmap,
+    light_desktop: Pixmap,
+    dark_motion: Pixmap,
+}
+
+impl PreviewStageHost {
+    fn new() -> Result<Self, Box<dyn std::error::Error>> {
+        let dark_desktop =
+            resolve_theme_wallpaper(DESKTOP_WIDTH, DESKTOP_HEIGHT, ResolvedTheme::Dark)
+                .ok_or("failed to build dark preview wallpaper")?;
+        let light_desktop =
+            resolve_theme_wallpaper(DESKTOP_WIDTH, DESKTOP_HEIGHT, ResolvedTheme::Light)
+                .ok_or("failed to build light preview wallpaper")?;
+        let dark_motion = resolve_theme_wallpaper(MOTION_WIDTH, MOTION_HEIGHT, ResolvedTheme::Dark)
+            .ok_or("failed to build motion preview wallpaper")?;
+
+        let live = match LivePreviewStage::new() {
+            Ok(stage) => {
+                if stage.fits_canvas(DESKTOP_WIDTH, DESKTOP_HEIGHT)
+                    && stage.fits_canvas(MOTION_WIDTH, MOTION_HEIGHT)
+                {
+                    match DockPresenter::new(stage.dock_hwnd()) {
+                        Ok(presenter) => {
+                            tracing::info!(
+                                "Using live Windows DWM GlassBackdrop + DockPresenter capture"
+                            );
+                            Some(LiveSession { presenter, stage })
+                        }
+                        Err(error) => {
+                            tracing::warn!(%error, "DockPresenter unavailable; using offscreen preview fallback");
+                            None
+                        }
+                    }
+                } else {
+                    tracing::warn!(
+                        "Monitor work area smaller than preview canvas; using offscreen preview fallback"
+                    );
+                    None
+                }
+            }
+            Err(error) => {
+                tracing::warn!(%error, "LivePreviewStage unavailable; using offscreen preview fallback");
+                None
+            }
+        };
+
+        Ok(Self {
+            live,
+            dark_desktop,
+            light_desktop,
+            dark_motion,
+        })
+    }
+
+    fn wallpaper_for(&self, width: u32, height: u32, theme: ResolvedTheme) -> Pixmap {
+        if width == DESKTOP_WIDTH && height == DESKTOP_HEIGHT {
+            return match theme {
+                ResolvedTheme::Dark => self.dark_desktop.clone(),
+                ResolvedTheme::Light => self.light_desktop.clone(),
+            };
+        }
+        if width == MOTION_WIDTH && height == MOTION_HEIGHT && theme == ResolvedTheme::Dark {
+            return self.dark_motion.clone();
+        }
+        resolve_theme_wallpaper(width, height, theme)
+            .unwrap_or_else(|| Pixmap::new(width.max(1), height.max(1)).expect("pixmap"))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_desktop_scene(
+        &mut self,
+        renderer: &mut Renderer,
+        config: &DockConfig,
+        icons: &IconMap,
+        theme: ResolvedTheme,
+        width: u32,
+        height: u32,
+        bottom_margin: u32,
+        sample: DockSample<'_>,
+        menu_kind: Option<MenuKind>,
+    ) -> Result<(Pixmap, FrostedDockPlacement), Box<dyn std::error::Error>> {
+        let prepared = prepare_dock_sample(renderer, config, icons, theme, sample)
+            .ok_or("failed to prepare dock frame")?;
+        let placement =
+            placement_for_dock_base(width, height, bottom_margin, prepared.geometry.dock_base);
+
+        let prepared_menu = menu_kind.and_then(|kind| {
+            build_menu_overlay(
+                renderer, &prepared, &placement, config, theme, width, height, kind,
+            )
+        });
+
+        let backdrop = self.wallpaper_for(width, height, theme);
+
+        if let Some(live) = &mut self.live {
+            let frosted = config.appearance.frosted_glass;
+            let glass = frosted.then(|| StageGlassSpec {
+                x: placement.dock_rect.x.round() as i32,
+                y: placement.dock_rect.y.round() as i32,
+                width: placement.dock_rect.width.round().max(1.0) as u32,
+                height: placement.dock_rect.height.round().max(1.0) as u32,
+                radius: prepared.geometry.radius,
+                dark: theme == ResolvedTheme::Dark,
+                opacity: config.appearance.opacity,
+                scale: PREVIEW_SCALE,
+            });
+            let menu_overlay = prepared_menu.as_ref().map(|menu| StageMenuOverlay {
+                x: menu.origin_x,
+                y: menu.origin_y,
+                width: menu.frame.pixmap.width(),
+                height: menu.frame.pixmap.height(),
+                rgba: menu.frame.pixmap.data(),
+            });
+
+            let arranged = live.stage.prepare_stage(StageArrangeSpec {
+                canvas_width: width,
+                canvas_height: height,
+                wallpaper_rgba: backdrop.data(),
+                dock_x: placement.origin_x,
+                dock_y: placement.origin_y,
+                dock_width: prepared.frame.width,
+                dock_height: prepared.frame.height,
+                glass,
+                menu: menu_overlay,
+            });
+
+            if let Err(error) = arranged {
+                tracing::warn!(%error, "live stage arrangement failed; switching to offscreen fallback");
+                live.presenter.detach();
+                self.live = None;
+            } else {
+                let mut presented = false;
+                for _ in 0..8 {
+                    match live.presenter.present(
+                        renderer,
+                        &prepared.frame,
+                        config.appearance.gpu_acceleration,
+                    ) {
+                        Submission::Presented => {
+                            presented = true;
+                            break;
+                        }
+                        Submission::Busy => {
+                            std::thread::sleep(Duration::from_millis(6));
+                        }
+                        Submission::Failed => break,
+                    }
+                }
+                if presented {
+                    match live.stage.flush_and_capture() {
+                        Ok(captured) => {
+                            if let Some(size) = IntSize::from_wh(captured.width, captured.height)
+                                && let Some(pixmap) = Pixmap::from_vec(captured.rgba, size)
+                            {
+                                return Ok((pixmap, placement));
+                            }
+                        }
+                        Err(error) => {
+                            tracing::warn!(%error, "live DWM capture failed; switching to offscreen fallback");
+                            live.presenter.detach();
+                            self.live = None;
+                        }
+                    }
+                } else {
+                    tracing::warn!(
+                        "DockPresenter failed to present live preview; using offscreen fallback"
+                    );
+                    live.presenter.detach();
+                    self.live = None;
+                }
+            }
+        }
+
+        // Offline fallback (still borderless/shadowless and sharing exact geometry).
+        let dock_pixmap = renderer
+            .render_frame_reusing(&prepared.frame)
+            .ok_or("failed to render offscreen dock frame")?
+            .clone();
+        let (mut desktop, placement) = if config.appearance.frosted_glass {
+            compose_frosted_dock_over(
+                backdrop,
+                bottom_margin,
+                theme,
+                config.appearance.opacity,
+                PREVIEW_SCALE,
+                prepared.geometry.dock_base,
+                prepared.geometry.radius,
+                &dock_pixmap,
+            )
+        } else {
+            compose_fallback_dock_over(
+                backdrop,
+                bottom_margin,
+                prepared.geometry.dock_base,
+                &dock_pixmap,
+            )
+        };
+        if let Some(menu) = prepared_menu {
+            dock_render::preview::overlay(
+                &mut desktop,
+                &menu.frame.pixmap,
+                menu.origin_x,
+                menu.origin_y,
+            );
+        }
+        Ok((desktop, placement))
+    }
+}
+
+fn resolve_theme_wallpaper(width: u32, height: u32, theme: ResolvedTheme) -> Option<Pixmap> {
+    if let Some(decoded) = load_theme_wallpaper(width, height, theme == ResolvedTheme::Dark)
+        && let Some(size) = IntSize::from_wh(decoded.width, decoded.height)
+        && let Some(pixmap) = Pixmap::from_vec(decoded.rgba, size)
+    {
+        return Some(pixmap);
+    }
+    fallback_wallpaper(width, height, theme)
+}
+
+#[derive(Debug, Clone, Copy)]
+enum MenuKind {
+    Item(usize),
+    Background,
+}
+
+struct PreparedMenu {
+    frame: MenuFrame,
+    origin_x: i32,
+    origin_y: i32,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_menu_overlay(
+    renderer: &mut Renderer,
+    dock: &PreparedDock,
+    placement: &FrostedDockPlacement,
+    config: &DockConfig,
+    theme: ResolvedTheme,
+    canvas_w: u32,
+    canvas_h: u32,
+    kind: MenuKind,
+) -> Option<PreparedMenu> {
+    let (entries, hovered, anchor_x, anchor_top) = match kind {
+        MenuKind::Item(index) => {
+            let item = config.items.get(index)?;
+            let icon = dock.layout.icons.get(index)?;
+            let entries = vec![
+                MenuEntry::action("打开", MenuAction::Activate(item.id), MenuIcon::Open),
+                MenuEntry::action(
+                    "打开文件位置",
+                    MenuAction::OpenLocation(item.id),
+                    MenuIcon::Folder,
+                ),
+                MenuEntry::Separator,
+                MenuEntry::danger("从 Dock 移除", MenuAction::Remove(item.id), MenuIcon::Trash),
+            ];
+            let anchor_x = placement.origin_x as f32 + icon.center().x;
+            let anchor_top = (placement.origin_y as f32 + icon.top())
+                .min(placement.dock_rect.top())
+                - 8.0 * PREVIEW_SCALE;
+            (entries, Some(1), anchor_x, anchor_top)
+        }
+        MenuKind::Background => {
+            let entries = vec![
+                MenuEntry::action("设置...", MenuAction::OpenSettings, MenuIcon::Settings),
+                MenuEntry::action("添加开始菜单", MenuAction::AddStartWidget, MenuIcon::Start),
+                MenuEntry::action("添加分隔线", MenuAction::AddSeparator, MenuIcon::Separator),
+                MenuEntry::action(
+                    "添加商店应用...",
+                    MenuAction::AddStoreApp,
+                    MenuIcon::StoreApp,
+                ),
+                MenuEntry::Separator,
+                MenuEntry::danger("退出 Glide-Dock", MenuAction::Quit, MenuIcon::Power),
+            ];
+            let anchor_x = dock
+                .layout
+                .icons
+                .iter()
+                .rev()
+                .nth(1)
+                .map_or(placement.dock_rect.center().x, |sep| {
+                    placement.origin_x as f32 + sep.center().x
+                });
+            let anchor_top = placement.dock_rect.top() - 8.0 * PREVIEW_SCALE;
+            (entries, Some(2), anchor_x, anchor_top)
+        }
+    };
+
+    let palette = palette_for(config, theme);
+    let layout = renderer.menu_layout(&entries, PREVIEW_SCALE);
+    let frame = renderer.render_menu(&MenuScene {
+        entries: &entries,
+        layout: &layout,
+        hovered,
+        pressed: None,
+        palette,
+    })?;
+
+    let pad = 16.0 * PREVIEW_SCALE;
+    let min_x = pad - layout.bubble.left();
+    let max_x = (canvas_w as f32 - pad - layout.bubble.right()).max(min_x);
+    let min_y = pad - layout.bubble.top();
+    let max_y = (canvas_h as f32 - pad - layout.bubble.bottom()).max(min_y);
+
+    let origin_x = (anchor_x - layout.bubble.center().x)
+        .clamp(min_x, max_x)
+        .round() as i32;
+    let origin_y = (anchor_top - layout.bubble.bottom())
+        .clamp(min_y, max_y)
+        .round() as i32;
+
+    Some(PreparedMenu {
+        frame,
+        origin_x,
+        origin_y,
+    })
+}
+
+#[derive(Debug, Clone, Copy)]
+enum MotionSample {
+    Resting,
+    SettledHover,
+    HoverFrames(usize),
+    Press(f32),
+    Launch(f32),
+}
+
+struct DockSample<'a> {
+    hover_index: Option<usize>,
+    cursor_offset: Point,
+    tooltip: bool,
+    drag: Option<(usize, usize)>,
+    running: &'a [u32],
+    unresolved: Option<u32>,
+    error: Option<&'a str>,
+    motion: MotionSample,
+}
+
+impl<'a> DockSample<'a> {
+    fn resting(running: &'a [u32]) -> Self {
+        Self {
+            hover_index: None,
+            cursor_offset: Point::default(),
+            tooltip: false,
+            drag: None,
+            running,
+            unresolved: None,
+            error: None,
+            motion: MotionSample::Resting,
+        }
+    }
+}
+
+struct PreparedDock {
+    frame: DockFrame,
+    geometry: DockGeometry,
+    layout: FrameLayout,
+}
+
+fn prepare_dock_sample(
     renderer: &mut Renderer,
     config: &DockConfig,
     icons: &IconMap,
     theme: ResolvedTheme,
-    launch_elapsed: Option<f32>,
-) -> Option<Pixmap> {
-    let metrics = Metrics::new(&config.appearance, &config.behavior, &config.motion, 1.0);
-    let geometry = DockGeometry::new(config.items.len(), &metrics);
+    sample: DockSample<'_>,
+) -> Option<PreparedDock> {
+    let metrics = Metrics::new(
+        &config.appearance,
+        &config.behavior,
+        &config.motion,
+        PREVIEW_SCALE,
+    );
+    let geometry = DockGeometry::with_items(&config.items, &metrics);
     let mut engine = MotionEngine::new(MotionTuning::new(&config.behavior, &config.motion, true));
-    let running = BTreeSet::new();
-    let index = config.items.len().min(4).saturating_sub(1);
-    let mut now = 0.0;
-    let mut snapshot = engine.update(now, 0.0, &config.items, &geometry, &metrics, &running);
-
-    if let Some(target_elapsed) = launch_elapsed {
-        engine.set_pointer(0.0, None, None);
-        engine.update(0.0, 0.0, &config.items, &geometry, &metrics, &running);
-        let id = config.items.get(index)?.id;
-        engine.pointer_down(0.0, id);
-        now = 0.075;
-        engine.update(
-            now,
-            1.0 / 60.0,
-            &config.items,
-            &geometry,
-            &metrics,
-            &running,
-        );
-        engine.pointer_up(now, id);
-        engine.update(now, 0.0, &config.items, &geometry, &metrics, &running);
-        engine.begin_launch(now, id, true);
-        while now < 0.075 + target_elapsed {
-            now += 1.0 / 60.0;
-            snapshot = engine.update(
-                now,
-                1.0 / 60.0,
-                &config.items,
-                &geometry,
-                &metrics,
-                &running,
-            );
-        }
-    } else {
-        let cursor = Point::new(
-            geometry.slot_centers().get(index).copied()?,
-            geometry.content_base.center().y,
-        );
-        engine.set_pointer(0.0, Some(cursor), Some(index));
-        let frames = if config.motion.hover_preset == HoverPreset::Wave {
-            7
-        } else {
-            30
-        };
-        for _ in 0..frames {
-            now += 1.0 / 60.0;
-            snapshot = engine.update(
-                now,
-                1.0 / 60.0,
-                &config.items,
-                &geometry,
-                &metrics,
-                &running,
-            );
-        }
+    let mut running_set = BTreeSet::new();
+    for id in sample.running {
+        running_set.insert(*id);
     }
 
-    let layout = FrameLayout::compute(&geometry, &metrics, &snapshot.layout_scales);
-    let mut state = DockState::default();
-    if launch_elapsed.is_none() {
-        state.hovered = Some(index);
-        state.cursor = Some(Point::new(
-            geometry.slot_centers().get(index).copied()?,
-            geometry.content_base.center().y,
-        ));
-        if let Some(item) = config.items.first() {
-            state.running.insert(item.id);
-        }
+    let cursor = sample.hover_index.and_then(|index| {
+        geometry.slot_centers().get(index).map(|center| {
+            Point::new(
+                *center + sample.cursor_offset.x,
+                geometry.content_base.center().y + sample.cursor_offset.y,
+            )
+        })
+    });
+
+    let snapshot = sample_motion(
+        &mut engine,
+        config,
+        &geometry,
+        &metrics,
+        &running_set,
+        sample.hover_index,
+        cursor,
+        sample.motion,
+    );
+
+    let mut layout = FrameLayout::compute(&geometry, &metrics, &snapshot.layout_scales);
+    let frosted = config.appearance.frosted_glass;
+    layout.dock = geometry.dock_base;
+
+    let mut state = DockState {
+        cursor,
+        hovered: sample.hover_index,
+        running: running_set,
+        ..DockState::default()
+    };
+    if let Some(id) = sample.unresolved {
+        state.unresolved.insert(id);
     }
+    if sample.tooltip {
+        state.tooltip.index = sample.hover_index;
+        state.tooltip.progress = 1.0;
+    }
+
+    let drag = sample.drag.and_then(|(index, target_logical)| {
+        let icon = layout.icons.get(index)?;
+        let insertion =
+            dock_core::insertion_x_excluding(&layout.icons, index, target_logical, geometry.gap);
+        Some(DragVisual {
+            index,
+            cursor: Point::new(
+                icon.center().x + 22.0 * PREVIEW_SCALE,
+                layout.dock.top() - 18.0 * PREVIEW_SCALE,
+            ),
+            grab_dx: 16.0 * PREVIEW_SCALE,
+            insertion_x: insertion,
+            active: true,
+        })
+    });
 
     let scene = DockScene {
         config,
@@ -370,86 +1042,530 @@ fn build_motion_dock(
         state: &state,
         palette: palette_for(config, theme),
         icons,
-        native_glass: false,
-        tooltip_progress: 0.0,
+        native_glass: frosted,
+        tooltip_progress: if sample.tooltip { 1.0 } else { 0.0 },
         hover_progress: snapshot.hover_progress,
-        error: None,
-        error_progress: 0.0,
-        drag: None,
+        error: sample.error,
+        error_progress: if sample.error.is_some() { 1.0 } else { 0.0 },
+        drag,
     };
-    renderer.render_dock(&scene)
+
+    let frame = renderer.prepare_frame(&scene, None);
+    Some(PreparedDock {
+        frame,
+        geometry,
+        layout,
+    })
 }
 
-fn build_error_dock(
-    renderer: &mut Renderer,
+#[allow(clippy::too_many_arguments)]
+fn sample_motion(
+    engine: &mut MotionEngine,
     config: &DockConfig,
-    icons: &IconMap,
-    theme: ResolvedTheme,
+    geometry: &DockGeometry,
+    metrics: &Metrics,
+    running: &BTreeSet<u32>,
+    hover_index: Option<usize>,
+    cursor: Option<Point>,
+    mode: MotionSample,
+) -> MotionSnapshot {
+    let dt = 1.0 / 60.0;
+    let mut now = 0.0;
+    let mut snapshot = engine.update(now, 0.0, &config.items, geometry, metrics, running);
+
+    match mode {
+        MotionSample::Resting => {}
+        MotionSample::SettledHover => {
+            engine.set_pointer(0.0, cursor, hover_index);
+            for _ in 0..45 {
+                now += dt;
+                snapshot = engine.update(now, dt, &config.items, geometry, metrics, running);
+            }
+        }
+        MotionSample::HoverFrames(frames) => {
+            engine.set_pointer(0.0, cursor, hover_index);
+            for _ in 0..frames.max(1) {
+                now += dt;
+                snapshot = engine.update(now, dt, &config.items, geometry, metrics, running);
+            }
+        }
+        MotionSample::Press(target_elapsed) => {
+            if let Some(index) = hover_index
+                && let Some(item) = config.items.get(index)
+            {
+                engine.set_pointer(0.0, cursor, Some(index));
+                engine.pointer_down(0.0, item.id);
+                while now < target_elapsed {
+                    now += dt;
+                    snapshot = engine.update(now, dt, &config.items, geometry, metrics, running);
+                }
+            }
+        }
+        MotionSample::Launch(target_elapsed) => {
+            if let Some(index) = hover_index
+                && let Some(item) = config.items.get(index)
+            {
+                engine.set_pointer(0.0, None, None);
+                engine.update(0.0, 0.0, &config.items, geometry, metrics, running);
+                let id = item.id;
+                engine.pointer_down(0.0, id);
+                now = 0.075;
+                engine.update(now, dt, &config.items, geometry, metrics, running);
+                engine.pointer_up(now, id);
+                engine.update(now, 0.0, &config.items, geometry, metrics, running);
+                engine.begin_launch(now, id, true);
+                while now < 0.075 + target_elapsed {
+                    now += dt;
+                    snapshot = engine.update(now, dt, &config.items, geometry, metrics, running);
+                }
+            }
+        }
+    }
+
+    snapshot
+}
+
+fn crop_around_dock(
+    desktop: &Pixmap,
+    placement: &FrostedDockPlacement,
+    width: u32,
+    height: u32,
+    above_dock_px: i32,
 ) -> Option<Pixmap> {
-    let mut config = config.clone();
+    let dock = placement.dock_rect;
+    let w = width.min(desktop.width());
+    let h = height.min(desktop.height());
+    let x = ((dock.center().x - w as f32 / 2.0).round() as i32)
+        .clamp(0, (desktop.width().saturating_sub(w)) as i32);
+    let y = ((dock.top().round() as i32 - above_dock_px).max(0))
+        .min((desktop.height().saturating_sub(h)) as i32);
+    crop_pixmap(desktop, x, y, w, h)
+}
+
+enum SlotCandidate<'a> {
+    Shortcut(&'a [&'a str]),
+    StoreAumid(&'a [&'a str]),
+    Path(&'a [&'a str]),
+}
+
+struct AppSlotSpec<'a> {
+    default_name: &'a str,
+    fallback_path: &'a str,
+    fallback_icon: ShowcaseIcon,
+    candidates: &'a [SlotCandidate<'a>],
+}
+
+/// Discovers curated modern apps installed on this machine (Taskbar/Start Menu
+/// `.lnk`, `AppsFolder` packaged apps, and standard install paths) and falls back
+/// cleanly per-slot to freeform modern vector icons when absent or blocky.
+fn build_auto_modern_dock() -> (DockConfig, IconMap) {
+    let shortcuts = enumerate_shortcut_candidates();
+    let store_apps = scan_store_apps().unwrap_or_default();
+
+    let slots: &[AppSlotSpec<'_>] = &[
+        AppSlotSpec {
+            default_name: "文件资源管理器",
+            fallback_path: "C:\\Showcase\\files.exe",
+            fallback_icon: ShowcaseIcon::Files,
+            candidates: &[SlotCandidate::Path(&["C:\\Windows\\explorer.exe"])],
+        },
+        AppSlotSpec {
+            default_name: "Microsoft Edge",
+            fallback_path: "C:\\Showcase\\browser.exe",
+            fallback_icon: ShowcaseIcon::Browser,
+            candidates: &[
+                SlotCandidate::Shortcut(&["microsoft edge"]),
+                SlotCandidate::Path(&[
+                    "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
+                    "C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe",
+                ]),
+            ],
+        },
+        AppSlotSpec {
+            default_name: "Google Chrome",
+            fallback_path: "C:\\Showcase\\photos.exe",
+            fallback_icon: ShowcaseIcon::Photos,
+            candidates: &[
+                SlotCandidate::Shortcut(&["google chrome", "mozilla firefox"]),
+                SlotCandidate::Path(&[
+                    "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+                    "C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe",
+                    "%LOCALAPPDATA%\\Google\\Chrome\\Application\\chrome.exe",
+                ]),
+                SlotCandidate::Shortcut(&["everything"]),
+            ],
+        },
+        AppSlotSpec {
+            default_name: "终端",
+            fallback_path: "C:\\Showcase\\terminal.exe",
+            fallback_icon: ShowcaseIcon::Terminal,
+            candidates: &[
+                SlotCandidate::StoreAumid(&["microsoft.windowsterminal"]),
+                SlotCandidate::Shortcut(&["windows terminal", "wezterm", "alacritty"]),
+            ],
+        },
+        AppSlotSpec {
+            default_name: "开发工具",
+            fallback_path: "C:\\Showcase\\code.exe",
+            fallback_icon: ShowcaseIcon::Code,
+            candidates: &[
+                SlotCandidate::Shortcut(&["visual studio code", "cursor", "visual studio"]),
+                SlotCandidate::Path(&[
+                    "%LOCALAPPDATA%\\Programs\\Microsoft VS Code\\Code.exe",
+                    "C:\\Program Files\\Microsoft VS Code\\Code.exe",
+                ]),
+                SlotCandidate::Shortcut(&["word", "obsidian", "notion"]),
+            ],
+        },
+        AppSlotSpec {
+            default_name: "音乐",
+            fallback_path: "C:\\Showcase\\music.exe",
+            fallback_icon: ShowcaseIcon::Music,
+            candidates: &[
+                SlotCandidate::Shortcut(&[
+                    "网易云音乐",
+                    "spotify",
+                    "qq音乐",
+                    "微信",
+                    "wechat",
+                    "qq",
+                    "discord",
+                ]),
+                SlotCandidate::StoreAumid(&["spotifyab", "applemusic"]),
+            ],
+        },
+        AppSlotSpec {
+            default_name: "应用与工具",
+            fallback_path: "C:\\Showcase\\notes.exe",
+            fallback_icon: ShowcaseIcon::Notes,
+            candidates: &[
+                SlotCandidate::Shortcut(&["steam", "epic games launcher", "clash verge"]),
+                SlotCandidate::StoreAumid(&["microsoft.windows.photos", "microsoft.windowsstore"]),
+                SlotCandidate::Shortcut(&["powerpoint", "excel"]),
+            ],
+        },
+    ];
+
+    let settings_slot = AppSlotSpec {
+        default_name: "设置",
+        fallback_path: "C:\\Showcase\\settings.exe",
+        fallback_icon: ShowcaseIcon::Settings,
+        candidates: &[SlotCandidate::StoreAumid(&["microsoft.windowsstore"])],
+    };
+
+    let mut config = DockConfig::default();
+    let mut icons = IconMap::new();
+    icons.set_capacity(16);
+    let mut used_targets = BTreeSet::new();
+
+    let start_id = config.allocate_id();
+    config
+        .items
+        .push(DockItem::widget(start_id, "开始菜单", "start_menu"));
+    let sep_left = config.allocate_id();
+    config.items.push(DockItem::separator(sep_left));
+
+    for spec in slots {
+        push_resolved_slot(
+            spec,
+            &shortcuts,
+            &store_apps,
+            &mut used_targets,
+            &mut config,
+            &mut icons,
+        );
+    }
+
+    let sep_right = config.allocate_id();
+    config.items.push(DockItem::separator(sep_right));
+
+    // Reserve the right utility slot for Settings (modern vector gear unless
+    // user-customizable freeform settings icon is resolved).
+    push_resolved_slot(
+        &settings_slot,
+        &[],
+        &[],
+        &mut used_targets,
+        &mut config,
+        &mut icons,
+    );
+
+    (config, icons)
+}
+
+fn push_resolved_slot(
+    spec: &AppSlotSpec<'_>,
+    shortcuts: &[ShortcutCandidate],
+    store_apps: &[StoreApp],
+    used_targets: &mut BTreeSet<String>,
+    config: &mut DockConfig,
+    icons: &mut IconMap,
+) {
+    for candidate in spec.candidates {
+        match candidate {
+            SlotCandidate::Shortcut(keywords) => {
+                for keyword in *keywords {
+                    if let Some(matched) = find_shortcut(shortcuts, keyword) {
+                        let shortcut_str = matched.shortcut_path.to_string_lossy().to_string();
+                        let entry = resolve(&shortcut_str);
+                        let dedup_key = entry.target_path.to_ascii_lowercase();
+                        if used_targets.contains(&dedup_key) {
+                            continue;
+                        }
+                        if let Some(pixmap) = extract_usable_icon_for_entry(
+                            &entry.target_path,
+                            entry.shortcut_path.as_deref(),
+                            entry.launch_type,
+                        ) {
+                            used_targets.insert(dedup_key);
+                            let id = config.allocate_id();
+                            let mut item = entry.into_item(id);
+                            item.display_name = matched.display_name.clone();
+                            config.items.push(item);
+                            icons.insert(id, pixmap);
+                            return;
+                        }
+                    }
+                }
+            }
+            SlotCandidate::StoreAumid(keywords) => {
+                for keyword in *keywords {
+                    if let Some(app) = store_apps
+                        .iter()
+                        .find(|a| a.aumid.to_ascii_lowercase().contains(keyword))
+                    {
+                        let dedup_key = app.aumid.to_ascii_lowercase();
+                        if used_targets.contains(&dedup_key) {
+                            continue;
+                        }
+                        if let Some(pixmap) =
+                            extract_usable_icon_for_entry(&app.aumid, None, LaunchType::PackagedApp)
+                        {
+                            used_targets.insert(dedup_key);
+                            let id = config.allocate_id();
+                            let item = dock_platform_windows::ResolvedEntry::packaged_app(
+                                app.display_name.clone(),
+                                app.aumid.clone(),
+                            )
+                            .into_item(id);
+                            config.items.push(item);
+                            icons.insert(id, pixmap);
+                            return;
+                        }
+                    }
+                }
+            }
+            SlotCandidate::Path(raw_paths) => {
+                for raw in *raw_paths {
+                    let expanded = expand_environment(raw);
+                    if !Path::new(&expanded).exists() {
+                        continue;
+                    }
+                    let dedup_key = expanded.to_ascii_lowercase();
+                    if used_targets.contains(&dedup_key) {
+                        continue;
+                    }
+                    let mut entry = resolve(&expanded);
+                    if entry.target_path.ends_with("explorer.exe") {
+                        entry.display_name = spec.default_name.to_string();
+                    }
+                    if let Some(pixmap) = extract_usable_icon_for_entry(
+                        &entry.target_path,
+                        entry.shortcut_path.as_deref(),
+                        entry.launch_type,
+                    ) {
+                        used_targets.insert(dedup_key);
+                        let id = config.allocate_id();
+                        let item = entry.into_item(id);
+                        config.items.push(item);
+                        icons.insert(id, pixmap);
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    // Slot not installed or icon unsuitable: use modern freeform fallback icon.
     let id = config.allocate_id();
-    config.items.push(dock_core::DockItem {
+    config.items.push(DockItem::application(
         id,
-        kind: dock_core::ItemKind::File,
+        spec.default_name,
+        spec.fallback_path,
+    ));
+    if let Some(pixmap) = render_showcase_icon(spec.fallback_icon, 256) {
+        icons.insert(id, pixmap);
+    }
+}
+
+fn find_shortcut<'a>(
+    shortcuts: &'a [ShortcutCandidate],
+    keyword: &str,
+) -> Option<&'a ShortcutCandidate> {
+    let needle = keyword.to_ascii_lowercase();
+    let is_noise = |name_lower: &str| {
+        name_lower.contains("installer")
+            || name_lower.contains("uninstall")
+            || name_lower.contains("updater")
+            || name_lower.contains("blend")
+    };
+    shortcuts
+        .iter()
+        .find(|s| {
+            let name = s.display_name.to_ascii_lowercase();
+            name == needle && !is_noise(&name)
+        })
+        .or_else(|| {
+            shortcuts.iter().find(|s| {
+                let name = s.display_name.to_ascii_lowercase();
+                name.contains(&needle) && !is_noise(&name)
+            })
+        })
+}
+
+fn extract_usable_icon_for_entry(
+    target_path: &str,
+    shortcut_path: Option<&str>,
+    launch_type: LaunchType,
+) -> Option<Pixmap> {
+    let mut candidates = Vec::new();
+    if launch_type == LaunchType::PackagedApp {
+        let aumid = target_path.trim();
+        if !aumid.is_empty() {
+            candidates.push(format!("shell:AppsFolder\\{aumid}"));
+        }
+    } else {
+        if let Some(shortcut) = shortcut_path
+            && !shortcut.trim().is_empty()
+        {
+            candidates.push(shortcut.to_string());
+        }
+        if !target_path.trim().is_empty() {
+            candidates.push(target_path.to_string());
+        }
+    }
+
+    for path in candidates {
+        if let Ok(image) = extract_icon(&path, 256)
+            && is_usable_real_icon(&image)
+            && let Some(pixmap) = icon_to_pixmap(image)
+        {
+            return Some(pixmap);
+        }
+    }
+    None
+}
+
+fn is_usable_real_icon(image: &IconImage) -> bool {
+    if image.width < 48 || image.height < 48 {
+        return false;
+    }
+    let w = image.width as usize;
+    let h = image.height as usize;
+    let total = w * h;
+    let (pixels, _) = image.rgba.as_chunks::<4>();
+    if pixels.len() < total {
+        return false;
+    }
+    let visible = pixels.iter().filter(|px| px[3] > 32).count();
+    if visible * 10 < total {
+        return false;
+    }
+    // Reject sharp unrounded legacy full-bleed square tiles where all 4 outer
+    // corners are opaque. Modern freeform and rounded icons keep transparent corners.
+    let corners = [(0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1)];
+    let all_corners_opaque = corners.iter().all(|&(cx, cy)| pixels[cy * w + cx][3] > 200);
+    !all_corners_opaque
+}
+
+fn running_ids(config: &DockConfig) -> Vec<u32> {
+    config
+        .items
+        .iter()
+        .filter(|item| item.kind == ItemKind::Application)
+        .take(4)
+        .map(|item| item.id)
+        .collect()
+}
+
+fn primary_hover_index(config: &DockConfig) -> usize {
+    let apps: Vec<usize> = config
+        .items
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| item.kind == ItemKind::Application)
+        .map(|(index, _)| index)
+        .collect();
+    apps.get(3).or_else(|| apps.first()).copied().unwrap_or(0)
+}
+
+fn secondary_hover_index(config: &DockConfig) -> usize {
+    let apps: Vec<usize> = config
+        .items
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| item.kind == ItemKind::Application)
+        .map(|(index, _)| index)
+        .collect();
+    apps.get(1).or_else(|| apps.first()).copied().unwrap_or(0)
+}
+
+fn logical_drag_target(config: &DockConfig, drag_index: usize) -> usize {
+    if drag_index > 0
+        && config
+            .items
+            .get(drag_index - 1)
+            .is_some_and(|item| item.kind == ItemKind::Application)
+    {
+        drag_index - 1
+    } else {
+        drag_index
+    }
+}
+
+fn make_error_config(base: &DockConfig) -> Option<(DockConfig, u32, usize)> {
+    let mut config = base.clone();
+    let target_index = config
+        .items
+        .iter()
+        .rposition(|item| item.kind == ItemKind::Application && item.display_name != "设置")?;
+    let id = config.allocate_id();
+    config.items[target_index] = DockItem {
+        id,
+        kind: ItemKind::File,
+        launch_type: LaunchType::File,
         display_name: "损坏的快捷方式".to_string(),
         target_path: "C:\\ProgramData\\Missing\\broken-app.exe".to_string(),
-        ..dock_core::DockItem::default()
-    });
-    let metrics = Metrics::new(&config.appearance, &config.behavior, &config.motion, 1.0);
-    let geometry = DockGeometry::new(config.items.len(), &metrics);
-    let index = config.items.len() - 1;
-    let cursor = Point::new(
-        geometry.slot_centers()[index],
-        geometry.content_base.center().y,
-    );
-    let mut state = DockState {
-        cursor: Some(cursor),
-        hovered: Some(index),
-        unresolved: std::iter::once(id).collect(),
-        running: std::iter::once(config.items[0].id).collect(),
-        ..DockState::default()
+        ..DockItem::default()
     };
-    state.tooltip.index = None;
-    let scales = target_scales(
-        config.items.len(),
-        Some(cursor),
-        &geometry,
-        &metrics,
-        &config.behavior,
-    );
-    let layout = FrameLayout::compute(&geometry, &metrics, &scales);
-    let scene = DockScene {
-        config: &config,
-        metrics: &metrics,
-        geometry: &geometry,
-        layout: &layout,
-        animations: &[],
-        state: &state,
-        palette: palette_for(&config, theme),
-        icons,
-        native_glass: false,
-        tooltip_progress: 0.0,
-        hover_progress: 1.0,
-        error: Some("无法启动「损坏的快捷方式」：系统找不到指定的文件（错误码 2）"),
-        error_progress: 1.0,
-        drag: None,
-    };
-    renderer.render_dock(&scene)
+    Some((config, id, target_index))
 }
 
-fn load_icons(config: &DockConfig) -> IconMap {
+fn load_system_icons(config: &DockConfig) -> IconMap {
     let mut icons = IconMap::new();
+    icons.set_capacity(config.items.len().max(16));
     for item in &config.items {
-        let mut candidates: Vec<String> = Vec::new();
-        if let Some(shortcut) = &item.shortcut_path {
-            candidates.push(shortcut.clone());
+        if item.kind == ItemKind::Separator || item.kind == ItemKind::Widget {
+            continue;
         }
-        candidates.push(item.target_path.clone());
+        let mut candidates: Vec<String> = Vec::new();
+        if item.launch_type == LaunchType::PackagedApp {
+            let aumid = item.target_path.trim();
+            if !aumid.is_empty() {
+                candidates.push(format!("shell:AppsFolder\\{aumid}"));
+            }
+        } else {
+            if let Some(shortcut) = &item.shortcut_path
+                && !shortcut.trim().is_empty()
+            {
+                candidates.push(shortcut.clone());
+            }
+            if !item.target_path.trim().is_empty() {
+                candidates.push(item.target_path.clone());
+            }
+        }
         let mut loaded = false;
         for path in candidates {
-            if path.trim().is_empty() {
-                continue;
-            }
             match extract_icon(&path, 256) {
                 Ok(image) => {
                     if let Some(pixmap) = icon_to_pixmap(image) {
@@ -470,7 +1586,7 @@ fn load_icons(config: &DockConfig) -> IconMap {
     icons
 }
 
-fn icon_to_pixmap(image: dock_platform_windows::IconImage) -> Option<Pixmap> {
+fn icon_to_pixmap(image: IconImage) -> Option<Pixmap> {
     let size = IntSize::from_wh(image.width, image.height)?;
     Pixmap::from_vec(image.rgba, size)
 }
@@ -479,200 +1595,124 @@ fn palette_for(config: &DockConfig, theme: ResolvedTheme) -> Palette {
     Palette::for_theme(theme).with_accent(config.appearance.accent)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn build_dock(
-    renderer: &mut Renderer,
-    config: &DockConfig,
-    icons: &IconMap,
-    theme: ResolvedTheme,
-    hover_index: Option<usize>,
-    tooltip: bool,
-    drag_index: Option<usize>,
-    running: &[u32],
-) -> Option<Pixmap> {
-    let metrics = Metrics::new(&config.appearance, &config.behavior, &config.motion, 1.0);
-    let geometry = DockGeometry::new(config.items.len(), &metrics);
-    let mut state = DockState::default();
-    let cursor = hover_index.and_then(|index| {
-        geometry
-            .slot_centers()
-            .get(index)
-            .map(|center| Point::new(*center, geometry.content_base.center().y))
-    });
-    state.cursor = cursor;
-    state.hovered = hover_index;
-    if tooltip {
-        state.tooltip.index = hover_index;
-        state.tooltip.progress = 1.0;
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preview_config_is_valid_and_includes_widget_and_separators() {
+        let (config, pairs) = preview_config();
+        let mut normalized = config.clone();
+        normalized.normalize();
+        assert_eq!(normalized.items, config.items);
+        assert!(config.appearance.frosted_glass);
+        assert_eq!(config.items[0].kind, ItemKind::Widget);
+        assert_eq!(
+            config
+                .items
+                .iter()
+                .filter(|item| item.kind == ItemKind::Separator)
+                .count(),
+            2
+        );
+        assert_eq!(pairs.len(), 8);
     }
-    for id in running {
-        state.running.insert(*id);
-    }
-    let scales = target_scales(
-        config.items.len(),
-        cursor,
-        &geometry,
-        &metrics,
-        &config.behavior,
-    );
-    let layout = FrameLayout::compute(&geometry, &metrics, &scales);
 
-    let drag = drag_index.and_then(|index| {
-        let icon = layout.icons.get(index)?;
-        let insertion = dock_core::insertion_x_excluding(&layout.icons, index, 1, geometry.gap);
-        Some(DragVisual {
-            index,
-            cursor: Point::new(icon.center().x + 24.0, layout.dock.top() - 26.0),
-            grab_dx: 18.0,
-            insertion_x: insertion,
-            active: true,
-        })
-    });
-
-    let scene = DockScene {
-        config,
-        metrics: &metrics,
-        geometry: &geometry,
-        layout: &layout,
-        animations: &[],
-        state: &state,
-        palette: palette_for(config, theme),
-        icons,
-        native_glass: false,
-        tooltip_progress: if tooltip { 1.0 } else { 0.0 },
-        hover_progress: if hover_index.is_some() { 1.0 } else { 0.0 },
-        error: None,
-        error_progress: 0.0,
-        drag,
-    };
-    renderer.render_dock(&scene)
-}
-
-fn add_menu_overlay(
-    renderer: &mut Renderer,
-    dock_pixmap: &mut Pixmap,
-    config: &DockConfig,
-    theme: ResolvedTheme,
-    index: usize,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let Some(item) = config.items.get(index) else {
-        return Ok(());
-    };
-    let entries = vec![
-        MenuEntry::action("打开", MenuAction::Activate(item.id), MenuIcon::Open),
-        MenuEntry::action(
-            "打开文件位置",
-            MenuAction::OpenLocation(item.id),
-            MenuIcon::Folder,
-        ),
-        MenuEntry::Separator,
-        MenuEntry::danger("从 Dock 移除", MenuAction::Remove(item.id), MenuIcon::Trash),
-    ];
-    let palette = palette_for(config, theme);
-    let layout = renderer.menu_layout(&entries, 1.0);
-    let Some(frame) = renderer.render_menu(&MenuScene {
-        entries: &entries,
-        layout: &layout,
-        hovered: Some(1),
-        pressed: None,
-        palette,
-    }) else {
-        return Ok(());
-    };
-
-    let metrics = Metrics::new(&config.appearance, &config.behavior, &config.motion, 1.0);
-    let geometry = DockGeometry::new(config.items.len(), &metrics);
-    let scales = target_scales(
-        config.items.len(),
-        Some(Point::new(
-            geometry.slot_centers()[index],
-            geometry.content_base.center().y,
-        )),
-        &geometry,
-        &metrics,
-        &config.behavior,
-    );
-    let frame_layout = FrameLayout::compute(&geometry, &metrics, &scales);
-    let Some(icon) = frame_layout.icons.get(index) else {
-        return Ok(());
-    };
-    let anchor_x = icon.center().x;
-    let mut anchor_bottom = icon.top().min(frame_layout.dock.top()) - 8.0;
-    let min_bottom = layout.bubble.bottom() + 2.0;
-    if anchor_bottom < min_bottom {
-        let extra_top = (min_bottom - anchor_bottom).ceil() as u32;
-        if let Some(mut taller) = Pixmap::new(dock_pixmap.width(), dock_pixmap.height() + extra_top)
-        {
-            let blit = PixmapPaint {
-                opacity: 1.0,
-                blend_mode: tiny_skia::BlendMode::SourceOver,
-                quality: FilterQuality::Nearest,
-            };
-            taller.draw_pixmap(
-                0,
-                extra_top as i32,
-                dock_pixmap.as_ref(),
-                &blit,
-                Transform::identity(),
-                None,
-            );
-            *dock_pixmap = taller;
-            anchor_bottom += extra_top as f32;
+    #[test]
+    fn auto_modern_dock_builds_valid_layout_with_icons() {
+        let (config, icons) = build_auto_modern_dock();
+        let mut normalized = config.clone();
+        normalized.normalize();
+        assert_eq!(normalized.items, config.items);
+        assert!(config.items.len() >= 10);
+        for item in &config.items {
+            if item.kind == ItemKind::Application {
+                assert!(
+                    icons.contains(item.id),
+                    "missing icon for {}",
+                    item.display_name
+                );
+            }
         }
     }
-    let max_x = (dock_pixmap.width() as f32 - layout.window.width - 2.0).max(2.0);
-    let max_y = (dock_pixmap.height() as f32 - layout.window.height - 2.0).max(2.0);
-    let x = (anchor_x - layout.bubble.center().x).clamp(2.0, max_x);
-    let y = (anchor_bottom - layout.bubble.bottom()).clamp(2.0, max_y);
 
-    let paint = PixmapPaint {
-        opacity: 1.0,
-        blend_mode: tiny_skia::BlendMode::SourceOver,
-        quality: FilterQuality::Nearest,
-    };
-    dock_pixmap.draw_pixmap(
-        x.round() as i32,
-        y.round() as i32,
-        frame.pixmap.as_ref(),
-        &paint,
-        Transform::identity(),
-        None,
-    );
-    Ok(())
-}
+    #[test]
+    fn demo_config_is_valid_and_non_empty() {
+        let config = demo_config();
+        let mut normalized = config.clone();
+        normalized.normalize();
+        assert!(!normalized.items.is_empty());
+        assert_eq!(normalized.items[0].kind, ItemKind::Widget);
+    }
 
-fn compose(dock: &Pixmap, theme: ResolvedTheme) -> Result<Pixmap, Box<dyn std::error::Error>> {
-    preview::desktop_with_dock(dock, theme, 1440, 900, 52)
-        .ok_or_else(|| "failed to compose wallpaper".into())
-}
+    #[test]
+    fn frosted_hover_preview_keeps_dock_rect_fixed_height() {
+        let (config, pairs) = preview_config();
+        let icons = build_showcase_icons(&pairs, 128);
+        let mut renderer = Renderer::with_text_backend(Arc::new(NativeText::system()));
+        let running = running_ids(&config);
+        let resting = prepare_dock_sample(
+            &mut renderer,
+            &config,
+            &icons,
+            ResolvedTheme::Dark,
+            DockSample::resting(&running),
+        )
+        .expect("resting");
+        let hovered = prepare_dock_sample(
+            &mut renderer,
+            &config,
+            &icons,
+            ResolvedTheme::Dark,
+            DockSample {
+                hover_index: Some(primary_hover_index(&config)),
+                cursor_offset: Point::default(),
+                tooltip: false,
+                drag: None,
+                running: &running,
+                unresolved: None,
+                error: None,
+                motion: MotionSample::SettledHover,
+            },
+        )
+        .expect("hovered");
+        assert_eq!(resting.layout.dock, hovered.layout.dock);
+        assert_eq!(hovered.layout.dock, hovered.geometry.dock_base);
+        let hover_icon = hovered.layout.icons[primary_hover_index(&config)];
+        assert!(hover_icon.top() < hovered.layout.dock.top());
+    }
 
-fn desktop_dock_origin(dock: &Pixmap) -> (i32, i32) {
-    (
-        ((1440i32 - dock.width() as i32) / 2).max(0),
-        (900i32 - dock.height() as i32 - 52).max(0),
-    )
-}
-
-fn crop(source: &Pixmap, x: i32, y: i32, width: u32, height: u32) -> Option<Pixmap> {
-    let width = width
-        .min(source.width().saturating_sub(x.max(0) as u32))
-        .max(1);
-    let height = height
-        .min(source.height().saturating_sub(y.max(0) as u32))
-        .max(1);
-    let mut cropped = Pixmap::new(width, height)?;
-    let paint = PixmapPaint {
-        opacity: 1.0,
-        blend_mode: tiny_skia::BlendMode::SourceOver,
-        quality: FilterQuality::Nearest,
-    };
-    cropped.draw_pixmap(
-        -x.max(0),
-        -y.max(0),
-        source.as_ref(),
-        &paint,
-        Transform::identity(),
-        None,
-    );
-    Some(cropped)
+    #[test]
+    fn clear_glass_hover_preview_keeps_dock_rect_fixed_and_borderless() {
+        let (mut config, pairs) = preview_config();
+        config.appearance.frosted_glass = false;
+        let icons = build_showcase_icons(&pairs, 128);
+        let mut renderer = Renderer::with_text_backend(Arc::new(NativeText::system()));
+        let running = running_ids(&config);
+        let hovered = prepare_dock_sample(
+            &mut renderer,
+            &config,
+            &icons,
+            ResolvedTheme::Dark,
+            DockSample {
+                hover_index: Some(primary_hover_index(&config)),
+                cursor_offset: Point::default(),
+                tooltip: false,
+                drag: None,
+                running: &running,
+                unresolved: None,
+                error: None,
+                motion: MotionSample::SettledHover,
+            },
+        )
+        .expect("hovered");
+        assert_eq!(hovered.layout.dock, hovered.geometry.dock_base);
+        assert!(hovered.frame.native_glass_dock.is_none());
+        assert!(!hovered.frame.commands.iter().any(|cmd| {
+            matches!(
+                cmd,
+                dock_render::DrawCommand::Shadow { .. } | dock_render::DrawCommand::Stroke { .. }
+            )
+        }));
+    }
 }

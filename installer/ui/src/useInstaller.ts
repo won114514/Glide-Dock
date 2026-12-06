@@ -1,20 +1,21 @@
 import { useEffect, useRef, useState } from 'react';
 import { invoke, setupWindow } from './backend';
 import type { DestinationCheck, Mode, OperationStatus, Page, Scope, SetupInfo, SetupSubPage, StartupMode, Theme } from './backend';
+import { createSmoothProgress, stepSmoothProgress } from './progressSmoothing';
+import type { SmoothProgressState } from './progressSmoothing';
 
 export type FeedbackIntent = 'info' | 'success' | 'warning' | 'error';
 export type AppSourceFilter = 'all' | 'start' | 'desktop';
 export type FontLangFilter = 'all' | 'zh' | 'en';
 
+export const CHROME_EXIT_MS = 320;
+export const PROGRESS_SETTLE_MS = 360;
+export const COMPLETION_SETTLE_MS = 220;
+
 const pageOrder: Page[] = ['location', 'setup', 'confirm'];
 const setupSubOrder: SetupSubPage[] = ['preferences', 'apps', 'fonts'];
 const errorText = (error: unknown) => error instanceof Error ? error.message : String(error);
-
-const subPageFeedback: Record<SetupSubPage, string> = {
-  preferences: '先选好外观与启动方式，这些设置安装后也能随时调整。',
-  apps: '可选：挑选要固定到 Dock 的常用应用，安装后也可随时拖放添加。',
-  fonts: '可选：按需从 Release 下载字体包，也可安装后在设置页面随时管理。',
-};
+const prefersReducedMotion = () => window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false;
 
 export function useInstaller() {
   const [info, setInfo] = useState<SetupInfo | null>(null);
@@ -31,7 +32,6 @@ export function useInstaller() {
   const [startupEnabled, setStartupEnabled] = useState(true);
   const [startupMode, setStartupMode] = useState<StartupMode>('task');
   const [desktopShortcut, setDesktopShortcut] = useState(false);
-  const [launchAfterInstall, setLaunchAfterInstall] = useState(true);
   const [selected, setSelected] = useState<Set<number>>(new Set());
   const [query, setQuery] = useState('');
   const [appSourceFilter, setAppSourceFilter] = useState<AppSourceFilter>('all');
@@ -42,20 +42,50 @@ export function useInstaller() {
   const [fontLangFilter, setFontLangFilter] = useState<FontLangFilter>('all');
   const [uninstallOpen, setUninstallOpen] = useState(false);
   const [deletePersonalData, setDeletePersonalData] = useState(false);
-  const [feedback, setFeedback] = useState<{ message: string; intent: FeedbackIntent }>({ message: '正在读取安装信息…', intent: 'info' });
+  const [feedback, setFeedback] = useState<{ message: string; intent: FeedbackIntent }>({ message: '', intent: 'info' });
   const [pending, setPending] = useState(false);
+  const [exitingChrome, setExitingChrome] = useState(false);
   const [browsing, setBrowsing] = useState(false);
   const browsingRef = useRef(false);
   const [token, setToken] = useState<string | null>(null);
   const [progress, setProgress] = useState<number | null>(null);
+  const [displayProgress, setDisplayProgress] = useState(0);
   const [phase, setPhase] = useState<'idle' | 'running' | 'complete' | 'failed'>('idle');
+  const [launchOnFinish, setLaunchOnFinish] = useState(true);
+  const [launching, setLaunching] = useState(false);
   const busyRef = useRef(false);
+  const launchingRef = useRef(false);
+  const disposedRef = useRef(false);
+  const transitionTimers = useRef<Set<number>>(new Set());
+  const smoothRef = useRef<SmoothProgressState>(createSmoothProgress(0));
+  const finishWaitersRef = useRef<(() => void)[]>([]);
   const autoStarted = useRef(false);
   const scopeRequest = useRef(0);
   const lastProgress = useRef(0);
   const busy = pending || token !== null;
   const complete = phase === 'complete';
   const canInstall = !!info?.payload_ready && info.checks.every(check => check.passed) && (mode !== 'update' || !!info.update_eligibility?.allowed);
+
+  useEffect(() => {
+    disposedRef.current = false;
+    return () => {
+      disposedRef.current = true;
+      transitionTimers.current.forEach(id => window.clearTimeout(id));
+      transitionTimers.current.clear();
+      finishWaitersRef.current.splice(0).forEach(resolve => resolve());
+    };
+  }, []);
+
+  function waitMs(ms: number): Promise<boolean> {
+    if (ms <= 0) return Promise.resolve(!disposedRef.current);
+    return new Promise(resolve => {
+      const id = window.setTimeout(() => {
+        transitionTimers.current.delete(id);
+        resolve(!disposedRef.current);
+      }, ms);
+      transitionTimers.current.add(id);
+    });
+  }
 
   useEffect(() => {
     let disposed = false;
@@ -69,10 +99,10 @@ export function useInstaller() {
       setInstallPath(result.install_directory);
       setPage(result.mode === 'update' ? 'confirm' : 'location');
       setUninstallOpen(result.mode === 'uninstall');
+      const blockedUpdate = result.mode === 'update' && !result.update_eligibility?.allowed;
       setFeedback({
-        message: result.mode === 'uninstall' ? '默认保留当前账户的设置、Dock 条目和日志。'
-          : result.mode === 'update' ? result.update_eligibility?.message ?? '无法读取版本信息。' : '请选择安装位置。',
-        intent: result.mode === 'uninstall' || (result.mode === 'update' && !result.update_eligibility?.allowed) ? 'warning' : 'info',
+        message: blockedUpdate ? result.update_eligibility?.message ?? '无法读取版本信息。' : '',
+        intent: blockedUpdate ? 'warning' : 'info',
       });
     }).catch(error => {
       if (disposed) return;
@@ -118,30 +148,95 @@ export function useInstaller() {
   }, [info, mode, phase, checking, destination.valid, canInstall]);
 
   useEffect(() => {
+    if (phase !== 'running') return;
+    let rafId = 0;
+    let lastTime = performance.now();
+    const hasToken = token !== null;
+    const reduced = prefersReducedMotion();
+
+    if (reduced) {
+      const next = stepSmoothProgress(smoothRef.current, 0, { hasToken, reducedMotion: true });
+      smoothRef.current.displayed = next;
+      setDisplayProgress(next);
+      if (smoothRef.current.completing && next >= 100) {
+        finishWaitersRef.current.splice(0).forEach(resolve => resolve());
+      }
+      return;
+    }
+
+    const tick = (now: number) => {
+      const dt = (now - lastTime) / 1000;
+      lastTime = now;
+      const next = stepSmoothProgress(smoothRef.current, dt, { hasToken, reducedMotion: false });
+      if (next !== smoothRef.current.displayed) {
+        smoothRef.current.displayed = next;
+        setDisplayProgress(next);
+      }
+      if (smoothRef.current.completing && next >= 100) {
+        finishWaitersRef.current.splice(0).forEach(resolve => resolve());
+        return;
+      }
+      rafId = window.requestAnimationFrame(tick);
+    };
+
+    rafId = window.requestAnimationFrame(tick);
+    return () => window.cancelAnimationFrame(rafId);
+  }, [phase, token]);
+
+  useEffect(() => {
     if (!token) return;
     let cancelled = false;
     let timer: number | undefined;
+    const waitForSmoothCompletion = () => {
+      if (prefersReducedMotion() || smoothRef.current.displayed >= 100) {
+        smoothRef.current.displayed = 100;
+        setDisplayProgress(100);
+        return Promise.resolve();
+      }
+      return new Promise<void>(resolve => {
+        finishWaitersRef.current.push(resolve);
+      });
+    };
     const poll = async () => {
       try {
         const status = await invoke<OperationStatus>('operation_status', { token });
         if (cancelled) return;
         const percent = status.phase === 'complete' ? 100 : Math.min(99, Math.max(lastProgress.current, status.percent));
         lastProgress.current = percent;
+        smoothRef.current.reported = Math.max(smoothRef.current.reported, percent);
+        if (status.phase === 'complete') {
+          smoothRef.current.completing = true;
+        }
         setProgress(percent);
         setFeedback({ message: status.message, intent: status.phase === 'failed' ? 'error' : status.warnings?.length ? 'warning' : status.phase === 'complete' ? 'success' : 'info' });
         if (status.phase === 'running') {
-          timer = window.setTimeout(poll, 350);
+          timer = window.setTimeout(poll, 120);
           return;
         }
         await invoke('finish_operation', { token });
         if (cancelled) return;
+        if (status.phase === 'complete') {
+          await waitForSmoothCompletion();
+          if (cancelled) return;
+          if (!prefersReducedMotion()) {
+            await new Promise<void>(resolve => {
+              timer = window.setTimeout(resolve, COMPLETION_SETTLE_MS);
+            });
+            if (cancelled) return;
+          }
+        }
         busyRef.current = false;
         setToken(null);
         setPhase(status.phase);
+        if (status.phase === 'failed') {
+          setProgress(null);
+          setDisplayProgress(0);
+          smoothRef.current = createSmoothProgress(0);
+        }
       } catch (error) {
         if (cancelled) return;
         setFeedback({ message: '正在重试读取操作状态：' + errorText(error), intent: 'warning' });
-        timer = window.setTimeout(poll, 800);
+        timer = window.setTimeout(poll, 400);
       }
     };
     void poll();
@@ -182,13 +277,8 @@ export function useInstaller() {
 
   function enterPage(next: Page, targetSubPage?: SetupSubPage) {
     setPage(next);
-    const activeSub = targetSubPage ?? subPage;
     if (targetSubPage) setSubPage(targetSubPage);
-    if (phase === 'idle') setFeedback({
-      message: next === 'setup' ? subPageFeedback[activeSub]
-        : next === 'confirm' ? '确认安装清单后即可开始。' : '请选择安装位置。',
-      intent: 'info',
-    });
+    if (phase === 'idle') setFeedback({ message: '', intent: 'info' });
   }
 
   function navigate(next: Page) {
@@ -200,7 +290,7 @@ export function useInstaller() {
   function navigateSubPage(next: SetupSubPage) {
     if (busyRef.current || page !== 'setup') return;
     setSubPage(next);
-    if (phase === 'idle') setFeedback({ message: subPageFeedback[next], intent: 'info' });
+    if (phase === 'idle') setFeedback({ message: '', intent: 'info' });
   }
 
   function nextPage() {
@@ -311,23 +401,48 @@ export function useInstaller() {
     setSelectedFonts(previous => new Set([...previous, ...visibleFonts.map(font => font.id)]));
   }
 
-  async function startOperation(command: string, args: Record<string, unknown>) {
+  async function startOperation(command: string, args: Record<string, unknown>, operationMode: Mode = mode) {
     if (busyRef.current || !info) return;
     busyRef.current = true;
     setPending(true);
-    setPhase('running');
-    setProgress(1);
-    lastProgress.current = 1;
-    setFeedback({ message: scope === 'all-users' ? '等待 Windows 管理员确认…' : '正在准备操作…', intent: 'info' });
+    setProgress(0);
+    setDisplayProgress(0);
+    lastProgress.current = 0;
+    smoothRef.current = createSmoothProgress(0);
+    const initialMessage = operationMode === 'uninstall'
+      ? '正在准备卸载…'
+      : scope === 'all-users'
+        ? '等待管理员确认…'
+        : operationMode === 'update'
+          ? '正在准备更新…'
+          : '正在准备安装…';
+    setFeedback({ message: initialMessage, intent: 'info' });
     try {
+      if (!prefersReducedMotion()) {
+        setExitingChrome(true);
+        if (!(await waitMs(CHROME_EXIT_MS))) return;
+        setExitingChrome(false);
+        setPhase('running');
+        if (!(await waitMs(PROGRESS_SETTLE_MS))) return;
+      } else {
+        setExitingChrome(false);
+        setPhase('running');
+      }
       const operation = await invoke<string>(command, args);
+      if (disposedRef.current) return;
       setToken(operation);
     } catch (error) {
+      if (disposedRef.current) return;
       busyRef.current = false;
+      setExitingChrome(false);
       setPhase('failed');
       setProgress(null);
+      setDisplayProgress(0);
+      smoothRef.current = createSmoothProgress(0);
       setFeedback({ message: errorText(error), intent: 'error' });
-    } finally { setPending(false); }
+    } finally {
+      if (!disposedRef.current) setPending(false);
+    }
   }
 
   async function beginInstall() {
@@ -336,18 +451,43 @@ export function useInstaller() {
     await startOperation('start_install', { options: {
       scope, install_directory: installPath.trim(), create_desktop_shortcut: !updating && desktopShortcut,
       enable_startup: !updating && startupEnabled, startup_mode: startupMode,
-      launch_after_install: updating || launchAfterInstall, theme,
+      launch_after_install: updating && !!info.auto_update, theme,
       selected_apps: updating ? [] : info.apps.filter((_, index) => selected.has(index)),
       selected_fonts: updating ? [] : Array.from(selectedFonts),
       update: updating,
-    }, update: updating });
+    }, update: updating }, updating ? 'update' : 'install');
   }
 
   async function beginUninstall() {
     if (busyRef.current) return;
     setUninstallOpen(false);
     setMode('uninstall');
-    await startOperation('start_uninstall', { deletePersonalData });
+    await startOperation('start_uninstall', { deletePersonalData }, 'uninstall');
+  }
+
+  async function launchAndClose() {
+    if (launchingRef.current || busyRef.current) return;
+    launchingRef.current = true;
+    setLaunching(true);
+    try {
+      await invoke('launch_installed_app');
+      await setupWindow.close();
+    } catch (error) {
+      if (!disposedRef.current) {
+        setFeedback({ message: errorText(error), intent: 'error' });
+      }
+    } finally {
+      launchingRef.current = false;
+      if (!disposedRef.current) setLaunching(false);
+    }
+  }
+
+  async function finishComplete() {
+    if (mode !== 'uninstall' && launchOnFinish) {
+      await launchAndClose();
+    } else {
+      await close();
+    }
   }
 
   async function close() { if (!busyRef.current) await setupWindow.close(); }
@@ -373,13 +513,13 @@ export function useInstaller() {
 
   return {
     info, loadError, mode, page, subPage, furthestPage, scope, installPath, destination, checking, theme, startupEnabled,
-    startupMode, desktopShortcut, launchAfterInstall, selected, query, appSourceFilter, setAppSourceFilter,
-    uninstallOpen, deletePersonalData, feedback, busy, browsing, complete, canInstall, progress, phase, visibleApps, appIcons,
+    startupMode, desktopShortcut, selected, query, appSourceFilter, setAppSourceFilter,
+    uninstallOpen, deletePersonalData, feedback, busy, exitingChrome, browsing, complete, launchOnFinish, launching, canInstall, progress, displayProgress, phase, visibleApps, appIcons,
     selectedFonts, setSelectedFonts, fontQuery, setFontQuery, fontLangFilter, setFontLangFilter, visibleFonts,
     toggleFont, selectRecommendedFonts, selectVisibleFonts,
     primaryLabel, primaryDisabled: primaryDisabled || browsing, primaryAction,
-    changeScope, changePath, browse, navigate, navigateSubPage, nextPage, prevPage, toggleApp, selectVisible, close, beginUninstall,
-    setTheme, setStartupEnabled, setStartupMode, setDesktopShortcut, setLaunchAfterInstall, setQuery,
+    changeScope, changePath, browse, navigate, navigateSubPage, nextPage, prevPage, toggleApp, selectVisible, close, beginUninstall, launchAndClose, finishComplete,
+    setTheme, setStartupEnabled, setStartupMode, setDesktopShortcut, setLaunchOnFinish, setQuery,
     setSelected, setUninstallOpen, setDeletePersonalData,
   };
 }

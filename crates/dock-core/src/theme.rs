@@ -45,6 +45,27 @@ pub enum ResolvedTheme {
     Light,
 }
 
+impl ResolvedTheme {
+    /// Shared base tint color for both live frosted glass and borderless clear glass.
+    #[must_use]
+    pub const fn glass_tint_base(self) -> Color {
+        match self {
+            Self::Dark => Color::rgba(30, 36, 60, 112),
+            Self::Light => Color::rgba(244, 245, 250, 123),
+        }
+    }
+
+    /// Glass tint color with alpha scaled by configured dock opacity (`0.0..=1.0`).
+    #[must_use]
+    pub fn glass_tint(self, opacity: f32) -> Color {
+        let base = self.glass_tint_base();
+        let alpha = (f32::from(base.a) * opacity.clamp(0.0, 1.0))
+            .round()
+            .clamp(0.0, 235.0) as u8;
+        base.with_alpha(alpha)
+    }
+}
+
 /// Straight RGBA color.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Color {
@@ -191,16 +212,10 @@ impl AccentColor {
 pub struct Palette {
     /// Which theme this palette belongs to.
     pub theme: ResolvedTheme,
-    /// Dock gradient top color (alpha is replaced by configured opacity).
-    pub dock_top: Color,
-    /// Dock gradient bottom color (alpha is replaced by configured opacity).
-    pub dock_bottom: Color,
-    /// One pixel outer border.
-    pub dock_border: Color,
-    /// One pixel inner highlight along the top edge.
-    pub dock_highlight: Color,
-    /// Inner shadow along the bottom edge.
-    pub dock_inner_shadow: Color,
+    /// Base tint color for live acrylic glass and borderless clear glass.
+    pub dock_glass_tint: Color,
+    /// Visual separator color inside the dock.
+    pub dock_separator: Color,
     /// Outer drop shadow.
     pub shadow: Color,
     /// Primary text.
@@ -276,11 +291,8 @@ impl Palette {
     pub fn dark() -> Self {
         Self {
             theme: ResolvedTheme::Dark,
-            dock_top: Color::rgb(58, 58, 66),
-            dock_bottom: Color::rgb(24, 24, 29),
-            dock_border: Color::rgba(255, 255, 255, 26),
-            dock_highlight: Color::rgba(255, 255, 255, 54),
-            dock_inner_shadow: Color::rgba(0, 0, 0, 90),
+            dock_glass_tint: ResolvedTheme::Dark.glass_tint_base(),
+            dock_separator: Color::rgba(255, 255, 255, 110),
             shadow: Color::rgba(0, 0, 0, 150),
             text: Color::rgba(245, 245, 248, 242),
             text_dim: Color::rgba(178, 178, 188, 220),
@@ -318,11 +330,8 @@ impl Palette {
     pub fn light() -> Self {
         Self {
             theme: ResolvedTheme::Light,
-            dock_top: Color::rgb(255, 255, 255),
-            dock_bottom: Color::rgb(232, 232, 238),
-            dock_border: Color::rgba(0, 0, 0, 24),
-            dock_highlight: Color::rgba(255, 255, 255, 235),
-            dock_inner_shadow: Color::rgba(0, 0, 0, 34),
+            dock_glass_tint: ResolvedTheme::Light.glass_tint_base(),
+            dock_separator: Color::rgba(0, 0, 0, 110),
             shadow: Color::rgba(0, 0, 0, 64),
             text: Color::rgba(26, 26, 30, 246),
             text_dim: Color::rgba(92, 92, 102, 230),
@@ -355,14 +364,10 @@ impl Palette {
         }
     }
 
-    /// Background gradient with the configured opacity applied.
+    /// Translucent glass tint with the configured opacity applied.
     #[must_use]
-    pub fn dock_background(&self, opacity: f32) -> (Color, Color) {
-        let alpha = (opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
-        (
-            self.dock_top.with_alpha(alpha),
-            self.dock_bottom.with_alpha(alpha),
-        )
+    pub fn dock_glass(&self, opacity: f32) -> Color {
+        self.theme.glass_tint(opacity)
     }
 
     /// Returns the palette with a user selected accent color.
@@ -390,11 +395,48 @@ mod tests {
     }
 
     #[test]
-    fn opacity_only_changes_alpha() {
-        let palette = Palette::dark();
-        let (top, _) = palette.dock_background(0.5);
-        assert_eq!(top.r, palette.dock_top.r);
-        assert_eq!(top.a, 128);
+    fn glass_tint_scales_base_alpha_with_opacity() {
+        assert_eq!(
+            ResolvedTheme::Dark.glass_tint(0.0),
+            Color::rgba(30, 36, 60, 0)
+        );
+        assert_eq!(
+            ResolvedTheme::Dark.glass_tint(0.5),
+            Color::rgba(30, 36, 60, 56)
+        );
+        assert_eq!(
+            ResolvedTheme::Dark.glass_tint(0.78),
+            Color::rgba(30, 36, 60, 87)
+        );
+        assert_eq!(
+            ResolvedTheme::Dark.glass_tint(1.0),
+            Color::rgba(30, 36, 60, 112)
+        );
+
+        assert_eq!(
+            ResolvedTheme::Light.glass_tint(0.0),
+            Color::rgba(244, 245, 250, 0)
+        );
+        assert_eq!(
+            ResolvedTheme::Light.glass_tint(0.5),
+            Color::rgba(244, 245, 250, 62)
+        );
+        assert_eq!(
+            ResolvedTheme::Light.glass_tint(0.78),
+            Color::rgba(244, 245, 250, 96)
+        );
+        assert_eq!(
+            ResolvedTheme::Light.glass_tint(1.0),
+            Color::rgba(244, 245, 250, 123)
+        );
+
+        let dark = Palette::dark();
+        let light = Palette::light();
+        assert_eq!(dark.dock_glass(0.78), ResolvedTheme::Dark.glass_tint(0.78));
+        assert_eq!(
+            light.dock_glass(0.78),
+            ResolvedTheme::Light.glass_tint(0.78)
+        );
     }
 
     #[test]

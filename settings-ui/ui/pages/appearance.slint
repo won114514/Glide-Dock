@@ -1,6 +1,6 @@
 import {
-    AccentSwatchButton, AccentSwitch, BodyText, ContentCard, SectionLabel, SettingCard,
-    SliderCard,
+    AccentSwatchButton, AccentSwitch, CardHeader, ContentCard, SectionLabel, SettingRow,
+    SettingsGroup, SliderRow,
 } from "../components.slint";
 import { SettingsStyle } from "../styles.slint";
 
@@ -18,13 +18,15 @@ export component AppearancePage inherits VerticalLayout {
 
     callback settings-changed();
 
-    spacing: 8px;
-    SectionLabel { text: "颜色与材质"; }
+    spacing: 10px;
+    SectionLabel { text: "颜色与材质"; first: true; }
     ContentCard {
-        Text { text: "强调色"; color: SettingsStyle.text; font-size: 14px; font-weight: 600; }
-        BodyText { text: "用于运行状态、拖动提示、滑块和设置窗口高亮态。"; }
+        CardHeader {
+            title: "强调色";
+            description: "用于运行状态、拖动提示、滑块和设置窗口高亮态。";
+        }
         HorizontalLayout {
-            spacing: 6px;
+            spacing: 8px;
             AccentSwatchButton { label: "蓝色"; swatch: SettingsStyle.dark ? #60cdff : #0067c0; selected: root.accent == "blue"; clicked => { root.accent = "blue"; root.settings-changed(); } }
             AccentSwatchButton { label: "青绿"; swatch: SettingsStyle.dark ? #2dd4bf : #0f766e; selected: root.accent == "teal"; clicked => { root.accent = "teal"; root.settings-changed(); } }
             AccentSwatchButton { label: "紫罗兰"; swatch: SettingsStyle.dark ? #b69cff : #6d28d9; selected: root.accent == "violet"; clicked => { root.accent = "violet"; root.settings-changed(); } }
@@ -32,31 +34,43 @@ export component AppearancePage inherits VerticalLayout {
             AccentSwatchButton { label: "玫瑰"; swatch: SettingsStyle.dark ? #ff8fc7 : #be185d; selected: root.accent == "pink"; clicked => { root.accent = "pink"; root.settings-changed(); } }
         }
     }
-    SettingCard {
-        title: "毛玻璃背景";
-        description: "使用 Windows 实时模糊；不可用时自动回退。";
-        control-width: 52px;
-        stacked: false;
-        AccentSwitch { accessible-label: "毛玻璃背景"; checked <=> root.frosted-glass; toggled => { root.settings-changed(); } }
-    }
-    SliderCard { title: "背景透明度"; description: "数值越大，Dock 背景越不透明。"; minimum: 20; maximum: 100; value <=> root.dock-opacity; value-label: round(root.dock-opacity) + " %"; edited => { root.settings-changed(); } }
-    gpu-card := SettingCard {
-        title: "GPU 加速";
-        description: "开启后优先使用显卡绘制 Dock，不可用时自动使用 CPU。切换立即生效。";
-        control-width: 52px;
-        stacked: false;
-        AccentSwitch {
-            accessible-label: gpu-card.title;
-            checked <=> root.gpu-acceleration;
-            toggled => { root.settings-changed(); }
+    SettingsGroup {
+        SettingRow {
+            title: "毛玻璃背景";
+            description: "开启后使用 Windows 实时高斯模糊；关闭或不可用时显示无边框半透明玻璃。";
+            divider: true;
+            AccentSwitch { accessible-label: "毛玻璃背景"; checked <=> root.frosted-glass; toggled => { root.settings-changed(); } }
+        }
+        SliderRow {
+            title: "背景透明度";
+            description: "数值越大，Dock 背景越不透明。";
+            minimum: 20;
+            maximum: 100;
+            value <=> root.dock-opacity;
+            value-label: round(root.dock-opacity) + " %";
+            divider: true;
+            edited => { root.settings-changed(); }
+        }
+        SettingRow {
+            title: "GPU 加速";
+            description: "开启后优先使用显卡绘制 Dock，不可用时自动使用 CPU。切换立即生效。";
+            AccentSwitch {
+                accessible-label: "GPU 加速";
+                checked <=> root.gpu-acceleration;
+                toggled => { root.settings-changed(); }
+            }
         }
     }
     SectionLabel { text: "尺寸与间距"; }
-    SliderCard { title: "图标大小"; description: "设置 Dock 中图标的基础尺寸。"; minimum: 24; maximum: 128; value <=> root.icon-size; value-label: round(root.icon-size) + " DIP"; edited => { root.settings-changed(); } }
-    SliderCard { title: "图标间距"; description: "调整相邻图标之间的距离。"; minimum: 0; maximum: 48; value <=> root.spacing-val; value-label: round(root.spacing-val) + " DIP"; edited => { root.settings-changed(); } }
-    SliderCard { title: "背景内边距"; description: "调整图标与 Dock 背景边缘的距离。"; minimum: 4; maximum: 48; value <=> root.dock-padding; value-label: round(root.dock-padding) + " DIP"; edited => { root.settings-changed(); } }
-    SliderCard { title: "背景圆角"; description: "数值越大，背景边角越圆润。"; minimum: 0; maximum: 64; value <=> root.corner-radius; value-label: round(root.corner-radius) + " DIP"; edited => { root.settings-changed(); } }
+    SettingsGroup {
+        SliderRow { title: "图标大小"; description: "设置 Dock 中图标的基础尺寸。"; minimum: 24; maximum: 128; value <=> root.icon-size; value-label: round(root.icon-size) + " DIP"; divider: true; edited => { root.settings-changed(); } }
+        SliderRow { title: "图标间距"; description: "调整相邻图标之间的距离。"; minimum: 0; maximum: 48; value <=> root.spacing-val; value-label: round(root.spacing-val) + " DIP"; divider: true; edited => { root.settings-changed(); } }
+        SliderRow { title: "背景内边距"; description: "调整图标与 Dock 背景边缘的距离。"; minimum: 4; maximum: 48; value <=> root.dock-padding; value-label: round(root.dock-padding) + " DIP"; divider: true; edited => { root.settings-changed(); } }
+        SliderRow { title: "背景圆角"; description: "数值越大，背景边角越圆润。"; minimum: 0; maximum: 64; value <=> root.corner-radius; value-label: round(root.corner-radius) + " DIP"; edited => { root.settings-changed(); } }
+    }
     SectionLabel { text: "屏幕位置"; }
-    SliderCard { title: "屏幕边缘距离"; description: "调整 Dock 与屏幕底部工作区边缘的距离。"; minimum: 0; maximum: 200; value <=> root.edge-margin; value-label: round(root.edge-margin) + " DIP"; edited => { root.settings-changed(); } }
-    SliderCard { title: "水平位置微调"; description: "负值向左，正值向右，0 为居中。"; minimum: -500; maximum: 500; value <=> root.monitor-offset; value-label: round(root.monitor-offset) + " DIP"; edited => { root.settings-changed(); } }
+    SettingsGroup {
+        SliderRow { title: "屏幕边缘距离"; description: "调整 Dock 与屏幕底部工作区边缘的距离。"; minimum: 0; maximum: 200; value <=> root.edge-margin; value-label: round(root.edge-margin) + " DIP"; divider: true; edited => { root.settings-changed(); } }
+        SliderRow { title: "水平位置微调"; description: "负值向左，正值向右，0 为居中。"; minimum: -500; maximum: 500; value <=> root.monitor-offset; value-label: round(root.monitor-offset) + " DIP"; edited => { root.settings-changed(); } }
+    }
 }

@@ -155,6 +155,7 @@ fn main() {
             check_destination,
             browse_destination,
             app_icons,
+            launch_installed_app,
             start_install,
             start_uninstall,
             operation_status,
@@ -467,6 +468,20 @@ async fn app_icons(
         })
         .map_err(|error| format!("无法提取应用图标：{error}"))?;
     Ok(receiver.recv().await.unwrap_or_default())
+}
+
+#[tauri::command]
+fn launch_installed_app(session: State<'_, Session>) -> Result<(), String> {
+    if UNINSTALL_ONLY || session.mode == "uninstall" {
+        return Err("卸载模式不支持启动应用。".into());
+    }
+    let record = engine::find_install().ok_or_else(|| "未找到已安装的 Glide-Dock。".to_string())?;
+    let executable = record.install_directory.join("glide-dock.exe");
+    if !executable.is_file() {
+        return Err("未找到已安装的 Glide-Dock 主程序。".into());
+    }
+    dock_platform_windows::process::spawn_unelevated(&executable, &record.install_directory)
+        .map_err(|error| format!("无法启动 Glide-Dock：{error}"))
 }
 
 #[tauri::command]
@@ -860,10 +875,7 @@ fn finish_install(
     }
     if options.launch_after_install {
         report_operation_progress(token, current_percent, 94, "正在启动 Glide-Dock…");
-        Command::new(executable)
-            .current_dir(&options.install_directory)
-            .creation_flags(0x0800_0000)
-            .spawn()
+        dock_platform_windows::process::spawn_unelevated(&executable, &options.install_directory)
             .map_err(|error| format!("程序已安装，但 Dock 未能启动：{error}"))?;
     }
     report_operation_progress(token, current_percent, 98, "正在完成安装检查…");

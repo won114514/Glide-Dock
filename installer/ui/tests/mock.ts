@@ -8,6 +8,7 @@ export interface MockOptions {
   failedCheck?: boolean;
   emptyApps?: boolean;
   startError?: boolean;
+  launchError?: boolean;
   holdOperation?: boolean;
   failedOperation?: boolean;
   scopeDelay?: number;
@@ -95,6 +96,10 @@ export function setupMock(options: MockOptions = {}) {
         return { percent, phase: percent === 100 ? 'complete' : 'running', message: percent === 100 ? '操作已完成。' : '正在处理程序文件…' };
       }
       if (command === 'finish_operation') return null;
+      if (command === 'launch_installed_app') {
+        if (options.launchError) throw new Error('无法启动 Glide-Dock：测试错误');
+        return null;
+      }
       throw new Error('Unexpected backend command: ' + command);
     } },
     window: { getCurrentWindow: () => ({
