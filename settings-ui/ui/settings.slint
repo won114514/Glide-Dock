@@ -98,9 +98,26 @@ export component SettingsWindow inherits Window {
     in-out property <float> edge-margin: 10;
     in-out property <float> monitor-offset: 0;
     in-out property <bool> magnification: true;
+    in-out property <bool> focus-running-window: true;
     in-out property <bool> launch-animation: true;
     in-out property <bool> show-tooltips: true;
     in-out property <bool> show-running-indicator: true;
+    in-out property <bool> auto-hide: false;
+    in-out property <string> auto-hide-mode: "always";
+    in-out property <int> auto-hide-delay-ms: 450;
+    in-out property <bool> edge-reveal: true;
+    in-out property <bool> yield-to-fullscreen: true;
+    in-out property <bool> locked: false;
+    in-out property <bool> toggle-hotkey-enabled: true;
+    in-out property <string> toggle-hotkey-label: "Ctrl + Alt + D";
+    in-out property <string> toggle-hotkey-status: "";
+    in-out property <bool> toggle-hotkey-active: false;
+    in-out property <bool> toggle-hotkey-recording: false;
+    in-out property <bool> pin-hotkey-enabled: false;
+    in-out property <string> pin-hotkey-label: "Ctrl + Alt + T";
+    in-out property <string> pin-hotkey-status: "";
+    in-out property <bool> pin-hotkey-active: false;
+    in-out property <bool> pin-hotkey-recording: false;
     in-out property <bool> motion-enabled: true;
     in-out property <bool> respect-reduced-motion: true;
     in-out property <string> hover-preset: "glide_zoom";
@@ -144,6 +161,9 @@ export component SettingsWindow inherits Window {
     callback font-cancel();
     callback update-config-changed();
     callback page-changed(int);
+    callback hotkey-recording-changed(string, bool);
+    callback hotkey-key-captured(string, string, bool, bool, bool, bool);
+    callback hotkey-preset-applied(string, string);
 
     page-enter-timer := Timer {
         interval: 16ms;
@@ -425,10 +445,30 @@ export component SettingsWindow inherits Window {
                                         }
                                         if root.page == 2: BehaviorPage {
                                             magnification <=> root.magnification;
+                                            focus-running-window <=> root.focus-running-window;
                                             launch-animation <=> root.launch-animation;
                                             show-tooltips <=> root.show-tooltips;
                                             show-running-indicator <=> root.show-running-indicator;
+                                            auto-hide <=> root.auto-hide;
+                                            auto-hide-mode <=> root.auto-hide-mode;
+                                            auto-hide-delay-ms <=> root.auto-hide-delay-ms;
+                                            edge-reveal <=> root.edge-reveal;
+                                            yield-to-fullscreen <=> root.yield-to-fullscreen;
+                                            locked <=> root.locked;
+                                            toggle-hotkey-enabled <=> root.toggle-hotkey-enabled;
+                                            toggle-hotkey-label <=> root.toggle-hotkey-label;
+                                            toggle-hotkey-status: root.toggle-hotkey-status;
+                                            toggle-hotkey-active: root.toggle-hotkey-active;
+                                            toggle-hotkey-recording <=> root.toggle-hotkey-recording;
+                                            pin-hotkey-enabled <=> root.pin-hotkey-enabled;
+                                            pin-hotkey-label <=> root.pin-hotkey-label;
+                                            pin-hotkey-status: root.pin-hotkey-status;
+                                            pin-hotkey-active: root.pin-hotkey-active;
+                                            pin-hotkey-recording <=> root.pin-hotkey-recording;
                                             settings-changed => { root.settings-changed(); }
+                                            hotkey-recording-changed(kind, active) => { root.hotkey-recording-changed(kind, active); }
+                                            hotkey-key-captured(kind, text, ctrl, alt, shift, win) => { root.hotkey-key-captured(kind, text, ctrl, alt, shift, win); }
+                                            hotkey-preset-applied(kind, preset) => { root.hotkey-preset-applied(kind, preset); }
                                         }
                                         if root.page == 3: MotionPage {
                                             motion-enabled <=> root.motion-enabled;

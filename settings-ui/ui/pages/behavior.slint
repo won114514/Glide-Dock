@@ -1,30 +1,152 @@
+import { ComboBox } from "std-widgets.slint";
 import {
-    AccentSwitch, CardHeader, ContentCard, SectionLabel, SettingRow, SettingsGroup,
+    AccentSwitch, BodyText, HotkeyRow, SectionLabel, SettingRow, SettingsGroup, SliderRow,
 } from "../components.slint";
+import { SettingsStyle } from "../styles.slint";
 
 export component BehaviorPage inherits VerticalLayout {
     in-out property <bool> magnification;
+    in-out property <bool> focus-running-window;
     in-out property <bool> launch-animation;
     in-out property <bool> show-tooltips;
     in-out property <bool> show-running-indicator;
+    in-out property <bool> auto-hide;
+    in-out property <string> auto-hide-mode;
+    in-out property <int> auto-hide-delay-ms;
+    in-out property <bool> edge-reveal;
+    in-out property <bool> yield-to-fullscreen;
+    in-out property <bool> locked;
+    in-out property <bool> toggle-hotkey-enabled;
+    in-out property <string> toggle-hotkey-label;
+    in property <string> toggle-hotkey-status;
+    in property <bool> toggle-hotkey-active;
+    in-out property <bool> toggle-hotkey-recording;
+    in-out property <bool> pin-hotkey-enabled;
+    in-out property <string> pin-hotkey-label;
+    in property <string> pin-hotkey-status;
+    in property <bool> pin-hotkey-active;
+    in-out property <bool> pin-hotkey-recording;
 
     callback settings-changed();
+    callback hotkey-recording-changed(string, bool);
+    callback hotkey-key-captured(string, string, bool, bool, bool, bool);
+    callback hotkey-preset-applied(string, string);
 
     spacing: 10px;
     SectionLabel { text: "交互反馈"; first: true; }
     SettingsGroup {
         SettingRow { title: "悬停放大"; description: "鼠标移到图标上时，平滑放大当前和邻近图标。"; divider: true; AccentSwitch { accessible-label: "悬停放大"; checked <=> root.magnification; toggled => { root.settings-changed(); } } }
+        SettingRow { title: "点击已运行应用切换或最小化"; description: "应用已在运行时优先聚焦/恢复窗口，再次点击当前前台窗口可最小化；右键可打开新窗口。"; divider: true; AccentSwitch { accessible-label: "点击已运行应用切换或最小化"; checked <=> root.focus-running-window; toggled => { root.settings-changed(); } } }
         SettingRow { title: "应用启动动画"; description: "启动应用时播放动画页中选定的效果。"; divider: true; AccentSwitch { accessible-label: "应用启动动画"; checked <=> root.launch-animation; toggled => { root.settings-changed(); } } }
         SettingRow { title: "悬停时显示名称"; description: "鼠标停在图标上时显示应用名称。"; divider: true; AccentSwitch { accessible-label: "悬停时显示名称"; checked <=> root.show-tooltips; toggled => { root.settings-changed(); } } }
         SettingRow { title: "显示运行状态"; description: "在正在运行的应用图标下显示状态点。"; AccentSwitch { accessible-label: "显示运行状态"; checked <=> root.show-running-indicator; toggled => { root.settings-changed(); } } }
     }
-    SectionLabel { text: "显示模式"; }
-    ContentCard {
-        CardHeader {
-            title: "自动隐藏";
-            description: "自动隐藏尚未实现，Dock 目前会持续显示。";
-            badge-text: "规划中";
-            badge-tone: "neutral";
+    SectionLabel { text: "显示模式与防误触"; }
+    SettingsGroup {
+        SettingRow {
+            title: "自动隐藏 Dock";
+            description: "空闲后平滑滑出屏幕并完全停止渲染消耗，靠近底边即可唤醒。";
+            divider: true;
+            AccentSwitch {
+                accessible-label: "自动隐藏 Dock";
+                checked <=> root.auto-hide;
+                toggled => { root.settings-changed(); }
+            }
+        }
+        SettingRow {
+            title: "自动隐藏策略";
+            description: "始终隐藏每次离开即收起；智能隐藏仅在有窗口遮挡 Dock 区域时收起。";
+            divider: true;
+            ComboBox {
+                width: SettingsStyle.control-width;
+                height: SettingsStyle.control-height;
+                enabled: root.auto-hide;
+                model: ["始终自动隐藏", "智能隐藏（窗口重叠时）"];
+                current-index: root.auto-hide-mode == "smart" ? 1 : 0;
+                selected => {
+                    root.auto-hide-mode = self.current-index == 1 ? "smart" : "always";
+                    root.settings-changed();
+                }
+            }
+        }
+        SliderRow {
+            title: "自动隐藏延迟";
+            description: "光标离开 Dock 后等待收起的时间。";
+            minimum: 100;
+            maximum: 1500;
+            step: 50;
+            value: root.auto-hide-delay-ms;
+            value-label: root.auto-hide-delay-ms + " ms";
+            enabled: root.auto-hide;
+            divider: true;
+            edited => {
+                root.auto-hide-delay-ms = round(self.value);
+                root.settings-changed();
+            }
+        }
+        SettingRow {
+            title: "屏幕底边悬停唤醒";
+            description: "开启自动隐藏或使用非置顶模式时，光标贴近显示器底部边缘约 100 ms 自动唤出到最前一层。";
+            divider: true;
+            AccentSwitch {
+                accessible-label: "屏幕底边悬停唤醒";
+                checked <=> root.edge-reveal;
+                toggled => { root.settings-changed(); }
+            }
+        }
+        SettingRow {
+            title: "全屏应用让步";
+            description: "前台运行全屏游戏或视频时暂停置顶与底边唤醒。";
+            divider: true;
+            AccentSwitch {
+                accessible-label: "全屏应用让步";
+                checked <=> root.yield-to-fullscreen;
+                toggled => { root.settings-changed(); }
+            }
+        }
+        SettingRow {
+            title: "锁定 Dock 图标位置";
+            description: "开启后禁止拖拽排序、拖出移除以及拖入新文件；右键移除项也将锁定。";
+            AccentSwitch {
+                accessible-label: "锁定 Dock 图标位置";
+                checked <=> root.locked;
+                toggled => { root.settings-changed(); }
+            }
+        }
+    }
+    SectionLabel { text: "全局快捷键与键盘导航"; }
+    BodyText {
+        text: "点击输入框按下任意组合键（须包含 Ctrl / Alt / Shift / Win 之一，或 F1–F12）；键盘导航支持 ←/→、Home/End、Enter/Space、数字键 1–9、Shift+F10 与 Esc。";
+    }
+    SettingsGroup {
+        HotkeyRow {
+            title: "呼出 / 隐藏与键盘导航";
+            description: "从任意全屏外窗口呼出 Dock 到最前一层并获得焦点，再次按下隐藏或归还焦点。";
+            key-label: root.toggle-hotkey-label;
+            status-text: root.toggle-hotkey-status;
+            status-active: root.toggle-hotkey-active;
+            enabled <=> root.toggle-hotkey-enabled;
+            recording <=> root.toggle-hotkey-recording;
+            show-presets: true;
+            divider: true;
+            toggled => { root.settings-changed(); }
+            recording-state-changed(active) => { root.hotkey-recording-changed("toggle", active); }
+            key-captured(text, ctrl, alt, shift, win) => { root.hotkey-key-captured("toggle", text, ctrl, alt, shift, win); }
+            apply-preset(preset) => { root.hotkey-preset-applied("toggle", preset); }
+        }
+        HotkeyRow {
+            title: "切换「始终置顶」";
+            description: "一键在「始终置顶」与上一个非置顶层级之间切换，相当于快捷钉在最前一层。";
+            key-label: root.pin-hotkey-label;
+            status-text: root.pin-hotkey-status;
+            status-active: root.pin-hotkey-active;
+            enabled <=> root.pin-hotkey-enabled;
+            recording <=> root.pin-hotkey-recording;
+            show-presets: false;
+            toggled => { root.settings-changed(); }
+            recording-state-changed(active) => { root.hotkey-recording-changed("pin", active); }
+            key-captured(text, ctrl, alt, shift, win) => { root.hotkey-key-captured("pin", text, ctrl, alt, shift, win); }
+            apply-preset(preset) => { root.hotkey-preset-applied("pin", preset); }
         }
     }
 }

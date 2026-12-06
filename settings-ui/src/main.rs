@@ -18,9 +18,9 @@ use std::time::Duration;
 use dock_core::LockRecover;
 use dock_core::fonts::FontCatalogEntry;
 use dock_core::settings_ipc::{
-    DockToUiEvent, NoticeKind, NoticeUpdate, SettingsCommand, SettingsDiagnosticsView,
-    SettingsFontManageView, SettingsUpdateView, SettingsValues, StartupChoice, UiBootstrap,
-    UiLaunchMode,
+    DockToUiEvent, HotkeyStatusView, NoticeKind, NoticeUpdate, SettingsCommand,
+    SettingsDiagnosticsView, SettingsFontManageView, SettingsUpdateView, SettingsValues,
+    StartupChoice, UiBootstrap, UiLaunchMode,
 };
 use dock_core::theme::ThemeMode;
 use dock_platform_windows::fonts::load_font_catalog;
@@ -68,6 +68,8 @@ struct UiAppState {
     font_manage: SettingsFontManageView,
     selected_font_ids: HashSet<String>,
     diagnostics_view: SettingsDiagnosticsView,
+    toggle_hotkey_status: HotkeyStatusView,
+    pin_hotkey_status: HotkeyStatusView,
     app_version: String,
     startup_enabled: bool,
     startup_mode: StartupChoice,
@@ -149,6 +151,8 @@ impl UiAppState {
             system_dark,
             update_view,
             diagnostics_view: &self.diagnostics_view,
+            toggle_hotkey_status: &self.toggle_hotkey_status,
+            pin_hotkey_status: &self.pin_hotkey_status,
         })
     }
 }
@@ -156,6 +160,11 @@ impl UiAppState {
 pub(crate) fn on_settings_closed() {
     UI_STATE.with_borrow_mut(|slot| {
         if let Some(state) = slot.as_mut() {
+            if let Some(window) = state.settings.as_ref() {
+                window.set_toggle_hotkey_recording(false);
+                window.set_pin_hotkey_recording(false);
+            }
+            let _ = state.commands.send(SettingsCommand::SuspendHotkeys(false));
             state.settings_open = false;
             state.sync_live_timer();
             state.maybe_quit_if_all_closed();
@@ -175,6 +184,14 @@ pub(crate) fn on_notice_closed() {
 pub(crate) fn on_settings_page_changed() {
     UI_STATE.with_borrow_mut(|slot| {
         if let Some(state) = slot.as_mut() {
+            if let Some(window) = state.settings.as_ref()
+                && window.get_page() != 2
+                && (window.get_toggle_hotkey_recording() || window.get_pin_hotkey_recording())
+            {
+                window.set_toggle_hotkey_recording(false);
+                window.set_pin_hotkey_recording(false);
+                let _ = state.commands.send(SettingsCommand::SuspendHotkeys(false));
+            }
             state.sync_live_timer();
         }
     });
@@ -347,6 +364,8 @@ fn main() -> ExitCode {
         font_manage: boot.font_manage.clone(),
         selected_font_ids: HashSet::new(),
         diagnostics_view: boot.diagnostics_view.clone(),
+        toggle_hotkey_status: boot.toggle_hotkey_status.clone(),
+        pin_hotkey_status: boot.pin_hotkey_status.clone(),
         app_version: boot.app_version.clone(),
         startup_enabled: boot.startup_enabled,
         startup_mode: boot.startup_mode,
@@ -504,6 +523,12 @@ pub(crate) fn handle_dock_event(event: DockToUiEvent) {
                 if let Some(diagnostics_view) = update.diagnostics_view.as_ref() {
                     state.diagnostics_view = diagnostics_view.clone();
                 }
+                if let Some(status) = update.toggle_hotkey_status.as_ref() {
+                    state.toggle_hotkey_status = status.clone();
+                }
+                if let Some(status) = update.pin_hotkey_status.as_ref() {
+                    state.pin_hotkey_status = status.clone();
+                }
                 if update.font_id.is_some() || update.font_en_id.is_some() {
                     let prev_family = state.font_family.clone();
                     let next_zh = update.font_id.as_deref().unwrap_or(&state.font_id);
@@ -577,7 +602,9 @@ mod update_view_tests {
     use super::*;
     use crate::fonts::{apply_font_catalog_to_window, apply_font_manage_view};
     use crate::settings_window::{
-        apply_diagnostics_view, apply_update_view, populate_values, values_from_window,
+        apply_diagnostics_view, apply_hotkey_statuses, apply_update_view,
+        build_hotkey_binding_from_event, parse_slint_hotkey_vk, populate_values,
+        values_from_window,
     };
 
     #[test]
@@ -769,5 +796,62 @@ mod update_view_tests {
         assert_eq!(dialog.get_update_current_version().as_str(), "0.4.6");
         assert_eq!(dialog.get_update_latest_version().as_str(), "0.5.0");
         assert_eq!(dialog.get_update_source().as_str(), "线路 CNB");
+
+        // Verify Behavior page properties & hotkey status sync.
+        window.set_page(2);
+        assert_eq!(window.get_page(), 2);
+        apply_hotkey_statuses(
+            &window,
+            Some(&HotkeyStatusView {
+                active: true,
+                status: "已生效：Ctrl + Alt + D".into(),
+            }),
+            Some(&HotkeyStatusView {
+                active: false,
+                status: "已停用".into(),
+            }),
+        );
+        assert!(window.get_toggle_hotkey_active());
+        assert_eq!(
+            window.get_toggle_hotkey_status().as_str(),
+            "已生效：Ctrl + Alt + D"
+        );
+        assert!(!window.get_pin_hotkey_active());
+
+        window.set_auto_hide(true);
+        window.set_auto_hide_mode("smart".into());
+        window.set_auto_hide_delay_ms(600);
+        window.set_edge_reveal(false);
+        window.set_yield_to_fullscreen(false);
+        window.set_locked(true);
+        window.set_focus_running_window(false);
+        let behavior_updated = values_from_window(&window, &initial);
+        assert!(behavior_updated.behavior.auto_hide);
+        assert_eq!(
+            behavior_updated.behavior.auto_hide_mode,
+            dock_core::models::AutoHideMode::Smart
+        );
+        assert_eq!(behavior_updated.behavior.auto_hide_delay_ms, 600);
+        assert!(!behavior_updated.behavior.edge_reveal);
+        assert!(!behavior_updated.behavior.yield_to_fullscreen);
+        assert!(behavior_updated.behavior.locked);
+        assert!(!behavior_updated.behavior.focus_running_window);
+
+        assert_eq!(parse_slint_hotkey_vk("\x04"), Some(0x44));
+        assert_eq!(parse_slint_hotkey_vk("!"), Some(0x31));
+        assert!(build_hotkey_binding_from_event("d", false, false, false, false, false).is_none());
+        let f5 = build_hotkey_binding_from_event(
+            &String::from(char::from(slint::platform::Key::F5)),
+            false,
+            false,
+            false,
+            false,
+            false,
+        )
+        .expect("standalone function key should bind");
+        assert_eq!(f5.key, 0x74);
+        let chord = build_hotkey_binding_from_event("\x04", true, true, false, false, false)
+            .expect("Ctrl+Alt+D should parse from control char");
+        assert_eq!(chord.format_label(), "Ctrl + Alt + D");
     }
 }

@@ -1,33 +1,39 @@
 //! Win32 message dispatch, hit-testing, hover/press/drag, and drop handling.
 
 use std::ffi::c_void;
+use std::time::Instant;
 
 use dock_core::events::DockCommand;
 use dock_core::geometry::Point;
 use dock_core::layout::{insertion_index, insertion_index_excluding};
-use dock_core::models::{DockLayer, ItemKind};
+use dock_core::models::{AutoHideMode, DockLayer, ItemKind};
 use dock_core::settings_ipc::{COPYDATA_UI_MAGIC, MAX_COPYDATA_BYTES};
 use dock_core::state::{DragSession, MenuTarget};
 use dock_platform_windows::{
-    DropPayload, WM_APP_LAUNCH_RESULT, WM_APP_STORE_APPS, WM_APP_WINDOW_EVENT, WM_ICON_READY,
-    WM_PATHS_RESOLVED, animations_enabled, capture_mouse, copydata_payload, parse_drop,
-    place_above_desktop, release_mouse, screen_to_client, set_topmost,
+    DropPayload, WM_APP_FOREGROUND_CHANGED, WM_APP_LAUNCH_RESULT, WM_APP_STORE_APPS,
+    WM_APP_WINDOW_EVENT, WM_ICON_READY, WM_PATHS_RESOLVED, animations_enabled, capture_mouse,
+    copydata_payload, cursor_position, focus_dock_window, foreground_window,
+    has_window_overlapping_rect, is_desktop_or_taskbar_window, is_dock_occluded, parse_drop,
+    place_above_desktop, raise_topmost, release_mouse, restore_foreground_window, screen_to_client,
 };
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, PAINTSTRUCT};
-use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
-use windows::Win32::UI::Shell::HDROP;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_APPS, VK_END, VK_ESCAPE, VK_F10, VK_HOME,
+    VK_LEFT, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DefWindowProcW, HTCLIENT, HTTRANSPARENT, MA_NOACTIVATE, PostQuitMessage, WM_CAPTURECHANGED,
-    WM_CLOSE, WM_COPYDATA, WM_DESTROY, WM_DROPFILES, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCHITTEST, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP,
-    WM_SETTINGCHANGE, WM_TIMER,
+    DefWindowProcW, HTCLIENT, HTTRANSPARENT, MA_NOACTIVATE, PostQuitMessage, WA_INACTIVE,
+    WM_ACTIVATE, WM_CAPTURECHANGED, WM_CLOSE, WM_COPYDATA, WM_DESTROY, WM_DROPFILES, WM_ERASEBKGND,
+    WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
+    WM_NCHITTEST, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER,
 };
 
 use super::frame_stats::FrameStats;
 use super::{
-    DRAG_REMOVE_GAP_DIP, DRAG_THRESHOLD_DIP, DockApp, TIMER_TOOLTIP, WM_APP_ENSURE_TRAY,
-    WM_APP_FONT_MANAGE, WM_APP_OPEN_SETTINGS, WM_APP_SETTINGS_COMMAND, WM_MOUSELEAVE, mouse_point,
+    DRAG_REMOVE_GAP_DIP, DRAG_THRESHOLD_DIP, DockApp, EDGE_DWELL_SECS, EDGE_WAKE_GRACE_SECS,
+    HOTKEY_PIN_ID, HOTKEY_TOGGLE_ID, TIMER_TOOLTIP, WM_APP_ENSURE_TRAY, WM_APP_FONT_MANAGE,
+    WM_APP_OPEN_SETTINGS, WM_APP_SETTINGS_COMMAND, WM_MOUSELEAVE, key_down, mouse_point,
     screen_point,
 };
 
@@ -109,8 +115,23 @@ impl DockApp {
                 LRESULT(0)
             }
             WM_DROPFILES => {
-                let payload = parse_drop(HDROP(wparam.0 as *mut c_void));
+                let payload = parse_drop(windows::Win32::UI::Shell::HDROP(wparam.0 as *mut c_void));
                 self.on_drop(payload);
+                LRESULT(0)
+            }
+            WM_HOTKEY => {
+                self.on_hotkey(wparam.0 as i32);
+                LRESULT(0)
+            }
+            WM_KEYDOWN => {
+                self.on_key_down(wparam.0 as u32);
+                LRESULT(0)
+            }
+            WM_ACTIVATE => {
+                let state = (wparam.0 & 0xFFFF) as u32;
+                if state == WA_INACTIVE && self.state.keyboard_focused && !self.state.menu_open {
+                    self.dismiss_keyboard_summon(false);
+                }
                 LRESULT(0)
             }
             WM_ICON_READY => {
@@ -188,6 +209,10 @@ impl DockApp {
                 self.on_window_event();
                 LRESULT(0)
             }
+            WM_APP_FOREGROUND_CHANGED => {
+                self.on_foreground_changed(HWND(lparam.0 as *mut c_void));
+                LRESULT(0)
+            }
             WM_APP_LAUNCH_RESULT => {
                 self.on_launch_results();
                 LRESULT(0)
@@ -208,23 +233,45 @@ impl DockApp {
     }
 
     pub(super) fn apply_dock_layer(&mut self) {
+        self.apply_dock_layer_with_force(false);
+    }
+
+    pub(super) fn desired_topmost(&self) -> bool {
+        if self.summoned {
+            return true;
+        }
+        if self.fullscreen_active && self.config.behavior.yield_to_fullscreen {
+            return false;
+        }
+        match self.config.appearance.layer {
+            DockLayer::Desktop => false,
+            DockLayer::Dynamic => {
+                self.state.cursor.is_some()
+                    || self.menu.is_some()
+                    || self.state.drag.is_some()
+                    || self.state.keyboard_focused
+            }
+            DockLayer::Topmost => true,
+        }
+    }
+
+    pub(super) fn apply_dock_layer_with_force(&mut self, force_z: bool) {
         if !self.window_visible {
             return;
         }
-        let topmost = match self.config.appearance.layer {
-            DockLayer::Desktop => false,
-            DockLayer::Dynamic => {
-                self.state.cursor.is_some() || self.menu.is_some() || self.state.drag.is_some()
+        let topmost = self.desired_topmost();
+        if topmost {
+            if force_z || !self.layer_topmost {
+                raise_topmost(self.hwnd, true);
+                self.layer_topmost = true;
+                self.place_glass_below_dock();
+                if let Some(menu) = &self.menu {
+                    raise_topmost(menu.hwnd(), true);
+                }
             }
-            DockLayer::Topmost => true,
-        };
-        if topmost != self.layer_topmost {
-            if topmost {
-                set_topmost(self.hwnd);
-            } else {
-                place_above_desktop(self.hwnd);
-            }
-            self.layer_topmost = topmost;
+        } else if self.layer_topmost || force_z {
+            place_above_desktop(self.hwnd);
+            self.layer_topmost = false;
             self.place_glass_below_dock();
         }
     }
@@ -232,12 +279,333 @@ impl DockApp {
     pub(super) fn place_glass_below_dock(&self) {
         if let Some(glass) = &self.glass {
             if self.layer_topmost {
-                set_topmost(glass.hwnd());
+                raise_topmost(glass.hwnd(), false);
             } else {
                 place_above_desktop(glass.hwnd());
             }
             glass.place_below(self.hwnd);
         }
+    }
+
+    pub(super) fn on_foreground_changed(&mut self, foreground: HWND) {
+        let own = self.own_hwnds();
+        if !foreground.0.is_null() && own.contains(&foreground) {
+            return;
+        }
+        self.refresh_fullscreen_state();
+        if self.desired_topmost()
+            || (!foreground.0.is_null() && is_desktop_or_taskbar_window(foreground))
+        {
+            self.apply_dock_layer_with_force(true);
+        }
+        self.sync_auto_hide_state();
+        self.sync_edge_poll_timer();
+    }
+
+    fn on_hotkey(&mut self, id: i32) {
+        match id {
+            HOTKEY_TOGGLE_ID => self.toggle_summon_by_hotkey(),
+            HOTKEY_PIN_ID => {
+                self.toggle_topmost();
+                self.sync_edge_poll_timer();
+            }
+            _ => {}
+        }
+    }
+
+    fn toggle_summon_by_hotkey(&mut self) {
+        if !self.persist {
+            return;
+        }
+        let is_summoned_now = self.state.keyboard_focused || (self.summoned && self.window_visible);
+        if self.dock_hidden || !self.window_visible || !is_summoned_now {
+            self.manual_hidden = false;
+            let fg = foreground_window().filter(|hwnd| !self.own_hwnds().contains(hwnd));
+            self.prev_foreground = fg;
+            self.summoned = true;
+            self.state.keyboard_focused = true;
+            if self.state.keyboard_selected.is_none() {
+                self.state.keyboard_selected = self.first_launchable_index();
+            }
+            self.begin_show_animation();
+            self.apply_dock_layer_with_force(true);
+            focus_dock_window(self.hwnd);
+            self.sync_keyboard_hover_feedback();
+            self.animate();
+            return;
+        }
+
+        // Already summoned: dismiss back to resting state (or hide if Topmost + no auto-hide).
+        if !self.config.behavior.auto_hide && self.config.appearance.layer == DockLayer::Topmost {
+            self.manual_hidden = true;
+        }
+        self.dismiss_keyboard_summon(true);
+    }
+
+    pub(super) fn dismiss_keyboard_summon(&mut self, restore_focus: bool) {
+        let prev = self.prev_foreground.take();
+        self.summoned = false;
+        self.edge_wake_grace_until = None;
+        self.state.keyboard_focused = false;
+        self.state.keyboard_selected = None;
+        if self.state.cursor.is_none() {
+            self.state.hovered = None;
+            self.motion.set_pointer(self.now(), None, None);
+            self.hide_tooltip(true);
+        }
+        if restore_focus && let Some(hwnd) = prev {
+            restore_foreground_window(hwnd);
+        }
+        self.apply_dock_layer_with_force(false);
+        self.sync_auto_hide_state();
+        self.sync_edge_poll_timer();
+        self.animate();
+    }
+
+    fn first_launchable_index(&self) -> Option<usize> {
+        self.config
+            .items
+            .iter()
+            .position(|item| item.kind != ItemKind::Separator)
+    }
+
+    fn move_keyboard_selection(&mut self, delta: isize) {
+        let indices: Vec<usize> = self
+            .config
+            .items
+            .iter()
+            .enumerate()
+            .filter_map(|(i, item)| (item.kind != ItemKind::Separator).then_some(i))
+            .collect();
+        if indices.is_empty() {
+            self.state.keyboard_selected = None;
+            return;
+        }
+        let next = match self
+            .state
+            .keyboard_selected
+            .and_then(|cur| indices.iter().position(|&idx| idx == cur))
+        {
+            Some(pos) => {
+                let len = indices.len() as isize;
+                indices[((pos as isize + delta).rem_euclid(len)) as usize]
+            }
+            None => {
+                if delta >= 0 {
+                    indices[0]
+                } else {
+                    indices[indices.len() - 1]
+                }
+            }
+        };
+        self.state.keyboard_selected = Some(next);
+        self.sync_keyboard_hover_feedback();
+    }
+
+    fn sync_keyboard_hover_feedback(&mut self) {
+        let Some(index) = self.state.keyboard_selected else {
+            return;
+        };
+        if let Some(rect) = self.layout.icons.get(index).copied() {
+            self.state.hovered = Some(index);
+            self.motion
+                .set_pointer(self.now(), Some(rect.center()), Some(index));
+            if self.config.behavior.show_tooltips && !self.state.menu_open {
+                self.state.tooltip.index = Some(index);
+                self.tooltip_spring.set_target(1.0);
+            }
+            self.animate();
+        }
+    }
+
+    fn on_key_down(&mut self, vk: u32) {
+        if !self.state.keyboard_focused {
+            return;
+        }
+        if vk == u32::from(VK_ESCAPE.0) {
+            if self.menu.is_some() {
+                self.close_menu();
+            } else {
+                self.dismiss_keyboard_summon(true);
+            }
+            return;
+        }
+        if self.menu.is_some() {
+            return;
+        }
+        if vk == u32::from(VK_LEFT.0) {
+            self.move_keyboard_selection(-1);
+        } else if vk == u32::from(VK_RIGHT.0) {
+            self.move_keyboard_selection(1);
+        } else if vk == u32::from(VK_HOME.0) {
+            self.state.keyboard_selected = self.first_launchable_index();
+            self.sync_keyboard_hover_feedback();
+        } else if vk == u32::from(VK_END.0) {
+            self.state.keyboard_selected = self
+                .config
+                .items
+                .iter()
+                .rposition(|item| item.kind != ItemKind::Separator);
+            self.sync_keyboard_hover_feedback();
+        } else if vk == u32::from(VK_RETURN.0) || vk == u32::from(VK_SPACE.0) {
+            if let Some(idx) = self.state.keyboard_selected
+                && let Some(item) = self.config.items.get(idx)
+            {
+                let id = item.id;
+                self.dispatch(DockCommand::Activate { id });
+                self.dismiss_keyboard_summon(false);
+            }
+        } else if vk == u32::from(VK_APPS.0) || (vk == u32::from(VK_F10.0) && key_down(VK_SHIFT)) {
+            if let Some(idx) = self.state.keyboard_selected
+                && let (Some(item), Some(rect)) =
+                    (self.config.items.get(idx), self.layout.icons.get(idx))
+            {
+                self.dispatch(DockCommand::OpenMenu {
+                    target: MenuTarget::Item(item.id),
+                    at: rect.center(),
+                });
+            }
+        } else if (0x31..=0x39).contains(&vk) {
+            let ordinal = (vk - 0x31) as usize;
+            if let Some(item) = self
+                .config
+                .items
+                .iter()
+                .filter(|item| item.kind != ItemKind::Separator)
+                .nth(ordinal)
+            {
+                let id = item.id;
+                self.dispatch(DockCommand::Activate { id });
+                self.dismiss_keyboard_summon(false);
+            }
+        }
+    }
+
+    pub(super) fn check_edge_reveal(&mut self) {
+        let Some(cursor) = cursor_position() else {
+            self.edge_dwell_since = None;
+            return;
+        };
+        let in_zone = self.cursor_in_edge_trigger_zone(cursor);
+        if self.summoned && !self.state.keyboard_focused {
+            let grace_active = self
+                .edge_wake_grace_until
+                .is_some_and(|until| Instant::now() < until);
+            if !grace_active
+                && !in_zone
+                && self.state.cursor.is_none()
+                && !self.state.menu_open
+                && self.state.drag.is_none()
+            {
+                self.summoned = false;
+                self.apply_dock_layer_with_force(false);
+                self.sync_auto_hide_state();
+                self.sync_edge_poll_timer();
+            }
+            return;
+        }
+
+        if !self.config.behavior.edge_reveal
+            || self.fullscreen_active && self.config.behavior.yield_to_fullscreen
+        {
+            self.edge_dwell_since = None;
+            return;
+        }
+        if !in_zone {
+            self.edge_dwell_since = None;
+            return;
+        }
+        let now = Instant::now();
+        let since = *self.edge_dwell_since.get_or_insert(now);
+        if now.duration_since(since).as_secs_f32() >= EDGE_DWELL_SECS {
+            self.edge_dwell_since = None;
+            self.manual_hidden = false;
+            self.summoned = true;
+            self.edge_wake_grace_until =
+                Some(now + std::time::Duration::from_secs_f32(EDGE_WAKE_GRACE_SECS));
+            self.begin_show_animation();
+            self.apply_dock_layer_with_force(true);
+            self.sync_edge_poll_timer();
+        }
+    }
+
+    fn cursor_in_edge_trigger_zone(&self, cursor: windows::Win32::Foundation::POINT) -> bool {
+        let screen = self.monitor.screen;
+        let work = self.monitor.work;
+        let scale = self.monitor.dpi_scale.clamp(0.5, 4.0);
+        let rest = self.dock_rest_screen_rect();
+        let pad_x = (24.0 * scale).round() as i32;
+        let corner_guard = (48.0 * scale).round() as i32;
+        let min_x = (rest.left - pad_x).max(screen.left + corner_guard);
+        let max_x = (rest.right + pad_x).min(screen.right - corner_guard);
+        if cursor.x < min_x || cursor.x > max_x {
+            return false;
+        }
+        let has_bottom_taskbar = work.bottom < screen.bottom;
+        let band = (5.0 * scale).round() as i32;
+        if has_bottom_taskbar {
+            (cursor.y >= work.bottom - band && cursor.y <= work.bottom + 2)
+                || cursor.y >= screen.bottom - 3 && cursor.y <= screen.bottom
+        } else {
+            cursor.y >= screen.bottom - band && cursor.y <= screen.bottom
+        }
+    }
+
+    pub(super) fn should_auto_hide(&self) -> bool {
+        if self.manual_hidden {
+            return true;
+        }
+        if !self.config.behavior.auto_hide {
+            return false;
+        }
+        if self.summoned
+            || self.state.cursor.is_some()
+            || self.state.menu_open
+            || self.state.drag.is_some()
+            || self.state.keyboard_focused
+        {
+            return false;
+        }
+        match self.config.behavior.auto_hide_mode {
+            AutoHideMode::Always => true,
+            AutoHideMode::Smart => {
+                has_window_overlapping_rect(self.dock_rest_screen_rect(), &self.own_hwnds())
+            }
+        }
+    }
+
+    pub(super) fn sync_auto_hide_state(&mut self) {
+        if !self.persist {
+            return;
+        }
+        if self.should_auto_hide() {
+            if self.manual_hidden {
+                self.begin_hide_animation();
+            } else if !self.dock_hidden && self.reveal_spring.spring.target > 0.5 {
+                self.schedule_auto_hide_timer();
+            }
+        } else {
+            self.kill_auto_hide_timer();
+            if self.dock_hidden || self.reveal_spring.spring.target < 0.99 {
+                self.begin_show_animation();
+            }
+        }
+    }
+
+    pub(super) fn needs_edge_poll(&self) -> bool {
+        if !self.persist || self.shutdown_done {
+            return false;
+        }
+        if self.summoned && !self.state.keyboard_focused {
+            return true;
+        }
+        if !self.config.behavior.edge_reveal {
+            return false;
+        }
+        self.dock_hidden
+            || (self.config.appearance.layer == DockLayer::Dynamic
+                && !self.layer_topmost
+                && is_dock_occluded(self.dock_rest_screen_rect(), self.hwnd, &self.own_hwnds()))
     }
 
     pub(super) fn cancel_pressed_interactions(&mut self) {
@@ -263,13 +631,15 @@ impl DockApp {
 
         let entering = self.state.cursor.is_none();
         self.state.cursor = Some(point);
+        self.edge_wake_grace_until = None;
         if entering {
             self.begin_hover();
+            self.sync_auto_hide_state();
         }
 
         if let Some(mut drag) = self.state.drag.take() {
             drag.cursor = point;
-            if !drag.active {
+            if !self.config.behavior.locked && !drag.active {
                 let threshold = DRAG_THRESHOLD_DIP * self.monitor.dpi_scale;
                 if drag.origin.distance(point) > threshold {
                     drag.active = true;
@@ -280,7 +650,16 @@ impl DockApp {
                 }
             }
             if drag.active {
+                let remove_threshold =
+                    self.layout.dock.top() - DRAG_REMOVE_GAP_DIP * self.monitor.dpi_scale;
+                drag.removing = point.y < remove_threshold;
                 drag.insertion = insertion_index_excluding(&self.layout.icons, drag.from, point.x);
+                self.motion.set_drag(
+                    &self.config.items,
+                    &self.geometry,
+                    &self.metrics,
+                    Some((drag.from, drag.insertion, drag.removing)),
+                );
                 self.state.drag = Some(drag);
                 self.animate();
                 return;
@@ -291,6 +670,9 @@ impl DockApp {
         let hovered = self.hit_icon(point);
         if hovered != self.state.hovered {
             self.state.hovered = hovered;
+            if self.state.keyboard_focused {
+                self.state.keyboard_selected = hovered;
+            }
             self.reset_tooltip();
             self.animate();
         }
@@ -340,7 +722,12 @@ impl DockApp {
         self.tooltip_spring.set_target(0.0);
         self.kill_timer(TIMER_TOOLTIP);
         self.tooltip_timer = false;
+        if !self.state.keyboard_focused {
+            self.summoned = false;
+        }
         self.apply_dock_layer();
+        self.sync_auto_hide_state();
+        self.sync_edge_poll_timer();
         self.animate();
     }
 
@@ -377,6 +764,7 @@ impl DockApp {
             cursor: point,
             insertion: index,
             active: false,
+            removing: false,
         });
         capture_mouse(self.hwnd);
         self.hide_tooltip(true);
@@ -391,6 +779,8 @@ impl DockApp {
         release_mouse();
 
         if drag.active {
+            self.motion
+                .set_drag(&self.config.items, &self.geometry, &self.metrics, None);
             let remove_threshold =
                 self.layout.dock.top() - DRAG_REMOVE_GAP_DIP * self.monitor.dpi_scale;
             if point.y < remove_threshold {
@@ -401,10 +791,16 @@ impl DockApp {
             }
             let to = insertion_index_excluding(&self.layout.icons, drag.from, point.x);
             if to != drag.from {
-                self.dispatch(DockCommand::MoveItem {
-                    from: drag.from,
-                    to,
-                });
+                let scale = self.monitor.dpi_scale;
+                let base_width = self
+                    .layout
+                    .icons
+                    .get(drag.from)
+                    .map_or(self.metrics.icon, |rect| rect.width.max(1.0));
+                let floating_size = base_width * 1.06;
+                let floating_x = point.x - drag.grab_dx * (floating_size / base_width);
+                let _ = scale;
+                self.move_item_with_motion(drag.from, to, Some(floating_x + floating_size / 2.0));
             }
             self.state.hovered = None;
             self.state.tooltip.index = None;
@@ -412,6 +808,9 @@ impl DockApp {
         } else if self.layout.hit_icon(point) == Some(drag.from) {
             self.motion.pointer_up(self.now(), drag.item_id);
             self.dispatch(DockCommand::Activate { id: drag.item_id });
+            if self.state.keyboard_focused {
+                self.dismiss_keyboard_summon(false);
+            }
         } else {
             self.cancel_interaction(drag.item_id);
         }
@@ -467,6 +866,10 @@ impl DockApp {
         if payload.paths.is_empty() {
             return;
         }
+        if self.config.behavior.locked {
+            self.set_error("Dock 已锁定，请在右键菜单或设置中解锁后再拖入".to_string());
+            return;
+        }
         let at = payload
             .client_point
             .map(|point| insertion_index(&self.layout.icons, point.x));
@@ -477,9 +880,18 @@ impl DockApp {
     }
 
     fn hit_test(&self, lparam: LPARAM) -> i32 {
+        if self.dock_hidden || !self.window_visible {
+            return HTTRANSPARENT;
+        }
         let screen = screen_point(lparam);
         let client = screen_to_client(self.hwnd, screen);
         let point = Point::new(client.x as f32, client.y as f32);
+        if self
+            .current_clip_bottom()
+            .is_some_and(|clip| point.y >= clip)
+        {
+            return HTTRANSPARENT;
+        }
         if self.hit_shapes.iter().any(|shape| shape.contains(point)) {
             return HTCLIENT as i32;
         }

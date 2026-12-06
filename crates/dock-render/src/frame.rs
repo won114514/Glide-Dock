@@ -18,6 +18,8 @@ pub struct DockFrame {
     /// Optional rounded dock background filled with alpha=1 on CPU layered
     /// surfaces so `UpdateLayeredWindow` hit-tests native glass interiors.
     pub native_glass_dock: Option<(Rect, f32)>,
+    /// Optional bottom cutoff in window pixels used while sliding into auto-hide.
+    pub clip_bottom: Option<f32>,
 }
 
 /// One rounded rectangle in the input mask.
@@ -116,6 +118,7 @@ impl DockFrame {
             commands: Vec::new(),
             hit_shapes: Vec::new(),
             native_glass_dock: None,
+            clip_bottom: None,
         }
     }
 

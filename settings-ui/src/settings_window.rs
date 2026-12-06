@@ -3,17 +3,21 @@
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 
-use dock_core::models::{DockFont, DockLayer, HoverPreset, LaunchPreset};
+use dock_core::models::{
+    AutoHideMode, DockFont, DockLayer, HotkeyBinding, HotkeyModifiers, HoverPreset, LaunchPreset,
+};
 use dock_core::settings_ipc::{
-    ReleaseRouteMode, SettingsCommand, SettingsDiagnosticsView, SettingsFontManageView,
-    SettingsUpdate, SettingsUpdateView, SettingsValues, StartupChoice,
+    HotkeyStatusView, ReleaseRouteMode, SettingsCommand, SettingsDiagnosticsView,
+    SettingsFontManageView, SettingsUpdate, SettingsUpdateView, SettingsValues, StartupChoice,
 };
 use dock_core::theme::{AccentColor, ThemeMode};
 use dock_core::{FontCatalogEntry, LockRecover};
 use dock_platform_windows::{
-    animations_enabled, apply_dwm_window_chrome, metrics_for_window, prefers_light_theme,
+    animations_enabled, apply_dwm_window_chrome, metrics_for_window, parse_ascii_hotkey_vk,
+    prefers_light_theme, probe_active_hotkey_from_state,
 };
 use slint::ComponentHandle;
+use slint::platform::Key;
 use slint::winit_030::WinitWindowAccessor;
 use windows::Win32::Foundation::HWND;
 
@@ -41,6 +45,8 @@ pub(crate) struct SettingsWindowInit<'a> {
     pub(crate) system_dark: bool,
     pub(crate) update_view: &'a SettingsUpdateView,
     pub(crate) diagnostics_view: &'a SettingsDiagnosticsView,
+    pub(crate) toggle_hotkey_status: &'a HotkeyStatusView,
+    pub(crate) pin_hotkey_status: &'a HotkeyStatusView,
 }
 
 pub(crate) fn create_settings_window(
@@ -69,6 +75,11 @@ pub(crate) fn create_settings_window(
     window.set_status_message("设置已连接到 Glide-Dock 主程序。".into());
     apply_diagnostics_view(&window, init.diagnostics_view);
     apply_update_view(&window, init.update_view);
+    apply_hotkey_statuses(
+        &window,
+        Some(init.toggle_hotkey_status),
+        Some(init.pin_hotkey_status),
+    );
 
     window.window().on_close_requested(|| {
         crate::on_settings_closed();
@@ -95,6 +106,123 @@ pub(crate) fn create_settings_window(
         let dark = is_dark_mode(next.appearance.theme, window.get_system_dark());
         sync_slint_window_chrome(window.window(), dark);
         window.set_status_message("已保存设置，Dock 已同步更新。".into());
+        let _ = changes.send(SettingsCommand::Apply(Box::new(next)));
+    });
+
+    let weak = window.as_weak();
+    let actions = init.commands.clone();
+    window.on_hotkey_recording_changed(move |kind, active| {
+        if let Some(window) = weak.upgrade() {
+            if active {
+                if kind.as_str() == "toggle" {
+                    window.set_pin_hotkey_recording(false);
+                } else {
+                    window.set_toggle_hotkey_recording(false);
+                }
+            }
+            let suspended =
+                window.get_toggle_hotkey_recording() || window.get_pin_hotkey_recording();
+            let _ = actions.send(SettingsCommand::SuspendHotkeys(suspended));
+        } else {
+            let _ = actions.send(SettingsCommand::SuspendHotkeys(false));
+        }
+    });
+
+    let weak = window.as_weak();
+    let changes = init.commands.clone();
+    let live = Arc::clone(init.latest_values);
+    window.on_hotkey_key_captured(move |kind, text, ctrl, alt, shift, win| {
+        let Some(window) = weak.upgrade() else {
+            return;
+        };
+        let Some(binding) =
+            build_hotkey_binding_from_event(text.as_str(), ctrl, alt, shift, win, true)
+        else {
+            if !text.is_empty() && parse_slint_hotkey_vk(text.as_str()).is_some() {
+                window.set_status_message(
+                    "请同时按下 Ctrl / Alt / Shift / Win 修饰键，或直接使用 F1–F12 功能键。".into(),
+                );
+            }
+            return;
+        };
+
+        let mut next = {
+            let mut guard = live.lock_recover();
+            let current = values_from_window(&window, &guard);
+            *guard = current.clone();
+            current
+        };
+        let label = binding.format_label();
+        if kind.as_str() == "pin" {
+            let enabled = next.behavior.pin_hotkey.enabled;
+            next.behavior.pin_hotkey = HotkeyBinding { enabled, ..binding };
+            window.set_pin_hotkey_label(label.into());
+            window.set_pin_hotkey_recording(false);
+        } else {
+            let enabled = next.behavior.toggle_hotkey.enabled;
+            next.behavior.toggle_hotkey = HotkeyBinding { enabled, ..binding };
+            window.set_toggle_hotkey_label(label.into());
+            window.set_toggle_hotkey_recording(false);
+        }
+        next.normalize();
+        *live.lock_recover() = next.clone();
+        window.set_status_message("已保存快捷键设置，Dock 已同步更新。".into());
+        let _ = changes.send(SettingsCommand::SuspendHotkeys(false));
+        let _ = changes.send(SettingsCommand::Apply(Box::new(next)));
+    });
+
+    let weak = window.as_weak();
+    let changes = init.commands.clone();
+    let live = Arc::clone(init.latest_values);
+    window.on_hotkey_preset_applied(move |kind, preset| {
+        let Some(window) = weak.upgrade() else {
+            return;
+        };
+        let mut next = {
+            let mut guard = live.lock_recover();
+            let current = values_from_window(&window, &guard);
+            *guard = current.clone();
+            current
+        };
+        window.set_toggle_hotkey_recording(false);
+        window.set_pin_hotkey_recording(false);
+
+        if kind.as_str() == "pin" {
+            next.behavior.pin_hotkey = HotkeyBinding::default_pin();
+            window.set_pin_hotkey_enabled(next.behavior.pin_hotkey.enabled);
+            window.set_pin_hotkey_label(next.behavior.pin_hotkey.format_label().into());
+        } else {
+            let enabled = next.behavior.toggle_hotkey.enabled;
+            next.behavior.toggle_hotkey = match preset.as_str() {
+                "alt-space" => HotkeyBinding {
+                    enabled,
+                    modifiers: HotkeyModifiers {
+                        alt: true,
+                        ..Default::default()
+                    },
+                    key: 0x20,
+                },
+                "alt-grave" => HotkeyBinding {
+                    enabled,
+                    modifiers: HotkeyModifiers {
+                        alt: true,
+                        ..Default::default()
+                    },
+                    key: 0xC0,
+                },
+                "ctrl-alt-d" => HotkeyBinding {
+                    enabled,
+                    ..HotkeyBinding::default_toggle()
+                },
+                _ => HotkeyBinding::default_toggle(),
+            };
+            window.set_toggle_hotkey_enabled(next.behavior.toggle_hotkey.enabled);
+            window.set_toggle_hotkey_label(next.behavior.toggle_hotkey.format_label().into());
+        }
+        next.normalize();
+        *live.lock_recover() = next.clone();
+        window.set_status_message("已应用快捷键预设，Dock 已同步更新。".into());
+        let _ = changes.send(SettingsCommand::SuspendHotkeys(false));
         let _ = changes.send(SettingsCommand::Apply(Box::new(next)));
     });
 
@@ -249,6 +377,8 @@ pub(crate) fn create_settings_window(
         }
         if action == "window-close" {
             if let Some(window) = weak.upgrade() {
+                window.set_toggle_hotkey_recording(false);
+                window.set_pin_hotkey_recording(false);
                 let _ = window.hide();
             }
             crate::on_settings_closed();
@@ -383,6 +513,11 @@ pub(crate) fn apply_settings_update(
     if let Some(font_manage) = update.font_manage {
         apply_font_manage_view(window, &font_manage);
     }
+    apply_hotkey_statuses(
+        window,
+        update.toggle_hotkey_status.as_ref(),
+        update.pin_hotkey_status.as_ref(),
+    );
     if let Some(values) = update.values {
         populate_values(window, &values, font_lists);
     }
@@ -480,9 +615,26 @@ pub(crate) fn populate_values(
     window.set_edge_margin(appearance.edge_margin);
     window.set_monitor_offset(values.monitor.offset);
     window.set_magnification(behavior.magnification);
+    window.set_focus_running_window(behavior.focus_running_window);
     window.set_launch_animation(behavior.launch_animation);
     window.set_show_tooltips(behavior.show_tooltips);
     window.set_show_running_indicator(behavior.show_running_indicator);
+    window.set_auto_hide(behavior.auto_hide);
+    window.set_auto_hide_mode(
+        match behavior.auto_hide_mode {
+            AutoHideMode::Always => "always",
+            AutoHideMode::Smart => "smart",
+        }
+        .into(),
+    );
+    window.set_auto_hide_delay_ms(behavior.auto_hide_delay_ms as i32);
+    window.set_edge_reveal(behavior.edge_reveal);
+    window.set_yield_to_fullscreen(behavior.yield_to_fullscreen);
+    window.set_locked(behavior.locked);
+    window.set_toggle_hotkey_enabled(behavior.toggle_hotkey.enabled);
+    window.set_toggle_hotkey_label(behavior.toggle_hotkey.format_label().into());
+    window.set_pin_hotkey_enabled(behavior.pin_hotkey.enabled);
+    window.set_pin_hotkey_label(behavior.pin_hotkey.format_label().into());
     window.set_motion_enabled(motion.enabled);
     window.set_respect_reduced_motion(motion.respect_reduced_motion);
     window.set_hover_preset(motion.hover_preset.id().into());
@@ -526,9 +678,22 @@ pub(crate) fn values_from_window(
     values.appearance.gpu_acceleration = window.get_gpu_acceleration();
     values.appearance.edge_margin = window.get_edge_margin();
     values.behavior.magnification = window.get_magnification();
+    values.behavior.focus_running_window = window.get_focus_running_window();
     values.behavior.launch_animation = window.get_launch_animation();
     values.behavior.show_tooltips = window.get_show_tooltips();
     values.behavior.show_running_indicator = window.get_show_running_indicator();
+    values.behavior.auto_hide = window.get_auto_hide();
+    values.behavior.auto_hide_mode = if window.get_auto_hide_mode().as_str() == "smart" {
+        AutoHideMode::Smart
+    } else {
+        AutoHideMode::Always
+    };
+    values.behavior.auto_hide_delay_ms = window.get_auto_hide_delay_ms().max(0) as u32;
+    values.behavior.edge_reveal = window.get_edge_reveal();
+    values.behavior.yield_to_fullscreen = window.get_yield_to_fullscreen();
+    values.behavior.locked = window.get_locked();
+    values.behavior.toggle_hotkey.enabled = window.get_toggle_hotkey_enabled();
+    values.behavior.pin_hotkey.enabled = window.get_pin_hotkey_enabled();
     values.motion.enabled = window.get_motion_enabled();
     values.motion.respect_reduced_motion = window.get_respect_reduced_motion();
     values.motion.hover_preset =
@@ -558,4 +723,85 @@ fn layer_id(layer: DockLayer) -> &'static str {
         DockLayer::Dynamic => "dynamic",
         DockLayer::Topmost => "topmost",
     }
+}
+
+pub(crate) fn apply_hotkey_statuses(
+    window: &SettingsWindow,
+    toggle: Option<&HotkeyStatusView>,
+    pin: Option<&HotkeyStatusView>,
+) {
+    if let Some(status) = toggle {
+        window.set_toggle_hotkey_status(status.status.clone().into());
+        window.set_toggle_hotkey_active(status.active);
+    }
+    if let Some(status) = pin {
+        window.set_pin_hotkey_status(status.status.clone().into());
+        window.set_pin_hotkey_active(status.active);
+    }
+}
+
+const SLINT_SPECIAL_KEYS: &[(Key, u32)] = &[
+    (Key::Space, 0x20),
+    (Key::PageUp, 0x21),
+    (Key::PageDown, 0x22),
+    (Key::End, 0x23),
+    (Key::Home, 0x24),
+    (Key::LeftArrow, 0x25),
+    (Key::UpArrow, 0x26),
+    (Key::RightArrow, 0x27),
+    (Key::DownArrow, 0x28),
+    (Key::Insert, 0x2D),
+    (Key::Delete, 0x2E),
+    (Key::F1, 0x70),
+    (Key::F2, 0x71),
+    (Key::F3, 0x72),
+    (Key::F4, 0x73),
+    (Key::F5, 0x74),
+    (Key::F6, 0x75),
+    (Key::F7, 0x76),
+    (Key::F8, 0x77),
+    (Key::F9, 0x78),
+    (Key::F10, 0x79),
+    (Key::F11, 0x7A),
+    (Key::F12, 0x7B),
+];
+
+pub(crate) fn parse_slint_hotkey_vk(text: &str) -> Option<u32> {
+    let ch = text.chars().next()?;
+    if let Some(vk) = parse_ascii_hotkey_vk(ch) {
+        return Some(vk);
+    }
+    SLINT_SPECIAL_KEYS
+        .iter()
+        .find_map(|&(key, vk)| (char::from(key) == ch).then_some(vk))
+        .filter(|&vk| HotkeyBinding::is_valid_key(vk))
+}
+
+pub(crate) fn build_hotkey_binding_from_event(
+    text: &str,
+    ctrl: bool,
+    alt: bool,
+    shift: bool,
+    win: bool,
+    probe_hardware: bool,
+) -> Option<HotkeyBinding> {
+    let resolved = if let Some(vk) = parse_slint_hotkey_vk(text) {
+        Some((vk, ctrl, alt, shift, win))
+    } else if probe_hardware {
+        probe_active_hotkey_from_state(text.chars().next(), ctrl, alt, shift, win)
+    } else {
+        None
+    };
+    let (key, ctrl, alt, shift, win) = resolved?;
+    let candidate = HotkeyBinding {
+        enabled: true,
+        modifiers: HotkeyModifiers {
+            ctrl,
+            alt,
+            shift,
+            win,
+        },
+        key,
+    };
+    candidate.is_valid().then_some(candidate)
 }

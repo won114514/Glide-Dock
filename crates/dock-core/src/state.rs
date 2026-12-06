@@ -40,6 +40,16 @@ pub enum MenuIcon {
     Separator,
     /// Packaged / Store application grid.
     StoreApp,
+    /// Pin / always-on-top indicator.
+    Pin,
+    /// Padlock / lock layout indicator.
+    Lock,
+    /// Auto-hide indicator.
+    AutoHide,
+    /// UAC elevation shield.
+    Shield,
+    /// Launch a fresh window instance.
+    NewWindow,
 }
 
 /// Action attached to a context menu entry.
@@ -47,8 +57,12 @@ pub enum MenuIcon {
 pub enum MenuAction {
     /// No action; used by submenu rows.
     Noop,
-    /// Launch the item.
+    /// Launch or focus the item.
     Activate(u32),
+    /// Always spawn a new window/instance for an item.
+    LaunchNewWindow(u32),
+    /// Launch an executable or shortcut elevated (`runas`).
+    RunAsAdmin(u32),
     /// Reveal the item in Explorer.
     OpenLocation(u32),
     /// Remove the item from the dock.
@@ -75,6 +89,12 @@ pub enum MenuAction {
     LayerDynamic,
     /// Keep the dock above normal windows.
     LayerTopmost,
+    /// Toggle between `Topmost` and the previous non-topmost layer.
+    ToggleTopmost,
+    /// Toggle `behavior.auto_hide`.
+    ToggleAutoHide,
+    /// Toggle `behavior.locked`.
+    ToggleLock,
 }
 
 /// One context menu entry.
@@ -94,6 +114,8 @@ pub enum MenuEntry {
         chevron: bool,
         /// Draw a check mark in the icon column.
         checked: bool,
+        /// Render muted and reject clicks.
+        disabled: bool,
     },
     /// A thin separator line.
     Separator,
@@ -110,6 +132,21 @@ impl MenuEntry {
             danger: false,
             chevron: false,
             checked: false,
+            disabled: false,
+        }
+    }
+
+    /// Creates a disabled informational entry.
+    #[must_use]
+    pub fn disabled(label: impl Into<String>, icon: MenuIcon) -> Self {
+        Self::Action {
+            label: label.into(),
+            action: MenuAction::Noop,
+            icon,
+            danger: false,
+            chevron: false,
+            checked: false,
+            disabled: true,
         }
     }
 
@@ -123,6 +160,7 @@ impl MenuEntry {
             danger: true,
             chevron: false,
             checked: false,
+            disabled: false,
         }
     }
 
@@ -136,6 +174,7 @@ impl MenuEntry {
             danger: false,
             chevron: true,
             checked: false,
+            disabled: false,
         }
     }
 
@@ -153,6 +192,7 @@ impl MenuEntry {
             danger: false,
             chevron: false,
             checked,
+            disabled: false,
         }
     }
 }
@@ -174,6 +214,8 @@ pub struct DragSession {
     pub insertion: usize,
     /// Whether the 8 DIP threshold has been crossed.
     pub active: bool,
+    /// Whether the pointer is in the drag-above-dock removal zone.
+    pub removing: bool,
 }
 
 /// Progress of the hover tooltip.
@@ -216,6 +258,10 @@ pub struct DockState {
     pub error: Option<ErrorToast>,
     /// True while the context menu is open.
     pub menu_open: bool,
+    /// Item index selected by keyboard navigation.
+    pub keyboard_selected: Option<usize>,
+    /// True while the dock window owns foreground focus for keyboard navigation.
+    pub keyboard_focused: bool,
 }
 
 impl DockState {

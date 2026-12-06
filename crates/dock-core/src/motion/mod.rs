@@ -24,7 +24,7 @@ use std::collections::{BTreeSet, HashMap};
 
 use crate::animation::Spring;
 use crate::geometry::Point;
-use crate::layout::{DockGeometry, Metrics};
+use crate::layout::{DockGeometry, Metrics, drag_preview_slot_centers};
 use crate::magnification::{MagnificationController, MagnificationSettings};
 use crate::models::{DockItem, HoverPreset, ItemKind, LaunchPreset};
 
@@ -112,6 +112,7 @@ struct ItemMotion {
     tilt_x: Spring,
     tilt_y: Spring,
     glow: Spring,
+    drag_offset_x: Spring,
     press: PressState,
     launch: LaunchState,
 }
@@ -124,6 +125,7 @@ impl Default for ItemMotion {
             tilt_x: Spring::new(0.0),
             tilt_y: Spring::new(0.0),
             glow: Spring::new(0.0),
+            drag_offset_x: Spring::new(0.0),
             press: PressState::default(),
             launch: LaunchState::default(),
         }
@@ -286,6 +288,103 @@ impl MotionEngine {
         );
     }
 
+    /// Sets or clears live drag-reorder displacement targets for all items.
+    ///
+    /// `drag` is `Some((from_index, insertion_index, removing))` when an active
+    /// drag is underway, or `None` once released/cancelled.
+    pub fn set_drag(
+        &mut self,
+        items: &[DockItem],
+        geometry: &DockGeometry,
+        metrics: &Metrics,
+        drag: Option<(usize, usize, bool)>,
+    ) {
+        self.sync_items(items);
+        let Some((from, insertion, removing)) = drag else {
+            for item in items {
+                if let Some(state) = self.items.get_mut(&item.id) {
+                    state.drag_offset_x.set_target(0.0);
+                    if !self.tuning.enabled {
+                        state.drag_offset_x.settle();
+                    }
+                }
+            }
+            return;
+        };
+        let (targets, _) =
+            drag_preview_slot_centers(items, geometry, metrics, from, insertion, removing);
+        let rest_centers = geometry.slot_centers_slice();
+        for (index, item) in items.iter().enumerate() {
+            let Some(state) = self.items.get_mut(&item.id) else {
+                continue;
+            };
+            let target_dx = if index == from {
+                0.0
+            } else {
+                targets.get(index).copied().unwrap_or(0.0)
+                    - rest_centers.get(index).copied().unwrap_or(0.0)
+            };
+            state.drag_offset_x.set_target(target_dx);
+            if !self.tuning.enabled {
+                state.drag_offset_x.settle();
+            }
+        }
+    }
+
+    /// Preserves each item's visual horizontal position across a `MoveItem`
+    /// reorder so the icons glide smoothly to their new resting slots with zero
+    /// 1-frame snap.
+    pub fn commit_drag_reorder(
+        &mut self,
+        old_items: &[DockItem],
+        new_items: &[DockItem],
+        old_geometry: &DockGeometry,
+        new_geometry: &DockGeometry,
+        dragged_id: u32,
+        dropped_center_x: Option<f32>,
+    ) {
+        self.sync_items(new_items);
+        let old_centers = old_geometry.slot_centers_slice();
+        let new_centers = new_geometry.slot_centers_slice();
+        let mut world_x_by_id: HashMap<u32, f32> = HashMap::with_capacity(old_items.len());
+        for (old_index, item) in old_items.iter().enumerate() {
+            if item.id == dragged_id
+                && let Some(x) = dropped_center_x
+            {
+                world_x_by_id.insert(item.id, x);
+                continue;
+            }
+            if let Some(&old_center) = old_centers.get(old_index) {
+                let dx = self
+                    .items
+                    .get(&item.id)
+                    .map_or(0.0, |state| state.drag_offset_x.value);
+                world_x_by_id.insert(item.id, old_center + dx);
+            }
+        }
+
+        for (new_index, item) in new_items.iter().enumerate() {
+            let Some(state) = self.items.get_mut(&item.id) else {
+                continue;
+            };
+            let Some(&new_center) = new_centers.get(new_index) else {
+                state.drag_offset_x.set_target(0.0);
+                state.drag_offset_x.settle();
+                continue;
+            };
+            if self.tuning.enabled
+                && let Some(&world_x) = world_x_by_id.get(&item.id)
+            {
+                state.drag_offset_x.value = world_x - new_center;
+                state.drag_offset_x.velocity = 0.0;
+                state.drag_offset_x.set_target(0.0);
+            } else {
+                state.drag_offset_x.set_target(0.0);
+                state.drag_offset_x.settle();
+            }
+        }
+    }
+
     /// Launch failed: clear waiting, ease back and keep status truthful.
     pub fn launch_failed(&mut self, now: f32, id: u32, metrics: &Metrics) {
         if let Some(item) = self.items.get_mut(&id) {
@@ -409,6 +508,7 @@ impl MotionEngine {
             active |= state
                 .glow
                 .step(dt, self.tuning.stiffness, self.tuning.damping.max(0.85));
+            active |= state.drag_offset_x.step(dt, 560.0, 0.86);
             state.launch.advance(now, running.contains(&item.id));
             if !self.tuning.launch_enabled {
                 state.launch.skip_animation(now);
@@ -537,6 +637,7 @@ impl MotionEngine {
                 } else {
                     self.nudges_scratch[index]
                 },
+                drag_offset_x: state.drag_offset_x.value,
                 press: press_frame,
                 launch: launch_frame,
                 status,
@@ -559,6 +660,8 @@ impl MotionEngine {
             item.tilt_y.settle();
             item.glow.set_target(0.0);
             item.glow.settle();
+            item.drag_offset_x.set_target(0.0);
+            item.drag_offset_x.settle();
             item.press.reset();
         }
         self.envelope.settle();
@@ -603,6 +706,7 @@ impl MotionEngine {
                 tilt_y: 0.0,
                 hover_glow: 0.0,
                 neighbour_nudge: 0.0,
+                drag_offset_x: state.drag_offset_x.value,
                 press: PressFrame::default(),
                 launch: launch_frame,
                 status,
@@ -1319,5 +1423,54 @@ mod tests {
             .scale;
         assert!(first > 1.1);
         assert!((restarted - 1.0).abs() < 0.02);
+    }
+
+    #[test]
+    fn live_drag_shifts_neighbours_and_commits_without_snap() {
+        let items = items(4);
+        let metrics = metrics();
+        let geometry = DockGeometry::with_items(&items, &metrics);
+        let mut engine = engine(HoverPreset::GlideZoom, LaunchPreset::GlideLaunch, 4);
+
+        engine.set_drag(&items, &geometry, &metrics, Some((0, 2, false)));
+        let mut snapshot = engine.update(0.0, 0.0, &items, &geometry, &metrics, &BTreeSet::new());
+        for frame in 1..=35 {
+            snapshot = engine.update(
+                frame as f32 / 60.0,
+                1.0 / 60.0,
+                &items,
+                &geometry,
+                &metrics,
+                &BTreeSet::new(),
+            );
+        }
+        let step = geometry.slot_centers_slice()[1] - geometry.slot_centers_slice()[0];
+        assert!((snapshot.icons[1].offset_x + step).abs() < 1.5);
+        assert!((snapshot.icons[2].offset_x + step).abs() < 1.5);
+        assert!(snapshot.icons[3].offset_x.abs() < 0.5);
+
+        let mut reordered = items.clone();
+        let moved = reordered.remove(0);
+        reordered.insert(2, moved);
+        let new_geometry = DockGeometry::with_items(&reordered, &metrics);
+        let dropped_x = geometry.slot_centers_slice()[2] + 8.0;
+        engine.commit_drag_reorder(
+            &items,
+            &reordered,
+            &geometry,
+            &new_geometry,
+            items[0].id,
+            Some(dropped_x),
+        );
+        let after_commit = engine.update(
+            0.6,
+            0.0,
+            &reordered,
+            &new_geometry,
+            &metrics,
+            &BTreeSet::new(),
+        );
+        assert!((after_commit.icons[2].offset_x - 8.0).abs() < 0.01);
+        assert!(after_commit.icons[0].offset_x.abs() < 1.5);
     }
 }

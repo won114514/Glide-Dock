@@ -611,6 +611,179 @@ impl MotionConfig {
     }
 }
 
+/// Auto-hide activation strategy when [`Behavior::auto_hide`] is enabled.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AutoHideMode {
+    /// Hide whenever the dock is idle and not hovered.
+    #[default]
+    Always,
+    /// Hide only when a visible application window overlaps the dock area.
+    Smart,
+}
+
+/// Modifier keys for a global Win32 hotkey chord.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HotkeyModifiers {
+    /// Control modifier (`MOD_CONTROL`).
+    pub ctrl: bool,
+    /// Alt modifier (`MOD_ALT`).
+    pub alt: bool,
+    /// Shift modifier (`MOD_SHIFT`).
+    pub shift: bool,
+    /// Windows key modifier (`MOD_WIN`).
+    pub win: bool,
+}
+
+impl HotkeyModifiers {
+    /// Returns `true` when at least one modifier key is active.
+    #[must_use]
+    pub const fn any(self) -> bool {
+        self.ctrl || self.alt || self.shift || self.win
+    }
+}
+
+/// Configurable global hotkey binding (`modifiers` + Windows virtual-key code).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HotkeyBinding {
+    /// Whether this hotkey should be registered with Windows.
+    pub enabled: bool,
+    /// Modifier chord.
+    pub modifiers: HotkeyModifiers,
+    /// Windows Virtual-Key code (e.g. `0x44` for `D`, `0x20` for `Space`).
+    pub key: u32,
+}
+
+impl Default for HotkeyBinding {
+    fn default() -> Self {
+        Self::default_toggle()
+    }
+}
+
+impl HotkeyBinding {
+    /// Default global shortcut (`Ctrl + Alt + D`) to summon/hide the dock.
+    #[must_use]
+    pub const fn default_toggle() -> Self {
+        Self {
+            enabled: true,
+            modifiers: HotkeyModifiers {
+                ctrl: true,
+                alt: true,
+                shift: false,
+                win: false,
+            },
+            key: 0x44, // 'D'
+        }
+    }
+
+    /// Default disabled shortcut (`Ctrl + Alt + T`) to toggle always-on-top.
+    #[must_use]
+    pub const fn default_pin() -> Self {
+        Self {
+            enabled: false,
+            modifiers: HotkeyModifiers {
+                ctrl: true,
+                alt: true,
+                shift: false,
+                win: false,
+            },
+            key: 0x54, // 'T'
+        }
+    }
+
+    /// Returns `true` when `key` is a supported non-modifier Windows virtual key.
+    #[must_use]
+    pub const fn is_valid_key(key: u32) -> bool {
+        matches!(
+            key,
+            0x20
+                | 0x21..=0x28
+                | 0x2D..=0x2E
+                | 0x30..=0x39
+                | 0x41..=0x5A
+                | 0x70..=0x7B
+                | 0xBA..=0xC0
+                | 0xDB..=0xDF
+        )
+    }
+
+    /// Returns `true` when this binding can be registered via `RegisterHotKey`.
+    #[must_use]
+    pub const fn is_valid(&self) -> bool {
+        Self::is_valid_key(self.key) && (self.modifiers.any() || matches!(self.key, 0x70..=0x7B))
+    }
+
+    /// Repairs invalid fields back to `fallback`.
+    pub fn normalize_with(&mut self, fallback: Self) {
+        if !self.is_valid() {
+            let enabled = self.enabled;
+            *self = fallback;
+            self.enabled = enabled && self.is_valid();
+        }
+    }
+
+    /// Human-readable display label (for example `"Ctrl + Alt + D"`).
+    #[must_use]
+    pub fn format_label(&self) -> String {
+        if !self.is_valid() {
+            return "未设置".to_string();
+        }
+        let mut parts: Vec<&str> = Vec::with_capacity(5);
+        if self.modifiers.ctrl {
+            parts.push("Ctrl");
+        }
+        if self.modifiers.alt {
+            parts.push("Alt");
+        }
+        if self.modifiers.shift {
+            parts.push("Shift");
+        }
+        if self.modifiers.win {
+            parts.push("Win");
+        }
+        let key_name = virtual_key_label(self.key);
+        let mut label = parts.join(" + ");
+        if !label.is_empty() {
+            label.push_str(" + ");
+        }
+        label.push_str(&key_name);
+        label
+    }
+}
+
+fn virtual_key_label(key: u32) -> String {
+    match key {
+        0x20 => "Space".to_string(),
+        0x21 => "PageUp".to_string(),
+        0x22 => "PageDown".to_string(),
+        0x23 => "End".to_string(),
+        0x24 => "Home".to_string(),
+        0x25 => "Left".to_string(),
+        0x26 => "Up".to_string(),
+        0x27 => "Right".to_string(),
+        0x28 => "Down".to_string(),
+        0x2D => "Insert".to_string(),
+        0x2E => "Delete".to_string(),
+        0x30..=0x39 => char::from_u32(key).unwrap_or('0').to_string(),
+        0x41..=0x5A => char::from_u32(key).unwrap_or('A').to_string(),
+        0x70..=0x7B => format!("F{}", key - 0x6F),
+        0xBA => ";".to_string(),
+        0xBB => "=".to_string(),
+        0xBC => ",".to_string(),
+        0xBD => "-".to_string(),
+        0xBE => ".".to_string(),
+        0xBF => "/".to_string(),
+        0xC0 => "`".to_string(),
+        0xDB => "[".to_string(),
+        0xDC => "\\".to_string(),
+        0xDD => "]".to_string(),
+        0xDE => "'".to_string(),
+        _ => format!("0x{key:02X}"),
+    }
+}
+
 /// Interaction and animation behavior toggles.
 ///
 /// Numeric motion parameters live in [`MotionConfig`]; this struct only keeps
@@ -620,16 +793,35 @@ impl MotionConfig {
 pub struct Behavior {
     /// Enables the cursor driven hover layer.
     pub magnification: bool,
-    /// Auto hide (M3, persisted but inert in v0.1).
+    /// Automatically hide the dock when idle or covered.
     pub auto_hide: bool,
+    /// Auto-hide activation rule (`Always` or `Smart`).
+    pub auto_hide_mode: AutoHideMode,
     /// Delay before hiding, in milliseconds.
     pub auto_hide_delay_ms: u32,
+    /// Reveal the dock when the pointer dwells along the screen edge.
+    #[serde(default = "default_true")]
+    pub edge_reveal: bool,
+    /// Pause always-on-top while a true fullscreen application is active.
+    #[serde(default = "default_true")]
+    pub yield_to_fullscreen: bool,
+    /// Prevent accidental drag-reorder, drag-removal, and file-drop edits.
+    pub locked: bool,
+    /// Focus/restore or minimize an already-running application on click.
+    #[serde(default = "default_true")]
+    pub focus_running_window: bool,
     /// Play the selected launch animation when an item starts.
     pub launch_animation: bool,
     /// Show the hovered item's name above the dock.
     pub show_tooltips: bool,
     /// Show a dot below running applications.
     pub show_running_indicator: bool,
+    /// Global shortcut to summon/hide the dock to the frontmost layer.
+    #[serde(default = "HotkeyBinding::default_toggle")]
+    pub toggle_hotkey: HotkeyBinding,
+    /// Optional global shortcut to toggle always-on-top (`Topmost`).
+    #[serde(default = "HotkeyBinding::default_pin")]
+    pub pin_hotkey: HotkeyBinding,
 }
 
 impl Default for Behavior {
@@ -637,10 +829,17 @@ impl Default for Behavior {
         Self {
             magnification: true,
             auto_hide: false,
+            auto_hide_mode: AutoHideMode::Always,
             auto_hide_delay_ms: 450,
+            edge_reveal: true,
+            yield_to_fullscreen: true,
+            locked: false,
+            focus_running_window: true,
             launch_animation: true,
             show_tooltips: true,
             show_running_indicator: true,
+            toggle_hotkey: HotkeyBinding::default_toggle(),
+            pin_hotkey: HotkeyBinding::default_pin(),
         }
     }
 }
@@ -648,7 +847,10 @@ impl Default for Behavior {
 impl Behavior {
     /// Clamps every field into its supported range.
     pub fn normalize(&mut self) {
-        self.auto_hide_delay_ms = self.auto_hide_delay_ms.min(10_000);
+        self.auto_hide_delay_ms = self.auto_hide_delay_ms.clamp(100, 10_000);
+        self.toggle_hotkey
+            .normalize_with(HotkeyBinding::default_toggle());
+        self.pin_hotkey.normalize_with(HotkeyBinding::default_pin());
     }
 }
 
@@ -1174,5 +1376,49 @@ mod tests {
         assert_eq!(DockFont::from_id("System"), DockFont::system());
         assert_eq!(DockFont::from_id("noto-sans-sc"), DockFont::noto_sans_sc());
         assert_eq!(DockFont::from_en_id("follow-zh"), DockFont::follow_zh());
+    }
+
+    #[test]
+    fn hotkey_binding_formats_and_validates_modifiers() {
+        let toggle = HotkeyBinding::default_toggle();
+        assert!(toggle.enabled);
+        assert!(toggle.is_valid());
+        assert_eq!(toggle.format_label(), "Ctrl + Alt + D");
+
+        let bare_alpha = HotkeyBinding {
+            enabled: true,
+            modifiers: HotkeyModifiers::default(),
+            key: 0x41,
+        };
+        assert!(!bare_alpha.is_valid());
+
+        let bare_f12 = HotkeyBinding {
+            enabled: true,
+            modifiers: HotkeyModifiers::default(),
+            key: 0x7B,
+        };
+        assert!(bare_f12.is_valid());
+        assert_eq!(bare_f12.format_label(), "F12");
+    }
+
+    #[test]
+    fn legacy_behavior_defaults_new_practical_fields() {
+        let mut config: DockConfig = serde_json::from_str(
+            r#"{ "version": 3, "behavior": { "auto_hide": true, "auto_hide_delay_ms": 0 } }"#,
+        )
+        .expect("legacy behavior");
+        config.normalize();
+        assert!(config.behavior.auto_hide);
+        assert_eq!(config.behavior.auto_hide_mode, AutoHideMode::Always);
+        assert_eq!(config.behavior.auto_hide_delay_ms, 100);
+        assert!(config.behavior.edge_reveal);
+        assert!(config.behavior.yield_to_fullscreen);
+        assert!(!config.behavior.locked);
+        assert!(config.behavior.focus_running_window);
+        assert_eq!(
+            config.behavior.toggle_hotkey,
+            HotkeyBinding::default_toggle()
+        );
+        assert!(!config.behavior.pin_hotkey.enabled);
     }
 }

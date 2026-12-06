@@ -115,7 +115,7 @@ pub fn menu_layout(fonts: &dyn TextBackend, entries: &[MenuEntry], scale: f32) -
     let mut y = bubble.top() + bubble_pad_y;
     for (index, entry) in entries.iter().enumerate() {
         let (height, clickable) = match entry {
-            MenuEntry::Action { .. } => (row_height, true),
+            MenuEntry::Action { disabled, .. } => (row_height, !*disabled),
             MenuEntry::Separator => (separator_height, false),
         };
         let rect = Rect::new(
@@ -258,13 +258,14 @@ pub(crate) fn render_menu_scene(
             danger,
             chevron,
             checked,
+            disabled,
             ..
         } = entry
         else {
             continue;
         };
-        let hovered = scene.hovered == Some(row.entry);
-        let pressed = scene.pressed == Some(row.entry);
+        let hovered = !*disabled && scene.hovered == Some(row.entry);
+        let pressed = !*disabled && scene.pressed == Some(row.entry);
         let pill_rect = row.rect.inset(0.5 * scale);
         if pressed {
             let fill = if *danger {
@@ -321,12 +322,16 @@ pub(crate) fn render_menu_scene(
             );
         }
 
-        let text_color = if *danger && (hovered || pressed) {
+        let text_color = if *disabled {
+            palette.menu_text.scale_alpha(0.42)
+        } else if *danger && (hovered || pressed) {
             palette.danger
         } else {
             palette.menu_text
         };
-        let glyph_color = if *danger {
+        let glyph_color = if *disabled {
+            palette.menu_icon.scale_alpha(0.42)
+        } else if *danger {
             if hovered || pressed {
                 palette.danger
             } else {
@@ -410,5 +415,10 @@ fn glyph_for(icon: MenuIcon) -> MenuGlyph {
         MenuIcon::Start => MenuGlyph::Start,
         MenuIcon::Separator => MenuGlyph::Separator,
         MenuIcon::StoreApp => MenuGlyph::StoreApp,
+        MenuIcon::Pin => MenuGlyph::Pin,
+        MenuIcon::Lock => MenuGlyph::Lock,
+        MenuIcon::AutoHide => MenuGlyph::AutoHide,
+        MenuIcon::Shield => MenuGlyph::Shield,
+        MenuIcon::NewWindow => MenuGlyph::NewWindow,
     }
 }

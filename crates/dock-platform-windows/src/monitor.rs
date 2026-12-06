@@ -4,7 +4,8 @@ use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Graphics::Dwm::{DWM_TIMING_INFO, DwmGetCompositionTimingInfo};
 use windows::Win32::Graphics::Gdi::{
     DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW, GetMonitorInfoW, HMONITOR,
-    MONITOR_DEFAULTTONEAREST, MONITORINFO, MONITORINFOEXW, MonitorFromPoint, MonitorFromWindow,
+    MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, MONITORINFO, MONITORINFOEXW, MonitorFromPoint,
+    MonitorFromWindow,
 };
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
 use windows::core::PCWSTR;
@@ -41,6 +42,8 @@ impl WorkArea {
 pub struct MonitorMetrics {
     /// Work area (taskbar excluded).
     pub work: WorkArea,
+    /// Full physical monitor rectangle (including taskbar).
+    pub screen: WorkArea,
     /// DPI scale, e.g. `1.25` for 125%.
     pub dpi_scale: f32,
     /// Best-effort monitor refresh rate in hertz.
@@ -74,12 +77,19 @@ fn metrics_for_monitor(monitor: HMONITOR, hwnd: Option<HWND>) -> MonitorMetrics 
         right: 1920,
         bottom: 1080,
     };
+    let mut screen = work;
     if unsafe { GetMonitorInfoW(monitor, &mut info) }.0 != 0 {
         work = WorkArea {
             left: info.rcWork.left,
             top: info.rcWork.top,
             right: info.rcWork.right,
             bottom: info.rcWork.bottom,
+        };
+        screen = WorkArea {
+            left: info.rcMonitor.left,
+            top: info.rcMonitor.top,
+            right: info.rcMonitor.right,
+            bottom: info.rcMonitor.bottom,
         };
     }
     // A desktop-band window may keep its old window DPI after the monitor
@@ -98,9 +108,22 @@ fn metrics_for_monitor(monitor: HMONITOR, hwnd: Option<HWND>) -> MonitorMetrics 
     let dpi_scale = if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 };
     MonitorMetrics {
         work,
+        screen,
         dpi_scale,
         refresh_hz: monitor_refresh_hz(monitor).unwrap_or_else(composition_refresh_hz),
     }
+}
+
+/// Returns `true` when another monitor exists directly below `screen`.
+#[must_use]
+pub fn has_monitor_below(screen: WorkArea) -> bool {
+    let probe = POINT {
+        x: screen.left + screen.width() / 2,
+        y: screen.bottom + 8,
+    };
+    !unsafe { MonitorFromPoint(probe, MONITOR_DEFAULTTONULL) }
+        .0
+        .is_null()
 }
 
 fn monitor_refresh_hz(monitor: HMONITOR) -> Option<u32> {

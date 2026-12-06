@@ -10,7 +10,7 @@ use std::ffi::c_void;
 use std::sync::{Arc, Condvar, Mutex};
 
 use dock_core::DockItem;
-use dock_platform_windows::{ComGuard, WM_APP_LAUNCH_RESULT, launch};
+use dock_platform_windows::{ComGuard, WM_APP_LAUNCH_RESULT, launch, launch_as_admin};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
@@ -21,8 +21,14 @@ const WORKER_COUNT: usize = 2;
 const MAX_QUEUED_REQUESTS: usize = 16;
 const QUEUE_FULL_MESSAGE: &str = "启动队列已满，请稍后再试";
 
+#[derive(Debug, Clone)]
+struct LaunchJob {
+    item: DockItem,
+    as_admin: bool,
+}
+
 struct QueueState {
-    pending: VecDeque<DockItem>,
+    pending: VecDeque<LaunchJob>,
     shutdown: bool,
 }
 
@@ -42,23 +48,23 @@ impl LaunchQueue {
         }
     }
 
-    fn try_push(&self, item: DockItem) -> bool {
+    fn try_push(&self, job: LaunchJob) -> bool {
         let Ok(mut state) = self.state.lock() else {
             return false;
         };
         if state.shutdown || state.pending.len() >= MAX_QUEUED_REQUESTS {
             return false;
         }
-        state.pending.push_back(item);
+        state.pending.push_back(job);
         self.ready.notify_one();
         true
     }
 
-    fn pop(&self) -> Option<DockItem> {
+    fn pop(&self) -> Option<LaunchJob> {
         let mut state = self.state.lock().ok()?;
         loop {
-            if let Some(item) = state.pending.pop_front() {
-                return Some(item);
+            if let Some(job) = state.pending.pop_front() {
+                return Some(job);
             }
             if state.shutdown {
                 return None;
@@ -109,14 +115,27 @@ impl LauncherService {
     /// Starts `item` on a background thread. The UI thread is never blocked by
     /// ShellExecuteEx/CreateProcessW.
     pub fn request(&self, item: &DockItem) {
+        self.enqueue(item, false);
+    }
+
+    /// Starts `item` elevated (`"runas"`) on a background thread.
+    pub fn request_admin(&self, item: &DockItem) {
+        self.enqueue(item, true);
+    }
+
+    fn enqueue(&self, item: &DockItem, as_admin: bool) {
         tracing::info!(
             id = item.id,
             target = %item.target_path,
             launch_type = ?item.launch_type,
+            as_admin,
             "launch requested"
         );
         let item = item.clone();
-        if !self.queue.try_push(item.clone()) {
+        if !self.queue.try_push(LaunchJob {
+            item: item.clone(),
+            as_admin,
+        }) {
             tracing::warn!(id = item.id, "launch queue is full");
             publish_result(
                 &self.results,
@@ -145,9 +164,13 @@ impl Drop for LauncherService {
 
 fn worker_loop(queue: Arc<LaunchQueue>, results: LaunchResults, hwnd: isize) {
     let _com = ComGuard::sta();
-    while let Some(item) = queue.pop() {
-        let result = launch(&item);
-        publish_result(&results, hwnd, item.id, result);
+    while let Some(job) = queue.pop() {
+        let result = if job.as_admin {
+            launch_as_admin(&job.item)
+        } else {
+            launch(&job.item)
+        };
+        publish_result(&results, hwnd, job.item.id, result);
     }
 }
 
@@ -179,20 +202,32 @@ mod tests {
     fn queue_accepts_sixteen_pending_requests_and_rejects_the_next() {
         let queue = LaunchQueue::new();
         for id in 1..=MAX_QUEUED_REQUESTS as u32 {
-            assert!(queue.try_push(DockItem {
-                id,
-                ..DockItem::default()
+            assert!(queue.try_push(LaunchJob {
+                item: DockItem {
+                    id,
+                    ..DockItem::default()
+                },
+                as_admin: false,
             }));
         }
-        assert!(!queue.try_push(DockItem::default()));
+        assert!(!queue.try_push(LaunchJob {
+            item: DockItem::default(),
+            as_admin: false,
+        }));
     }
 
     #[test]
     fn stopping_queue_rejects_new_requests_and_discards_pending_work() {
         let queue = LaunchQueue::new();
-        assert!(queue.try_push(DockItem::default()));
+        assert!(queue.try_push(LaunchJob {
+            item: DockItem::default(),
+            as_admin: false,
+        }));
         queue.stop();
-        assert!(!queue.try_push(DockItem::default()));
+        assert!(!queue.try_push(LaunchJob {
+            item: DockItem::default(),
+            as_admin: false,
+        }));
         assert!(queue.pop().is_none());
     }
 }

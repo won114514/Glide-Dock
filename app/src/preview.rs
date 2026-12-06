@@ -990,6 +990,7 @@ fn prepare_dock_sample(
         &running_set,
         sample.hover_index,
         cursor,
+        sample.drag,
         sample.motion,
     );
 
@@ -1013,8 +1014,14 @@ fn prepare_dock_sample(
 
     let drag = sample.drag.and_then(|(index, target_logical)| {
         let icon = layout.icons.get(index)?;
-        let insertion =
-            dock_core::insertion_x_excluding(&layout.icons, index, target_logical, geometry.gap);
+        let (_, insertion_x) = dock_core::layout::drag_preview_slot_centers(
+            &config.items,
+            &geometry,
+            &metrics,
+            index,
+            target_logical,
+            false,
+        );
         Some(DragVisual {
             index,
             cursor: Point::new(
@@ -1022,8 +1029,9 @@ fn prepare_dock_sample(
                 layout.dock.top() - 18.0 * PREVIEW_SCALE,
             ),
             grab_dx: 16.0 * PREVIEW_SCALE,
-            insertion_x: insertion,
+            insertion_x,
             active: true,
+            removing: false,
         })
     });
 
@@ -1061,14 +1069,30 @@ fn sample_motion(
     running: &BTreeSet<u32>,
     hover_index: Option<usize>,
     cursor: Option<Point>,
+    drag: Option<(usize, usize)>,
     mode: MotionSample,
 ) -> MotionSnapshot {
     let dt = 1.0 / 60.0;
     let mut now = 0.0;
+    if let Some((from, insertion)) = drag {
+        engine.set_drag(
+            &config.items,
+            geometry,
+            metrics,
+            Some((from, insertion, false)),
+        );
+    }
     let mut snapshot = engine.update(now, 0.0, &config.items, geometry, metrics, running);
 
     match mode {
-        MotionSample::Resting => {}
+        MotionSample::Resting => {
+            if drag.is_some() {
+                for _ in 0..35 {
+                    now += dt;
+                    snapshot = engine.update(now, dt, &config.items, geometry, metrics, running);
+                }
+            }
+        }
         MotionSample::SettledHover => {
             engine.set_pointer(0.0, cursor, hover_index);
             for _ in 0..45 {

@@ -23,6 +23,8 @@ pub(crate) struct ComposeInput {
     pub hover_glow: f32,
     /// Neighbour displacement in device pixels.
     pub neighbour_nudge: f32,
+    /// Live drag-reorder horizontal displacement in device pixels.
+    pub drag_offset_x: f32,
     /// Press channel.
     pub press: PressFrame,
     /// Launch channel.
@@ -50,7 +52,8 @@ pub(crate) fn compose(input: ComposeInput) -> IconMotion {
         .clamp(-input.max_offset_px, input.max_offset_px);
     let offset_x = input
         .neighbour_nudge
-        .clamp(-input.max_offset_px, input.max_offset_px);
+        .clamp(-input.max_offset_px, input.max_offset_px)
+        + input.drag_offset_x;
     let glow = input
         .hover_glow
         .max(input.press.glow)
@@ -95,6 +98,7 @@ mod tests {
             tilt_y: -2.0,
             hover_glow: 0.2,
             neighbour_nudge: 4.0,
+            drag_offset_x: 0.0,
             press: PressFrame {
                 scale: 0.94,
                 offset_y: 0.0,
@@ -123,6 +127,7 @@ mod tests {
             tilt_y: 0.0,
             hover_glow: 0.0,
             neighbour_nudge: 0.0,
+            drag_offset_x: 0.0,
             press: PressFrame {
                 scale: 0.5,
                 ..neutral_press()
@@ -147,6 +152,7 @@ mod tests {
             tilt_y: 0.0,
             hover_glow: 0.0,
             neighbour_nudge: 100.0,
+            drag_offset_x: 0.0,
             press: neutral_press(),
             launch: LaunchFrame {
                 offset_y: -20.0,
@@ -177,6 +183,7 @@ mod tests {
             tilt_y: 0.0,
             hover_glow: 0.0,
             neighbour_nudge: 0.0,
+            drag_offset_x: 0.0,
             press: PressFrame {
                 ripple: Some(ripple_a),
                 ..neutral_press()

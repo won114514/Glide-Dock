@@ -95,11 +95,25 @@ impl D2dPainter {
             .as_ref()
             .ok_or_else(|| Error::from_hresult(E_UNEXPECTED))?;
         self.shadow_pending = false;
+        let clipped = frame
+            .clip_bottom
+            .filter(|&bottom| bottom < frame.height as f32);
         unsafe {
             context.SetTarget(target);
             context.BeginDraw();
             context.SetTransform(&Matrix3x2::identity());
             context.Clear(None);
+            if let Some(bottom) = clipped {
+                context.PushAxisAlignedClip(
+                    &D2D_RECT_F {
+                        left: 0.0,
+                        top: 0.0,
+                        right: frame.width as f32,
+                        bottom: bottom.max(0.0),
+                    },
+                    D2D1_ANTIALIAS_MODE_ALIASED,
+                );
+            }
         }
         let result = frame
             .commands
@@ -107,7 +121,12 @@ impl D2dPainter {
             .try_for_each(|command| self.draw_command(command));
         // End the batch and release the context binding even if an individual
         // command failed. The cached bitmap is released separately on resize.
-        let end = unsafe { context.EndDraw(None, None) };
+        let end = unsafe {
+            if clipped.is_some() {
+                context.PopAxisAlignedClip();
+            }
+            context.EndDraw(None, None)
+        };
         unsafe {
             context.SetTarget(None::<&ID2D1Image>);
             if let Some(shadow) = &self.shadow {

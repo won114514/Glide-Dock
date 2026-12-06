@@ -34,6 +34,16 @@ pub enum MenuGlyph {
     Separator,
     /// Packaged / Store app grid.
     StoreApp,
+    /// Pin / always-on-top indicator.
+    Pin,
+    /// Padlock / lock layout indicator.
+    Lock,
+    /// Auto-hide indicator.
+    AutoHide,
+    /// UAC elevation shield.
+    Shield,
+    /// New window / multi-window launch.
+    NewWindow,
 }
 
 fn round_stroke(width: f32) -> Stroke {
@@ -274,6 +284,90 @@ pub fn menu_glyph(pixmap: &mut Pixmap, kind: MenuGlyph, box_rect: Rect, glyph_co
             }
             round_polyline(pixmap, &[p(11.0, 8.8), p(11.0, 13.2)], w, glyph_color);
             round_polyline(pixmap, &[p(8.8, 11.0), p(13.2, 11.0)], w, glyph_color);
+        }
+        MenuGlyph::Pin => {
+            round_polyline(
+                pixmap,
+                &[
+                    p(5.2, 3.0),
+                    p(10.8, 3.0),
+                    p(9.8, 7.6),
+                    p(12.2, 9.4),
+                    p(3.8, 9.4),
+                    p(6.2, 7.6),
+                    p(5.2, 3.0),
+                ],
+                w,
+                glyph_color,
+            );
+            round_polyline(pixmap, &[p(8.0, 9.4), p(8.0, 13.6)], w, glyph_color);
+        }
+        MenuGlyph::Lock => {
+            round_arc(
+                pixmap,
+                p(8.0, 6.2),
+                2.6 * scale,
+                std::f32::consts::PI,
+                std::f32::consts::TAU,
+                w,
+                glyph_color,
+            );
+            round_polyline(pixmap, &[p(5.4, 6.2), p(5.4, 7.4)], w, glyph_color);
+            round_polyline(pixmap, &[p(10.6, 6.2), p(10.6, 7.4)], w, glyph_color);
+            if let Some(path) = rounded_rect_path(
+                Rect::new(ox + 3.8 * scale, oy + 7.2 * scale, 8.4 * scale, 6.0 * scale),
+                1.4 * scale,
+            ) {
+                stroke_round_path(pixmap, &path, w, glyph_color);
+            }
+            filled_circle(pixmap, p(8.0, 10.2), 1.0 * scale, glyph_color);
+        }
+        MenuGlyph::AutoHide => {
+            round_polyline(pixmap, &[p(3.2, 12.6), p(12.8, 12.6)], w, glyph_color);
+            round_polyline(pixmap, &[p(8.0, 3.0), p(8.0, 9.6)], w, glyph_color);
+            round_polyline(
+                pixmap,
+                &[p(5.2, 7.0), p(8.0, 9.8), p(10.8, 7.0)],
+                w,
+                glyph_color,
+            );
+        }
+        MenuGlyph::Shield => {
+            round_polyline(
+                pixmap,
+                &[
+                    p(8.0, 2.4),
+                    p(12.8, 4.4),
+                    p(12.8, 8.2),
+                    p(8.0, 13.6),
+                    p(3.2, 8.2),
+                    p(3.2, 4.4),
+                    p(8.0, 2.4),
+                ],
+                w,
+                glyph_color,
+            );
+            round_polyline(pixmap, &[p(8.0, 5.4), p(8.0, 9.4)], w * 0.9, glyph_color);
+            round_polyline(
+                pixmap,
+                &[p(6.4, 7.0), p(8.0, 5.4), p(9.6, 7.0)],
+                w * 0.9,
+                glyph_color,
+            );
+        }
+        MenuGlyph::NewWindow => {
+            if let Some(path) = rounded_rect_path(
+                Rect::new(ox + 2.8 * scale, oy + 5.2 * scale, 7.8 * scale, 7.8 * scale),
+                1.3 * scale,
+            ) {
+                stroke_round_path(pixmap, &path, w, glyph_color);
+            }
+            round_polyline(
+                pixmap,
+                &[p(5.6, 3.0), p(12.4, 3.0), p(13.0, 3.6), p(13.0, 10.2)],
+                w,
+                glyph_color,
+            );
         }
     }
 }

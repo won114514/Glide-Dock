@@ -29,17 +29,18 @@ pub use fonts::{
 };
 pub use geometry::{Point, Rect, Size};
 pub use layout::{
-    DockGeometry, FrameLayout, Metrics, insertion_index, insertion_index_excluding,
-    insertion_x_excluding, tooltip_rect,
+    DockGeometry, FrameLayout, Metrics, drag_preview_slot_centers, insertion_index,
+    insertion_index_excluding, insertion_x_excluding, tooltip_rect,
 };
 pub use models::{
-    Appearance, Behavior, CONFIG_VERSION, DockConfig, DockFont, DockItem, DockLayer, DockPosition,
-    HoverPreset, ItemKind, LaunchPreset, LaunchType, MAX_HOVER_SCALE, MonitorConfig, MotionConfig,
+    Appearance, AutoHideMode, Behavior, CONFIG_VERSION, DockConfig, DockFont, DockItem, DockLayer,
+    DockPosition, HotkeyBinding, HotkeyModifiers, HoverPreset, ItemKind, LaunchPreset, LaunchType,
+    MAX_HOVER_SCALE, MonitorConfig, MotionConfig,
 };
 pub use motion::{
     IconMotion, MotionEngine, MotionSnapshot, MotionTuning, RippleMotion, waiting_opacity,
 };
-pub use settings_ipc::{ReleaseRouteMode, StartupChoice};
+pub use settings_ipc::{HotkeyStatusView, ReleaseRouteMode, StartupChoice};
 pub use state::{
     DockState, DragSession, ErrorToast, MenuAction, MenuEntry, MenuIcon, MenuTarget, TooltipState,
 };

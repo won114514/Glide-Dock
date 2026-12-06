@@ -4,21 +4,25 @@ use std::collections::BTreeSet;
 use std::time::Instant;
 
 use dock_core::MotionSnapshot;
-use dock_core::layout::{DockGeometry, FrameLayout, Metrics, insertion_x_excluding};
+use dock_core::layout::{DockGeometry, FrameLayout, Metrics, drag_preview_slot_centers};
 use dock_core::models::{DockItem, ItemKind, LaunchType};
 use dock_core::theme::ResolvedTheme;
 use dock_platform_windows::{
     GlassBackdrop, GlassSpec, MonitorMetrics, metrics_for_window, paths_match, place_dock,
-    release_mouse, set_bounds, trim_working_set, visible_window_paths,
+    release_mouse, set_bounds, set_window_visible, show_no_activate, trim_working_set,
+    visible_window_paths,
 };
 use dock_render::{DockFrame, DockScene, DragVisual};
 use windows::Win32::Foundation::HANDLE;
-use windows::Win32::UI::WindowsAndMessaging::{KillTimer, SetTimer};
+use windows::Win32::UI::WindowsAndMessaging::{
+    KillTimer, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetTimer, SetWindowPos,
+};
 
 use super::{
-    CACHE_TRIM_DELAY_MS, DockApp, ERROR_LIFETIME_MS, IDLE_TRIM_DELAY_MS, TIMER_CACHE_TRIM,
-    TIMER_ERROR, TIMER_IDLE_TRIM, TIMER_MENU, TIMER_RUNNING, TIMER_SAVE, TIMER_TOOLTIP,
-    TIMER_TRAY_RETRY, TOOLTIP_DELAY_MS, icon_to_pixmap, palette_for, resolve_theme,
+    CACHE_TRIM_DELAY_MS, DockApp, EDGE_POLL_MS, ERROR_LIFETIME_MS, IDLE_TRIM_DELAY_MS,
+    TIMER_AUTO_HIDE, TIMER_CACHE_TRIM, TIMER_EDGE_POLL, TIMER_ERROR, TIMER_IDLE_TRIM, TIMER_MENU,
+    TIMER_RUNNING, TIMER_SAVE, TIMER_TOOLTIP, TIMER_TRAY_RETRY, TOOLTIP_DELAY_MS, icon_to_pixmap,
+    palette_for, resolve_theme,
 };
 use crate::presenter::Submission;
 use crate::render_loop::TIMER_FRAME;
@@ -86,8 +90,20 @@ impl DockApp {
             work_bottom = monitor.work.bottom,
             "dock window laid out"
         );
-        set_bounds(self.hwnd, x, y, width, height, show);
         self.window_origin = (x, y);
+        let slide_y = if self.dock_hidden {
+            0
+        } else {
+            self.current_slide_offset_px()
+        };
+        set_bounds(
+            self.hwnd,
+            x,
+            y + slide_y,
+            width,
+            height,
+            show && !self.dock_hidden,
+        );
         self.apply_dock_layer();
         self.update_native_glass();
         if self.window_visible
@@ -110,17 +126,71 @@ impl DockApp {
         self.close_menu_immediately();
     }
 
+    fn current_slide_offset_px(&self) -> i32 {
+        let reveal = self.reveal_spring.value().clamp(0.0, 1.0);
+        if reveal >= 0.999 && !self.dock_hidden {
+            return 0;
+        }
+        let full_hide_dy = (self.monitor.work.bottom - self.window_origin.1).max(0);
+        ((1.0 - reveal) * full_hide_dy as f32).round() as i32
+    }
+
+    pub(super) fn current_clip_bottom(&self) -> Option<f32> {
+        let reveal = self.reveal_spring.value().clamp(0.0, 1.0);
+        if reveal >= 0.999 && !self.dock_hidden {
+            return None;
+        }
+        let slide_y = self.current_slide_offset_px();
+        let client_clip = (self.monitor.work.bottom - (self.window_origin.1 + slide_y)) as f32;
+        if client_clip >= self.geometry.window.height {
+            None
+        } else {
+            Some(client_clip.max(0.0))
+        }
+    }
+
+    pub(super) fn apply_window_slide_position(&mut self) {
+        let slide_y = self.current_slide_offset_px();
+        unsafe {
+            let _ = SetWindowPos(
+                self.hwnd,
+                None,
+                self.window_origin.0,
+                self.window_origin.1 + slide_y,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+        self.update_native_glass();
+    }
+
     fn glass_spec(&self) -> GlassSpec {
         let base = self.geometry.dock_base;
+        let slide_y = self.current_slide_offset_px();
+        let x = self.window_origin.0 + base.x.round() as i32;
+        let y = self.window_origin.1 + slide_y + base.y.round() as i32;
+        let height = base.height.round().max(1.0) as u32;
+        let clip_bottom_px = if self.reveal_spring.value() >= 0.999 && !self.dock_hidden {
+            None
+        } else {
+            let visible_h = self.monitor.work.bottom - y;
+            if visible_h >= height as i32 {
+                None
+            } else {
+                Some(visible_h.max(0) as u32)
+            }
+        };
         GlassSpec {
-            x: self.window_origin.0 + base.x.round() as i32,
-            y: self.window_origin.1 + base.y.round() as i32,
+            x,
+            y,
             width: base.width.round().max(1.0) as u32,
-            height: base.height.round().max(1.0) as u32,
+            height,
             radius: self.metrics.radius,
             dark: self.theme == ResolvedTheme::Dark,
             opacity: self.config.appearance.opacity,
             dpi_scale: self.monitor.dpi_scale,
+            clip_bottom_px,
         }
     }
 
@@ -196,23 +266,31 @@ impl DockApp {
         (snapshot, layout)
     }
 
-    fn drag_visual(&self, layout: &FrameLayout) -> Option<DragVisual> {
+    fn drag_visual(&self) -> Option<DragVisual> {
         let drag = self.state.drag.as_ref()?;
         if !drag.active {
             return None;
         }
-        let x = insertion_x_excluding(&layout.icons, drag.from, drag.insertion, self.geometry.gap);
+        let (_, insertion_x) = drag_preview_slot_centers(
+            &self.config.items,
+            &self.geometry,
+            &self.metrics,
+            drag.from,
+            drag.insertion,
+            drag.removing,
+        );
         Some(DragVisual {
             index: drag.from,
             cursor: drag.cursor,
             grab_dx: drag.grab_dx,
-            insertion_x: x,
+            insertion_x,
             active: true,
+            removing: drag.removing,
         })
     }
 
     fn prepare_frame(&mut self, snapshot: &MotionSnapshot, layout: &FrameLayout) -> DockFrame {
-        let drag = self.drag_visual(layout);
+        let drag = self.drag_visual();
         let scene = DockScene {
             config: &self.config,
             metrics: &self.metrics,
@@ -229,7 +307,9 @@ impl DockApp {
             error_progress: self.error_spring.value(),
             drag,
         };
-        self.renderer.prepare_frame(&scene)
+        let mut frame = self.renderer.prepare_frame(&scene);
+        frame.clip_bottom = self.current_clip_bottom();
+        frame
     }
 
     fn present(&mut self, snapshot: &MotionSnapshot, layout: FrameLayout) -> Submission {
@@ -261,12 +341,30 @@ impl DockApp {
         }
         let prev_tooltip = self.state.tooltip.index;
         let prev_error = self.error_message.is_some();
+        let prev_reveal = self.reveal_spring.value();
         let delta = self.frames.begin_frame(Instant::now());
         let (snapshot, layout) = self.update_motion_layout(delta);
         let tooltip_moving = self.tooltip_spring.step(delta);
         let error_moving = self.error_spring.step(delta);
         let menu_moving = self.menu_spring.step(delta);
-        let animating = snapshot.active || tooltip_moving || error_moving || menu_moving;
+        let reveal_moving = self.reveal_spring.step(delta);
+        let reveal_changed =
+            reveal_moving || (prev_reveal - self.reveal_spring.value()).abs() > f32::EPSILON;
+        if reveal_changed && self.window_visible {
+            self.apply_window_slide_position();
+        }
+        if !self.dock_hidden
+            && self.reveal_spring.spring.target <= 0.0
+            && self.reveal_spring.value() <= 0.02
+        {
+            self.reveal_spring.settle();
+            self.finish_hide();
+        }
+        let animating = snapshot.active
+            || tooltip_moving
+            || error_moving
+            || menu_moving
+            || (reveal_moving && !self.dock_hidden);
 
         if self.tooltip_spring.value() <= 0.01 && self.state.hovered.is_none() {
             self.state.tooltip.index = None;
@@ -285,9 +383,13 @@ impl DockApp {
             || snapshot.active
             || tooltip_moving
             || error_moving
+            || reveal_changed
             || self.state.tooltip.index != prev_tooltip
             || self.error_message.is_some() != prev_error;
-        let submission = if dock_changed {
+        let submission = if !self.window_visible {
+            self.dock_dirty = false;
+            Submission::Presented
+        } else if dock_changed {
             self.present(&snapshot, layout)
         } else {
             self.present_menu();
@@ -372,6 +474,8 @@ impl DockApp {
             TIMER_TRAY_RETRY,
             TIMER_CACHE_TRIM,
             TIMER_IDLE_TRIM,
+            TIMER_AUTO_HIDE,
+            TIMER_EDGE_POLL,
         ] {
             self.kill_timer(id);
         }
@@ -382,7 +486,102 @@ impl DockApp {
         self.tray_retry_timer = false;
         self.cache_trim_timer = false;
         self.idle_trim_timer = false;
+        self.auto_hide_timer = false;
+        self.edge_poll_timer = false;
+        self.edge_dwell_since = None;
         self.tray_retry_index = 0;
+    }
+
+    pub(super) fn begin_show_animation(&mut self) {
+        self.kill_auto_hide_timer();
+        if !self.persist {
+            return;
+        }
+        let was_hidden = self.dock_hidden || !self.window_visible;
+        self.dock_hidden = false;
+        self.reveal_spring.set_target(1.0);
+        if !self.system_animations {
+            self.reveal_spring.settle();
+        }
+        if was_hidden && !self.window_visible {
+            self.apply_window_slide_position();
+            show_no_activate(self.hwnd);
+            self.window_visible = true;
+            self.ensure_native_glass();
+            self.apply_dock_layer_with_force(true);
+        }
+        self.apply_window_slide_position();
+        self.animate();
+    }
+
+    pub(super) fn begin_hide_animation(&mut self) {
+        self.kill_auto_hide_timer();
+        if !self.persist || self.dock_hidden {
+            return;
+        }
+        self.close_menu_immediately();
+        self.reveal_spring.set_target(0.0);
+        if !self.system_animations {
+            self.reveal_spring.settle();
+            self.finish_hide();
+            return;
+        }
+        self.animate();
+    }
+
+    pub(super) fn finish_hide(&mut self) {
+        if self.dock_hidden && !self.window_visible {
+            return;
+        }
+        self.dock_hidden = true;
+        self.window_visible = false;
+        self.kill_auto_hide_timer();
+        self.kill_timer(TIMER_TOOLTIP);
+        self.tooltip_timer = false;
+        self.state.tooltip.index = None;
+        self.tooltip_spring.set_target(0.0);
+        self.tooltip_spring.settle();
+        self.state.cursor = None;
+        self.state.hovered = None;
+        self.state.pressed = None;
+        self.state.keyboard_focused = false;
+        self.state.keyboard_selected = None;
+        if let Some(glass) = &self.glass {
+            glass.set_visible(false);
+        }
+        self.native_glass = false;
+        set_window_visible(self.hwnd, false);
+        self.dock_dirty = false;
+        self.sync_edge_poll_timer();
+        self.stop_frames();
+    }
+
+    pub(super) fn schedule_auto_hide_timer(&mut self) {
+        if !self.persist || self.dock_hidden || self.auto_hide_timer {
+            return;
+        }
+        let delay_ms = self.config.behavior.auto_hide_delay_ms.clamp(50, 5000);
+        let created = unsafe { SetTimer(Some(self.hwnd), TIMER_AUTO_HIDE, delay_ms, None) };
+        self.auto_hide_timer = created != 0;
+    }
+
+    pub(super) fn kill_auto_hide_timer(&mut self) {
+        if self.auto_hide_timer {
+            self.kill_timer(TIMER_AUTO_HIDE);
+            self.auto_hide_timer = false;
+        }
+    }
+
+    pub(super) fn sync_edge_poll_timer(&mut self) {
+        let want = self.needs_edge_poll();
+        if want && !self.edge_poll_timer {
+            let created = unsafe { SetTimer(Some(self.hwnd), TIMER_EDGE_POLL, EDGE_POLL_MS, None) };
+            self.edge_poll_timer = created != 0;
+        } else if !want && self.edge_poll_timer {
+            self.kill_timer(TIMER_EDGE_POLL);
+            self.edge_poll_timer = false;
+            self.edge_dwell_since = None;
+        }
     }
 
     pub(super) fn on_timer(&mut self, id: usize) {
@@ -443,6 +642,14 @@ impl DockApp {
                     trim_working_set();
                 }
             }
+            TIMER_AUTO_HIDE => {
+                self.kill_timer(TIMER_AUTO_HIDE);
+                self.auto_hide_timer = false;
+                if self.should_auto_hide() {
+                    self.begin_hide_animation();
+                }
+            }
+            TIMER_EDGE_POLL => self.check_edge_reveal(),
             _ => {}
         }
     }
@@ -626,6 +833,8 @@ impl DockApp {
             && !self.error_timer
             && !self.running_timer
             && !self.tray_retry_timer
+            && !self.auto_hide_timer
+            && !self.edge_poll_timer
             && !self.state.menu_open;
         let gpu_requested = self.config.appearance.gpu_acceleration;
         let mut submitted = self

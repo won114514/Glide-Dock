@@ -1,6 +1,9 @@
 //! Layered popup window creation and small coordinate helpers.
 
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, POINT, WPARAM};
+use dock_core::models::HotkeyBinding;
+use windows::Win32::Foundation::{
+    ERROR_HOTKEY_ALREADY_REGISTERED, HINSTANCE, HWND, LPARAM, POINT, WPARAM,
+};
 use windows::Win32::Graphics::Dwm::{
     DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DWMWCP_ROUND,
     DWMWINDOWATTRIBUTE, DwmSetWindowAttribute,
@@ -8,17 +11,23 @@ use windows::Win32::Graphics::Dwm::{
 use windows::Win32::Graphics::Gdi::{HBRUSH, ScreenToClient};
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
-use windows::Win32::UI::WindowsAndMessaging::{
-    CS_HREDRAW, CS_VREDRAW, CreateWindowExW, FindWindowW, GW_HWNDPREV, GWL_EXSTYLE, GetCursorPos,
-    GetWindow, GetWindowLongPtrW, GetWindowThreadProcessId, HICON, HWND_MESSAGE, HWND_NOTOPMOST,
-    HWND_TOPMOST, IDC_ARROW, IsWindow, LoadCursorW, RegisterClassW, SMTO_ABORTIFHUNG, SMTO_BLOCK,
-    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
-    SendMessageTimeoutW, SetWindowLongPtrW, SetWindowPos, ShowWindow, WINDOW_EX_STYLE,
-    WINDOW_STYLE, WM_COPYDATA, WNDCLASSW, WNDPROC, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN,
+    RegisterHotKey, ReleaseCapture, SetCapture, UnregisterHotKey, VK_CONTROL, VK_LWIN, VK_MENU,
+    VK_RWIN, VK_SHIFT, VkKeyScanW,
 };
-use windows::core::PCWSTR;
+use windows::Win32::UI::WindowsAndMessaging::{
+    BringWindowToTop, CS_HREDRAW, CS_VREDRAW, CreateWindowExW, EnumWindows, FindWindowExW,
+    FindWindowW, GW_HWNDPREV, GWL_EXSTYLE, GetClassNameW, GetCursorPos, GetForegroundWindow,
+    GetWindow, GetWindowLongPtrW, GetWindowThreadProcessId, HICON, HWND_MESSAGE, HWND_NOTOPMOST,
+    HWND_TOPMOST, IDC_ARROW, IsIconic, IsWindow, LoadCursorW, RegisterClassW, SMTO_ABORTIFHUNG,
+    SMTO_BLOCK, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SWP_SHOWWINDOW, SendMessageTimeoutW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_COPYDATA, WNDCLASSW, WNDPROC, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+};
+use windows::core::{BOOL, PCWSTR};
 
 use crate::error::{PlatformError, Result};
 
@@ -110,7 +119,7 @@ pub fn set_bounds(hwnd: HWND, x: i32, y: i32, width: u32, height: u32, show: boo
     }
 }
 
-/// Shows the window without stealing focus.
+/// Shows the window without stealing focus and places it above the desktop.
 pub fn show_no_activate(hwnd: HWND) {
     unsafe {
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
@@ -118,13 +127,37 @@ pub fn show_no_activate(hwnd: HWND) {
     place_above_desktop(hwnd);
 }
 
+/// Shows or hides a window without modifying activation or Z order.
+pub fn set_window_visible(hwnd: HWND, visible: bool) {
+    if !is_window(hwnd) {
+        return;
+    }
+    unsafe {
+        let _ = ShowWindow(hwnd, if visible { SW_SHOWNOACTIVATE } else { SW_HIDE });
+    }
+}
+
 /// Raises the window above normal applications without activating it.
 pub fn set_topmost(hwnd: HWND) {
+    raise_topmost(hwnd, false);
+}
+
+/// Raises the window to the front of the `HWND_TOPMOST` band without activating it.
+///
+/// When `force_z` is `true`, `SetWindowPos(HWND_TOPMOST)` is issued even when
+/// `WS_EX_TOPMOST` is already set so the Dock reclaims front-most order above
+/// other topmost windows or after `Win+D`.
+pub fn raise_topmost(hwnd: HWND, force_z: bool) {
     let style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
     let topmost = WS_EX_TOPMOST.0 as isize;
-    if style & topmost == 0 {
+    let missing = style & topmost == 0;
+    if missing {
         unsafe {
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style | topmost);
+        }
+    }
+    if missing || force_z {
+        unsafe {
             let _ = SetWindowPos(
                 hwnd,
                 Some(HWND_TOPMOST),
@@ -138,12 +171,12 @@ pub fn set_topmost(hwnd: HWND) {
     }
 }
 
-/// Places the window immediately above the desktop, below normal applications.
+/// Places the window immediately above the desktop view host (`Progman` or `WorkerW`),
+/// below normal applications.
 pub fn place_above_desktop(hwnd: HWND) {
     clear_topmost(hwnd);
 
-    let class = wide("Progman");
-    if let Ok(desktop) = unsafe { FindWindowW(PCWSTR::from_raw(class.as_ptr()), PCWSTR::null()) } {
+    if let Some(desktop) = find_desktop_host() {
         let mut current = unsafe { GetWindow(desktop, GW_HWNDPREV) }.ok();
         for _ in 0..256 {
             let Some(candidate) = current else {
@@ -172,6 +205,62 @@ pub fn place_above_desktop(hwnd: HWND) {
     }
 
     tracing::debug!("no permitted desktop z-order anchor; keeping normal window order");
+}
+
+fn find_desktop_host() -> Option<HWND> {
+    let progman_class = wide("Progman");
+    let def_view_class = wide("SHELLDLL_DefView");
+    if let Ok(progman) =
+        unsafe { FindWindowW(PCWSTR::from_raw(progman_class.as_ptr()), PCWSTR::null()) }
+    {
+        let child = unsafe {
+            FindWindowExW(
+                Some(progman),
+                None,
+                PCWSTR::from_raw(def_view_class.as_ptr()),
+                PCWSTR::null(),
+            )
+        };
+        if child.is_ok() {
+            return Some(progman);
+        }
+    }
+
+    struct DesktopSearch {
+        def_view: Vec<u16>,
+        found: Option<HWND>,
+    }
+    unsafe extern "system" fn enum_desktop_worker(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let search = unsafe { &mut *(lparam.0 as *mut DesktopSearch) };
+        let child = unsafe {
+            FindWindowExW(
+                Some(hwnd),
+                None,
+                PCWSTR::from_raw(search.def_view.as_ptr()),
+                PCWSTR::null(),
+            )
+        };
+        if child.is_ok() {
+            search.found = Some(hwnd);
+            return BOOL(0);
+        }
+        BOOL(1)
+    }
+
+    let mut search = DesktopSearch {
+        def_view: def_view_class,
+        found: None,
+    };
+    unsafe {
+        let _ = EnumWindows(
+            Some(enum_desktop_worker),
+            LPARAM((&raw mut search) as isize),
+        );
+    }
+    if search.found.is_some() {
+        return search.found;
+    }
+    unsafe { FindWindowW(PCWSTR::from_raw(progman_class.as_ptr()), PCWSTR::null()) }.ok()
 }
 
 fn clear_topmost(hwnd: HWND) {
@@ -349,6 +438,205 @@ pub unsafe fn copydata_payload(
     Some(slice.to_vec())
 }
 
+/// Returns the current foreground window, if any.
+#[must_use]
+pub fn foreground_window() -> Option<HWND> {
+    let hwnd = unsafe { GetForegroundWindow() };
+    (!hwnd.0.is_null()).then_some(hwnd)
+}
+
+/// Returns the Win32 class name of `hwnd`, or an empty string if unavailable.
+#[must_use]
+pub fn window_class_name(hwnd: HWND) -> String {
+    if hwnd.0.is_null() {
+        return String::new();
+    }
+    let mut buffer = [0u16; 128];
+    let len = unsafe { GetClassNameW(hwnd, &mut buffer) };
+    if len <= 0 {
+        return String::new();
+    }
+    String::from_utf16_lossy(&buffer[..len as usize])
+}
+
+/// Returns `true` when `hwnd` belongs to the Windows desktop or taskbar shell.
+#[must_use]
+pub fn is_desktop_or_taskbar_window(hwnd: HWND) -> bool {
+    matches!(
+        window_class_name(hwnd).as_str(),
+        "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+    )
+}
+
+/// Grants foreground keyboard focus to `hwnd` (intended for `WM_HOTKEY` summon).
+pub fn focus_dock_window(hwnd: HWND) {
+    if !is_window(hwnd) {
+        return;
+    }
+    unsafe {
+        if SetForegroundWindow(hwnd).as_bool() {
+            let _ = BringWindowToTop(hwnd);
+            return;
+        }
+        let fg = GetForegroundWindow();
+        let fg_thread = if fg.0.is_null() {
+            0
+        } else {
+            GetWindowThreadProcessId(fg, None)
+        };
+        let self_thread = GetCurrentThreadId();
+        let attached = fg_thread != 0
+            && fg_thread != self_thread
+            && AttachThreadInput(self_thread, fg_thread, true).as_bool();
+        let _ = SetForegroundWindow(hwnd);
+        let _ = BringWindowToTop(hwnd);
+        if attached {
+            let _ = AttachThreadInput(self_thread, fg_thread, false);
+        }
+    }
+}
+
+/// Restores foreground focus to `hwnd` if it is still a live non-minimized window.
+pub fn restore_foreground_window(hwnd: HWND) {
+    if !is_window(hwnd) || unsafe { IsIconic(hwnd) }.as_bool() {
+        return;
+    }
+    unsafe {
+        let _ = SetForegroundWindow(hwnd);
+    }
+}
+
+/// RAII handle for a registered Win32 global hotkey (`RegisterHotKey`).
+#[derive(Debug)]
+pub struct HotkeyRegistration {
+    hwnd: HWND,
+    id: i32,
+}
+
+impl HotkeyRegistration {
+    /// Registers `binding` on `hwnd` with `MOD_NOREPEAT` so holding the chord
+    /// does not emit repeated toggle messages.
+    pub fn register(hwnd: HWND, id: i32, binding: &HotkeyBinding) -> Result<Self> {
+        if !binding.is_valid() {
+            return Err(PlatformError::Window("无效的快捷键组合".to_string()));
+        }
+        let mut mods = MOD_NOREPEAT;
+        if binding.modifiers.alt {
+            mods |= MOD_ALT;
+        }
+        if binding.modifiers.ctrl {
+            mods |= MOD_CONTROL;
+        }
+        if binding.modifiers.shift {
+            mods |= MOD_SHIFT;
+        }
+        if binding.modifiers.win {
+            mods |= MOD_WIN;
+        }
+        let result =
+            unsafe { RegisterHotKey(Some(hwnd), id, HOT_KEY_MODIFIERS(mods.0), binding.key) };
+        if let Err(error) = result {
+            let last = unsafe { windows::Win32::Foundation::GetLastError() };
+            if last == ERROR_HOTKEY_ALREADY_REGISTERED || error.code().0 as u32 == 0x8007_0581 {
+                return Err(PlatformError::Window("快捷键已被其他程序占用".to_string()));
+            }
+            return Err(PlatformError::win32(&error));
+        }
+        Ok(Self { hwnd, id })
+    }
+}
+
+impl Drop for HotkeyRegistration {
+    fn drop(&mut self) {
+        if is_window(self.hwnd) {
+            unsafe {
+                let _ = UnregisterHotKey(Some(self.hwnd), self.id);
+            }
+        }
+    }
+}
+
+/// Maps a plain, control-modified, or shifted ASCII character to its Windows
+/// virtual-key code when supported by [`HotkeyBinding`].
+#[must_use]
+pub fn parse_ascii_hotkey_vk(ch: char) -> Option<u32> {
+    let code = ch as u32;
+    let vk = match ch {
+        '\x01'..='\x1A' => 0x40 + code,
+        ' ' => 0x20,
+        '0'..='9' => code,
+        'a'..='z' => ch.to_ascii_uppercase() as u32,
+        'A'..='Z' => code,
+        ';' | ':' => 0xBA,
+        '=' | '+' => 0xBB,
+        ',' | '<' => 0xBC,
+        '-' | '_' => 0xBD,
+        '.' | '>' => 0xBE,
+        '/' | '?' => 0xBF,
+        '`' | '~' => 0xC0,
+        '[' | '{' => 0xDB,
+        '\\' | '|' => 0xDC,
+        ']' | '}' => 0xDD,
+        '\'' | '"' => 0xDE,
+        '!' => b'1' as u32,
+        '@' => b'2' as u32,
+        '#' => b'3' as u32,
+        '$' => b'4' as u32,
+        '%' => b'5' as u32,
+        '^' => b'6' as u32,
+        '&' => b'7' as u32,
+        '*' => b'8' as u32,
+        '(' => b'9' as u32,
+        ')' => b'0' as u32,
+        _ => return None,
+    };
+    HotkeyBinding::is_valid_key(vk).then_some(vk)
+}
+
+/// Resolves a hotkey key and active modifier state using character mapping,
+/// `VkKeyScanW`, and live `GetAsyncKeyState` fallback when Windows swallows the
+/// translated character (e.g. `Ctrl + Alt + D`).
+#[must_use]
+pub fn probe_active_hotkey_from_state(
+    fallback_char: Option<char>,
+    ctrl: bool,
+    alt: bool,
+    shift: bool,
+    win: bool,
+) -> Option<(u32, bool, bool, bool, bool)> {
+    let key_down = |vk: u16| -> bool {
+        let state = unsafe { GetAsyncKeyState(i32::from(vk)) };
+        (state as u16 & 0x8000) != 0
+    };
+    let ctrl = ctrl || key_down(VK_CONTROL.0);
+    let alt = alt || key_down(VK_MENU.0);
+    let shift = shift || key_down(VK_SHIFT.0);
+    let win = win || key_down(VK_LWIN.0) || key_down(VK_RWIN.0);
+
+    let mut vk = fallback_char.and_then(parse_ascii_hotkey_vk);
+    if vk.is_none()
+        && let Some(ch) = fallback_char
+        && let Ok(code) = u16::try_from(u32::from(ch))
+    {
+        let scanned = unsafe { VkKeyScanW(code) };
+        if scanned != -1 {
+            let candidate = u32::from((scanned as u16) & 0xFF);
+            if HotkeyBinding::is_valid_key(candidate) {
+                vk = Some(candidate);
+            }
+        }
+    }
+    if vk.is_none() {
+        for candidate in 0x20u32..=0xDF {
+            if HotkeyBinding::is_valid_key(candidate) && key_down(candidate as u16) {
+                vk = Some(candidate);
+                break;
+            }
+        }
+    }
+    vk.map(|code| (code, ctrl, alt, shift, win))
+}
+
 const DWMWA_BORDER_COLOR: DWMWINDOWATTRIBUTE = DWMWINDOWATTRIBUTE(34);
 const DWMWA_COLOR_NONE: u32 = 0xFFFF_FFFE;
 
@@ -386,5 +674,21 @@ pub fn apply_dwm_window_chrome(hwnd: HWND, rounded: bool, dark: bool, suppress_d
                 std::mem::size_of_val(&DWMWA_COLOR_NONE) as u32,
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_ascii_hotkey_vk;
+
+    #[test]
+    fn ascii_hotkey_mapping_covers_ctrl_chars_letters_and_shifted_digits() {
+        assert_eq!(parse_ascii_hotkey_vk('\x04'), Some(0x44)); // Ctrl+D
+        assert_eq!(parse_ascii_hotkey_vk('d'), Some(0x44));
+        assert_eq!(parse_ascii_hotkey_vk('!'), Some(0x31)); // Shift+1
+        assert_eq!(parse_ascii_hotkey_vk(' '), Some(0x20));
+        assert_eq!(parse_ascii_hotkey_vk('`'), Some(0xC0));
+        assert_eq!(parse_ascii_hotkey_vk('~'), Some(0xC0));
+        assert_eq!(parse_ascii_hotkey_vk('\x1B'), None); // Escape is not bindable
     }
 }

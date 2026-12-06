@@ -9,29 +9,34 @@ use std::sync::atomic::{AtomicIsize, Ordering};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EVENT_OBJECT_CREATE, EVENT_OBJECT_HIDE, GA_ROOT, GetAncestor, GetWindowThreadProcessId,
-    PostMessageW, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
+    EVENT_OBJECT_CREATE, EVENT_OBJECT_HIDE, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
+    EVENT_SYSTEM_MINIMIZESTART, GA_ROOT, GetAncestor, GetWindowThreadProcessId, PostMessageW,
+    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
 };
 
 /// Message posted by the tracker; wparam is the window's process id.
 pub const WM_APP_WINDOW_EVENT: u32 = 0x8000 + 2;
 /// Message posted by the background launch worker.
 pub const WM_APP_LAUNCH_RESULT: u32 = 0x8000 + 3;
+/// Message posted when the foreground window or minimize state changes.
+pub const WM_APP_FOREGROUND_CHANGED: u32 = 0x8000 + 11;
 
 static NOTIFY_HWND: AtomicIsize = AtomicIsize::new(0);
 
-/// Owns the WinEvent hook for the lifetime of the dock.
+/// Owns the WinEvent hooks for the lifetime of the dock.
 pub struct WindowTracker {
-    hook: HWINEVENTHOOK,
+    object_hook: HWINEVENTHOOK,
+    foreground_hook: HWINEVENTHOOK,
+    minimize_hook: HWINEVENTHOOK,
 }
 
 impl WindowTracker {
-    /// Installs the tracker. The callback only posts a message; it never
-    /// touches application state from the Win32 callback thread.
+    /// Installs the tracker. Callbacks only post messages; they never touch
+    /// application state from the Win32 callback thread.
     #[must_use]
     pub fn install(notify: HWND) -> Option<Self> {
         NOTIFY_HWND.store(notify.0 as isize, Ordering::SeqCst);
-        let hook = unsafe {
+        let object_hook = unsafe {
             SetWinEventHook(
                 EVENT_OBJECT_CREATE,
                 EVENT_OBJECT_HIDE,
@@ -42,12 +47,38 @@ impl WindowTracker {
                 WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
             )
         };
-        if hook.0.is_null() {
+        let foreground_hook = unsafe {
+            SetWinEventHook(
+                EVENT_SYSTEM_FOREGROUND,
+                EVENT_SYSTEM_FOREGROUND,
+                None,
+                Some(foreground_event),
+                0,
+                0,
+                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+            )
+        };
+        let minimize_hook = unsafe {
+            SetWinEventHook(
+                EVENT_SYSTEM_MINIMIZESTART,
+                EVENT_SYSTEM_MINIMIZEEND,
+                None,
+                Some(foreground_event),
+                0,
+                0,
+                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+            )
+        };
+        if object_hook.0.is_null() && foreground_hook.0.is_null() && minimize_hook.0.is_null() {
             NOTIFY_HWND.store(0, Ordering::SeqCst);
             tracing::warn!("SetWinEventHook failed; running state will only be seeded once");
             return None;
         }
-        Some(Self { hook })
+        Some(Self {
+            object_hook,
+            foreground_hook,
+            minimize_hook,
+        })
     }
 
     /// Returns `true` when a visible top-level window already belongs to `path`.
@@ -61,8 +92,41 @@ impl Drop for WindowTracker {
     fn drop(&mut self) {
         NOTIFY_HWND.store(0, Ordering::SeqCst);
         unsafe {
-            let _ = UnhookWinEvent(self.hook);
+            for hook in [self.object_hook, self.foreground_hook, self.minimize_hook] {
+                if !hook.0.is_null() {
+                    let _ = UnhookWinEvent(hook);
+                }
+            }
         }
+    }
+}
+
+unsafe extern "system" fn foreground_event(
+    _hook: HWINEVENTHOOK,
+    _event: u32,
+    hwnd: HWND,
+    _id_object: i32,
+    _id_child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    let notify = NOTIFY_HWND.load(Ordering::SeqCst);
+    if notify == 0 {
+        return;
+    }
+    let mut pid = 0u32;
+    if !hwnd.0.is_null() {
+        unsafe {
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        }
+    }
+    unsafe {
+        let _ = PostMessageW(
+            Some(HWND(notify as *mut _)),
+            WM_APP_FOREGROUND_CHANGED,
+            WPARAM(pid as usize),
+            LPARAM(hwnd.0 as isize),
+        );
     }
 }
 

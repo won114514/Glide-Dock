@@ -6,16 +6,16 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use dock_core::layout::Metrics;
-use dock_core::models::{Appearance, Behavior, DockFont, MonitorConfig, MotionConfig};
+use dock_core::models::{Appearance, Behavior, DockFont, DockLayer, MonitorConfig, MotionConfig};
 use dock_core::settings_ipc::{
-    COPYDATA_UI_MAGIC, DockToUiEvent, NoticeKind, NoticeUpdate, SettingsCommand,
+    COPYDATA_UI_MAGIC, DockToUiEvent, HotkeyStatusView, NoticeKind, NoticeUpdate, SettingsCommand,
     SettingsDiagnosticsView, SettingsFontManageView, SettingsUpdate, SettingsUpdateView,
     SettingsValues, StartupChoice, UiBootstrap, UiLaunchMode,
 };
 use dock_core::{DEFAULT_BUNDLED_FONT_ID, FOLLOW_ZH_FONT_ID, FontCatalogEntry, SYSTEM_FONT_ID};
 use dock_platform_windows::{
     find_catalog_entry, find_font_by_id, is_builtin_admin_without_approval, is_elevated, is_window,
-    load_font_catalog, open_path, prefers_light_theme, send_copydata_from,
+    load_font_catalog, open_path, prefers_light_theme, release_mouse, send_copydata_from,
     startup::{self, StartupMode, StartupState},
     window_process_id,
 };
@@ -43,6 +43,8 @@ pub(super) struct SettingsUiContext<'a> {
     pub(super) font_catalog: &'a [FontCatalogEntry],
     pub(super) font_manage: &'a SettingsFontManageView,
     pub(super) diagnostics_view: &'a SettingsDiagnosticsView,
+    pub(super) toggle_hotkey_status: &'a HotkeyStatusView,
+    pub(super) pin_hotkey_status: &'a HotkeyStatusView,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -99,6 +101,11 @@ impl SettingsHost {
         self.child
             .as_ref()
             .is_some_and(|child| sender_pid == child.id())
+    }
+
+    fn has_live_child(&mut self) -> bool {
+        self.poll_child();
+        self.child.is_some()
     }
 
     fn poll_child(&mut self) {
@@ -172,6 +179,8 @@ impl SettingsHost {
             update_view: update_view_from_snapshot(ctx.update_snapshot),
             font_manage: ctx.font_manage.clone(),
             diagnostics_view: ctx.diagnostics_view.clone(),
+            toggle_hotkey_status: ctx.toggle_hotkey_status.clone(),
+            pin_hotkey_status: ctx.pin_hotkey_status.clone(),
         };
         let payload = serde_json::to_vec(&boot).map_err(std::io::Error::other)?;
         let mut child = Command::new(&helper)
@@ -210,6 +219,8 @@ impl SettingsHost {
             font_manage: Some(ctx.font_manage.clone()),
             update_view: Some(update_view_from_snapshot(ctx.update_snapshot)),
             diagnostics_view: Some(ctx.diagnostics_view.clone()),
+            toggle_hotkey_status: Some(ctx.toggle_hotkey_status.clone()),
+            pin_hotkey_status: Some(ctx.pin_hotkey_status.clone()),
             show: true,
             ..Default::default()
         };
@@ -427,6 +438,10 @@ impl DockApp {
         notice: Option<NoticeKind>,
         update_snapshot: &UpdateSnapshot,
     ) -> Result<(), SettingsLaunchError> {
+        if !self.settings.has_live_child() && self.hotkeys_suspended {
+            self.hotkeys_suspended = false;
+            self.sync_hotkeys(false);
+        }
         let font_manage = self.font_service.snapshot();
         let diagnostics_view = self.settings_diagnostics_view();
         let ctx = SettingsUiContext {
@@ -437,6 +452,8 @@ impl DockApp {
             font_catalog: &self.font_catalog,
             font_manage: &font_manage,
             diagnostics_view: &diagnostics_view,
+            toggle_hotkey_status: &self.toggle_hotkey_status,
+            pin_hotkey_status: &self.pin_hotkey_status,
         };
         match notice {
             Some(kind) => self.settings.open_notice(kind, &ctx),
@@ -483,6 +500,17 @@ impl DockApp {
     pub(super) fn sync_settings_values(&mut self) {
         self.settings.update(SettingsUpdate {
             values: Some(SettingsValues::from_config(&self.config)),
+            toggle_hotkey_status: Some(self.toggle_hotkey_status.clone()),
+            pin_hotkey_status: Some(self.pin_hotkey_status.clone()),
+            ..Default::default()
+        });
+    }
+
+    /// Pushes live global hotkey status strings to an open settings window.
+    pub(super) fn sync_hotkey_statuses(&mut self) {
+        self.settings.update(SettingsUpdate {
+            toggle_hotkey_status: Some(self.toggle_hotkey_status.clone()),
+            pin_hotkey_status: Some(self.pin_hotkey_status.clone()),
             ..Default::default()
         });
     }
@@ -782,6 +810,12 @@ impl DockApp {
             SettingsCommand::QuitDock => {
                 self.quit();
             }
+            SettingsCommand::SuspendHotkeys(suspended) => {
+                if self.hotkeys_suspended != suspended {
+                    self.hotkeys_suspended = suspended;
+                    self.sync_hotkeys(true);
+                }
+            }
         }
     }
 
@@ -794,15 +828,42 @@ impl DockApp {
         let previous_metrics = self.metrics;
         let previous_offset = self.config.monitor.offset;
         let previous_glass = self.config.appearance.frosted_glass;
+        let previous_auto_hide = self.config.behavior.auto_hide;
+        let previous_auto_hide_mode = self.config.behavior.auto_hide_mode;
+        if values.appearance.layer != DockLayer::Topmost {
+            self.last_non_topmost_layer = values.appearance.layer;
+        }
+        if values.behavior.locked
+            && let Some(drag) = self.state.drag.take()
+        {
+            release_mouse();
+            if drag.active {
+                self.motion
+                    .set_drag(&self.config.items, &self.geometry, &self.metrics, None);
+            }
+            self.state.pressed = None;
+        }
         self.config.appearance = values.appearance;
         self.config.behavior = values.behavior;
         self.config.motion = values.motion;
         self.config.monitor = values.monitor;
+        if previous_auto_hide && !self.config.behavior.auto_hide {
+            self.manual_hidden = false;
+        }
         self.apply_motion_config();
         self.theme = resolve_theme(self.config.appearance.theme);
         self.palette = palette_for(&self.config, self.theme);
         self.update_native_glass();
-        self.apply_dock_layer();
+        self.refresh_fullscreen_state();
+        self.apply_dock_layer_with_force(true);
+        self.sync_hotkeys(true);
+        if self.config.behavior.auto_hide != previous_auto_hide
+            || self.config.behavior.auto_hide_mode != previous_auto_hide_mode
+            || self.config.behavior.auto_hide
+        {
+            self.sync_auto_hide_state();
+        }
+        self.sync_edge_poll_timer();
         self.sync_dock_font();
         let next_metrics = Metrics::new(
             &self.config.appearance,

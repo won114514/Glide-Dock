@@ -33,8 +33,8 @@ use windows::Win32::Graphics::Dwm::{
     DWMWINDOWATTRIBUTE, DwmFlush, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateRectRgn, CreateRoundRectRgn, DeleteObject, EndPaint, HGDIOBJ, PAINTSTRUCT,
-    SetWindowRgn,
+    BeginPaint, CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, EndPaint, HGDIOBJ,
+    PAINTSTRUCT, RGN_AND, SetWindowRgn,
 };
 use windows::Win32::System::WinRT::Composition::ICompositorDesktopInterop;
 use windows::Win32::System::WinRT::Graphics::Direct2D::{
@@ -82,6 +82,8 @@ pub struct GlassSpec {
     pub opacity: f32,
     /// Monitor DPI scale factor (`1.0` = 96 DPI).
     pub dpi_scale: f32,
+    /// Optional visible height cutoff (in pixels) while sliding into auto-hide.
+    pub clip_bottom_px: Option<u32>,
 }
 
 #[repr(C)]
@@ -347,11 +349,13 @@ pub struct GlassBackdrop {
     hwnd: HWND,
     _target: DesktopWindowTarget,
     _root: ContainerVisual,
+    _content: ContainerVisual,
+    outer_clip_geom: windows::UI::Composition::CompositionRectangleGeometry,
     geometry: CompositionRoundedRectangleGeometry,
     tint: CompositionColorBrush,
     host_brush: CompositionBackdropBrush,
     blur_sigma: f32,
-    input_bounds: (u32, u32, u32),
+    input_bounds: (u32, u32, u32, Option<u32>),
     backdrop: SpriteVisual,
     _tint_visual: SpriteVisual,
     compositor: Compositor,
@@ -465,6 +469,23 @@ impl GlassBackdrop {
             .ok()?;
         // Keep the root visual fully opaque so unblurred background pixels never bleed through.
         root.SetOpacity(1.0).ok()?;
+        let outer_clip_geom = compositor.CreateRectangleGeometry().ok()?;
+        outer_clip_geom
+            .SetSize(Vector2::new(
+                spec.width.max(1) as f32,
+                spec.height.max(1) as f32,
+            ))
+            .ok()?;
+        let outer_clip = compositor
+            .CreateGeometricClipWithGeometry(&outer_clip_geom)
+            .ok()?;
+        root.SetClip(&outer_clip).ok()?;
+
+        let content = compositor.CreateContainerVisual().ok()?;
+        content
+            .SetRelativeSizeAdjustment(Vector2::new(1.0, 1.0))
+            .ok()?;
+        root.Children().ok()?.InsertAtTop(&content).ok()?;
 
         let geometry = compositor.CreateRoundedRectangleGeometry().ok()?;
         geometry
@@ -478,7 +499,7 @@ impl GlassBackdrop {
             .SetCornerRadius(Vector2::new(corner_radius, corner_radius))
             .ok()?;
         let clip = compositor.CreateGeometricClipWithGeometry(&geometry).ok()?;
-        root.SetClip(&clip).ok()?;
+        content.SetClip(&clip).ok()?;
 
         let host_brush = compositor.CreateHostBackdropBrush().ok()?;
         let blur_sigma = blur_sigma_for_scale(spec.dpi_scale);
@@ -489,7 +510,7 @@ impl GlassBackdrop {
             .SetRelativeSizeAdjustment(Vector2::new(1.0, 1.0))
             .ok()?;
         backdrop.SetBrush(&frosted_brush).ok()?;
-        root.Children().ok()?.InsertAtTop(&backdrop).ok()?;
+        content.Children().ok()?.InsertAtTop(&backdrop).ok()?;
 
         let tint_visual = compositor.CreateSpriteVisual().ok()?;
         tint_visual
@@ -499,18 +520,20 @@ impl GlassBackdrop {
             .CreateColorBrushWithColor(tint_color(spec.dark, spec.opacity))
             .ok()?;
         tint_visual.SetBrush(&tint).ok()?;
-        root.Children().ok()?.InsertAtTop(&tint_visual).ok()?;
+        content.Children().ok()?.InsertAtTop(&tint_visual).ok()?;
         target.SetRoot(&root).ok()?;
 
         let mut glass = Self {
             hwnd,
             _target: target,
             _root: root,
+            _content: content,
+            outer_clip_geom,
             geometry,
             tint,
             host_brush,
             blur_sigma,
-            input_bounds: (0, 0, 0),
+            input_bounds: (0, 0, 0, None),
             backdrop,
             _tint_visual: tint_visual,
             compositor,
@@ -548,11 +571,19 @@ impl GlassBackdrop {
                 SWP_NOACTIVATE | SWP_NOZORDER,
             );
         }
+        let visible_h = spec
+            .clip_bottom_px
+            .map(|clip| clip.min(height))
+            .filter(|&clip| clip < height);
+        let _ = self.outer_clip_geom.SetSize(Vector2::new(
+            width as f32,
+            visible_h.unwrap_or(height) as f32,
+        ));
         let _ = self
             .geometry
             .SetSize(Vector2::new(width as f32, height as f32));
         let corner = (spec.radius * 2.0).clamp(0.0, width.min(height) as f32);
-        self.clip_input_bounds(width, height, corner.ceil() as u32);
+        self.clip_input_bounds(width, height, corner.ceil() as u32, visible_h);
         let _ = self
             .geometry
             .SetCornerRadius(Vector2::new(corner / 2.0, corner / 2.0));
@@ -574,9 +605,15 @@ impl GlassBackdrop {
     // and shrinking the 1-bit GDI ellipse diameter by 6 px keeps it ~1.24 px
     // outside the anti-aliased composition curve so corners stay smooth without
     // jagged staircase artifacts.
-    fn clip_input_bounds(&mut self, width: u32, height: u32, diameter: u32) {
+    fn clip_input_bounds(
+        &mut self,
+        width: u32,
+        height: u32,
+        diameter: u32,
+        visible_height: Option<u32>,
+    ) {
         let region_diameter = diameter.saturating_sub(6);
-        let key = (width, height, region_diameter);
+        let key = (width, height, region_diameter, visible_height);
         if self.input_bounds == key {
             return;
         }
@@ -594,6 +631,13 @@ impl GlassBackdrop {
                 )
             };
             if !region.is_invalid() {
+                if let Some(vis_h) = visible_height {
+                    let clip = CreateRectRgn(0, 0, width as i32 + 1, vis_h as i32);
+                    if !clip.is_invalid() {
+                        let _ = CombineRgn(Some(region), Some(region), Some(clip), RGN_AND);
+                        let _ = DeleteObject(HGDIOBJ(clip.0));
+                    }
+                }
                 if SetWindowRgn(self.hwnd, Some(region), true) == 0 {
                     let _ = DeleteObject(HGDIOBJ(region.0));
                 } else {

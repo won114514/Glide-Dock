@@ -27,6 +27,8 @@ pub struct DragVisual {
     pub insertion_x: Option<f32>,
     /// `true` once the drag threshold has been crossed.
     pub active: bool,
+    /// `true` when dragged above the dock into the removal zone.
+    pub removing: bool,
 }
 
 /// Everything the renderer needs for one dock frame.
@@ -140,10 +142,28 @@ fn draw_items(
         let Some(base) = scene.layout.icons.get(index).copied() else {
             break;
         };
+        if drag_index == Some(index) {
+            continue;
+        }
         let animation = scene.animations.get(index).copied().unwrap_or_default();
         let rect = animated_icon_rect(base, animation);
         frame.hit_shape(base, 0.0);
-        let opacity = if drag_index == Some(index) { 0.32 } else { 1.0 };
+        if scene.state.keyboard_focused && scene.state.keyboard_selected == Some(index) {
+            let focus_rect = rect.inset(-4.0 * scale);
+            let focus_radius = (focus_rect.width * 0.24).max(6.0 * scale);
+            frame.fill_rounded(
+                focus_rect,
+                focus_radius,
+                scene.palette.accent.scale_alpha(0.16),
+            );
+            frame.stroke_rounded(
+                focus_rect,
+                focus_radius,
+                (1.5 * scale).max(1.0),
+                scene.palette.accent.scale_alpha(0.88),
+            );
+        }
+        let opacity = 1.0;
         if item.kind == dock_core::ItemKind::Separator {
             draw_separator(frame, rect, scene.palette.dock_separator, scale, opacity);
             continue;
@@ -399,7 +419,9 @@ fn draw_drag(
     let Some(icon) = scene.config.items.get(drag.index) else {
         return;
     };
-    if let Some(x) = drag.insertion_x {
+    if !drag.removing
+        && let Some(x) = drag.insertion_x
+    {
         let height = scene.metrics.icon * 0.95;
         let y = scene.layout.dock.center().y - height / 2.0;
         let bar = Rect::new(x - 2.0 * scale, y, 4.0 * scale, height);
@@ -436,9 +458,37 @@ fn draw_drag(
         scene,
         icon,
         floating,
-        1.0,
+        if drag.removing { 0.78 } else { 1.0 },
         IconMotion::default(),
     );
+    if drag.removing {
+        let badge_r = (size * 0.14).max(7.0 * scale);
+        let center = (
+            floating.right() - badge_r * 0.65,
+            floating.top() + badge_r * 0.65,
+        );
+        frame.filled_circle(
+            center,
+            badge_r + 1.2 * scale,
+            ThemeColor::rgba(16, 16, 20, 200),
+        );
+        frame.filled_circle(center, badge_r, scene.palette.danger);
+        let cross = badge_r * 0.42;
+        let stroke = (1.6 * scale).max(1.2);
+        let fg = ThemeColor::rgb(255, 255, 255);
+        frame.line(
+            (center.0 - cross, center.1 - cross),
+            (center.0 + cross, center.1 + cross),
+            stroke,
+            fg,
+        );
+        frame.line(
+            (center.0 + cross, center.1 - cross),
+            (center.0 - cross, center.1 + cross),
+            stroke,
+            fg,
+        );
+    }
 }
 
 fn draw_tooltip(

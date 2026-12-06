@@ -5,10 +5,11 @@ use std::sync::Arc;
 
 use dock_core::DockState;
 use dock_core::events::DockCommand;
-use dock_core::models::{DockItem, ItemKind, LaunchType};
+use dock_core::models::{DockItem, DockLayer, ItemKind, LaunchType};
 use dock_platform_windows::{
-    ResolvedEntry, WindowTracker, cursor_position, load_font_catalog, open_path, open_start_menu,
-    pick_store_app, release_mouse, reveal, trim_working_set,
+    ResolvedEntry, RunningWindowAction, WindowTracker, cursor_position,
+    focus_or_toggle_running_app, load_font_catalog, open_path, open_start_menu, pick_store_app,
+    release_mouse, reveal, trim_working_set,
 };
 use dock_render::icons::IconMap;
 use windows::Win32::UI::WindowsAndMessaging::{KillTimer, SetTimer};
@@ -214,12 +215,64 @@ impl DockApp {
         if from == to {
             return;
         }
+        let old_items = self.config.items.clone();
+        let old_geometry = self.geometry.clone();
+        let moved_id = old_items.get(from).map(|item| item.id).unwrap_or(0);
         let item = self.config.items.remove(from);
         self.config.items.insert(to, item);
 
         self.state.hovered =
             hovered_id.and_then(|id| self.config.items.iter().position(|item| item.id == id));
         self.relayout_window(self.window_visible);
+        self.motion.commit_drag_reorder(
+            &old_items,
+            &self.config.items,
+            &old_geometry,
+            &self.geometry,
+            moved_id,
+            None,
+        );
+        self.motion
+            .set_pointer(self.now(), self.state.cursor, self.state.hovered);
+        self.mark_dirty();
+        self.animate();
+    }
+
+    pub(super) fn move_item_with_motion(
+        &mut self,
+        from: usize,
+        to: usize,
+        dropped_center_x: Option<f32>,
+    ) {
+        let length = self.config.items.len();
+        if from >= length || length == 0 {
+            return;
+        }
+        let hovered_id = self
+            .state
+            .hovered
+            .and_then(|index| self.config.items.get(index).map(|item| item.id));
+        let to = to.min(length - 1);
+        if from == to {
+            return;
+        }
+        let old_items = self.config.items.clone();
+        let old_geometry = self.geometry.clone();
+        let moved_id = old_items.get(from).map(|item| item.id).unwrap_or(0);
+        let item = self.config.items.remove(from);
+        self.config.items.insert(to, item);
+
+        self.state.hovered =
+            hovered_id.and_then(|id| self.config.items.iter().position(|item| item.id == id));
+        self.relayout_window(self.window_visible);
+        self.motion.commit_drag_reorder(
+            &old_items,
+            &self.config.items,
+            &old_geometry,
+            &self.geometry,
+            moved_id,
+            dropped_center_x,
+        );
         self.motion
             .set_pointer(self.now(), self.state.cursor, self.state.hovered);
         self.mark_dirty();
@@ -243,12 +296,49 @@ impl DockApp {
             }
             return;
         }
+        if item.kind == ItemKind::Application && self.config.behavior.focus_running_window {
+            match focus_or_toggle_running_app(
+                item.target_path.trim(),
+                self.prev_foreground,
+                &self.own_hwnds(),
+            ) {
+                RunningWindowAction::Focused | RunningWindowAction::Minimized => {
+                    self.animate();
+                    return;
+                }
+                RunningWindowAction::NotFound => {}
+            }
+        }
+        self.launch_new_window(id);
+    }
+
+    pub(super) fn launch_new_window(&mut self, id: u32) {
+        let Some(item) = self.config.items.iter().find(|item| item.id == id).cloned() else {
+            return;
+        };
+        if item.kind == ItemKind::Separator || item.kind == ItemKind::Widget {
+            return;
+        }
         let confirmed = item.kind != ItemKind::Application
             || self.state.running.contains(&id)
             || WindowTracker::has_visible_window(item.target_path.trim());
         self.motion.begin_launch(self.now(), id, confirmed);
         self.animate();
         self.launcher.request(&item);
+    }
+
+    pub(super) fn run_as_admin(&mut self, id: u32) {
+        let Some(item) = self.config.items.iter().find(|item| item.id == id).cloned() else {
+            return;
+        };
+        if item.kind == ItemKind::Separator || item.kind == ItemKind::Widget {
+            return;
+        }
+        let confirmed = self.state.running.contains(&id)
+            || WindowTracker::has_visible_window(item.target_path.trim());
+        self.motion.begin_launch(self.now(), id, confirmed);
+        self.animate();
+        self.launcher.request_admin(&item);
     }
 
     pub(super) fn on_launch_results(&mut self) {
@@ -356,8 +446,18 @@ impl DockApp {
                 self.sync_dock_font();
                 self.theme = resolve_theme(self.config.appearance.theme);
                 self.palette = palette_for(&self.config, self.theme);
+                if self.config.appearance.layer != DockLayer::Topmost {
+                    self.last_non_topmost_layer = self.config.appearance.layer;
+                }
+                self.manual_hidden = false;
+                self.hotkeys_suspended = false;
                 self.refresh_glass_state();
                 self.relayout_window(self.window_visible);
+                self.refresh_fullscreen_state();
+                self.apply_dock_layer_with_force(true);
+                self.sync_hotkeys(true);
+                self.sync_auto_hide_state();
+                self.sync_edge_poll_timer();
                 self.request_all_icons();
                 self.animate();
                 tracing::info!("configuration reloaded");

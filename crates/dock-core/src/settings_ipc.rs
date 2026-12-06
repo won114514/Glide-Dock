@@ -304,6 +304,15 @@ pub struct SettingsFontManageView {
     pub catalog_error: String,
 }
 
+/// Live registration state of a global hotkey shown in the Settings UI.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HotkeyStatusView {
+    /// Whether the hotkey is currently registered and active.
+    pub active: bool,
+    /// Localized status text (for example `"已生效：Ctrl + Alt + D"` or conflict details).
+    pub status: String,
+}
+
 /// Incremental update pushed from `glide-dock.exe` to the open settings window.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SettingsUpdate {
@@ -331,6 +340,12 @@ pub struct SettingsUpdate {
     pub system_dark: Option<bool>,
     /// Latest updater snapshot.
     pub update_view: Option<SettingsUpdateView>,
+    /// Updated global summon hotkey status.
+    #[serde(default)]
+    pub toggle_hotkey_status: Option<HotkeyStatusView>,
+    /// Updated global pin hotkey status.
+    #[serde(default)]
+    pub pin_hotkey_status: Option<HotkeyStatusView>,
     /// Whether the settings window should be shown/focused.
     pub show: bool,
 }
@@ -392,6 +407,12 @@ pub struct UiBootstrap {
     /// Initial structured diagnostics snapshot so the page renders immediately without manual refresh.
     #[serde(default)]
     pub diagnostics_view: SettingsDiagnosticsView,
+    /// Initial status of the global summon hotkey registration.
+    #[serde(default)]
+    pub toggle_hotkey_status: HotkeyStatusView,
+    /// Initial status of the global pin hotkey registration.
+    #[serde(default)]
+    pub pin_hotkey_status: HotkeyStatusView,
 }
 
 /// Messages sent from `glide-settings.exe` -> `glide-dock.exe` via `WM_COPYDATA`.
@@ -471,6 +492,8 @@ pub enum SettingsCommand {
     CopyNoticeCommand,
     /// Requests `glide-dock.exe` to exit cleanly.
     QuitDock,
+    /// Temporarily suspends or resumes global hotkeys while recording a shortcut.
+    SuspendHotkeys(bool),
 }
 
 /// Messages pushed from `glide-dock.exe` -> `glide-settings.exe` via `WM_COPYDATA`.

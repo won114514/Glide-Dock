@@ -14,6 +14,7 @@ pub(super) struct InputMask {
     next: Vec<Vec<Span>>,
     last_width: u32,
     last_height: u32,
+    last_clip_bottom: Option<u32>,
     last_shapes: Vec<HitShape>,
 }
 
@@ -23,16 +24,28 @@ impl InputMask {
         surface: &mut LayeredSurface,
         frame: &DockFrame,
     ) -> Result<()> {
+        let clip_rows = frame
+            .clip_bottom
+            .map(|y| (y.floor().max(0.0) as u32).min(frame.height))
+            .filter(|&y| y < frame.height);
         if surface.has_valid_input_mask()
             && self.last_width == frame.width
             && self.last_height == frame.height
+            && self.last_clip_bottom == clip_rows
             && self.last_shapes == frame.hit_shapes
         {
             return Ok(());
         }
         let width = frame.width as i32;
         let height = frame.height as i32;
-        build_rows(&mut self.next, width, height, &frame.hit_shapes);
+        let effective_height = clip_rows.unwrap_or(frame.height) as i32;
+        build_rows(
+            &mut self.next,
+            width,
+            height,
+            effective_height,
+            &frame.hit_shapes,
+        );
         surface.update_input_mask(frame.width, frame.height, |pixels, rebuild| {
             let mut dirty = None;
             for (y, spans) in self.next.iter().enumerate() {
@@ -59,18 +72,26 @@ impl InputMask {
         std::mem::swap(&mut self.displayed, &mut self.next);
         self.last_width = frame.width;
         self.last_height = frame.height;
+        self.last_clip_bottom = clip_rows;
         self.last_shapes.clear();
         self.last_shapes.extend_from_slice(&frame.hit_shapes);
         Ok(())
     }
 }
 
-fn build_rows(rows: &mut Vec<Vec<Span>>, width: i32, height: i32, shapes: &[HitShape]) {
+fn build_rows(
+    rows: &mut Vec<Vec<Span>>,
+    width: i32,
+    height: i32,
+    effective_height: i32,
+    shapes: &[HitShape],
+) {
     rows.resize_with(height as usize, Vec::new);
     rows.iter_mut().for_each(Vec::clear);
+    let max_y = effective_height.clamp(0, height);
     for shape in shapes {
-        let top = (shape.rect.top().ceil() as i32).clamp(0, height);
-        let bottom = (shape.rect.bottom().ceil() as i32).clamp(top, height);
+        let top = (shape.rect.top().ceil() as i32).clamp(0, max_y);
+        let bottom = (shape.rect.bottom().ceil() as i32).clamp(top, max_y);
         for y in top..bottom {
             if let Some((left, right)) = shape.span(y) {
                 let left = left.max(0);
@@ -153,7 +174,7 @@ mod tests {
             },
         ];
         let mut rows = Vec::new();
-        build_rows(&mut rows, 12, 16, &shapes);
+        build_rows(&mut rows, 12, 16, 16, &shapes);
         assert_eq!(rows[0], [Span(6, 10)]);
         assert_eq!(rows[5], [Span(3, 12)]);
         assert_eq!(rows[8], [Span(2, 12)]);

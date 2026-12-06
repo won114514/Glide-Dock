@@ -503,6 +503,7 @@ impl LivePreviewStage {
                 dark: glass_spec.dark,
                 opacity: glass_spec.opacity,
                 dpi_scale: glass_spec.scale,
+                clip_bottom_px: None,
             };
             if let Some(glass) = &mut self.glass {
                 glass.update(live_spec);

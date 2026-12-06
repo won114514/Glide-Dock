@@ -1230,3 +1230,206 @@ export component DiagRow inherits VerticalLayout {
 
     if root.divider : RowDivider { inset: root.horizontal-padding; }
 }
+
+export component HotkeyRow inherits VerticalLayout {
+    in property <string> title;
+    in property <string> description;
+    in property <string> key-label;
+    in property <string> status-text: "";
+    in property <bool> status-active: false;
+    in-out property <bool> enabled: true;
+    in-out property <bool> recording: false;
+    in property <bool> show-presets: true;
+    in property <bool> divider: false;
+
+    callback toggled();
+    callback recording-state-changed(bool);
+    callback key-captured(string, bool, bool, bool, bool);
+    callback apply-preset(string);
+
+    min-width: 0px;
+    vertical-stretch: 0;
+    spacing: 0px;
+
+    VerticalLayout {
+        padding-left: SettingsStyle.card-padding;
+        padding-right: SettingsStyle.card-padding;
+        padding-top: 13px;
+        padding-bottom: 13px;
+        spacing: 10px;
+
+        HorizontalLayout {
+            spacing: 14px;
+            VerticalLayout {
+                horizontal-stretch: 1;
+                min-width: 0px;
+                alignment: center;
+                spacing: 3px;
+                Text {
+                    text: root.title;
+                    color: SettingsStyle.text;
+                    font-size: 13.5px;
+                    font-weight: 600;
+                    wrap: word-wrap;
+                    animate color { duration: SettingsStyle.color-duration; easing: ease-out; }
+                }
+                if root.description != "": Text {
+                    text: root.description;
+                    color: SettingsStyle.muted;
+                    font-size: 12px;
+                    wrap: word-wrap;
+                    animate color { duration: SettingsStyle.color-duration; easing: ease-out; }
+                }
+            }
+            VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 0;
+                AccentSwitch {
+                    accessible-label: root.title;
+                    checked <=> root.enabled;
+                    toggled => {
+                        if (!self.checked && root.recording) {
+                            root.recording = false;
+                            root.recording-state-changed(false);
+                        }
+                        root.toggled();
+                    }
+                }
+            }
+        }
+
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: start;
+
+            capture-box := Rectangle {
+                height: SettingsStyle.control-height;
+                min-width: max(180px, cap-text.preferred-width + 26px);
+                border-radius: SettingsStyle.control-radius;
+                opacity: root.enabled ? 1.0 : 0.50;
+                background: root.recording
+                    ? SettingsStyle.accent-soft
+                    : (cap-touch.has-hover && root.enabled ? SettingsStyle.surface-hover : SettingsStyle.surface-subtle);
+                border-width: root.recording || key-trap.has-focus ? 1.5px : 1px;
+                border-color: root.recording
+                    ? SettingsStyle.accent
+                    : (key-trap.has-focus ? SettingsStyle.accent : (cap-touch.has-hover ? SettingsStyle.line-hover : SettingsStyle.line));
+                animate background, border-color { duration: SettingsStyle.fast-duration; easing: ease-out; }
+
+                cap-text := Text {
+                    text: root.recording ? "请按下组合键… (Esc 取消)" : root.key-label;
+                    color: root.recording ? SettingsStyle.accent : SettingsStyle.text;
+                    font-size: 12.5px;
+                    font-weight: root.recording ? 600 : 500;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+
+                cap-touch := TouchArea {
+                    enabled: root.enabled;
+                    mouse-cursor: root.enabled ? pointer : default;
+                    clicked => {
+                        root.recording = !root.recording;
+                        if (root.recording) {
+                            key-trap.focus();
+                        }
+                        root.recording-state-changed(root.recording);
+                    }
+                }
+
+                key-trap := FocusScope {
+                    width: 0px;
+                    enabled: root.enabled;
+                    changed has-focus => {
+                        if (!self.has-focus && root.recording) {
+                            root.recording = false;
+                            root.recording-state-changed(false);
+                        }
+                    }
+                    key-pressed(event) => {
+                        if (!root.recording) {
+                            return reject;
+                        }
+                        if (event.text == Key.Escape) {
+                            root.recording = false;
+                            root.recording-state-changed(false);
+                            return accept;
+                        }
+                        root.key-captured(
+                            event.text,
+                            event.modifiers.control,
+                            event.modifiers.alt,
+                            event.modifiers.shift,
+                            event.modifiers.meta,
+                        );
+                        return accept;
+                    }
+                }
+            }
+
+            if root.show-presets: DockButton {
+                text: "Ctrl+Alt+D";
+                height: SettingsStyle.control-height;
+                horizontal-padding: 10px;
+                enabled: root.enabled;
+                clicked => {
+                    root.recording = false;
+                    root.recording-state-changed(false);
+                    root.apply-preset("ctrl-alt-d");
+                }
+            }
+            if root.show-presets: DockButton {
+                text: "Alt+Space";
+                height: SettingsStyle.control-height;
+                horizontal-padding: 10px;
+                enabled: root.enabled;
+                clicked => {
+                    root.recording = false;
+                    root.recording-state-changed(false);
+                    root.apply-preset("alt-space");
+                }
+            }
+            if root.show-presets: DockButton {
+                text: "Alt+`";
+                height: SettingsStyle.control-height;
+                horizontal-padding: 10px;
+                enabled: root.enabled;
+                clicked => {
+                    root.recording = false;
+                    root.recording-state-changed(false);
+                    root.apply-preset("alt-grave");
+                }
+            }
+            DockButton {
+                text: "恢复默认";
+                height: SettingsStyle.control-height;
+                horizontal-padding: 10px;
+                clicked => {
+                    root.recording = false;
+                    root.recording-state-changed(false);
+                    root.apply-preset("default");
+                }
+            }
+        }
+
+        if root.status-text != "": HorizontalLayout {
+            spacing: 8px;
+            alignment: start;
+            StatusBadge {
+                text: root.status-active ? "已生效" : (root.enabled ? "未生效" : "已停用");
+                tone: root.status-active ? "good" : (root.enabled ? "warn" : "neutral");
+            }
+            VerticalLayout {
+                alignment: center;
+                Text {
+                    text: root.status-text;
+                    color: SettingsStyle.muted;
+                    font-size: 12px;
+                    wrap: word-wrap;
+                }
+            }
+        }
+    }
+
+    if root.divider: RowDivider {}
+}

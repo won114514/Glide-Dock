@@ -44,8 +44,8 @@ pub use glass::{GlassBackdrop, GlassSpec};
 pub use icon_cache::IconCache;
 pub use icons::{IconImage, IconResult, IconService, WM_ICON_READY, extract_icon};
 pub use monitor::{
-    MenuPlacement, MonitorMetrics, WorkArea, metrics_for_point, metrics_for_window, place_dock,
-    place_menu_bubble, primary_work_area,
+    MenuPlacement, MonitorMetrics, WorkArea, has_monitor_below, metrics_for_point,
+    metrics_for_window, place_dock, place_menu_bubble, primary_work_area,
 };
 #[cfg(any(debug_assertions, feature = "preview"))]
 pub use preview::{
@@ -55,25 +55,31 @@ pub use preview::{
 };
 pub use resolver::{ResolveResult, ResolveService, WM_PATHS_RESOLVED};
 pub use shell::{
-    ResolvedEntry, expand_environment, launch, open_path, open_start_menu, resolve, reveal,
+    ResolvedEntry, expand_environment, launch, launch_as_admin, open_path, open_start_menu,
+    resolve, reveal,
 };
 pub use store::{StoreApp, StoreAppService, WM_APP_STORE_APPS, pick_store_app, scan_store_apps};
 pub use surface::LayeredSurface;
 pub use system::{
-    GUARD_STOP_EVENT, SETUP_OPERATION_MUTEX, SingleInstance, SingleInstanceOutcome,
-    animations_enabled, has_visible_window, is_admin_approval_mode_enabled,
-    is_builtin_admin_without_approval, is_builtin_administrator, is_elevated, is_low_integrity,
-    paths_match, prefers_light_theme, show_message, trim_working_set, visible_window_paths,
-    wait_for_desktop, windows_build,
+    GUARD_STOP_EVENT, RunningWindowAction, SETUP_OPERATION_MUTEX, SingleInstance,
+    SingleInstanceOutcome, animations_enabled, focus_or_toggle_running_app, has_visible_window,
+    has_window_overlapping_rect, is_admin_approval_mode_enabled, is_builtin_admin_without_approval,
+    is_builtin_administrator, is_dock_occluded, is_elevated, is_foreground_fullscreen_on,
+    is_low_integrity, paths_match, prefers_light_theme, show_message, trim_working_set,
+    visible_window_paths, wait_for_desktop, windows_build,
 };
 pub use text::{TextBitmap, TextRenderer, TextWeight, centered_baseline};
-pub use tracker::{WM_APP_LAUNCH_RESULT, WM_APP_WINDOW_EVENT, WindowTracker};
+pub use tracker::{
+    WM_APP_FOREGROUND_CHANGED, WM_APP_LAUNCH_RESULT, WM_APP_WINDOW_EVENT, WindowTracker,
+};
 pub use tray::{TrayEvent, TrayIcon, WM_APP_TRAY};
 pub use window::{
-    apply_dwm_window_chrome, capture_mouse, copydata_payload, create_layered_popup,
-    create_message_window, cursor_position, is_window, last_error, place_above_desktop,
-    register_class, release_mouse, screen_to_client, send_copydata_from, set_bounds, set_topmost,
-    show_no_activate, wide, window_process_id,
+    HotkeyRegistration, apply_dwm_window_chrome, capture_mouse, copydata_payload,
+    create_layered_popup, create_message_window, cursor_position, focus_dock_window,
+    foreground_window, is_desktop_or_taskbar_window, is_window, last_error, parse_ascii_hotkey_vk,
+    place_above_desktop, probe_active_hotkey_from_state, raise_topmost, register_class,
+    release_mouse, restore_foreground_window, screen_to_client, send_copydata_from, set_bounds,
+    set_topmost, set_window_visible, show_no_activate, wide, window_class_name, window_process_id,
 };
 
 /// Window class name for the dock window.

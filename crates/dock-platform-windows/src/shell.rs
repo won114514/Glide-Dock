@@ -197,6 +197,67 @@ fn resolve_shortcut(path: &str) -> Option<ShortcutTarget> {
     }
 }
 
+/// Launches an item with administrator elevation (`"runas"`).
+pub fn launch_as_admin(item: &DockItem) -> std::result::Result<(), String> {
+    let target = match item.infer_launch_type() {
+        LaunchType::Exe => {
+            let expanded = expand_environment(item.target_path.trim());
+            if expanded.is_empty() {
+                return Err("目标路径为空".to_string());
+            }
+            expanded
+        }
+        LaunchType::Shortcut => item
+            .shortcut()
+            .filter(|path| Path::new(path).is_file())
+            .map(str::to_string)
+            .unwrap_or_else(|| expand_environment(item.target_path.trim())),
+        LaunchType::PackagedApp | LaunchType::Url | LaunchType::Folder => {
+            return Err("该条目类型不支持管理员启动".to_string());
+        }
+        LaunchType::File | LaunchType::Auto => item
+            .shortcut()
+            .filter(|path| Path::new(path).is_file())
+            .map(str::to_string)
+            .unwrap_or_else(|| expand_environment(item.target_path.trim())),
+    };
+    if target.trim().is_empty() {
+        return Err("目标路径为空".to_string());
+    }
+    let operation = wide("runas");
+    let file = wide(&target);
+    let use_shortcut = item.shortcut().is_some_and(|s| s == target);
+    let arguments = wide(if use_shortcut {
+        ""
+    } else {
+        item.arguments.as_deref().unwrap_or("")
+    });
+    let directory = launch_directory(item, use_shortcut);
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOASYNC,
+        lpVerb: PCWSTR::from_raw(operation.as_ptr()),
+        lpFile: PCWSTR::from_raw(file.as_ptr()),
+        lpParameters: if arguments.len() > 1 {
+            PCWSTR::from_raw(arguments.as_ptr())
+        } else {
+            PCWSTR::null()
+        },
+        lpDirectory: directory
+            .as_deref()
+            .map_or(PCWSTR::null(), |path| PCWSTR::from_raw(path.as_ptr())),
+        nShow: SW_SHOWNORMAL.0,
+        ..Default::default()
+    };
+    unsafe { ShellExecuteExW(&mut info) }.map_err(|error| {
+        if error.code().0 as u32 == 0x8007_04C7 {
+            "已取消管理员权限授权".to_string()
+        } else {
+            format!("无法以管理员身份启动：{error}")
+        }
+    })
+}
+
 /// Launches an item through the appropriate native API. Returns a human
 /// readable error.
 pub fn launch(item: &DockItem) -> std::result::Result<(), String> {

@@ -571,6 +571,87 @@ pub fn insertion_index_excluding(icons: &[Rect], excluded: usize, x: f32) -> usi
     logical
 }
 
+/// Computes preview slot centers and the opened landing center X during an
+/// active drag-reorder session.
+///
+/// The resulting vector is aligned with `items` and matches `geometry`'s
+/// horizontal center so the dock capsule stays anchored even when separators
+/// change edge spacing.
+#[must_use]
+pub fn drag_preview_slot_centers(
+    items: &[DockItem],
+    geometry: &DockGeometry,
+    metrics: &Metrics,
+    from: usize,
+    insertion: usize,
+    removing: bool,
+) -> (Vec<f32>, Option<f32>) {
+    let base = geometry.slot_centers_slice();
+    if items.is_empty() || from >= items.len() {
+        return (base.to_vec(), None);
+    }
+
+    let mut targets = base.to_vec();
+    if removing {
+        let mut remaining = Vec::with_capacity(items.len() - 1);
+        let mut orig_indices = Vec::with_capacity(items.len() - 1);
+        for (index, item) in items.iter().enumerate() {
+            if index != from {
+                remaining.push(item.clone());
+                orig_indices.push(index);
+            }
+        }
+        if remaining.is_empty() {
+            return (targets, None);
+        }
+        let preview = DockGeometry::with_items(&remaining, metrics);
+        let shift = geometry.dock_base.center().x - preview.dock_base.center().x;
+        for (preview_idx, orig_idx) in orig_indices.into_iter().enumerate() {
+            if let Some(&center) = preview.slot_centers_slice().get(preview_idx) {
+                targets[orig_idx] = center + shift;
+            }
+        }
+        return (targets, None);
+    }
+
+    let remaining_len = items.len() - 1;
+    let to = insertion.min(remaining_len);
+    let mut reordered = Vec::with_capacity(items.len());
+    let mut orig_for_preview: Vec<usize> = Vec::with_capacity(items.len());
+    let mut logical = 0usize;
+    let mut inserted = false;
+    for (index, item) in items.iter().enumerate() {
+        if index == from {
+            continue;
+        }
+        if logical == to && !inserted {
+            reordered.push(items[from].clone());
+            orig_for_preview.push(from);
+            inserted = true;
+        }
+        reordered.push(item.clone());
+        orig_for_preview.push(index);
+        logical += 1;
+    }
+    if !inserted {
+        reordered.push(items[from].clone());
+        orig_for_preview.push(from);
+    }
+
+    let preview = DockGeometry::with_items(&reordered, metrics);
+    let shift = geometry.dock_base.center().x - preview.dock_base.center().x;
+    for (preview_idx, orig_idx) in orig_for_preview.into_iter().enumerate() {
+        if let Some(&center) = preview.slot_centers_slice().get(preview_idx) {
+            targets[orig_idx] = center + shift;
+        }
+    }
+    let insertion_center = preview
+        .slot_centers_slice()
+        .get(to)
+        .map(|center| center + shift);
+    (targets, insertion_center)
+}
+
 /// Horizontal position of the insertion indicator, skipping `excluded`.
 #[must_use]
 pub fn insertion_x_excluding(
@@ -964,5 +1045,28 @@ mod tests {
             assert!(tip.right() <= geometry.window.width);
             assert!(tip.top() >= 0.0);
         }
+    }
+
+    #[test]
+    fn drag_preview_shifts_neighbours_and_handles_removal() {
+        let m = metrics();
+        let items = vec![
+            DockItem::application(1, "One", "C:\\one.exe"),
+            DockItem::separator(2),
+            DockItem::application(3, "Two", "C:\\two.exe"),
+            DockItem::application(4, "Three", "C:\\three.exe"),
+        ];
+        let geometry = DockGeometry::with_items(&items, &m);
+        let (targets, gap_x) = drag_preview_slot_centers(&items, &geometry, &m, 0, 2, false);
+        assert!(targets[1] < geometry.slot_centers_slice()[1]);
+        assert!(targets[2] < geometry.slot_centers_slice()[2]);
+        assert!((targets[3] - geometry.slot_centers_slice()[3]).abs() < 0.01);
+        assert!(gap_x.is_some());
+
+        let (remove_targets, remove_gap) =
+            drag_preview_slot_centers(&items, &geometry, &m, 0, 2, true);
+        assert!(remove_gap.is_none());
+        assert!(remove_targets[1] < geometry.slot_centers_slice()[1]);
+        assert!(remove_targets[3] < geometry.slot_centers_slice()[3]);
     }
 }

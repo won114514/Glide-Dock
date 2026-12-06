@@ -190,6 +190,13 @@ impl Renderer {
                 }
             }
         }
+        if let Some(clip_bottom) = frame.clip_bottom {
+            let cutoff_y = clip_bottom.floor().max(0.0) as u32;
+            if cutoff_y < pixmap.height() {
+                let start = (cutoff_y as usize).saturating_mul(pixmap.width() as usize * 4);
+                pixmap.data_mut()[start..].fill(0);
+            }
+        }
     }
 
     /// Measures the context menu for the given entries.
@@ -449,6 +456,44 @@ mod tests {
         assert_eq!(renderer.caches.menu_backdrops.len(), 1);
         renderer.trim_caches();
         assert!(renderer.caches.menu_backdrops.is_empty());
+    }
+
+    #[test]
+    fn disabled_menu_entry_is_not_clickable() {
+        let mut renderer = test_renderer();
+        let entries = vec![
+            MenuEntry::action("打开", dock_core::MenuAction::Activate(1), MenuIcon::Open),
+            MenuEntry::disabled("从 Dock 移除（已锁定）", MenuIcon::Lock),
+        ];
+        let layout = renderer.menu_layout(&entries, 1.0);
+        assert_eq!(layout.hit(layout.rows[0].rect.center()), Some(0));
+        assert_eq!(layout.hit(layout.rows[1].rect.center()), None);
+        let frame = renderer
+            .render_menu(&MenuScene {
+                entries: &entries,
+                layout: &layout,
+                hovered: Some(1),
+                pressed: None,
+                palette: Palette::dark(),
+            })
+            .expect("menu");
+        assert!(frame.pixmap.width() > 0);
+    }
+
+    #[test]
+    fn clip_bottom_clears_lower_scanlines() {
+        let mut frame = DockFrame::new(32, 32);
+        frame.fill_rounded(
+            Rect::new(0.0, 0.0, 32.0, 32.0),
+            0.0,
+            ThemeColor::rgb(255, 255, 255),
+        );
+        frame.clip_bottom = Some(10.0);
+        let mut renderer = test_renderer();
+        let pixmap = renderer.render_frame(&frame).expect("clipped");
+        let row_bytes = 32 * 4;
+        assert!(pixmap.data()[9 * row_bytes + 3] > 200);
+        assert!(pixmap.data()[10 * row_bytes..].iter().all(|&b| b == 0));
     }
 
     #[test]

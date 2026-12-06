@@ -6,7 +6,10 @@ use std::time::{Duration, Instant};
 
 use windows::Wdk::System::SystemServices::RtlGetVersion;
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_SUCCESS, HANDLE, HWND, LPARAM, SetLastError,
+    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_SUCCESS, HANDLE, HWND, LPARAM, RECT, SetLastError,
+};
+use windows::Win32::Graphics::Dwm::{
+    DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
 };
 use windows::Win32::Security::{
     GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TOKEN_ELEVATION,
@@ -23,16 +26,21 @@ use windows::Win32::System::Registry::{
 };
 use windows::Win32::System::SystemInformation::OSVERSIONINFOW;
 use windows::Win32::System::Threading::{
-    CreateMutexW, GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_NAME_WIN32,
-    PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    AttachThreadInput, CreateMutexW, GetCurrentProcess, GetCurrentThreadId, OpenProcess,
+    OpenProcessToken, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    QueryFullProcessImageNameW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, FindWindowW, GetWindowThreadProcessId, IsWindowVisible, MB_ICONINFORMATION,
-    MB_ICONWARNING, MB_OK, MessageBoxW, SPI_GETCLIENTAREAANIMATION, SystemParametersInfoW,
+    BringWindowToTop, EnumChildWindows, EnumWindows, FindWindowW, GW_HWNDPREV, GW_OWNER,
+    GWL_EXSTYLE, GetForegroundWindow, GetWindow, GetWindowLongPtrW, GetWindowRect,
+    GetWindowThreadProcessId, IsIconic, IsWindowVisible, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK,
+    MessageBoxW, SPI_GETCLIENTAREAANIMATION, SW_MINIMIZE, SW_RESTORE, SetForegroundWindow,
+    ShowWindow, SystemParametersInfoW, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
 };
 use windows::core::{BOOL, PCWSTR};
 
-use crate::window::wide;
+use crate::monitor::WorkArea;
+use crate::window::{is_desktop_or_taskbar_window, is_window, wide, window_class_name};
 
 /// Named manual-reset Win32 event set by Setup/Uninstall to stop `--guard` cleanly.
 pub const GUARD_STOP_EVENT: &str = r"Local\Glide-Dock.Guard.Stop";
@@ -298,6 +306,338 @@ unsafe extern "system" fn enum_visible_window(hwnd: HWND, lparam: LPARAM) -> BOO
     BOOL(1)
 }
 
+/// Outcome of attempting to focus or minimize an already-running application.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunningWindowAction {
+    /// Restored/activated an existing application window.
+    Focused,
+    /// Minimized the currently active foreground window of that application.
+    Minimized,
+    /// No matching visible top-level window was found.
+    NotFound,
+}
+
+/// Focuses, restores, cycles, or minimizes existing windows belonging to `target`.
+#[must_use]
+pub fn focus_or_toggle_running_app(
+    target: &str,
+    prev_foreground: Option<HWND>,
+    excluded: &[HWND],
+) -> RunningWindowAction {
+    let target = target.trim();
+    if target.is_empty() {
+        return RunningWindowAction::NotFound;
+    }
+
+    struct Match {
+        hwnd: HWND,
+        owned: bool,
+    }
+    struct Search<'a> {
+        target: &'a str,
+        excluded: &'a [HWND],
+        matches: Vec<Match>,
+    }
+
+    unsafe extern "system" fn enum_matches(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let search = unsafe { &mut *(lparam.0 as *mut Search<'_>) };
+        if !unsafe { IsWindowVisible(hwnd) }.as_bool() || search.excluded.contains(&hwnd) {
+            return BOOL(1);
+        }
+        if is_window_cloaked(hwnd) || is_desktop_or_taskbar_window(hwnd) {
+            return BOOL(1);
+        }
+        let ex_style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
+        if (ex_style & WS_EX_TOOLWINDOW.0) != 0 && (ex_style & WS_EX_APPWINDOW.0) == 0 {
+            return BOOL(1);
+        }
+        let Some(rect) = window_rect(hwnd) else {
+            return BOOL(1);
+        };
+        if rect.width() <= 0 || rect.height() <= 0 {
+            return BOOL(1);
+        }
+
+        let matches = window_matches_target(hwnd, search.target);
+        if matches {
+            let owned = unsafe { GetWindow(hwnd, GW_OWNER) }.is_ok_and(|o| !o.0.is_null());
+            search.matches.push(Match { hwnd, owned });
+        }
+        BOOL(1)
+    }
+
+    let mut search = Search {
+        target,
+        excluded,
+        matches: Vec::new(),
+    };
+    unsafe {
+        let _ = EnumWindows(Some(enum_matches), LPARAM((&raw mut search) as isize));
+    }
+    if search.matches.is_empty() {
+        return RunningWindowAction::NotFound;
+    }
+
+    let mut ordered: Vec<HWND> = search
+        .matches
+        .iter()
+        .filter(|m| !m.owned)
+        .map(|m| m.hwnd)
+        .collect();
+    if ordered.is_empty() {
+        ordered.extend(search.matches.iter().map(|m| m.hwnd));
+    }
+
+    let active_fg = prev_foreground.or_else(crate::window::foreground_window);
+    if ordered.len() > 1 {
+        let pick = if active_fg == Some(ordered[0]) {
+            ordered[1]
+        } else {
+            ordered[0]
+        };
+        activate_external_window(pick);
+        return RunningWindowAction::Focused;
+    }
+
+    let only = ordered[0];
+    if !unsafe { IsIconic(only) }.as_bool() && active_fg == Some(only) {
+        unsafe {
+            let _ = ShowWindow(only, SW_MINIMIZE);
+        }
+        return RunningWindowAction::Minimized;
+    }
+    activate_external_window(only);
+    RunningWindowAction::Focused
+}
+
+fn activate_external_window(hwnd: HWND) {
+    if !is_window(hwnd) {
+        return;
+    }
+    unsafe {
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+        if SetForegroundWindow(hwnd).as_bool() {
+            let _ = BringWindowToTop(hwnd);
+            return;
+        }
+        let fg = GetForegroundWindow();
+        let fg_thread = if fg.0.is_null() {
+            0
+        } else {
+            GetWindowThreadProcessId(fg, None)
+        };
+        let target_thread = GetWindowThreadProcessId(hwnd, None);
+        let self_thread = GetCurrentThreadId();
+        let attach_fg = fg_thread != 0
+            && fg_thread != self_thread
+            && AttachThreadInput(self_thread, fg_thread, true).as_bool();
+        let attach_target = target_thread != 0
+            && target_thread != self_thread
+            && target_thread != fg_thread
+            && AttachThreadInput(self_thread, target_thread, true).as_bool();
+        let _ = SetForegroundWindow(hwnd);
+        let _ = BringWindowToTop(hwnd);
+        if attach_target {
+            let _ = AttachThreadInput(self_thread, target_thread, false);
+        }
+        if attach_fg {
+            let _ = AttachThreadInput(self_thread, fg_thread, false);
+        }
+    }
+}
+
+fn window_matches_target(hwnd: HWND, target: &str) -> bool {
+    let mut pid = 0u32;
+    unsafe {
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    }
+    if pid != 0
+        && let Some(path) = process_path(pid)
+        && paths_match(target, &path)
+    {
+        return true;
+    }
+    if window_class_name(hwnd) == "ApplicationFrameWindow" {
+        struct UwpChild<'a> {
+            host_pid: u32,
+            target: &'a str,
+            matched: bool,
+        }
+        unsafe extern "system" fn check_child(child: HWND, lparam: LPARAM) -> BOOL {
+            let state = unsafe { &mut *(lparam.0 as *mut UwpChild<'_>) };
+            let mut cpid = 0u32;
+            unsafe {
+                GetWindowThreadProcessId(child, Some(&mut cpid));
+            }
+            if cpid != 0
+                && cpid != state.host_pid
+                && let Some(path) = process_path(cpid)
+                && paths_match(state.target, &path)
+            {
+                state.matched = true;
+                return BOOL(0);
+            }
+            BOOL(1)
+        }
+        let mut state = UwpChild {
+            host_pid: pid,
+            target,
+            matched: false,
+        };
+        unsafe {
+            let _ = EnumChildWindows(
+                Some(hwnd),
+                Some(check_child),
+                LPARAM((&raw mut state) as isize),
+            );
+        }
+        return state.matched;
+    }
+    false
+}
+
+/// Returns `true` when any visible non-minimized normal application window
+/// overlaps `rect`.
+#[must_use]
+pub fn has_window_overlapping_rect(rect: WorkArea, excluded: &[HWND]) -> bool {
+    struct OverlapSearch<'a> {
+        rect: WorkArea,
+        excluded: &'a [HWND],
+        overlaps: bool,
+    }
+    unsafe extern "system" fn enum_overlap(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let search = unsafe { &mut *(lparam.0 as *mut OverlapSearch<'_>) };
+        if let Some(bounds) = normal_app_window_bounds(hwnd, search.excluded)
+            && rects_intersect(bounds, search.rect)
+        {
+            search.overlaps = true;
+            return BOOL(0);
+        }
+        BOOL(1)
+    }
+    let mut search = OverlapSearch {
+        rect,
+        excluded,
+        overlaps: false,
+    };
+    unsafe {
+        let _ = EnumWindows(Some(enum_overlap), LPARAM((&raw mut search) as isize));
+    }
+    search.overlaps
+}
+
+/// Returns `true` when any visible non-minimized window sits above `dock_hwnd`
+/// in Z-order and overlaps `dock_rect`.
+#[must_use]
+pub fn is_dock_occluded(dock_rect: WorkArea, dock_hwnd: HWND, excluded: &[HWND]) -> bool {
+    if !is_window(dock_hwnd) || !unsafe { IsWindowVisible(dock_hwnd) }.as_bool() {
+        return false;
+    }
+    let mut current = unsafe { GetWindow(dock_hwnd, GW_HWNDPREV) }.ok();
+    for _ in 0..512 {
+        let Some(hwnd) = current else {
+            break;
+        };
+        if let Some(bounds) = normal_app_window_bounds(hwnd, excluded)
+            && rects_intersect(bounds, dock_rect)
+        {
+            return true;
+        }
+        current = unsafe { GetWindow(hwnd, GW_HWNDPREV) }.ok();
+    }
+    false
+}
+
+/// Returns `true` when the active foreground window covers the entire monitor
+/// `screen` (excluding desktop and taskbar windows).
+#[must_use]
+pub fn is_foreground_fullscreen_on(screen: WorkArea, excluded: &[HWND]) -> bool {
+    let Some(fg) = crate::window::foreground_window() else {
+        return false;
+    };
+    if excluded.contains(&fg)
+        || is_desktop_or_taskbar_window(fg)
+        || unsafe { IsIconic(fg) }.as_bool()
+        || !unsafe { IsWindowVisible(fg) }.as_bool()
+        || is_window_cloaked(fg)
+    {
+        return false;
+    }
+    let Some(bounds) = window_rect(fg) else {
+        return false;
+    };
+    bounds.left <= screen.left
+        && bounds.top <= screen.top
+        && bounds.right >= screen.right
+        && bounds.bottom >= screen.bottom
+}
+
+fn normal_app_window_bounds(hwnd: HWND, excluded: &[HWND]) -> Option<WorkArea> {
+    if excluded.contains(&hwnd)
+        || !unsafe { IsWindowVisible(hwnd) }.as_bool()
+        || unsafe { IsIconic(hwnd) }.as_bool()
+        || is_window_cloaked(hwnd)
+        || is_desktop_or_taskbar_window(hwnd)
+    {
+        return None;
+    }
+    let ex_style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
+    if (ex_style & WS_EX_TOOLWINDOW.0) != 0 && (ex_style & WS_EX_APPWINDOW.0) == 0 {
+        return None;
+    }
+    let bounds = extended_frame_bounds(hwnd).or_else(|| window_rect(hwnd))?;
+    (bounds.width() > 0 && bounds.height() > 0).then_some(bounds)
+}
+
+fn is_window_cloaked(hwnd: HWND) -> bool {
+    let mut cloaked = 0u32;
+    let ok = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            (&raw mut cloaked).cast(),
+            std::mem::size_of::<u32>() as u32,
+        )
+    };
+    ok.is_ok() && cloaked != 0
+}
+
+fn extended_frame_bounds(hwnd: HWND) -> Option<WorkArea> {
+    let mut rect = RECT::default();
+    unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            (&raw mut rect).cast(),
+            std::mem::size_of::<RECT>() as u32,
+        )
+    }
+    .ok()?;
+    Some(WorkArea {
+        left: rect.left,
+        top: rect.top,
+        right: rect.right,
+        bottom: rect.bottom,
+    })
+}
+
+fn window_rect(hwnd: HWND) -> Option<WorkArea> {
+    let mut rect = RECT::default();
+    unsafe { GetWindowRect(hwnd, &mut rect) }.ok()?;
+    Some(WorkArea {
+        left: rect.left,
+        top: rect.top,
+        right: rect.right,
+        bottom: rect.bottom,
+    })
+}
+
+const fn rects_intersect(a: WorkArea, b: WorkArea) -> bool {
+    a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top
+}
+
 /// Returns `true` when a visible top-level window belongs to `path`.
 ///
 /// Packaged apps often execute from `WindowsApps` rather than the path a
@@ -560,5 +900,42 @@ mod tests {
             "C:\\Custom\\app.exe"
         ));
         assert!(!paths_match("C:\\A\\app.exe", "C:\\B\\app.exe"));
+    }
+
+    #[test]
+    fn rects_intersect_detects_overlap_and_touching_edges() {
+        let dock = WorkArea {
+            left: 500,
+            top: 960,
+            right: 1420,
+            bottom: 1030,
+        };
+        assert!(rects_intersect(
+            dock,
+            WorkArea {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1040,
+            }
+        ));
+        assert!(!rects_intersect(
+            dock,
+            WorkArea {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 960,
+            }
+        ));
+        assert!(!rects_intersect(
+            dock,
+            WorkArea {
+                left: 0,
+                top: 0,
+                right: 400,
+                bottom: 1040,
+            }
+        ));
     }
 }

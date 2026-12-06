@@ -5,12 +5,12 @@ use std::sync::Arc;
 use dock_core::events::DockCommand;
 use dock_core::geometry::Point;
 use dock_core::layout::insertion_index;
-use dock_core::models::{DockLayer, ItemKind};
+use dock_core::models::{DockLayer, ItemKind, LaunchType};
 use dock_core::state::{MenuAction, MenuEntry, MenuIcon, MenuTarget};
 use dock_core::theme::ThemeMode;
 use dock_platform_windows::{
     LayeredSurface, MENU_WINDOW_CLASS, create_layered_popup, cursor_position, is_window,
-    metrics_for_point, place_menu_bubble, register_class, screen_to_client,
+    metrics_for_point, place_menu_bubble, raise_topmost, register_class, screen_to_client,
 };
 use dock_render::{HitShape, MenuLayout, MenuScene};
 use tiny_skia::Pixmap;
@@ -148,46 +148,89 @@ impl DockApp {
     }
 
     fn build_menu_entries(&self, target: MenuTarget) -> Vec<MenuEntry> {
+        let locked = self.config.behavior.locked;
         match target {
             MenuTarget::Item(id) => {
+                let remove_entry = if locked {
+                    MenuEntry::disabled("从 Dock 移除（已锁定）", MenuIcon::Lock)
+                } else {
+                    MenuEntry::danger("从 Dock 移除", MenuAction::Remove(id), MenuIcon::Trash)
+                };
                 let item = self.config.items.iter().find(|item| item.id == id);
+                let is_app = item.is_some_and(|item| item.kind == ItemKind::Application);
+                let is_packaged =
+                    item.is_some_and(|item| item.launch_type == LaunchType::PackagedApp);
+                let is_running = self.state.running.contains(&id);
                 match item.map(|item| item.kind) {
-                    Some(ItemKind::Separator) => {
-                        vec![MenuEntry::danger(
-                            "从 Dock 移除",
-                            MenuAction::Remove(id),
-                            MenuIcon::Trash,
-                        )]
-                    }
+                    Some(ItemKind::Separator) => vec![remove_entry],
                     Some(ItemKind::Widget) => vec![
                         MenuEntry::action("打开", MenuAction::Activate(id), MenuIcon::Open),
                         MenuEntry::Separator,
-                        MenuEntry::danger("从 Dock 移除", MenuAction::Remove(id), MenuIcon::Trash),
+                        remove_entry,
                     ],
-                    _ => vec![
-                        MenuEntry::action("打开", MenuAction::Activate(id), MenuIcon::Open),
-                        MenuEntry::action(
+                    _ => {
+                        let mut entries = Vec::new();
+                        if is_app && is_running && self.config.behavior.focus_running_window {
+                            entries.push(MenuEntry::action(
+                                "切换到窗口",
+                                MenuAction::Activate(id),
+                                MenuIcon::Open,
+                            ));
+                            entries.push(MenuEntry::action(
+                                "打开新窗口",
+                                MenuAction::LaunchNewWindow(id),
+                                MenuIcon::NewWindow,
+                            ));
+                        } else {
+                            entries.push(MenuEntry::action(
+                                "打开",
+                                MenuAction::Activate(id),
+                                MenuIcon::Open,
+                            ));
+                        }
+                        if is_app && !is_packaged {
+                            entries.push(MenuEntry::action(
+                                "以管理员身份运行",
+                                MenuAction::RunAsAdmin(id),
+                                MenuIcon::Shield,
+                            ));
+                        }
+                        entries.push(MenuEntry::action(
                             "打开文件位置",
                             MenuAction::OpenLocation(id),
                             MenuIcon::Folder,
-                        ),
-                        MenuEntry::Separator,
-                        MenuEntry::danger("从 Dock 移除", MenuAction::Remove(id), MenuIcon::Trash),
-                    ],
+                        ));
+                        entries.push(MenuEntry::Separator);
+                        entries.push(remove_entry);
+                        entries
+                    }
                 }
             }
-            MenuTarget::Background => vec![
-                MenuEntry::action("设置...", MenuAction::OpenSettings, MenuIcon::Settings),
-                MenuEntry::action("添加开始菜单", MenuAction::AddStartWidget, MenuIcon::Start),
-                MenuEntry::action("添加分隔线", MenuAction::AddSeparator, MenuIcon::Separator),
-                MenuEntry::action(
-                    "添加商店应用...",
-                    MenuAction::AddStoreApp,
-                    MenuIcon::StoreApp,
-                ),
-                MenuEntry::Separator,
-                MenuEntry::danger("退出 Glide-Dock", MenuAction::Quit, MenuIcon::Power),
-            ],
+            MenuTarget::Background => {
+                let is_topmost = self.config.appearance.layer == DockLayer::Topmost;
+                let auto_hide = self.config.behavior.auto_hide;
+                vec![
+                    MenuEntry::action("设置...", MenuAction::OpenSettings, MenuIcon::Settings),
+                    MenuEntry::Separator,
+                    MenuEntry::option(
+                        "显示在最前一层（始终置顶）",
+                        MenuAction::ToggleTopmost,
+                        is_topmost,
+                    ),
+                    MenuEntry::option("自动隐藏 Dock", MenuAction::ToggleAutoHide, auto_hide),
+                    MenuEntry::option("锁定 Dock 图标位置", MenuAction::ToggleLock, locked),
+                    MenuEntry::Separator,
+                    MenuEntry::action("添加开始菜单", MenuAction::AddStartWidget, MenuIcon::Start),
+                    MenuEntry::action("添加分隔线", MenuAction::AddSeparator, MenuIcon::Separator),
+                    MenuEntry::action(
+                        "添加商店应用...",
+                        MenuAction::AddStoreApp,
+                        MenuIcon::StoreApp,
+                    ),
+                    MenuEntry::Separator,
+                    MenuEntry::danger("退出 Glide-Dock", MenuAction::Quit, MenuIcon::Power),
+                ]
+            }
         }
     }
 
@@ -275,6 +318,7 @@ impl DockApp {
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
             );
         }
+        raise_topmost(pool.hwnd, true);
 
         self.menu = Some(MenuView {
             pool,
@@ -454,8 +498,12 @@ impl DockApp {
         let (action, insert_at) = match self.menu.as_ref() {
             Some(menu) => {
                 let action = menu.entries.get(index).and_then(|entry| match entry {
-                    MenuEntry::Action { action, .. } => Some(*action),
-                    MenuEntry::Separator => None,
+                    MenuEntry::Action {
+                        action,
+                        disabled: false,
+                        ..
+                    } => Some(*action),
+                    MenuEntry::Action { disabled: true, .. } | MenuEntry::Separator => None,
                 });
                 (action, menu.insert_at)
             }
@@ -479,6 +527,8 @@ impl DockApp {
     fn perform_menu_action(&mut self, action: MenuAction, insert_at: Option<usize>) {
         match action {
             MenuAction::Activate(id) => self.dispatch(DockCommand::Activate { id }),
+            MenuAction::LaunchNewWindow(id) => self.launch_new_window(id),
+            MenuAction::RunAsAdmin(id) => self.run_as_admin(id),
             MenuAction::OpenLocation(id) => self.dispatch(DockCommand::OpenItemLocation { id }),
             MenuAction::Remove(id) => self.dispatch(DockCommand::RemoveItem { id }),
             MenuAction::OpenSettings => self.open_settings(),
@@ -491,6 +541,9 @@ impl DockApp {
             MenuAction::LayerDesktop => self.set_layer(DockLayer::Desktop),
             MenuAction::LayerDynamic => self.set_layer(DockLayer::Dynamic),
             MenuAction::LayerTopmost => self.set_layer(DockLayer::Topmost),
+            MenuAction::ToggleTopmost => self.toggle_topmost(),
+            MenuAction::ToggleAutoHide => self.toggle_auto_hide(),
+            MenuAction::ToggleLock => self.toggle_locked(),
             MenuAction::Quit => self.quit(),
             MenuAction::Noop => {}
         }
