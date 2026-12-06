@@ -22,12 +22,6 @@ impl ComGuard {
         }
         Self { initialized }
     }
-
-    /// Returns `true` when this guard owns the initialization.
-    #[must_use]
-    pub fn is_initialized(&self) -> bool {
-        self.initialized
-    }
 }
 
 impl Drop for ComGuard {

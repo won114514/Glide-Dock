@@ -8,8 +8,7 @@ use tiny_skia::{Color, Pixmap};
 use crate::cache::{MenuBackdropCache, MenuBackdropKey, RenderCaches};
 use crate::glyphs::MenuGlyph;
 use crate::painter;
-use crate::text::Weight;
-use crate::text_backend::TextBackend;
+use crate::text_backend::{TextBackend, Weight};
 
 /// A single row inside a context menu.
 #[derive(Debug, Clone, PartialEq)]
@@ -403,20 +402,12 @@ fn glyph_for(icon: MenuIcon) -> MenuGlyph {
         MenuIcon::Folder => MenuGlyph::Folder,
         MenuIcon::Trash => MenuGlyph::Trash,
         MenuIcon::Settings => MenuGlyph::Settings,
-        MenuIcon::Refresh => MenuGlyph::Refresh,
-        MenuIcon::Edit => MenuGlyph::Edit,
         MenuIcon::Power => MenuGlyph::Power,
         MenuIcon::Appearance => MenuGlyph::Appearance,
         MenuIcon::Layers => MenuGlyph::Layers,
-        MenuIcon::Tips => MenuGlyph::Tips,
         MenuIcon::Check => MenuGlyph::Check,
         MenuIcon::Blank => MenuGlyph::Blank,
-        MenuIcon::Desktop => MenuGlyph::Desktop,
-        MenuIcon::Window => MenuGlyph::Window,
-        MenuIcon::Maximize => MenuGlyph::Maximize,
         MenuIcon::Start => MenuGlyph::Start,
-        MenuIcon::Search => MenuGlyph::Search,
-        MenuIcon::TaskView => MenuGlyph::TaskView,
         MenuIcon::Separator => MenuGlyph::Separator,
         MenuIcon::StoreApp => MenuGlyph::StoreApp,
     }

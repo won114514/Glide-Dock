@@ -2,19 +2,32 @@
 
 use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
+#[cfg(not(glide_uninstaller))]
+use std::path::Path;
+use std::path::PathBuf;
 
-use windows::Win32::System::Com::{
-    CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree, IPersistFile,
-};
+use windows::Win32::System::Com::CoTaskMemFree;
+#[cfg(not(glide_uninstaller))]
+use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, IPersistFile};
+use windows::Win32::UI::Shell::SHGetKnownFolderPath;
+#[cfg(glide_uninstaller)]
 use windows::Win32::UI::Shell::{
     FOLDERID_CommonPrograms, FOLDERID_Desktop, FOLDERID_Programs, FOLDERID_PublicDesktop,
-    IShellLinkW, SHGetKnownFolderPath,
 };
-use windows::core::{GUID, Interface, PCWSTR};
+#[cfg(not(glide_uninstaller))]
+use windows::Win32::UI::Shell::{
+    FOLDERID_CommonPrograms, FOLDERID_Desktop, FOLDERID_Programs, FOLDERID_PublicDesktop,
+    IShellLinkW,
+};
+use windows::core::GUID;
+#[cfg(not(glide_uninstaller))]
+use windows::core::{Interface, PCWSTR};
 
-use super::{InstallScope, PRODUCT, wide, wide_os};
+#[cfg(not(glide_uninstaller))]
+use super::wide_os;
+use super::{InstallScope, PRODUCT};
 
+#[cfg(not(glide_uninstaller))]
 pub(super) fn create_shortcuts(
     directory: &Path,
     scope: InstallScope,
@@ -75,6 +88,7 @@ pub(super) fn remove_shortcuts(scope: InstallScope) -> io::Result<()> {
     }
 }
 
+#[cfg(not(glide_uninstaller))]
 fn create_shortcut(executable: &Path, icon: &Path, destination: &Path) -> io::Result<()> {
     let _com = dock_platform_windows::ComGuard::sta();
     let clsid = GUID::from_u128(0x0002_1401_0000_0000_c000_0000_0000_0046);
@@ -91,7 +105,7 @@ fn create_shortcut(executable: &Path, icon: &Path, destination: &Path) -> io::Re
             .SetWorkingDirectory(PCWSTR(working.as_ptr()))
             .map_err(io::Error::other)?;
         shell
-            .SetDescription(PCWSTR(wide("Glide-Dock").as_ptr()))
+            .SetDescription(PCWSTR(dock_platform_windows::wide("Glide-Dock").as_ptr()))
             .map_err(io::Error::other)?;
         shell
             .SetIconLocation(PCWSTR(icon.as_ptr()), 0)
@@ -104,6 +118,7 @@ fn create_shortcut(executable: &Path, icon: &Path, destination: &Path) -> io::Re
     Ok(())
 }
 
+#[cfg(not(glide_uninstaller))]
 fn executable_path(path: &[u16]) -> PathBuf {
     let path = String::from_utf16_lossy(path);
     Path::new(path.trim_end_matches('\0'))

@@ -210,7 +210,7 @@ pub fn wave_weights(anchor: usize, count: usize, range_slots: f32) -> Vec<f32> {
 
 /// Glide Zoom / Wave distance weights around the pointer.
 #[must_use]
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub fn cursor_weights(cursor: Point, geometry: &DockGeometry, metrics: &Metrics) -> Vec<f32> {
     let range = metrics.range_slots.max(0.5) * (metrics.icon + metrics.gap);
     geometry

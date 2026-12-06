@@ -3,16 +3,17 @@
 
 use dock_core::Color as ThemeColor;
 use dock_core::geometry::Rect;
+#[cfg(test)]
+use tiny_skia::{BlendMode, FilterQuality, PixmapPaint, PixmapRef};
 use tiny_skia::{
-    BlendMode, Color, FillRule, FilterQuality, GradientStop, LineCap, LinearGradient, Paint, Path,
-    PathBuilder, Pixmap, PixmapPaint, PixmapRef, Point, RadialGradient, Shader, SpreadMode, Stroke,
-    Transform,
+    Color, FillRule, GradientStop, LineCap, LinearGradient, Paint, Path, PathBuilder, Pixmap,
+    Point, RadialGradient, Shader, SpreadMode, Stroke, Transform,
 };
 
 pub use crate::glyphs::{MenuGlyph, menu_glyph};
-pub use crate::shadow::{
-    CroppedShadow, shadow, shadow_layer, shadow_layer_cropped, shadow_layer_outside,
-};
+pub use crate::shadow::{CroppedShadow, shadow, shadow_layer_cropped};
+#[cfg(test)]
+pub use crate::shadow::{shadow_layer, shadow_layer_outside};
 
 /// Converts a theme color to a tiny-skia color.
 #[must_use]
@@ -324,6 +325,7 @@ pub fn filled_polygon(pixmap: &mut Pixmap, points: &[(f32, f32)], fill: Color) {
 }
 
 /// Draws a source pixmap into `destination`, scaling to fit.
+#[cfg(test)]
 pub fn draw_scaled(pixmap: &mut Pixmap, source: PixmapRef, destination: Rect, opacity: f32) {
     if destination.width <= 0.0 || destination.height <= 0.0 || opacity <= 0.001 {
         return;
@@ -345,6 +347,7 @@ pub fn draw_scaled(pixmap: &mut Pixmap, source: PixmapRef, destination: Rect, op
 /// tiny-skia is a 2D rasterizer, so the tilt is an affine approximation:
 /// yaw/pitch compress the axis and add a small shear. At the Dock's ±5° range
 /// this reads as perspective without per-pixel homography.
+#[cfg(test)]
 pub fn draw_scaled_tilted(
     pixmap: &mut Pixmap,
     source: PixmapRef,

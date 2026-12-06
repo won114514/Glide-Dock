@@ -36,8 +36,6 @@ dd {
 
 .setup-provider {
   --accent: #0067c0;
-  --accent-hover: #005a9e;
-  --accent-pressed: #004c87;
   --accent-fg: #ffffff;
 
   --bg-canvas: #ffffff;
@@ -47,7 +45,6 @@ dd {
 
   --border-subtle: #e8e8e8;
   --border-default: #d4d4d4;
-  --border-strong: #a3a3a3;
 
   --fg-primary: #141414;
   --fg-secondary: #525252;
@@ -75,8 +72,6 @@ dd {
 
 .setup-provider[data-theme="dark"] {
   --accent: #4ca8fa;
-  --accent-hover: #6bb8fc;
-  --accent-pressed: #3396f0;
   --accent-fg: #141414;
 
   --bg-canvas: #141414;
@@ -86,7 +81,6 @@ dd {
 
   --border-subtle: #262626;
   --border-default: #3a3a3a;
-  --border-strong: #5c5c5c;
 
   --fg-primary: #f5f5f5;
   --fg-secondary: #b3b3b3;
@@ -834,6 +828,21 @@ dd {
   min-height: var(--space-3);
 }
 
+.font-source-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-1);
+  min-height: var(--space-4);
+  flex-wrap: wrap;
+}
+
+.font-source-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+}
+
 .picker-count {
   font-size: var(--font-xs);
   line-height: 16px;
@@ -854,6 +863,19 @@ dd {
   overflow-y: auto;
   overflow-x: hidden;
   scrollbar-width: thin;
+}
+
+.font-grid {
+  max-height: 196px;
+}
+
+.font-loading-state,
+.font-error-state {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-1);
 }
 
 .choice-row {
@@ -1375,11 +1397,6 @@ dd {
   overflow-wrap: anywhere;
 }
 
-.completion-stage .feedback-details {
-  width: 100%;
-  margin: 0;
-}
-
 /* Footer shell with smooth collapse */
 .footer-shell {
   display: grid;
@@ -1581,6 +1598,10 @@ dd {
 
   .card-grid {
     max-height: 168px;
+  }
+
+  .font-grid {
+    max-height: 120px;
   }
 
   .stage-emblem {

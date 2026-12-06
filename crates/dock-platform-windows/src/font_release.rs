@@ -1,97 +1,104 @@
-//! Shared Release font manifest lookup, verified archive extraction, and UAC install worker.
+//! Cloud font catalog discovery (`won114514/fonts`), resumable verified zip staging,
+//! and single-UAC batch installation/removal worker.
 
 use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{self, BufReader, Write};
+use std::os::windows::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use dock_core::{
-    BUILTIN_FONT_CATALOG_JSON, FontCatalogEntry, FontReleaseAsset, FontReleaseManifest,
-    ReleaseRouteMode, normalize_font_id,
+    CloudFontCatalog, FontCatalogEntry, InstalledFontSidecar, ReleaseRouteMode, normalize_font_id,
 };
 use serde::{Deserialize, Serialize};
+use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 use zip::ZipArchive;
 
-use crate::fonts::{builtin_font_catalog, fonts_dir_writable};
-use crate::http::{http_download_to_file_with_progress, http_get, sha256_matches};
+use crate::fonts::{
+    CachedCloudFontCatalog, font_download_cache_dir, fonts_dir_writable, parse_cloud_font_catalog,
+    save_cached_cloud_catalog,
+};
+use crate::http::{
+    DownloadError, DownloadProgress, ResumableDownloadRequest, http_download_resumable, http_get,
+    sha256_hex, sha256_matches,
+};
 use crate::process::{elevation_canceled, quote_argument, run_elevated};
-pub use crate::release::ReleaseSource;
-use crate::release::fetch_release_list;
+use crate::release::{FONTS_RELEASE_REPO, ReleaseSource, fetch_release_list_for};
 use crate::system::is_elevated;
 
-/// Command-line flag invoking `glide-dock.exe` as an elevated font install/removal worker.
+/// Command-line flag invoking `glide-dock.exe` as an elevated batch font worker.
 pub const FONT_WORKER_FLAG: &str = "--glide-font-worker";
 
-/// Release manifest asset filename published alongside `Glide-Dock-v*-Setup.exe`.
-pub const FONT_MANIFEST_ASSET: &str = "Glide-Dock-fonts-manifest.json";
+/// Primary cloud catalog asset filename attached to `won114514/fonts` Releases.
+pub const FONT_CATALOG_ASSET: &str = "catalog.json";
 
-const MAX_MANIFEST_BYTES: usize = 2 * 1024 * 1024;
+const MAX_CATALOG_BYTES: usize = 4 * 1024 * 1024;
 const MAX_FONT_ARCHIVE_BYTES: usize = 160 * 1024 * 1024;
 const MAX_FONT_ENTRY_BYTES: u64 = 80 * 1024 * 1024;
-const MAX_WORKER_PAYLOAD_BYTES: usize = 16 * 1024;
+const MAX_WORKER_CLI_BYTES: usize = 24 * 1024;
+const MAX_BATCH_OPS: usize = 128;
 const CNB_PRIORITY_GRACE: Duration = Duration::from_millis(400);
+const EXPLICIT_ROUTE_GRACE: Duration = Duration::from_millis(1500);
 
-/// Discovered Release font manifest bound to its fastest responding source.
+/// Discovered cloud font catalog bound to its winning release mirror.
 #[derive(Debug, Clone)]
-pub struct RemoteFontManifest {
-    /// Source that supplied the verified manifest.
+pub struct RemoteFontCatalog {
+    /// Mirror source that supplied the verified `catalog.json`.
     pub source: ReleaseSource,
-    /// Release tag hosting the font assets (`vX.Y.Z`).
+    /// Release tag hosting the font catalog and archives (for example `"v1.0.0"`).
     pub tag: String,
-    /// Parsed manifest entries.
-    pub manifest: FontReleaseManifest,
-    /// Round-trip duration observed when probing the source.
+    /// Parsed normalized catalog entries with download sizes and SHA-256 checksums.
+    pub catalog: CloudFontCatalog,
+    /// Round-trip duration observed when querying the source.
     pub elapsed: Duration,
 }
 
-impl RemoteFontManifest {
-    /// Finds the downloadable archive specification for `font_id`.
+impl RemoteFontCatalog {
+    /// Finds a catalog entry by normalized ID.
     #[must_use]
-    pub fn find_asset(&self, font_id: &str) -> Option<&FontReleaseAsset> {
+    pub fn find_entry(&self, font_id: &str) -> Option<&FontCatalogEntry> {
         let normalized = normalize_font_id(font_id);
-        self.manifest
+        self.catalog
             .fonts
             .iter()
-            .find(|asset| asset.id.eq_ignore_ascii_case(&normalized))
+            .find(|entry| entry.id.eq_ignore_ascii_case(&normalized))
     }
 }
 
-/// Fetches `Glide-Dock-fonts-manifest.json` from CNB and GitHub in parallel,
-/// preferring a matching `tag_hint` release (for example `"v0.4.5"`) and falling back
-/// to the latest release that carries the font manifest.
-pub fn fetch_remote_font_manifest(tag_hint: &str) -> Result<RemoteFontManifest, String> {
-    fetch_remote_font_manifest_with_route(tag_hint, ReleaseRouteMode::Smart)
-}
-
-/// Fetches the font manifest using [`ReleaseRouteMode`] preference.
-pub fn fetch_remote_font_manifest_with_route(
-    tag_hint: &str,
-    route_mode: ReleaseRouteMode,
-) -> Result<RemoteFontManifest, String> {
-    let hint = normalize_tag(tag_hint);
-    let hint_cnb = hint.clone();
-    let hint_gh = hint;
-
-    race_font_manifest_sources(
+/// Fetches the latest cloud `catalog.json` from `won114514/fonts` on CNB and GitHub,
+/// obeying `route_mode` preference and updating the local catalog cache.
+pub fn fetch_cloud_font_catalog(route_mode: ReleaseRouteMode) -> Result<RemoteFontCatalog, String> {
+    let remote = race_font_catalog_sources(
         route_mode,
-        move || fetch_manifest_from_source(ReleaseSource::Cnb, &hint_cnb),
-        move || fetch_manifest_from_source(ReleaseSource::Github, &hint_gh),
-    )
+        || fetch_catalog_from_source(ReleaseSource::Cnb),
+        || fetch_catalog_from_source(ReleaseSource::Github),
+    )?;
+    let fetched_at = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    save_cached_cloud_catalog(&CachedCloudFontCatalog {
+        source: remote.source,
+        tag: remote.tag.clone(),
+        fetched_at,
+        catalog: remote.catalog.clone(),
+    });
+    Ok(remote)
 }
 
-fn race_font_manifest_sources<F1, F2>(
+fn race_font_catalog_sources<F1, F2>(
     route_mode: ReleaseRouteMode,
     cnb_task: F1,
     github_task: F2,
-) -> Result<RemoteFontManifest, String>
+) -> Result<RemoteFontCatalog, String>
 where
-    F1: FnOnce() -> Result<RemoteFontManifest, String> + Send + 'static,
-    F2: FnOnce() -> Result<RemoteFontManifest, String> + Send + 'static,
+    F1: FnOnce() -> Result<RemoteFontCatalog, String> + Send + 'static,
+    F2: FnOnce() -> Result<RemoteFontCatalog, String> + Send + 'static,
 {
-    let prefer_github = route_mode == ReleaseRouteMode::Github;
     let (tx, rx) = mpsc::channel();
     let tx_cnb = tx.clone();
     thread::spawn(move || {
@@ -103,224 +110,158 @@ where
 
     let mut errors = Vec::new();
     let Ok((first_source, first_result)) = rx.recv() else {
-        return Err("无法连接任何字体发布源".into());
+        return Err("无法连接任何字体仓库发布源".into());
     };
 
     match (first_source, first_result) {
-        (ReleaseSource::Cnb, Ok(cnb_manifest)) => {
-            if prefer_github
-                && let Ok((ReleaseSource::Github, Ok(gh_manifest))) =
-                    rx.recv_timeout(CNB_PRIORITY_GRACE)
+        (ReleaseSource::Cnb, Ok(cnb_catalog)) => {
+            if route_mode == ReleaseRouteMode::Github
+                && let Ok((ReleaseSource::Github, Ok(gh_catalog))) =
+                    rx.recv_timeout(EXPLICIT_ROUTE_GRACE)
             {
-                Ok(gh_manifest)
+                Ok(gh_catalog)
             } else {
-                Ok(cnb_manifest)
+                Ok(cnb_catalog)
             }
         }
-        (ReleaseSource::Github, Ok(gh_manifest)) => {
-            if !prefer_github
-                && let Ok((ReleaseSource::Cnb, Ok(cnb_manifest))) =
-                    rx.recv_timeout(CNB_PRIORITY_GRACE)
+        (ReleaseSource::Github, Ok(gh_catalog)) => {
+            let grace = match route_mode {
+                ReleaseRouteMode::Cnb => EXPLICIT_ROUTE_GRACE,
+                ReleaseRouteMode::Smart => CNB_PRIORITY_GRACE,
+                ReleaseRouteMode::Github => Duration::ZERO,
+            };
+            if !grace.is_zero()
+                && let Ok((ReleaseSource::Cnb, Ok(cnb_catalog))) = rx.recv_timeout(grace)
             {
-                Ok(cnb_manifest)
+                Ok(cnb_catalog)
             } else {
-                Ok(gh_manifest)
+                Ok(gh_catalog)
             }
         }
         (source, Err(error)) => {
             errors.push(format!("{}：{error}", source.label()));
             match rx.recv() {
-                Ok((_, Ok(manifest))) => Ok(manifest),
+                Ok((_, Ok(catalog))) => Ok(catalog),
                 Ok((other_source, Err(other_err))) => {
                     errors.push(format!("{}：{other_err}", other_source.label()));
-                    Err(format!(
-                        "无法获取 Release 字体清单（{}）",
-                        errors.join("；")
-                    ))
+                    Err(format!("无法获取云端字体目录（{}）", errors.join("；")))
                 }
-                Err(_) => Err(format!(
-                    "无法获取 Release 字体清单（{}）",
-                    errors.join("；")
-                )),
+                Err(_) => Err(format!("无法获取云端字体目录（{}）", errors.join("；"))),
             }
         }
     }
 }
 
-fn normalize_tag(tag: &str) -> String {
-    let trimmed = tag.trim();
-    if trimmed.is_empty() {
-        format!("v{}", env!("CARGO_PKG_VERSION"))
-    } else if trimmed.starts_with('v') {
-        trimmed.to_string()
-    } else {
-        format!("v{trimmed}")
-    }
-}
-
-fn fetch_manifest_from_source(
-    source: ReleaseSource,
-    tag_hint: &str,
-) -> Result<RemoteFontManifest, String> {
+fn fetch_catalog_from_source(source: ReleaseSource) -> Result<RemoteFontCatalog, String> {
     let started = Instant::now();
-    // Try exact version tag manifest directly first (fast single request).
-    if let Ok(bytes) = http_get(
-        &source.asset_url(tag_hint, FONT_MANIFEST_ASSET),
-        MAX_MANIFEST_BYTES,
-    ) && let Ok(manifest) = parse_font_manifest(&bytes)
-    {
-        return Ok(RemoteFontManifest {
-            source,
-            tag: tag_hint.to_string(),
-            manifest,
-            elapsed: started.elapsed(),
-        });
+    let releases = fetch_release_list_for(source, FONTS_RELEASE_REPO, MAX_CATALOG_BYTES)?;
+    let Some(release) = releases
+        .into_iter()
+        .find(|item| item.has_asset(FONT_CATALOG_ASSET))
+    else {
+        return Err(format!(
+            "{} won114514/fonts 尚未发布包含 {FONT_CATALOG_ASSET} 的正式版本",
+            source.label()
+        ));
+    };
+
+    let catalog_asset = release.find_asset(FONT_CATALOG_ASSET);
+    let bytes = http_get(
+        &source.asset_url_for(FONTS_RELEASE_REPO, &release.tag_name, FONT_CATALOG_ASSET),
+        MAX_CATALOG_BYTES,
+    )?;
+    if let Some(expected_hash) = catalog_asset.and_then(|asset| asset.sha256.as_deref()) {
+        let actual = sha256_hex(&bytes);
+        if !sha256_matches(&actual, expected_hash) {
+            return Err(format!(
+                "{} {FONT_CATALOG_ASSET} SHA-256 与 Release 记录不一致",
+                source.label()
+            ));
+        }
     }
 
-    // Fall back to the latest release that carries `Glide-Dock-fonts-manifest.json`.
-    let latest_tag = find_latest_tag_with_manifest(source)?;
-    let bytes = http_get(
-        &source.asset_url(&latest_tag, FONT_MANIFEST_ASSET),
-        MAX_MANIFEST_BYTES,
-    )?;
-    let manifest = parse_font_manifest(&bytes)?;
-    Ok(RemoteFontManifest {
+    let mut catalog = parse_cloud_font_catalog(&bytes)?;
+    if catalog.tag.is_empty() {
+        catalog.tag = release.tag_name.clone();
+    }
+    Ok(RemoteFontCatalog {
         source,
-        tag: latest_tag,
-        manifest,
+        tag: release.tag_name,
+        catalog,
         elapsed: started.elapsed(),
     })
 }
 
-fn parse_font_manifest(bytes: &[u8]) -> Result<FontReleaseManifest, String> {
-    let manifest: FontReleaseManifest =
-        serde_json::from_slice(bytes).map_err(|error| format!("字体清单 JSON 无效：{error}"))?;
-    if manifest.version != 1 || manifest.fonts.is_empty() {
-        return Err("字体清单版本或内容无效".into());
-    }
-    Ok(manifest)
-}
-
-fn find_latest_tag_with_manifest(source: ReleaseSource) -> Result<String, String> {
-    let releases = fetch_release_list(source, MAX_MANIFEST_BYTES)?;
-    for release in releases {
-        if release.has_asset(FONT_MANIFEST_ASSET) {
-            return Ok(release.tag_name);
-        }
-    }
-    Err(format!("{} Release 中尚未上传字体清单", source.label()))
-}
-
-/// Downloads, SHA-256 verifies, and extracts a font archive into `staging_fonts_root/<dir>`.
-pub fn download_and_extract_font(
-    remote: &RemoteFontManifest,
-    entry: &FontCatalogEntry,
-    staging_fonts_root: &Path,
-    on_progress: impl FnMut(ReleaseSource, u8),
-) -> Result<PathBuf, String> {
-    download_and_extract_font_with_route(
-        remote,
-        entry,
-        staging_fonts_root,
-        ReleaseRouteMode::Smart,
-        on_progress,
-    )
-}
-
-/// Downloads and verifies a font archive with an explicit [`ReleaseRouteMode`].
-pub fn download_and_extract_font_with_route(
-    remote: &RemoteFontManifest,
+/// Downloads with Range resume + failover, verifies SHA-256, extracts to `staging_fonts_root/<dir>`,
+/// and writes a persistent `font.json` sidecar inside the staged directory.
+pub fn download_and_stage_font(
+    remote_tag: &str,
+    preferred_source: ReleaseSource,
     entry: &FontCatalogEntry,
     staging_fonts_root: &Path,
     route_mode: ReleaseRouteMode,
-    mut on_progress: impl FnMut(ReleaseSource, u8),
-) -> Result<PathBuf, String> {
-    let asset = remote
-        .find_asset(&entry.id)
-        .ok_or_else(|| format!("Release 清单中未找到字体 {}（{}）", entry.name, entry.id))?;
-    if !safe_archive_name(&asset.archive) || !safe_relative_dir(&entry.dir) {
-        return Err("字体资源名称无效".into());
+    cancel: Option<&AtomicBool>,
+    on_progress: impl FnMut(DownloadProgress),
+) -> Result<PathBuf, DownloadError> {
+    let archive_name = if entry.archive.is_empty() {
+        format!("Glide-Dock-font-{}.zip", normalize_font_id(&entry.id))
+    } else {
+        entry.archive.clone()
+    };
+    if !safe_archive_name(&archive_name) || !safe_relative_dir(&entry.dir) {
+        return Err(DownloadError::Failed("字体资源名称或目录无效".into()));
     }
+    if !sha256_matches(&entry.sha256, &entry.sha256) {
+        return Err(DownloadError::Failed(format!(
+            "云端目录缺少字体 {} 的有效 SHA-256 校验值，请刷新字体列表后重试。",
+            entry.name
+        )));
+    }
+
     let primary_source = match route_mode {
         ReleaseRouteMode::Cnb => ReleaseSource::Cnb,
         ReleaseRouteMode::Github => ReleaseSource::Github,
-        ReleaseRouteMode::Smart => remote.source,
+        ReleaseRouteMode::Smart => preferred_source,
     };
     let fallback_source = primary_source.other();
-    let primary_url = primary_source.asset_url(&remote.tag, &asset.archive);
-    let fallback_url = fallback_source.asset_url(&remote.tag, &asset.archive);
+    let urls = [
+        (
+            primary_source,
+            primary_source.asset_url_for(FONTS_RELEASE_REPO, remote_tag, &archive_name),
+        ),
+        (
+            fallback_source,
+            fallback_source.asset_url_for(FONTS_RELEASE_REPO, remote_tag, &archive_name),
+        ),
+    ];
 
-    let archive_path = staging_fonts_root.join(format!("{}.download.zip", entry.dir));
-    let _ = fs::remove_file(&archive_path);
-    let download_res = match download_verified_archive_to_file(
-        &primary_url,
-        &archive_path,
-        asset.archive_bytes,
-        &asset.sha256,
-        &mut |pct| on_progress(primary_source, pct),
-    ) {
-        Ok(()) => Ok(()),
-        Err(primary_err) => download_verified_archive_to_file(
-            &fallback_url,
-            &archive_path,
-            asset.archive_bytes,
-            &asset.sha256,
-            &mut |pct| on_progress(fallback_source, pct),
-        )
-        .map_err(|fallback_err| format!("{primary_err}；备用源：{fallback_err}")),
-    };
-    if let Err(err) = download_res {
-        let _ = fs::remove_file(&archive_path);
-        return Err(err);
-    }
+    let cache_dir = font_download_cache_dir().unwrap_or_else(|| staging_fonts_root.to_path_buf());
+    let archive_path = cache_dir.join(format!("{}.zip.download", normalize_font_id(&entry.id)));
+
+    http_download_resumable(
+        &ResumableDownloadRequest {
+            urls: &urls,
+            dest: &archive_path,
+            maximum_bytes: MAX_FONT_ARCHIVE_BYTES,
+            expected_bytes: entry.archive_bytes,
+            expected_sha256: &entry.sha256,
+            cancel,
+        },
+        on_progress,
+    )?;
 
     let staged_dir = staging_fonts_root.join(&entry.dir);
     let extract_res = File::open(&archive_path)
         .map_err(|error| format!("读取字体压缩包失败：{error}"))
         .and_then(|file| {
-            extract_verified_font_zip_reader(BufReader::new(file), &staged_dir, entry)
+            extract_verified_font_zip_reader(BufReader::new(file), &staged_dir, entry, remote_tag)
         });
-    let _ = fs::remove_file(&archive_path);
-    extract_res?;
-    Ok(staged_dir)
-}
-
-fn download_verified_archive_to_file(
-    url: &str,
-    dest: &Path,
-    expected_bytes: u64,
-    expected_sha256: &str,
-    on_progress: &mut impl FnMut(u8),
-) -> Result<(), String> {
-    let mut last_percent = 0u8;
-    let (received, actual_hash) = http_download_to_file_with_progress(
-        url,
-        dest,
-        MAX_FONT_ARCHIVE_BYTES,
-        |received, total| {
-            let total = if total > 0 { total } else { expected_bytes };
-            let pct = received
-                .saturating_mul(100)
-                .checked_div(total)
-                .map_or(0, |value| value.min(99) as u8);
-            if pct != last_percent {
-                last_percent = pct;
-                on_progress(pct);
-            }
-        },
-    )?;
-    if expected_bytes > 0 && received != expected_bytes {
-        let _ = fs::remove_file(dest);
-        return Err(format!(
-            "字体压缩包大小不一致（实际 {received} 字节，预期 {expected_bytes} 字节）"
-        ));
+    if extract_res.is_ok() {
+        let _ = fs::remove_file(&archive_path);
     }
-    if !sha256_matches(&actual_hash, expected_sha256) {
-        let _ = fs::remove_file(dest);
-        return Err("字体压缩包 SHA-256 校验不匹配".into());
-    }
-    on_progress(100);
-    Ok(())
+    extract_res
+        .map(|()| staged_dir)
+        .map_err(DownloadError::Failed)
 }
 
 #[cfg(test)]
@@ -328,14 +269,16 @@ fn extract_verified_font_zip(
     bytes: &[u8],
     destination_dir: &Path,
     entry: &FontCatalogEntry,
+    tag: &str,
 ) -> Result<(), String> {
-    extract_verified_font_zip_reader(io::Cursor::new(bytes), destination_dir, entry)
+    extract_verified_font_zip_reader(io::Cursor::new(bytes), destination_dir, entry, tag)
 }
 
 fn extract_verified_font_zip_reader<R: io::Read + io::Seek>(
     reader: R,
     destination_dir: &Path,
     entry: &FontCatalogEntry,
+    tag: &str,
 ) -> Result<(), String> {
     if destination_dir.exists() {
         let _ = fs::remove_dir_all(destination_dir);
@@ -359,7 +302,7 @@ fn extract_verified_font_zip_reader<R: io::Read + io::Seek>(
         let file_name = enclosed
             .file_name()
             .and_then(OsStr::to_str)
-            .filter(|name| safe_font_filename(name) && enclosed.components().count() == 1)
+            .filter(|name| safe_zip_font_filename(name) && enclosed.components().count() == 1)
             .ok_or_else(|| format!("字体压缩包包含非预期文件：{}", enclosed.display()))?;
         if item.size() > MAX_FONT_ENTRY_BYTES {
             return Err("字体压缩包单文件体积超出限制".into());
@@ -395,11 +338,16 @@ fn extract_verified_font_zip_reader<R: io::Read + io::Seek>(
     {
         return Err("解压结果缺少预期的字体文件".into());
     }
+
+    let sidecar = InstalledFontSidecar::from_entry(entry, tag);
+    let sidecar_bytes = serde_json::to_vec_pretty(&sidecar)
+        .map_err(|error| format!("序列化字体信息失败：{error}"))?;
+    fs::write(destination_dir.join("font.json"), sidecar_bytes)
+        .map_err(|error| format!("写入 font.json 失败：{error}"))?;
     Ok(())
 }
 
-/// Ensures `target_fonts_root/catalog.json` exists and atomically replaces `target_fonts_root/<dir>`
-/// with the files from `staged_dir`.
+/// Atomically replaces `target_fonts_root/<dir>` with validated staged files (including `font.json`).
 pub fn install_staged_font_dir(
     target_fonts_root: &Path,
     dir: &str,
@@ -412,10 +360,6 @@ pub fn install_staged_font_dir(
         ));
     }
     fs::create_dir_all(target_fonts_root)?;
-    let catalog_path = target_fonts_root.join("catalog.json");
-    if !catalog_path.is_file() {
-        fs::write(&catalog_path, BUILTIN_FONT_CATALOG_JSON.as_bytes())?;
-    }
     let destination = target_fonts_root.join(dir);
     let token = unique_token();
     let backup = target_fonts_root.join(format!(".{dir}.bak.{token}"));
@@ -469,7 +413,7 @@ fn copy_dir_files(source: &Path, dest: &Path) -> io::Result<()> {
         let Some(name_str) = name.to_str() else {
             continue;
         };
-        if !safe_font_filename(name_str) {
+        if !safe_staged_filename(name_str) {
             continue;
         }
         fs::copy(item.path(), dest.join(name))?;
@@ -477,43 +421,67 @@ fn copy_dir_files(source: &Path, dest: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Action executed directly or via elevated `--glide-font-worker` UAC helper.
+/// Single operation inside an elevated `--glide-font-worker` batch.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub enum FontWorkerAction {
-    /// Installs `staged_dir` into `target_root/<dir>`.
+pub enum FontWorkerOp {
+    /// Installs validated `staged_dir` into `target_root/<dir>`.
     Install {
-        /// Installed `<exe_dir>/assets/fonts` directory.
-        target_root: PathBuf,
-        /// Safe font subdirectory name matching `catalog.json`.
+        /// Safe relative directory name under `assets/fonts/`.
         dir: String,
-        /// Pre-verified staging directory containing extracted font files.
+        /// Pre-verified temporary directory containing font files and `font.json`.
         staged_dir: PathBuf,
     },
-    /// Deletes `target_root/<dir>`.
+    /// Removes `target_root/<dir>`.
     Remove {
-        /// Installed `<exe_dir>/assets/fonts` directory.
-        target_root: PathBuf,
-        /// Safe font subdirectory name matching `catalog.json`.
+        /// Safe relative directory name under `assets/fonts/`.
         dir: String,
     },
 }
 
-/// Applies `action` directly when `target_root` is writable, or requests Windows UAC elevation
-/// via `glide-dock.exe --glide-font-worker` when Administrator permission is required.
-pub fn apply_with_optional_elevation(action: FontWorkerAction) -> Result<(), String> {
-    let target_root = match &action {
-        FontWorkerAction::Install { target_root, .. }
-        | FontWorkerAction::Remove { target_root, .. } => target_root,
-    };
-    if is_elevated() || fonts_dir_writable(target_root) {
-        return apply_action_direct(&action).map_err(|error| format!("写入字体目录失败：{error}"));
+/// Batched font installation/removal payload executed in one direct pass or one UAC elevation.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FontWorkerBatch {
+    /// Target `<exe_dir>/assets/fonts` directory.
+    pub target_root: PathBuf,
+    /// Ordered install/remove operations to execute inside one privilege boundary.
+    pub operations: Vec<FontWorkerOp>,
+}
+
+/// Applies `batch` directly when `target_root` is writable, or requests a single Windows UAC
+/// elevation via `glide-dock.exe --glide-font-worker` for all operations in the batch.
+pub fn apply_batch_with_optional_elevation(batch: FontWorkerBatch) -> Result<(), String> {
+    if batch.operations.is_empty() {
+        return Ok(());
+    }
+    validate_worker_batch_ops(&batch.operations)?;
+    if is_elevated() || fonts_dir_writable(&batch.target_root) {
+        return apply_batch_direct(&batch).map_err(|error| format!("写入字体目录失败：{error}"));
     }
 
     let current_exe =
         std::env::current_exe().map_err(|error| format!("无法获取当前程序路径：{error}"))?;
-    let payload = encode_worker_action(&action)?;
-    let args = format!("{FONT_WORKER_FLAG} {}", quote_argument(&payload));
-    let exit_code = run_elevated(&current_exe, &args).map_err(|error| {
+    let json_bytes = serde_json::to_vec(&batch).map_err(|error| error.to_string())?;
+    let mut temp_task_file: Option<PathBuf> = None;
+
+    let arg_payload = if json_bytes.len() * 2 <= MAX_WORKER_CLI_BYTES {
+        hex_encode(&json_bytes)
+    } else {
+        let task_path =
+            std::env::temp_dir().join(format!("glide-font-batch-{}.json", unique_token()));
+        fs::write(&task_path, &json_bytes)
+            .map_err(|error| format!("创建提权字体任务文件失败：{error}"))?;
+        let arg = format!("@{}", task_path.display());
+        temp_task_file = Some(task_path);
+        arg
+    };
+
+    let args = format!("{FONT_WORKER_FLAG} {}", quote_argument(&arg_payload));
+    let elevated_res = run_elevated(&current_exe, &args);
+    if let Some(path) = temp_task_file {
+        let _ = fs::remove_file(path);
+    }
+
+    let exit_code = elevated_res.map_err(|error| {
         if elevation_canceled(&error) {
             "已取消管理员 UAC 授权，未修改安装目录中的字体。".to_string()
         } else {
@@ -522,27 +490,28 @@ pub fn apply_with_optional_elevation(action: FontWorkerAction) -> Result<(), Str
     })?;
     match exit_code {
         0 => Ok(()),
-        code => Err(format!("提权安装字体失败（退出码 {code}）")),
+        code => Err(format!("提权处理字体失败（退出码 {code}）")),
     }
 }
 
-fn apply_action_direct(action: &FontWorkerAction) -> io::Result<()> {
-    match action {
-        FontWorkerAction::Install {
-            target_root,
-            dir,
-            staged_dir,
-        } => install_staged_font_dir(target_root, dir, staged_dir),
-        FontWorkerAction::Remove { target_root, dir } => {
-            remove_installed_font_dir(target_root, dir)
+fn apply_batch_direct(batch: &FontWorkerBatch) -> io::Result<()> {
+    for op in &batch.operations {
+        match op {
+            FontWorkerOp::Install { dir, staged_dir } => {
+                install_staged_font_dir(&batch.target_root, dir, staged_dir)?;
+            }
+            FontWorkerOp::Remove { dir } => {
+                remove_installed_font_dir(&batch.target_root, dir)?;
+            }
         }
     }
+    Ok(())
 }
 
 /// Runs inside the elevated `glide-dock.exe --glide-font-worker` child process.
 #[must_use]
 pub fn run_font_worker(args: &[String]) -> i32 {
-    let Ok(action) = parse_worker_action(args) else {
+    let Ok(batch) = parse_worker_batch(args) else {
         return 2;
     };
     if !is_elevated() {
@@ -554,51 +523,117 @@ pub fn run_font_worker(args: &[String]) -> i32 {
     else {
         return 3;
     };
-    let (target_root, dir) = match &action {
-        FontWorkerAction::Install {
-            target_root,
-            dir,
-            staged_dir,
-        } => {
-            if !staged_dir.is_dir() {
-                return 4;
-            }
-            (target_root, dir)
-        }
-        FontWorkerAction::Remove { target_root, dir } => (target_root, dir),
-    };
-    if !same_path_insensitive(target_root, &expected_root) {
+    if !same_path_insensitive(&batch.target_root, &expected_root) {
         return 6;
     }
-    if !builtin_font_catalog().iter().any(|entry| entry.dir == *dir) {
-        return 7;
+    if validate_worker_batch_ops(&batch.operations).is_err() {
+        return 4;
     }
-    match apply_action_direct(&action) {
+    match apply_batch_direct(&batch) {
         Ok(()) => 0,
         Err(_) => 1,
     }
 }
 
-fn encode_worker_action(action: &FontWorkerAction) -> Result<String, String> {
-    let bytes = serde_json::to_vec(action).map_err(|error| error.to_string())?;
-    if bytes.len() > MAX_WORKER_PAYLOAD_BYTES {
-        return Err("字体工作进程参数过长".into());
+fn validate_worker_batch_ops(ops: &[FontWorkerOp]) -> Result<(), String> {
+    if ops.is_empty() || ops.len() > MAX_BATCH_OPS {
+        return Err("字体批量操作数量超出允许范围".into());
     }
+    for op in ops {
+        match op {
+            FontWorkerOp::Install { dir, staged_dir } => {
+                if !safe_relative_dir(dir) {
+                    return Err(format!("字体目录名无效：{dir}"));
+                }
+                validate_staged_dir_for_install(staged_dir)?;
+            }
+            FontWorkerOp::Remove { dir } => {
+                if !safe_relative_dir(dir) {
+                    return Err(format!("字体目录名无效：{dir}"));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_staged_dir_for_install(staged_dir: &Path) -> Result<(), String> {
+    let dir_meta =
+        fs::symlink_metadata(staged_dir).map_err(|error| format!("找不到暂存字体目录：{error}"))?;
+    if !dir_meta.is_dir() || (dir_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 {
+        return Err("暂存字体目录类型无效".into());
+    }
+
+    let mut total_bytes = 0u64;
+    let mut font_files = 0usize;
+    let items =
+        fs::read_dir(staged_dir).map_err(|error| format!("读取暂存字体目录失败：{error}"))?;
+    for item in items {
+        let item = item.map_err(|error| format!("读取暂存文件失败：{error}"))?;
+        let item_meta = fs::symlink_metadata(item.path())
+            .map_err(|error| format!("读取文件属性失败：{error}"))?;
+        if !item_meta.is_file()
+            || (item_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0
+        {
+            return Err("暂存目录只能包含常规文件".into());
+        }
+        let name = item.file_name();
+        let Some(name_str) = name.to_str() else {
+            return Err("暂存目录包含非 UTF-8 文件名".into());
+        };
+        if !safe_staged_filename(name_str) {
+            return Err(format!("暂存目录包含不允许的文件：{name_str}"));
+        }
+        if is_font_binary_filename(name_str) {
+            font_files += 1;
+        }
+        total_bytes = total_bytes.saturating_add(item_meta.len());
+        if total_bytes > MAX_FONT_ARCHIVE_BYTES as u64 {
+            return Err("暂存字体目录总大小超出上限".into());
+        }
+    }
+    if font_files == 0 {
+        return Err("暂存字体目录缺少字体文件".into());
+    }
+    Ok(())
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut hex = String::with_capacity(bytes.len() * 2);
     for byte in bytes {
         hex.push(HEX[(byte >> 4) as usize] as char);
         hex.push(HEX[(byte & 0x0f) as usize] as char);
     }
-    Ok(hex)
+    hex
 }
 
-fn parse_worker_action(args: &[String]) -> Result<FontWorkerAction, ()> {
+fn parse_worker_batch(args: &[String]) -> Result<FontWorkerBatch, ()> {
     if args.len() != 2 || args[0] != FONT_WORKER_FLAG {
         return Err(());
     }
     let payload = &args[1];
-    if payload.len() > MAX_WORKER_PAYLOAD_BYTES * 2 || !payload.len().is_multiple_of(2) {
+    if let Some(file_arg) = payload.strip_prefix('@') {
+        let task_path = Path::new(file_arg);
+        let temp_dir = std::env::temp_dir();
+        let canonical_task = task_path.canonicalize().map_err(|_| ())?;
+        let canonical_temp = temp_dir.canonicalize().map_err(|_| ())?;
+        let name = canonical_task
+            .file_name()
+            .and_then(OsStr::to_str)
+            .ok_or(())?;
+        if !canonical_task.starts_with(&canonical_temp)
+            || !name.starts_with("glide-font-batch-")
+            || !name.ends_with(".json")
+        {
+            return Err(());
+        }
+        let bytes = fs::read(&canonical_task).map_err(|_| ())?;
+        let _ = fs::remove_file(&canonical_task);
+        return serde_json::from_slice(&bytes).map_err(|_| ());
+    }
+
+    if payload.len() > MAX_WORKER_CLI_BYTES * 2 || !payload.len().is_multiple_of(2) {
         return Err(());
     }
     let mut bytes = Vec::with_capacity(payload.len() / 2);
@@ -634,15 +669,20 @@ fn safe_relative_dir(dir: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
-fn safe_font_filename(name: &str) -> bool {
-    if name.eq_ignore_ascii_case("LICENSE.txt") {
-        return true;
-    }
+fn is_font_binary_filename(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     (lower.ends_with(".ttf") || lower.ends_with(".otf"))
         && !name.contains('/')
         && !name.contains('\\')
         && !name.contains("..")
+}
+
+fn safe_zip_font_filename(name: &str) -> bool {
+    name.eq_ignore_ascii_case("LICENSE.txt") || is_font_binary_filename(name)
+}
+
+fn safe_staged_filename(name: &str) -> bool {
+    name.eq_ignore_ascii_case("font.json") || safe_zip_font_filename(name)
 }
 
 fn unique_token() -> String {
@@ -656,87 +696,42 @@ fn unique_token() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dock_core::FontLanguage;
+
+    fn sample_smiley() -> FontCatalogEntry {
+        FontCatalogEntry {
+            id: "smiley-sans".into(),
+            name: "得意黑".into(),
+            family: "Smiley Sans".into(),
+            language: FontLanguage::Zh,
+            dir: "SmileySans".into(),
+            files: vec!["SmileySans-Oblique.ttf".into()],
+            license: "SIL OFL 1.1".into(),
+            bundled: true,
+            archive: "Glide-Dock-font-smiley-sans.zip".into(),
+            archive_bytes: 1024,
+            sha256: "a".repeat(64),
+            total_bytes: 0,
+            installed: false,
+        }
+    }
 
     #[test]
-    fn parses_font_manifest_and_finds_asset() {
-        let json = serde_json::json!({
-            "version": 1,
-            "tag": "v0.4.5",
-            "fonts": [{
-                "id": "smiley-sans",
-                "dir": "SmileySans",
-                "archive": "Glide-Dock-font-smiley-sans.zip",
-                "archive_bytes": 1024,
-                "sha256": "a".repeat(64)
-            }]
-        });
-        let manifest = parse_font_manifest(json.to_string().as_bytes()).expect("valid manifest");
-        let remote = RemoteFontManifest {
-            source: ReleaseSource::Cnb,
-            tag: "v0.4.5".into(),
-            manifest,
-            elapsed: Duration::from_millis(10),
+    fn cloud_catalog_race_returns_cnb_immediately_without_waiting_for_slow_github() {
+        let cat = CloudFontCatalog {
+            version: 2,
+            tag: "v1.0.0".into(),
+            generated_at: String::new(),
+            fonts: vec![sample_smiley()],
         };
-        assert_eq!(
-            remote.find_asset("SMILEY-SANS").unwrap().archive,
-            "Glide-Dock-font-smiley-sans.zip"
-        );
-    }
-
-    #[test]
-    fn cnb_html_parser_handles_nonce_and_crossorigin_attributes() {
-        let html = format!(
-            r#"<html><script id="__NEXT_DATA__" type="application/json" nonce="abc" crossorigin="anonymous">{}</script></html>"#,
-            serde_json::json!({
-                "props": {
-                    "pageProps": {
-                        "initialState": {
-                            "releases": [
-                                {
-                                    "tag_ref": "refs/tags/v0.4.6",
-                                    "is_draft": false,
-                                    "is_prerelease": false,
-                                    "assets": [
-                                        { "name": FONT_MANIFEST_ASSET }
-                                    ]
-                                }
-                            ]
-                        }
-                    }
-                }
-            })
-        );
-        let releases = crate::release::parse_releases(ReleaseSource::Cnb, html.as_bytes()).unwrap();
-        let tag = releases
-            .into_iter()
-            .find(|r| r.has_asset(FONT_MANIFEST_ASSET))
-            .map(|r| r.tag_name)
-            .unwrap();
-        assert_eq!(tag, "v0.4.6");
-    }
-
-    #[test]
-    fn manifest_race_returns_cnb_immediately_without_waiting_for_slow_github() {
-        let json = serde_json::json!({
-            "version": 1,
-            "tag": "v0.4.6",
-            "fonts": [{
-                "id": "smiley-sans",
-                "dir": "SmileySans",
-                "archive": "Glide-Dock-font-smiley-sans.zip",
-                "archive_bytes": 1024,
-                "sha256": "a".repeat(64)
-            }]
-        });
-        let manifest = parse_font_manifest(json.to_string().as_bytes()).unwrap();
         let started = Instant::now();
-        let picked = race_font_manifest_sources(
+        let picked = race_font_catalog_sources(
             ReleaseRouteMode::Smart,
             move || {
-                Ok(RemoteFontManifest {
+                Ok(RemoteFontCatalog {
                     source: ReleaseSource::Cnb,
-                    tag: "v0.4.6".into(),
-                    manifest,
+                    tag: "v1.0.0".into(),
+                    catalog: cat,
                     elapsed: Duration::from_millis(5),
                 })
             },
@@ -747,25 +742,50 @@ mod tests {
         )
         .unwrap();
         assert_eq!(picked.source, ReleaseSource::Cnb);
+        assert_eq!(picked.find_entry("SMILEY-SANS").unwrap().dir, "SmileySans");
         assert!(started.elapsed() < Duration::from_millis(500));
     }
 
     #[test]
-    fn worker_action_round_trip_validates_payload() {
-        let action = FontWorkerAction::Remove {
+    fn worker_batch_round_trip_and_staged_validation() {
+        let temp = crate::test_data_dir().join(format!("glide-font-batch-test-{}", unique_token()));
+        let _ = fs::remove_dir_all(&temp);
+        let staged = temp.join("staged-smiley");
+        fs::create_dir_all(&staged).unwrap();
+        fs::write(staged.join("SmileySans-Oblique.ttf"), b"OTTO-test").unwrap();
+
+        let batch = FontWorkerBatch {
             target_root: PathBuf::from(r"C:\Program Files\Glide-Dock\assets\fonts"),
-            dir: "SmileySans".into(),
+            operations: vec![
+                FontWorkerOp::Install {
+                    dir: "SmileySans".into(),
+                    staged_dir: staged.clone(),
+                },
+                FontWorkerOp::Remove {
+                    dir: "OpenRunde".into(),
+                },
+            ],
         };
-        let encoded = encode_worker_action(&action).unwrap();
-        let parsed = parse_worker_action(&[FONT_WORKER_FLAG.into(), encoded]).unwrap();
-        assert!(matches!(parsed, FontWorkerAction::Remove { .. }));
+        assert!(validate_worker_batch_ops(&batch.operations).is_ok());
+
+        let json_bytes = serde_json::to_vec(&batch).unwrap();
+        let parsed =
+            parse_worker_batch(&[FONT_WORKER_FLAG.into(), hex_encode(&json_bytes)]).unwrap();
+        assert_eq!(parsed.operations.len(), 2);
+
+        // Reject unexpected .exe in staged dir.
+        fs::write(staged.join("bad.exe"), b"MZ").unwrap();
+        assert!(validate_worker_batch_ops(&batch.operations).is_err());
+        let _ = fs::remove_dir_all(&temp);
     }
 
     #[test]
-    fn zip_extraction_and_install_rejects_unexpected_files() {
+    fn zip_extraction_writes_sidecar_and_installs_without_root_catalog() {
         let temp = crate::test_data_dir().join(format!("glide-font-zip-test-{}", unique_token()));
         let _ = fs::remove_dir_all(&temp);
         fs::create_dir_all(&temp).unwrap();
+
+        let smiley = sample_smiley();
 
         // Build a zip containing a bogus .exe file -> must be rejected.
         let mut cursor = io::Cursor::new(Vec::new());
@@ -776,10 +796,9 @@ mod tests {
             zip.write_all(b"test").unwrap();
             zip.finish().unwrap();
         }
-        let catalog = builtin_font_catalog();
-        let smiley = catalog.iter().find(|e| e.id == "smiley-sans").unwrap();
-        let err = extract_verified_font_zip(&cursor.into_inner(), &temp.join("bad"), smiley)
-            .expect_err("must reject non-font file");
+        let err =
+            extract_verified_font_zip(&cursor.into_inner(), &temp.join("bad"), &smiley, "v1.0.0")
+                .expect_err("must reject non-font file");
         assert!(err.contains("非预期文件"));
 
         // Valid font zip + install into target root.
@@ -795,17 +814,19 @@ mod tests {
             zip.finish().unwrap();
         }
         let staged = temp.join("staged");
-        extract_verified_font_zip(&valid_cursor.into_inner(), &staged, smiley).unwrap();
+        extract_verified_font_zip(&valid_cursor.into_inner(), &staged, &smiley, "v1.0.0").unwrap();
+        assert!(staged.join("font.json").is_file());
+
         let install_root = temp.join("installed_fonts");
         install_staged_font_dir(&install_root, &smiley.dir, &staged).unwrap();
-        assert!(install_root.join("catalog.json").is_file());
         assert!(
             install_root
                 .join("SmileySans/SmileySans-Oblique.ttf")
                 .is_file()
         );
-        remove_installed_font_dir(&install_root, &smiley.dir).unwrap();
-        assert!(!install_root.join("SmileySans").exists());
+        assert!(install_root.join("SmileySans/font.json").is_file());
+        assert!(!install_root.join("catalog.json").exists());
+
         let _ = fs::remove_dir_all(&temp);
     }
 }

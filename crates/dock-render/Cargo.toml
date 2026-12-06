@@ -6,8 +6,9 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+preview = []
+
 [dependencies]
 dock-core.workspace = true
 tiny-skia.workspace = true
-ab_glyph.workspace = true
-tracing.workspace = true

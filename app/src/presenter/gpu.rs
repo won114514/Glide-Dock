@@ -32,10 +32,13 @@ pub(super) struct GpuSurface {
     painter: D2dPainter,
     size: (u32, u32),
     attached: bool,
+    #[cfg(debug_assertions)]
     fault: Option<TestFault>,
+    #[cfg(debug_assertions)]
     submitted: bool,
 }
 
+#[cfg(debug_assertions)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum TestFault {
     Init,
@@ -48,8 +51,9 @@ impl GpuSurface {
         hwnd: HWND,
         width: u32,
         height: u32,
-        fault: Option<TestFault>,
+        #[cfg(debug_assertions)] fault: Option<TestFault>,
     ) -> Result<Self> {
+        #[cfg(debug_assertions)]
         if fault == Some(TestFault::Init) {
             return Err(Error::new(E_FAIL, "injected GPU initialization failure"));
         }
@@ -120,7 +124,9 @@ impl GpuSurface {
                 painter,
                 size: (width, height),
                 attached: false,
+                #[cfg(debug_assertions)]
                 fault,
+                #[cfg(debug_assertions)]
                 submitted: false,
             })
         }
@@ -157,15 +163,18 @@ impl GpuSurface {
             self.size = (frame.width, frame.height);
         }
         self.painter.draw(frame)?;
-        if self.submitted && self.fault == Some(TestFault::Present) {
-            return Err(Error::new(
-                DXGI_ERROR_DEVICE_REMOVED,
-                "injected GPU submission failure",
-            ));
-        }
-        if self.fault == Some(TestFault::Busy) {
-            self.fault = None;
-            return Ok(false);
+        #[cfg(debug_assertions)]
+        {
+            if self.submitted && self.fault == Some(TestFault::Present) {
+                return Err(Error::new(
+                    DXGI_ERROR_DEVICE_REMOVED,
+                    "injected GPU submission failure",
+                ));
+            }
+            if self.fault == Some(TestFault::Busy) {
+                self.fault = None;
+                return Ok(false);
+            }
         }
         // Queue the newest image for the compositor without blocking the UI
         // thread behind a full present queue or waiting for vertical blank.
@@ -174,7 +183,10 @@ impl GpuSurface {
             return Ok(false);
         }
         status.ok()?;
-        self.submitted = true;
+        #[cfg(debug_assertions)]
+        {
+            self.submitted = true;
+        }
         Ok(true)
     }
 

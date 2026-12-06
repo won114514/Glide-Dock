@@ -183,8 +183,12 @@ fn cleanup_cached_installer(tag: &str) {
     };
     let exe = dir.join(format!("Glide-Dock-{tag}-Setup.exe"));
     let sha = dir.join(format!("Glide-Dock-{tag}-Setup.exe.sha256"));
+    let partial = dir.join(format!("Glide-Dock-{tag}-Setup.exe.download"));
+    let partial_meta = dir.join(format!("Glide-Dock-{tag}-Setup.exe.download.meta.json"));
     let _ = fs::remove_file(exe);
     let _ = fs::remove_file(sha);
+    let _ = fs::remove_file(partial);
+    let _ = fs::remove_file(partial_meta);
 }
 
 pub(super) fn verified_cached_setup(state: &UpdateSnapshot) -> Result<PathBuf, String> {

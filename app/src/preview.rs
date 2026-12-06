@@ -164,12 +164,6 @@ pub fn demo_config() -> DockConfig {
     config
 }
 
-/// Renders the full preview gallery into `directory` using the default auto icon mode.
-#[allow(dead_code)]
-pub fn render_previews(directory: &Path) -> Result<(), Box<dyn std::error::Error>> {
-    render_previews_with_mode(directory, PreviewIconMode::Auto)
-}
-
 /// Renders the full preview gallery into `directory` using `mode`.
 pub fn render_previews_with_mode(
     directory: &Path,
@@ -1050,7 +1044,7 @@ fn prepare_dock_sample(
         drag,
     };
 
-    let frame = renderer.prepare_frame(&scene, None);
+    let frame = renderer.prepare_frame(&scene);
     Some(PreparedDock {
         frame,
         geometry,

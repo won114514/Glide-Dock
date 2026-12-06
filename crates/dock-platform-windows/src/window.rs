@@ -5,7 +5,7 @@ use windows::Win32::Graphics::Dwm::{
     DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DWMWCP_ROUND,
     DWMWINDOWATTRIBUTE, DwmSetWindowAttribute,
 };
-use windows::Win32::Graphics::Gdi::{ClientToScreen, HBRUSH, ScreenToClient};
+use windows::Win32::Graphics::Gdi::{HBRUSH, ScreenToClient};
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
@@ -13,10 +13,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CreateWindowExW, FindWindowW, GW_HWNDPREV, GWL_EXSTYLE, GetCursorPos,
     GetWindow, GetWindowLongPtrW, GetWindowThreadProcessId, HICON, HWND_MESSAGE, HWND_NOTOPMOST,
     HWND_TOPMOST, IDC_ARROW, IsWindow, LoadCursorW, RegisterClassW, SMTO_ABORTIFHUNG, SMTO_BLOCK,
-    SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SWP_SHOWWINDOW, SendMessageTimeoutW, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    WINDOW_EX_STYLE, WINDOW_STYLE, WM_COPYDATA, WNDCLASSW, WNDPROC, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+    SendMessageTimeoutW, SetWindowLongPtrW, SetWindowPos, ShowWindow, WINDOW_EX_STYLE,
+    WINDOW_STYLE, WM_COPYDATA, WNDCLASSW, WNDPROC, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::PCWSTR;
 
@@ -198,29 +198,12 @@ fn is_topmost(hwnd: HWND) -> bool {
     style & WS_EX_TOPMOST.0 as isize != 0
 }
 
-/// Hides the window.
-pub fn hide(hwnd: HWND) {
-    unsafe {
-        let _ = ShowWindow(hwnd, SW_HIDE);
-    }
-}
-
 /// Converts screen coordinates to client coordinates.
 #[must_use]
 pub fn screen_to_client(hwnd: HWND, point: POINT) -> POINT {
     let mut converted = point;
     unsafe {
         let _ = ScreenToClient(hwnd, &mut converted);
-    }
-    converted
-}
-
-/// Converts client coordinates to screen coordinates.
-#[must_use]
-pub fn client_to_screen(hwnd: HWND, point: POINT) -> POINT {
-    let mut converted = point;
-    unsafe {
-        let _ = ClientToScreen(hwnd, &mut converted);
     }
     converted
 }
@@ -289,11 +272,6 @@ pub fn create_message_window(instance: HINSTANCE, class_name: &str, title: &str)
 #[must_use]
 pub fn is_window(hwnd: HWND) -> bool {
     !hwnd.0.is_null() && unsafe { IsWindow(Some(hwnd)) }.as_bool()
-}
-
-/// Sends an application-tagged byte slice to `hwnd` via `WM_COPYDATA`.
-pub fn send_copydata(hwnd: HWND, tag: usize, payload: &[u8]) -> Result<()> {
-    send_copydata_from(HWND::default(), hwnd, tag, payload)
 }
 
 /// Returns the id of the process that owns `hwnd`.

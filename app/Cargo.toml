@@ -10,6 +10,9 @@ license.workspace = true
 name = "glide-dock"
 path = "src/main.rs"
 
+[features]
+preview = ["dock-render/preview", "dock-platform-windows/preview"]
+
 [dependencies]
 dock-core.workspace = true
 dock-render.workspace = true
@@ -32,7 +35,6 @@ thiserror.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 semver.workspace = true
-sha2.workspace = true
 
 [build-dependencies]
 winres = "0.1"

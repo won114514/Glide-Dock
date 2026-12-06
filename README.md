@@ -42,8 +42,8 @@ Windows 11 桌面 Dock 工具，主体由 Rust 编写，设置界面采用独立
 
 - **按需启动的独立设置进程**：设置界面（`glide-settings.exe`，Rust + Slint）不会常驻后台；点击托盘图标、Dock 右键菜单或执行 `--settings` 时才启动，关闭设置窗口即退出并释放界面与字体选择资源。
 - **双向实时同步**：主进程通过 `stdin` 初始化并将实时配置通过 `WM_COPYDATA`（含 PID 校验及 1 MiB 上限检查）推送给设置窗口；所有修改均由 `glide-dock.exe` 作为唯一写者以原子写入方式（300 ms 防抖）保存到 `config.json`。设置窗口包含 **常规、外观、行为、动画、诊断与维护、关于** 6 个页面，并支持通过 `NoticeDialog` 弹出提示。
-- **可选字体包按需下载**：主 Dock 使用 Windows DirectWrite，默认调用系统字体（中文默认微软雅黑、英文默认 Segoe UI），几乎不额外占用堆内存；也可在设置中心“常规”页或安装器中按需下载并切换 `assets/fonts/catalog.json` 中的 19 款 SIL OFL 1.1 开源字体（安装到受保护目录时按需请求 UAC 提权）。
-- **双源自动更新与崩溃守护**：正式安装版可在“关于”页检查更新，支持 CNB 与 GitHub 双源（智能路由下同时探测并对 CNB 给予 350 ms 延迟偏好），下载后经流式 SHA-256 校验再启动安装包；支持 `--guard` 异常退出自动拉起（指数退避 `1s / 2s / 4s / 8s / 15s`，60 秒内最多重启 5 次，稳定运行 10 分钟重置计数）。
+- **云端字体库按需批量下载**：主 Dock 使用 Windows DirectWrite，默认调用系统字体（中文默认微软雅黑、英文默认 Segoe UI），几乎不额外占用堆内存；字体资源已拆分至独立双平台仓库 [`won114514/fonts`](https://github.com/won114514/fonts)（[CNB 镜像](https://cnb.cool/won114514/fonts)），可在设置中心“常规”页或安装器中实时拉取云端 `catalog.json`、查看压缩包体积、多选批量安装/卸载字体包（按需合并为单次 UAC 确认），并写入 `%LOCALAPPDATA%\Glide-Dock\fonts-catalog-cache.json` 与独立 `font.json` 元数据。
+- **双源自动更新与断点续传、崩溃守护**：正式安装版可在“关于”页检查更新，支持 CNB OpenAPI（`api.cnb.cool`，只读公共令牌）与 GitHub Releases 双源（智能路由下优先最快源并支持跨源断点续传、HTTP Range 续传、指数退避重试与全量 SHA-256 校验）；下载后自动启动 `Setup.exe --auto-update` 静默升级并在完成后自动关闭窗口拉起新版；支持 `--guard` 异常退出自动拉起（指数退避 `1s / 2s / 4s / 8s / 15s`，60 秒内最多重启 5 次，稳定运行 10 分钟重置计数），配合 `Local\Glide-Dock.Guard.Stop` 事件支持更新前零竞态优雅停机。
 
 ### 安装器与独立卸载程序
 
@@ -127,11 +127,10 @@ Glide-Dock/
 │   └── dock-platform-windows/    # Win32 / COM / DirectWrite / WUC / WinHTTP 封装层
 ├── assets/
 │   ├── brand/                    # 图标、SVG 与多分辨率 PNG/ICO
-│   ├── fonts/catalog.json        # 19 款可选开源字体包元数据与哈希清单
 │   └── start-menu/               # “添加开始菜单”按钮图标资源
 ├── docs/                         # 项目文档与版本说明
 ├── preview/                      # 离线及实机对比预览图
-└── scripts/                      # 打包、字体拉取、安装包构建与发布镜像脚本
+└── scripts/                      # 打包、安装包构建与发布镜像脚本
 ```
 
 延伸文档：
@@ -141,7 +140,7 @@ Glide-Dock/
 - [代码开发规范](docs/CODING_STANDARDS.md) — 分层约束、`unsafe` 边界与 RAII 规范、Win32/IPC/HTTP 安全要求与提测标准
 - [动效、帧调度与渲染管线](docs/ANIMATION.md) — 五层动效引擎、`Glide Zoom` 连续放大场、6 套悬停 / 4 套启动预设与 CPU/GPU 呈现
 - [应用启动、图标缓存与商店应用](docs/LAUNCHER.md) — `LauncherService` 异步启动队列、`AppsFolder` UWP 接入与 `.gdi` 图标磁盘缓存
-- [GitHub 与 CNB 双平台发布](docs/RELEASING.md) — CI 流水线、字体包缓存、Medium 完整性校验及双平台发布恢复机制
+- [GitHub 与 CNB 双平台发布](docs/RELEASING.md) — CI 流水线、Medium 完整性校验及双平台发布恢复机制
 - [预览图生成说明](preview/README.md) — 离线场景与实机截图的生成与验收方式
 - [安装器开发说明](installer/README.md) — Tauri 安装向导前后端架构与测试桩说明
 
@@ -204,7 +203,7 @@ powershell -ExecutionPolicy Bypass -File scripts\build-installer.ps1
 ## 配置与数据位置
 
 - **配置文件**：`%APPDATA%\Glide-Dock\config.json`（使用 `config.json.tmp` + `sync_all` + 替换原子落盘；无法解析的文件自动备份为 `config.json.corrupt-<timestamp>.json`）；图标磁盘缓存位于 `%LOCALAPPDATA%\Glide-Dock\icon-cache\*.gdi`
-- **字体缓存目录**：随安装包或便携目录的 `assets\fonts\` 读取已下载的开源字体包；只读安装目录会在设置/安装时按需请求 UAC 写入
+- **字体缓存目录**：从独立字体仓库 `won114514/fonts` 下载的云端目录缓存位于 `%LOCALAPPDATA%\Glide-Dock\fonts-catalog-cache.json`，断点下载缓存位于 `%LOCALAPPDATA%\Glide-Dock\FontCache\downloads\`；解压后的字体包按目录写入安装目录 `assets\fonts\<Dir>\`（附带 `font.json`），只读安装目录会在设置/安装时按需通过单次 UAC 请求写入
 - **安装注册表位置**：写入 `HKCU` 或 `HKLM` 下的 `Software\Microsoft\Windows\CurrentVersion\Uninstall\Glide-Dock`（仅注册 `DisplayName`、`InstallLocation`、`UninstallString`、`NoModify`、`NoRepair` 等标准卸载元数据）
 
 ---
@@ -213,4 +212,4 @@ powershell -ExecutionPolicy Bypass -File scripts\build-installer.ps1
 
 本仓库代码基于 **MIT OR Apache-2.0** 双许可协议发布，详见 [LICENSE-MIT](LICENSE-MIT) 与 [LICENSE-APACHE](LICENSE-APACHE)。
 
-`assets/fonts/catalog.json` 列出的 19 款可选下载字体均采用 **SIL Open Font License 1.1（OFL-1.1）**；安装器图标与前端组件第三方许可声明见 `installer/ui/licenses/`。
+独立字体仓库 `won114514/fonts` 分发的可选开源字体均采用 **SIL Open Font License 1.1（OFL-1.1）**；安装器图标与前端组件第三方许可声明见 `installer/ui/licenses/`。

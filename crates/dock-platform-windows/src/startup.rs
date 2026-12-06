@@ -297,11 +297,6 @@ pub fn set_preferred_mode(mode: StartupMode, config_directory: &Path) -> io::Res
     write_preference(config_directory, mode)
 }
 
-/// Removes a startup registration only when it points into `install_directory`.
-pub fn remove_for_install(install_directory: &Path, config_directory: &Path) -> io::Result<()> {
-    remove_for_install_with_elevation(install_directory, config_directory, &elevate_logon_task)
-}
-
 /// Removes registrations for this installation, using the supplied UAC entry point.
 pub fn remove_for_install_with_elevation(
     install_directory: &Path,

@@ -1,5 +1,6 @@
 //! Whole-dock continuous magnification controller.
 
+#[cfg(test)]
 use crate::magnification::anchors::MagnificationAnchors;
 use crate::magnification::influence::target_scale;
 use crate::magnification::settings::MagnificationSettings;
@@ -42,6 +43,7 @@ impl MagnificationController {
     /// `cursor_x` is `None` when the pointer is outside the dock interaction
     /// band; targets then become 1.0 and the existing scales decay with the
     /// exit time constant instead of snapping.
+    #[cfg(test)]
     pub fn update(
         &mut self,
         dt: f32,

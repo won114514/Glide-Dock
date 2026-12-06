@@ -13,13 +13,11 @@ use crate::settings_window::{focus_and_sync_chrome, theme_id};
 
 pub(crate) fn create_notice_dialog(
     commands: &Sender<SettingsCommand>,
-    font_id: &str,
     font_family: &str,
     theme: ThemeMode,
     system_dark: bool,
 ) -> Result<NoticeDialog, slint::PlatformError> {
     let dialog = NoticeDialog::new()?;
-    dialog.set_font_id(font_id.into());
     dialog.set_font_family(font_family.into());
     dialog.set_theme(theme_id(theme).into());
     dialog.set_system_dark(system_dark);

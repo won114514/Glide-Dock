@@ -15,6 +15,7 @@ pub mod http;
 pub mod icon_cache;
 pub mod icons;
 pub mod monitor;
+#[cfg(any(debug_assertions, feature = "preview"))]
 pub mod preview;
 pub mod process;
 pub mod registry;
@@ -34,16 +35,19 @@ pub use com::ComGuard;
 pub use dragdrop::{DropPayload, accept_files, parse_drop};
 pub use error::{PlatformError, Result};
 pub use fonts::{
-    builtin_font_catalog, find_catalog_entry, find_font_by_id, fonts_dir_writable, fonts_root,
-    load_font_catalog, load_font_catalog_from, resolve_font_files, resolve_font_files_from,
+    CachedCloudFontCatalog, find_catalog_entry, find_font_by_id, font_catalog_cache_path,
+    font_download_cache_dir, fonts_dir_writable, fonts_root, load_cached_cloud_catalog,
+    load_font_catalog, merge_catalog_with_installed, parse_cloud_font_catalog, resolve_font_files,
+    resolve_font_files_from, save_cached_cloud_catalog,
 };
 pub use glass::{GlassBackdrop, GlassSpec};
 pub use icon_cache::IconCache;
 pub use icons::{IconImage, IconResult, IconService, WM_ICON_READY, extract_icon};
 pub use monitor::{
-    MenuPlacement, MonitorMetrics, WorkArea, clamp_window, metrics_for_point, metrics_for_window,
-    place_dock, place_menu_bubble, primary_work_area,
+    MenuPlacement, MonitorMetrics, WorkArea, metrics_for_point, metrics_for_window, place_dock,
+    place_menu_bubble, primary_work_area,
 };
+#[cfg(any(debug_assertions, feature = "preview"))]
 pub use preview::{
     DecodedImage, LivePreviewStage, ShortcutCandidate, StageArrangeSpec, StageGlassSpec,
     StageMenuOverlay, enumerate_shortcut_candidates, load_image_cover, load_theme_wallpaper,
@@ -56,22 +60,20 @@ pub use shell::{
 pub use store::{StoreApp, StoreAppService, WM_APP_STORE_APPS, pick_store_app, scan_store_apps};
 pub use surface::LayeredSurface;
 pub use system::{
-    SingleInstance, SingleInstanceOutcome, activate_window, animations_enabled,
-    find_window_by_title, has_visible_window, is_admin_approval_mode_enabled,
+    GUARD_STOP_EVENT, SETUP_OPERATION_MUTEX, SingleInstance, SingleInstanceOutcome,
+    animations_enabled, has_visible_window, is_admin_approval_mode_enabled,
     is_builtin_admin_without_approval, is_builtin_administrator, is_elevated, is_low_integrity,
-    paths_match, prefers_light_theme, running_executables, show_message, trim_working_set,
-    visible_window_paths, wait_for_desktop, windows_build,
+    paths_match, prefers_light_theme, show_message, trim_working_set, visible_window_paths,
+    wait_for_desktop, windows_build,
 };
-pub use text::{
-    TextBitmap, TextRenderer, TextWeight, centered_baseline, measure_text, rasterize_text,
-};
+pub use text::{TextBitmap, TextRenderer, TextWeight, centered_baseline};
 pub use tracker::{WM_APP_LAUNCH_RESULT, WM_APP_WINDOW_EVENT, WindowTracker};
 pub use tray::{TrayEvent, TrayIcon, WM_APP_TRAY};
 pub use window::{
-    apply_dwm_window_chrome, capture_mouse, client_to_screen, copydata_payload,
-    create_layered_popup, create_message_window, cursor_position, hide, is_window, last_error,
-    place_above_desktop, register_class, release_mouse, screen_to_client, send_copydata,
-    send_copydata_from, set_bounds, set_topmost, show_no_activate, wide, window_process_id,
+    apply_dwm_window_chrome, capture_mouse, copydata_payload, create_layered_popup,
+    create_message_window, cursor_position, is_window, last_error, place_above_desktop,
+    register_class, release_mouse, screen_to_client, send_copydata_from, set_bounds, set_topmost,
+    show_no_activate, wide, window_process_id,
 };
 
 /// Window class name for the dock window.

@@ -8,8 +8,8 @@ use std::mem::size_of;
 
 use windows::Win32::Foundation::{GetLastError, HWND, LPARAM};
 use windows::Win32::UI::Shell::{
-    ExtractIconExW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIIF_WARNING, NIM_ADD,
-    NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW, Shell_NotifyIconW,
+    ExtractIconExW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+    Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     DestroyIcon, HICON, IDI_APPLICATION, LoadIconW, RegisterWindowMessageW, WM_APP,
@@ -105,31 +105,10 @@ impl TrayIcon {
         self.add()
     }
 
-    /// Message registered by Explorer; zero when unavailable.
-    #[must_use]
-    pub fn taskbar_created_message(&self) -> u32 {
-        self.taskbar_created
-    }
-
     /// Interprets a tray callback or Explorer-restart message.
     #[must_use]
     pub fn handle_message(&self, msg: u32, lparam: LPARAM) -> Option<TrayEvent> {
         tray_event_for_message(self.taskbar_created, msg, lparam)
-    }
-
-    /// Shows a balloon notification from the tray icon.
-    pub fn notify(&mut self, title: &str, text: &str, warning: bool) {
-        if !self.installed {
-            return;
-        }
-        let mut data = self.data;
-        data.uFlags = NIF_INFO;
-        data.dwInfoFlags = if warning { NIIF_WARNING } else { NIIF_INFO };
-        copy_utf16(&mut data.szInfoTitle, title);
-        copy_utf16(&mut data.szInfo, text);
-        unsafe {
-            let _ = Shell_NotifyIconW(NIM_MODIFY, &data);
-        }
     }
 
     fn add(&mut self) -> Result<()> {

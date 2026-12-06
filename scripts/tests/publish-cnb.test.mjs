@@ -23,17 +23,6 @@ async function fixture(t, options = {}) {
   await writeFile(path.join(directory, 'assets', executableName + '.sha256'), checksum);
   await writeFile(path.join(directory, 'notes.md'), 'Glide-Dock release notes');
   const files = new Map([[executableName, bytes], [executableName + '.sha256', Buffer.from(checksum)]]);
-  if (options.withFonts) {
-    const fontZip = Buffer.from('PK-font-zip-fixture');
-    const manifest = Buffer.from(JSON.stringify({
-      version: 1, tag,
-      fonts: [{ id: 'smiley-sans', dir: 'SmileySans', archive: 'Glide-Dock-font-smiley-sans.zip', archive_bytes: fontZip.length, sha256: hash(fontZip) }],
-    }));
-    await writeFile(path.join(directory, 'assets', 'Glide-Dock-fonts-manifest.json'), manifest);
-    await writeFile(path.join(directory, 'assets', 'Glide-Dock-font-smiley-sans.zip'), fontZip);
-    files.set('Glide-Dock-fonts-manifest.json', manifest);
-    files.set('Glide-Dock-font-smiley-sans.zip', fontZip);
-  }
   const calls = [];
   const commitAssets = options.existingCommit ? [...files].map(([name, bytes]) => ({ name, size_in_byte: bytes.length, hash_algo: 'sha256', hash_value: hash(bytes) })) : [];
   let release = options.existing ? { id: 'release-id', tag_name: tag, draft: false, assets: [...files].map(([name, bytes]) => ({ name, size: bytes.length, hash_algo: 'sha256', hash_value: hash(bytes) })) } : null;
@@ -203,18 +192,4 @@ test('retries reuse matching permanent commit attachments without duplicate uplo
   await publishCnb({ ...f.config, publication: 'commit' });
   assert.equal(f.calls.some(call => call.method === 'PUT'), false);
   assert.equal(f.getCommitAssets().length, 2);
-});
-
-test('uploads verified font manifest and archives when present', async t => {
-  const f = await fixture(t, { withFonts: true });
-  await publishCnb(f.config);
-  assert.equal(f.calls.filter(call => call.method === 'PUT').length, 4);
-  assert.equal(f.getRelease().assets.length, 4);
-});
-
-test('rejects tampered font archive before network requests', async t => {
-  const f = await fixture(t, { withFonts: true });
-  await writeFile(path.join(f.directory, 'assets', 'Glide-Dock-font-smiley-sans.zip'), 'tampered-zip');
-  await assert.rejects(publishCnb(f.config), /checksum does not match manifest/);
-  assert.equal(f.calls.length, 0);
 });

@@ -247,7 +247,8 @@ pub enum DockLayer {
 ///
 /// Defaults to `"system"` (Windows DirectWrite shared OS font cache, keeping
 /// resident memory minimal), and accepts `"follow-zh"` (for English slot pairing)
-/// or any catalog ID listed in `assets/fonts/catalog.json` (including `"noto-sans-sc"`).
+/// or any catalog ID distributed by the standalone `won114514/fonts` repository
+/// (including `"noto-sans-sc"`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DockFont(String);
 
@@ -274,6 +275,7 @@ impl DockFont {
     }
 
     /// Creates the bundled Noto Sans SC font selector.
+    #[cfg(test)]
     #[must_use]
     pub fn noto_sans_sc() -> Self {
         Self(Self::DEFAULT_BUNDLED_ID.to_string())
@@ -470,6 +472,7 @@ impl HoverPreset {
     }
 
     /// Suggested launch preset shown as a hint in the settings app.
+    #[cfg(test)]
     #[must_use]
     pub fn recommended_launch(self) -> LaunchPreset {
         match self {
@@ -804,15 +807,10 @@ impl DockConfig {
         id
     }
 
-    /// Returns `true` when the configuration was written by a newer version.
-    #[must_use]
-    pub fn is_from_future(&self) -> bool {
-        self.version > CONFIG_VERSION
-    }
-
     /// Appends an item unless its target path is already present.
     ///
     /// Returns the index of the inserted (or existing) entry.
+    #[cfg(test)]
     pub fn upsert_item(&mut self, item: DockItem) -> usize {
         if item.kind == ItemKind::Separator {
             self.items.push(item);

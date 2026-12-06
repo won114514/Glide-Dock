@@ -11,27 +11,29 @@ fn main() {
         println!("cargo:rerun-if-env-changed=GLIDE_DOCK_UNINSTALL_EXE");
     }
     println!("cargo:rerun-if-changed=../assets/brand/03-Windows-ICO/Glide-Dock-FullColor.ico");
-    let out = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR is set"));
-    let mut definition = String::new();
-    for (variable, name) in [
-        ("GLIDE_DOCK_PAYLOAD_ZIP", "EMBEDDED_PAYLOAD"),
-        ("GLIDE_DOCK_UNINSTALL_EXE", "EMBEDDED_UNINSTALLER"),
-    ] {
-        if !uninstall_only && let Some(value) = env::var_os(variable) {
-            let source = fs::canonicalize(value)
-                .unwrap_or_else(|error| panic!("cannot open {variable}: {error}"));
-            println!("cargo:rerun-if-changed={}", source.display());
-            definition.push_str(&format!(
-                "pub const {name}: &[u8] = include_bytes!({:?});\n",
-                source
-                    .to_str()
-                    .expect("embedded artifact path must be Unicode")
-            ));
-        } else {
-            definition.push_str(&format!("pub const {name}: &[u8] = &[];\n"));
+    if !uninstall_only {
+        let out = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR is set"));
+        let mut definition = String::new();
+        for (variable, name) in [
+            ("GLIDE_DOCK_PAYLOAD_ZIP", "EMBEDDED_PAYLOAD"),
+            ("GLIDE_DOCK_UNINSTALL_EXE", "EMBEDDED_UNINSTALLER"),
+        ] {
+            if let Some(value) = env::var_os(variable) {
+                let source = fs::canonicalize(value)
+                    .unwrap_or_else(|error| panic!("cannot open {variable}: {error}"));
+                println!("cargo:rerun-if-changed={}", source.display());
+                definition.push_str(&format!(
+                    "pub const {name}: &[u8] = include_bytes!({:?});\n",
+                    source
+                        .to_str()
+                        .expect("embedded artifact path must be Unicode")
+                ));
+            } else {
+                definition.push_str(&format!("pub const {name}: &[u8] = &[];\n"));
+            }
         }
+        fs::write(out.join("embedded_payload.rs"), definition).expect("write embedded artifacts");
     }
-    fs::write(out.join("embedded_payload.rs"), definition).expect("write embedded artifacts");
 
     tauri_build::try_build(
         tauri_build::Attributes::new()
@@ -53,6 +55,7 @@ fn main() {
                     "check_destination",
                     "browse_destination",
                     "app_icons",
+                    "fetch_font_catalog",
                     "launch_installed_app",
                     "start_install",
                     "start_uninstall",

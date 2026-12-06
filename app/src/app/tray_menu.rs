@@ -73,7 +73,7 @@ impl TrayMenuView {
             height: 1,
             canvas: None,
             entries: Vec::new(),
-            layout: dock_render::menu_layout(&dock_render::text::FontStack::empty(), &[], 1.0),
+            layout: dock_render::menu_layout(&dock_render::NoText, &[], 1.0),
             screen_position: Point::new(0.0, 0.0),
             child: None,
             hovered: None,

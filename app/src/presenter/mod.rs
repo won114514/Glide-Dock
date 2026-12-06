@@ -9,7 +9,9 @@ use dock_platform_windows::{LayeredSurface, PlatformError};
 use dock_render::{DockFrame, Renderer};
 use windows::Win32::Foundation::HWND;
 
-use gpu::{GpuSurface, TestFault};
+use gpu::GpuSurface;
+#[cfg(debug_assertions)]
+use gpu::TestFault;
 use mask::InputMask;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,7 +53,11 @@ impl DockPresenter {
         gpu_requested: bool,
     ) -> Submission {
         if gpu_requested && !self.gpu_blocked && self.gpu.is_none() {
-            match GpuSurface::new(self.hwnd, frame.width, frame.height, test_fault()) {
+            #[cfg(debug_assertions)]
+            let surface = GpuSurface::new(self.hwnd, frame.width, frame.height, test_fault());
+            #[cfg(not(debug_assertions))]
+            let surface = GpuSurface::new(self.hwnd, frame.width, frame.height);
+            match surface {
                 Ok(gpu) => self.gpu = Some(gpu),
                 Err(error) => {
                     self.gpu_blocked = true;
@@ -136,10 +142,8 @@ impl DockPresenter {
     }
 }
 
+#[cfg(debug_assertions)]
 fn test_fault() -> Option<TestFault> {
-    if !cfg!(debug_assertions) {
-        return None;
-    }
     match std::env::var("GLIDE_DOCK_GPU_TEST_FAULT").ok().as_deref() {
         Some("init") => Some(TestFault::Init),
         Some("present") => Some(TestFault::Present),

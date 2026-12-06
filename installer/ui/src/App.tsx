@@ -12,7 +12,7 @@ import {
   TextFont16Regular, Warning16Regular,
 } from '@fluentui/react-icons';
 import { BrandMark } from './BrandMark';
-import type { Page, Scope, SetupSubPage, StartupMode, Theme } from './backend';
+import type { Page, RouteMode, Scope, SetupSubPage, StartupMode, Theme } from './backend';
 import { OperationStageView } from './ProgressView';
 import { useInstaller } from './useInstaller';
 import type { AppSourceFilter, FeedbackIntent, FontLangFilter, InstallerState } from './useInstaller';
@@ -148,11 +148,9 @@ function createInstallerTheme(dark: boolean): FluentTheme {
 function StatusIcon({ intent }: { intent: FeedbackIntent }) {
   return (
     <span className="status-icon" aria-hidden="true">
-      {intent === 'success'
-        ? <Checkmark16Regular />
-        : intent === 'error'
-          ? <ErrorCircle16Regular />
-          : <Warning16Regular />}
+      {intent === 'error'
+        ? <ErrorCircle16Regular />
+        : <Warning16Regular />}
     </span>
   );
 }
@@ -511,12 +509,29 @@ function AppsSubPage({ state: s }: { state: InstallerState }) {
   );
 }
 
+function formatBytes(bytes: number): string {
+  if (bytes <= 0) return '';
+  if (bytes >= 1024 * 1024) return (bytes / (1024 * 1024)).toFixed(1) + ' MB';
+  return Math.max(1, Math.round(bytes / 1024)) + ' KB';
+}
+
 function FontsSubPage({ state: s }: { state: InstallerState }) {
   const filters: { id: FontLangFilter; label: string }[] = [
     { id: 'all', label: '全部' },
     { id: 'zh', label: '中文' },
     { id: 'en', label: '英文' },
   ];
+  const routes: { id: RouteMode; label: string }[] = [
+    { id: 'smart', label: '智能优选' },
+    { id: 'cnb', label: 'CNB' },
+    { id: 'github', label: 'GitHub' },
+  ];
+  const sourceLabel = s.fontsLoading
+    ? '正在获取云端目录…'
+    : s.fontCatalogSource
+      ? `${s.fontCatalogSource}${s.fontCatalogTag ? ' · ' + s.fontCatalogTag : ''}`
+      : '云端字体目录';
+  const totalSizeLabel = s.selectedFontsBytes > 0 ? `（约 ${formatBytes(s.selectedFontsBytes)}）` : '';
   return (
     <div key="sub-fonts" className="subpage" id="fonts-page">
       <div className="picker-shell" id="optional-fonts">
@@ -545,40 +560,83 @@ function FontsSubPage({ state: s }: { state: InstallerState }) {
             ))}
           </div>
         </div>
+        <div className="font-source-bar">
+          <div className="filter-pills" role="group" aria-label="字体下载线路">
+            {routes.map(route => (
+              <button
+                key={route.id}
+                id={'font-route-' + route.id}
+                type="button"
+                className={'filter-pill' + (s.fontRouteMode === route.id ? ' is-active' : '')}
+                disabled={s.busy}
+                onClick={() => s.changeFontRoute(route.id)}
+              >
+                {route.label}
+              </button>
+            ))}
+          </div>
+          <div className="font-source-meta">
+            <span className="picker-count" id="font-source-status">{sourceLabel}</span>
+            <Button
+              id="refresh-fonts"
+              appearance="subtle"
+              size="small"
+              disabled={s.busy || s.fontsLoading}
+              onClick={() => { void s.refreshFonts(); }}
+            >
+              刷新
+            </Button>
+          </div>
+        </div>
         <div className="picker-actions-bar">
           <span className="picker-count" id="font-select-count">
-            共 {s.info?.fonts?.length ?? 0} 套 · 已选 {s.selectedFonts.size} 套
+            共 {s.fonts.length} 套 · 已选 {s.selectedFonts.size} 套{totalSizeLabel}
           </span>
           <div className="picker-actions">
-            <Button id="select-recommended-fonts" appearance="subtle" size="small" disabled={s.busy || !(s.info?.fonts?.length)} onClick={s.selectRecommendedFonts}>推荐轻量</Button>
+            <Button id="select-recommended-fonts" appearance="subtle" size="small" disabled={s.busy || !s.fonts.length} onClick={s.selectRecommendedFonts}>推荐轻量</Button>
             <Button id="select-fonts" appearance="subtle" size="small" disabled={s.busy || !s.visibleFonts.length} onClick={s.selectVisibleFonts}>全选</Button>
             <Button id="clear-fonts" appearance="subtle" size="small" disabled={s.busy || !s.selectedFonts.size} onClick={() => s.setSelectedFonts(new Set())}>清空</Button>
           </div>
         </div>
         <div className="card-grid font-grid" id="font-list" role="group" aria-label="可选字体包列表">
-          {s.visibleFonts.map(font => {
-            const checked = s.selectedFonts.has(font.id);
-            const langLabel = font.language === 'zh' ? '中文' : font.language === 'en' ? '英文' : '中英';
-            const metaText = font.bundled ? `${langLabel} · 推荐轻量` : langLabel;
-            return (
-              <div key={font.id} className={'choice-row font-row' + (checked ? ' is-selected' : '')}>
-                <Checkbox
-                  className="choice-checkbox"
-                  checked={checked}
-                  disabled={s.busy}
-                  aria-label={'下载字体 ' + font.name}
-                  onChange={(_, data) => s.toggleFont(font.id, !!data.checked)}
-                  label={
-                    <span className="choice-copy">
-                      <span className="choice-title">{font.name}</span>
-                      <span className="choice-meta">{metaText}</span>
-                    </span>
-                  }
-                />
-              </div>
-            );
-          })}
-          {!s.visibleFonts.length && <p className="empty-state">没有匹配的字体。</p>}
+          {s.fontsLoading && s.fonts.length === 0 ? (
+            <div className="empty-state font-loading-state">
+              <Spinner size="small" label="正在从云端获取字体目录…" />
+            </div>
+          ) : s.fontsError && s.fonts.length === 0 ? (
+            <div className="empty-state font-error-state" id="font-catalog-error">
+              <p>无法获取云端字体目录：{s.fontsError}</p>
+              <p className="muted-note">可跳过此步骤，安装完成后在设置中随时下载。</p>
+              <Button id="retry-fonts" size="small" onClick={() => { void s.refreshFonts(); }}>重新获取</Button>
+            </div>
+          ) : (
+            <>
+              {s.visibleFonts.map(font => {
+                const checked = s.selectedFonts.has(font.id);
+                const langLabel = font.language === 'zh' ? '中文' : font.language === 'en' ? '英文' : '中英';
+                const sizeText = font.archive_bytes ? formatBytes(font.archive_bytes) : '';
+                const metaText = [langLabel, font.bundled ? '推荐轻量' : '', sizeText].filter(Boolean).join(' · ');
+                return (
+                  <div key={font.id} className={'choice-row font-row' + (checked ? ' is-selected' : '')}>
+                    <Checkbox
+                      className="choice-checkbox"
+                      checked={checked}
+                      disabled={s.busy}
+                      aria-label={'下载字体 ' + font.name}
+                      onChange={(_, data) => s.toggleFont(font.id, !!data.checked)}
+                      label={
+                        <span className="choice-copy">
+                          <span className="choice-title">{font.name}</span>
+                          <span className="choice-meta">{metaText}</span>
+                        </span>
+                      }
+                    />
+                  </div>
+                );
+              })}
+              {!s.visibleFonts.length && <p className="empty-state">没有匹配的字体。</p>}
+            </>
+          )}
         </div>
       </div>
     </div>
@@ -617,7 +675,15 @@ function EnvironmentChecks({ state }: { state: InstallerState }) {
 function Confirmation({ state: s }: { state: InstallerState }) {
   const updating = s.mode === 'update';
   const apps = s.info?.apps.filter((_, index) => s.selected.has(index)) ?? [];
-  const fonts = (s.info?.fonts ?? []).filter(font => s.selectedFonts.has(font.id));
+  const fonts = s.fonts.filter(font => s.selectedFonts.has(font.id));
+  const selectedFontNames = Array.from(s.selectedFonts);
+  const fontCount = fonts.length || selectedFontNames.length;
+  const fontSizeSummary = s.selectedFontsBytes > 0 ? `（约 ${formatBytes(s.selectedFontsBytes)}）` : '';
+  const fontSummary = updating
+    ? '保留现有字体'
+    : fontCount
+      ? fontCount + ' 套' + fontSizeSummary + '：' + (fonts.length ? fonts.slice(0, 2).map(font => font.name).join('、') : selectedFontNames.slice(0, 2).join('、')) + (fontCount > 2 ? '…' : '')
+      : '暂不下载';
   const details = [
     ...(updating ? [['已安装版本', s.info?.existing?.version ?? '无法识别'], ['安装包版本', s.info?.version ?? '']] : []),
     ['安装到', s.installPath.trim()],
@@ -626,7 +692,7 @@ function Confirmation({ state: s }: { state: InstallerState }) {
     ['登录启动', updating ? '保留当前设置' : !s.startupEnabled ? '关闭' : startupLabels[s.startupMode]],
     ['桌面快捷方式', updating ? '保留现状' : s.desktopShortcut ? '创建' : '不创建'],
     ['加入 Dock', updating ? '保留现有条目' : apps.length ? apps.length + ' 个：' + apps.slice(0, 3).map(app => app.name).join('、') + (apps.length > 3 ? '…' : '') : '暂不添加'],
-    ['下载字体', updating ? '保留现有字体' : fonts.length ? fonts.length + ' 套：' + fonts.slice(0, 2).map(font => font.name).join('、') + (fonts.length > 2 ? '…' : '') : '暂不下载'],
+    ['下载字体', fontSummary],
   ];
   return (
     <section key="confirm" className="page" id="confirm-page">
@@ -666,7 +732,7 @@ function AutomaticUpdatePage({ state: s }: { state: InstallerState }) {
   return (
     <section key="auto-update" className="page" id="auto-update-page">
       <PageHeading
-        title={s.phase === 'complete' ? '更新已完成' : s.phase === 'failed' ? '更新未能开始' : '正在准备自动更新'}
+        title={s.phase === 'failed' ? '更新未能开始' : '正在准备自动更新'}
         subtitle={s.feedback.message || undefined}
       />
       <dl className="install-summary">
@@ -853,13 +919,19 @@ export default function App() {
                   <div className="footer-status" role="status" aria-live="polite">
                     {state.complete ? (
                       state.mode !== 'uninstall' && (
-                        <Checkbox
-                          id="launch-on-finish"
-                          label="启动 Glide-Dock"
-                          checked={state.launchOnFinish}
-                          disabled={state.launching}
-                          onChange={(_, data) => state.setLaunchOnFinish(!!data.checked)}
-                        />
+                        state.isAutoUpdate ? (
+                          <span className="footer-message-text">
+                            {showFeedbackDetails ? '更新已完成，请查看上方提示。' : '新版 Glide-Dock 正在启动…'}
+                          </span>
+                        ) : (
+                          <Checkbox
+                            id="launch-on-finish"
+                            label="启动 Glide-Dock"
+                            checked={state.launchOnFinish}
+                            disabled={state.launching}
+                            onChange={(_, data) => state.setLaunchOnFinish(!!data.checked)}
+                          />
+                        )
                       )
                     ) : footerMessage && (
                       <div className="status-line">
@@ -894,7 +966,7 @@ export default function App() {
                       iconPosition="after"
                     >
                       {state.complete
-                        ? (state.mode === 'uninstall' ? '关闭' : state.launching ? '正在启动…' : '完成')
+                        ? (state.mode === 'uninstall' || state.isAutoUpdate ? '关闭' : state.launching ? '正在启动…' : '完成')
                         : state.primaryLabel}
                     </Button>
                   </div>

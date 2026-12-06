@@ -209,7 +209,6 @@ impl SettingsHost {
             available_fonts: Some(ctx.font_catalog.to_vec()),
             font_manage: Some(ctx.font_manage.clone()),
             update_view: Some(update_view_from_snapshot(ctx.update_snapshot)),
-            diagnostics: Some(ctx.diagnostics_view.report.clone()),
             diagnostics_view: Some(ctx.diagnostics_view.clone()),
             show: true,
             ..Default::default()
@@ -470,6 +469,7 @@ impl DockApp {
             return;
         }
         self.font_catalog = load_font_catalog();
+        self.font_service.refresh_catalog(false);
         self.updater.check_if_needed();
         let snapshot = self.updater.snapshot();
         if let Err(error) = self.dispatch_settings_ui(None, &snapshot) {
@@ -504,7 +504,7 @@ impl DockApp {
     }
 
     pub(super) fn on_font_manage_updated(&mut self) {
-        let (view, dirty, removed_id) = self.font_service.take_updates();
+        let (view, dirty, removed_ids) = self.font_service.take_updates();
         if !dirty {
             self.settings.update(SettingsUpdate {
                 font_manage: Some(view),
@@ -514,12 +514,18 @@ impl DockApp {
         }
         self.font_catalog = load_font_catalog();
         let mut config_changed = false;
-        if let Some(removed) = removed_id.as_deref() {
-            if self.config.appearance.dock_font.as_id() == removed {
+        if !removed_ids.is_empty() {
+            if removed_ids
+                .iter()
+                .any(|id| id == self.config.appearance.dock_font.as_id())
+            {
                 self.config.appearance.dock_font = DockFont::system();
                 config_changed = true;
             }
-            if self.config.appearance.dock_font_en.as_id() == removed {
+            if removed_ids
+                .iter()
+                .any(|id| id == self.config.appearance.dock_font_en.as_id())
+            {
                 self.config.appearance.dock_font_en = DockFont::system();
                 config_changed = true;
             }
@@ -534,13 +540,12 @@ impl DockApp {
         let _ = write_font_preferences(directory, &ui_zh, &ui_en);
         let diagnostics_view = self.settings_diagnostics_view();
         self.settings.update(SettingsUpdate {
-            status: Some(view.status.clone()),
+            status: (!view.status.is_empty()).then(|| view.status.clone()),
             values: Some(SettingsValues::from_config(&self.config)),
             font_id: Some(ui_zh),
             font_en_id: Some(ui_en),
             available_fonts: Some(self.font_catalog.clone()),
             font_manage: Some(view),
-            diagnostics: Some(diagnostics_view.report.clone()),
             diagnostics_view: Some(diagnostics_view),
             ..Default::default()
         });
@@ -593,7 +598,6 @@ impl DockApp {
                 if fonts_before != fonts_after {
                     let diagnostics_view = self.settings_diagnostics_view();
                     self.settings.update(SettingsUpdate {
-                        diagnostics: Some(diagnostics_view.report.clone()),
                         diagnostics_view: Some(diagnostics_view),
                         ..Default::default()
                     });
@@ -618,7 +622,6 @@ impl DockApp {
                 let diagnostics_view = self.settings_diagnostics_view();
                 self.settings.update(SettingsUpdate {
                     values: Some(SettingsValues::from_config(&self.config)),
-                    diagnostics: Some(diagnostics_view.report.clone()),
                     diagnostics_view: Some(diagnostics_view),
                     ..Default::default()
                 });
@@ -629,7 +632,6 @@ impl DockApp {
                     self.settings.update(SettingsUpdate {
                         values: Some(SettingsValues::from_config(&self.config)),
                         status: Some("配置已重新加载。".into()),
-                        diagnostics: Some(diagnostics_view.report.clone()),
                         diagnostics_view: Some(diagnostics_view),
                         ..Default::default()
                     });
@@ -651,20 +653,41 @@ impl DockApp {
             SettingsCommand::SetFonts { zh_id, en_id } => {
                 self.set_settings_fonts(zh_id, en_id);
             }
+            SettingsCommand::RefreshFontCatalog => {
+                self.font_service.refresh_catalog(true);
+            }
             SettingsCommand::DownloadFont(id) => {
                 if let Some(entry) = find_catalog_entry(&self.font_catalog, &id) {
-                    self.font_service.start_download(entry.clone());
+                    self.font_service.start_batch_download(vec![entry.clone()]);
                 }
             }
             SettingsCommand::RemoveFont(id) => {
                 if let Some(entry) = find_catalog_entry(&self.font_catalog, &id) {
-                    self.font_service.start_remove(entry.clone());
+                    self.font_service.start_batch_remove(vec![entry.clone()]);
                 }
+            }
+            SettingsCommand::DownloadFonts(ids) => {
+                let entries: Vec<FontCatalogEntry> = ids
+                    .iter()
+                    .filter_map(|id| find_catalog_entry(&self.font_catalog, id).cloned())
+                    .filter(|entry| !entry.installed)
+                    .collect();
+                self.font_service.start_batch_download(entries);
+            }
+            SettingsCommand::RemoveFonts(ids) => {
+                let entries: Vec<FontCatalogEntry> = ids
+                    .iter()
+                    .filter_map(|id| find_catalog_entry(&self.font_catalog, id).cloned())
+                    .filter(|entry| entry.installed)
+                    .collect();
+                self.font_service.start_batch_remove(entries);
+            }
+            SettingsCommand::CancelFontManage => {
+                self.font_service.cancel();
             }
             SettingsCommand::RefreshDiagnostics => {
                 let diagnostics_view = self.settings_diagnostics_view();
                 self.settings.update(SettingsUpdate {
-                    diagnostics: Some(diagnostics_view.report.clone()),
                     diagnostics_view: Some(diagnostics_view),
                     ..Default::default()
                 });
@@ -673,7 +696,6 @@ impl DockApp {
                 let diagnostics_view = self.settings_diagnostics_view();
                 match copy_diagnostics(self.hwnd, &diagnostics_view.report) {
                     Ok(()) => self.settings.update(SettingsUpdate {
-                        diagnostics: Some(diagnostics_view.report.clone()),
                         diagnostics_view: Some(diagnostics_view),
                         status: Some("诊断信息已复制到剪贴板。".into()),
                         ..Default::default()
@@ -760,9 +782,6 @@ impl DockApp {
             SettingsCommand::QuitDock => {
                 self.quit();
             }
-            SettingsCommand::LaunchFailed(error) => {
-                self.set_error(format!("设置窗口启动失败：{error}"));
-            }
         }
     }
 
@@ -837,7 +856,6 @@ impl DockApp {
         self.settings.update(SettingsUpdate {
             status: Some(status),
             startup: Some((enabled, startup_choice(mode))),
-            diagnostics: Some(diagnostics_view.report.clone()),
             diagnostics_view: Some(diagnostics_view),
             ..Default::default()
         });
@@ -857,7 +875,6 @@ impl DockApp {
         self.settings.update(SettingsUpdate {
             status: Some(status),
             startup: Some((enabled, startup_choice(mode))),
-            diagnostics: Some(diagnostics_view.report.clone()),
             diagnostics_view: Some(diagnostics_view),
             ..Default::default()
         });

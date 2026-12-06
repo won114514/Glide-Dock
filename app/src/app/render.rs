@@ -229,7 +229,7 @@ impl DockApp {
             error_progress: self.error_spring.value(),
             drag,
         };
-        self.renderer.prepare_frame(&scene, None)
+        self.renderer.prepare_frame(&scene)
     }
 
     fn present(&mut self, snapshot: &MotionSnapshot, layout: FrameLayout) -> Submission {
@@ -488,16 +488,6 @@ impl DockApp {
     }
 
     pub(super) fn request_all_icons(&mut self) -> bool {
-        self.request_all_icons_with_mode(false)
-    }
-
-    pub(super) fn refresh_all_icons(&mut self) {
-        self.icon_generation = self.icon_generation.wrapping_add(1);
-        self.icon_service.set_generation(self.icon_generation);
-        self.request_all_icons_with_mode(true);
-    }
-
-    fn request_all_icons_with_mode(&mut self, force_refresh: bool) -> bool {
         let requests: Vec<(u32, Vec<String>)> = self
             .config
             .items
@@ -507,7 +497,7 @@ impl DockApp {
                 (!paths.is_empty()).then_some((item.id, paths))
             })
             .collect();
-        self.dispatch_icon_requests(requests, force_refresh)
+        self.dispatch_icon_requests(requests)
     }
 
     pub(super) fn request_icons_by_ids(&mut self, ids: &[u32]) {
@@ -519,18 +509,13 @@ impl DockApp {
                 (!paths.is_empty()).then_some((item.id, paths))
             })
             .collect();
-        self.dispatch_icon_requests(requests, false);
+        self.dispatch_icon_requests(requests);
     }
 
-    fn dispatch_icon_requests(
-        &mut self,
-        requests: Vec<(u32, Vec<String>)>,
-        force_refresh: bool,
-    ) -> bool {
+    fn dispatch_icon_requests(&mut self, requests: Vec<(u32, Vec<String>)>) -> bool {
         let mut loaded = false;
         for (item_id, paths) in requests {
-            if !force_refresh
-                && let Some(cache) = &self.icon_cache
+            if let Some(cache) = &self.icon_cache
                 && let Some(image) = cache.load(&paths, self.requested_icon_size)
                 && let Some(pixmap) = icon_to_pixmap(image)
             {
@@ -538,21 +523,12 @@ impl DockApp {
                 loaded = true;
                 continue;
             }
-            if force_refresh {
-                self.icon_service.refresh(
-                    item_id,
-                    paths,
-                    self.requested_icon_size,
-                    self.icon_generation,
-                );
-            } else {
-                self.icon_service.request(
-                    item_id,
-                    paths,
-                    self.requested_icon_size,
-                    self.icon_generation,
-                );
-            }
+            self.icon_service.request(
+                item_id,
+                paths,
+                self.requested_icon_size,
+                self.icon_generation,
+            );
         }
         loaded
     }
@@ -636,6 +612,7 @@ impl DockApp {
 
     /// Runs a lightweight self test: renders one frame and checks the idle
     /// timer invariant. It writes nothing, including the configuration.
+    #[cfg(any(debug_assertions, feature = "preview"))]
     pub fn selftest(&mut self) -> bool {
         let (snapshot, layout) = self.update_motion_layout(0.0);
         let frame = self.prepare_frame(&snapshot, &layout);

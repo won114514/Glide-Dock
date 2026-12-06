@@ -158,8 +158,10 @@ test('optional font selection preserves choices across wizard navigation and sub
   await open(page); await preferences(page);
   await page.locator('#subtab-fonts').click();
   await expect(page.locator('#fonts-page')).toBeVisible();
+  await expect(page.locator('#font-list').getByRole('checkbox')).toHaveCount(4);
   await page.locator('#select-recommended-fonts').click();
   await expect(page.locator('#font-list').getByRole('checkbox', { checked: true })).toHaveCount(3);
+  await expect(page.locator('#font-select-count')).toContainText('MB');
   await page.locator('#primary-button').click();
   await expect(page.locator('#confirm-page')).toBeVisible();
   await page.locator('#back-button').click();
@@ -169,6 +171,36 @@ test('optional font selection preserves choices across wizard navigation and sub
   await expect(page.locator('#completion-view')).toBeVisible();
   const call = await page.evaluate(() => (window as any).__calls.find((entry: any) => entry.command === 'start_install'));
   expect(call.args.options.selected_fonts).toEqual(['noto-sans-sc', 'smiley-sans', 'open-runde']);
+  expect(call.args.options.font_route_mode).toBe('smart');
+});
+
+test('cloud font catalog error displays retry button and recovers on retry', async ({ page }) => {
+  await open(page, { fontCatalogResponses: [{ error: '网络超时' }, {}] });
+  await preferences(page);
+  await page.locator('#subtab-fonts').click();
+  await expect(page.locator('#font-catalog-error')).toBeVisible();
+  await expect(page.locator('#font-catalog-error')).toContainText('网络超时');
+  await page.locator('#retry-fonts').click();
+  await expect(page.locator('#font-list').getByRole('checkbox')).toHaveCount(4);
+  await page.locator('#select-recommended-fonts').click();
+  await expect(page.locator('#font-list').getByRole('checkbox', { checked: true })).toHaveCount(3);
+});
+
+test('changing font route fetches catalog with selected route and submits font_route_mode', async ({ page }) => {
+  await open(page);
+  await preferences(page);
+  await page.locator('#subtab-fonts').click();
+  await expect(page.locator('#font-source-status')).toContainText('CNB');
+  await page.locator('#font-route-github').click();
+  await expect(page.locator('#font-source-status')).toContainText('GitHub');
+  await page.locator('#primary-button').click();
+  await expect(page.locator('#confirm-page')).toBeVisible();
+  await page.locator('#primary-button').click();
+  await expect(page.locator('#completion-view')).toBeVisible();
+  const calls = await page.evaluate(() => (window as any).__calls);
+  expect(calls.some((entry: any) => entry.command === 'fetch_font_catalog' && entry.args.routeMode === 'github')).toBe(true);
+  const installCall = calls.find((entry: any) => entry.command === 'start_install');
+  expect(installCall.args.options.font_route_mode).toBe('github');
 });
 
 test('fluent dropdowns select theme and startup mode cleanly', async ({ page }) => {
@@ -718,4 +750,27 @@ test('smooth progress interpolation steps monotonically through intermediate val
 
   await page.evaluate(() => { (window as any).__holdOperation = false; });
   await expect(page.locator('#completion-view')).toBeVisible();
+});
+
+test('auto-update completes and closes automatically without double-launching', async ({ page }) => {
+  await open(page, { mode: 'update', autoUpdate: true });
+  await expect.poll(() => page.evaluate(() => (window as any).__calls.filter((call: any) => call.command === 'window.close').length)).toBe(1);
+  await expect(page.locator('#launch-on-finish')).toHaveCount(0);
+  const calls = await page.evaluate(() => (window as any).__calls);
+  expect(calls.some((call: any) => call.command === 'launch_installed_app')).toBe(false);
+  const installCall = calls.find((call: any) => call.command === 'start_install');
+  expect(installCall.args.options.launch_after_install).toBe(true);
+});
+
+test('auto-update with warnings stays open with close button and no launch checkbox', async ({ page }) => {
+  await open(page, { mode: 'update', autoUpdate: true, cleanupWarning: true });
+  await expect(page.locator('#completion-view')).toBeVisible();
+  await expect(page.locator('#launch-on-finish')).toHaveCount(0);
+  await expect(page.locator('#primary-button')).toHaveText('关闭');
+  await expect(page.locator('.feedback-details')).toContainText('空目录暂时无法删除');
+  await page.waitForTimeout(900);
+  expect(await page.evaluate(() => (window as any).__calls.some((call: any) => call.command === 'window.close'))).toBe(false);
+  await page.locator('#primary-button').click();
+  await expect.poll(() => page.evaluate(() => (window as any).__calls.filter((call: any) => call.command === 'window.close').length)).toBe(1);
+  expect(await page.evaluate(() => (window as any).__calls.some((call: any) => call.command === 'launch_installed_app'))).toBe(false);
 });

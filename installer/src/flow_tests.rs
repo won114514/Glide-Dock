@@ -184,6 +184,7 @@ impl Guard {
             theme: ThemeMode::System,
             selected_apps: Vec::new(),
             selected_fonts: Vec::new(),
+            font_route_mode: dock_core::ReleaseRouteMode::default(),
             update,
         }
     }
@@ -363,7 +364,7 @@ fn failed_upgrade_restores_old_program_and_uninstall_registration() {
 fn worker_rejects_equal_older_and_missing_versions_before_changing_files() {
     for version in [
         Some(env!("CARGO_PKG_VERSION")),
-        Some("0.5.0"),
+        Some("99.0.0"),
         None,
         Some("bad-version"),
     ] {

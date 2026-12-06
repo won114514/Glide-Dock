@@ -67,38 +67,6 @@ pub fn draw_frosted_backdrop(canvas: &mut Pixmap, rect: Rect, radius: f32, spec:
     );
 }
 
-/// Blurs the wallpaper beneath a rendered context menu bubble so its translucent
-/// body picks up a subtle frosted-glass backdrop.
-pub fn blur_menu_backdrop(canvas: &mut Pixmap, rect: Rect, radius: f32, scale: f32) {
-    let scale = scale.clamp(0.5, 4.0);
-    let blur_radius = (10.0 * scale).round().clamp(3.0, 28.0) as usize;
-    let Some(mut patch) = blur_canvas_region(canvas, rect, blur_radius) else {
-        return;
-    };
-    let local_rect = Rect::new(0.0, 0.0, patch.width() as f32, patch.height() as f32);
-    let Some(mut mask) = Mask::new(patch.width(), patch.height()) else {
-        return;
-    };
-    if let Some(path) = painter::rounded_rect_path(local_rect, radius) {
-        mask.fill_path(&path, FillRule::Winding, true, Transform::identity());
-    }
-    apply_mask_premultiplied(&mut patch, &mask);
-
-    let paint = PixmapPaint {
-        opacity: 1.0,
-        blend_mode: BlendMode::SourceOver,
-        quality: FilterQuality::Nearest,
-    };
-    canvas.draw_pixmap(
-        rect.x.floor() as i32,
-        rect.y.floor() as i32,
-        patch.as_ref(),
-        &paint,
-        Transform::identity(),
-        None,
-    );
-}
-
 fn blur_canvas_region(canvas: &Pixmap, rect: Rect, blur_radius: usize) -> Option<Pixmap> {
     let x0 = rect.x.floor() as i32;
     let y0 = rect.y.floor() as i32;

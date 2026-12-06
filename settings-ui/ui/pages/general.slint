@@ -21,6 +21,14 @@ export component GeneralPage inherits VerticalLayout {
     in property <float> font-manage-progress;
     in property <string> font-manage-status;
     in property <bool> font-manage-requires-uac;
+    in property <bool> font-manage-can-cancel;
+    in property <bool> font-catalog-loading;
+    in property <string> font-catalog-tag;
+    in property <string> font-catalog-source;
+    in property <string> font-catalog-error;
+    in property <int> font-selected-install-count;
+    in property <int> font-selected-remove-count;
+    in property <string> font-selected-install-size;
     in-out property <bool> startup-enabled;
     in-out property <string> startup-mode;
     in-out property <string> layer;
@@ -33,6 +41,12 @@ export component GeneralPage inherits VerticalLayout {
     callback settings-en-selected(int);
     callback font-download(string);
     callback font-remove(string);
+    callback font-refresh();
+    callback font-toggle-select(string);
+    callback font-batch-download();
+    callback font-batch-remove();
+    callback font-clear-selection();
+    callback font-cancel();
 
     spacing: 10px;
     SectionLabel { text: "个性化"; first: true; }
@@ -76,8 +90,22 @@ export component GeneralPage inherits VerticalLayout {
         progress: root.font-manage-progress;
         status: root.font-manage-status;
         requires-uac: root.font-manage-requires-uac;
+        can-cancel: root.font-manage-can-cancel;
+        catalog-loading: root.font-catalog-loading;
+        catalog-tag: root.font-catalog-tag;
+        catalog-source: root.font-catalog-source;
+        catalog-error: root.font-catalog-error;
+        selected-install-count: root.font-selected-install-count;
+        selected-remove-count: root.font-selected-remove-count;
+        selected-install-size: root.font-selected-install-size;
         download-font(id) => { root.font-download(id); }
         remove-font(id) => { root.font-remove(id); }
+        refresh-catalog => { root.font-refresh(); }
+        toggle-select(id) => { root.font-toggle-select(id); }
+        batch-download => { root.font-batch-download(); }
+        batch-remove => { root.font-batch-remove(); }
+        clear-selection => { root.font-clear-selection(); }
+        cancel-manage => { root.font-cancel(); }
     }
     SectionLabel { text: "启动与窗口"; }
     SettingsGroup {

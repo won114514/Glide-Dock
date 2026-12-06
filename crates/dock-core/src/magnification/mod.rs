@@ -4,14 +4,18 @@
 //! transformed/reflowed geometry. One controller owns all scales for the whole
 //! dock; individual icons do not own hover animations.
 
+#[cfg(test)]
 mod anchors;
 mod controller;
 mod influence;
 mod settings;
 mod smoothing;
 
+#[cfg(test)]
 pub use anchors::MagnificationAnchors;
 pub use controller::MagnificationController;
-pub use influence::{target_scale, target_scales, weight};
+#[cfg(test)]
+pub use influence::target_scales;
+pub use influence::{target_scale, weight};
 pub use settings::{CLASSIC_ENTER_TAU_S, CLASSIC_EXIT_TAU_S, MagnificationSettings};
 pub use smoothing::exponential_step;

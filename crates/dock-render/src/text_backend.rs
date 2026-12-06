@@ -1,12 +1,20 @@
 //! Backend-agnostic text measurement and rasterization contract for `dock-render`.
 
-use crate::text::{FontStack, Weight};
 use dock_core::Color as ThemeColor;
 use tiny_skia::Pixmap;
 
+/// Font weight selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Weight {
+    /// Regular text.
+    Regular,
+    /// Semibold text (titles, menu accents).
+    Semibold,
+}
+
 /// Abstracts font lookup, text measurement, and grayscale glyph drawing.
 ///
-/// Desktop builds can inject a Win32 GDI backend so `glide-dock.exe` avoids
+/// Desktop builds inject a Win32 DirectWrite backend so `glide-dock.exe` avoids
 /// loading megabytes of raw TrueType font files into heap memory.
 pub trait TextBackend: Send + Sync {
     /// Returns `true` when at least one font face can render glyphs.
@@ -106,46 +114,94 @@ pub fn ellipsize_text<T: TextBackend + ?Sized>(
     result
 }
 
-impl TextBackend for FontStack {
+/// A no-op [`TextBackend`] used for headless layouts and tests without system fonts.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NoText;
+
+impl TextBackend for NoText {
     fn is_available(&self) -> bool {
-        FontStack::is_available(self)
+        false
     }
 
-    fn measure(&self, text: &str, size: f32, weight: Weight) -> f32 {
-        FontStack::measure(self, text, size, weight)
+    fn measure(&self, _text: &str, _size: f32, _weight: Weight) -> f32 {
+        0.0
     }
 
     fn centered_baseline(&self, center_y: f32, size: f32) -> f32 {
-        FontStack::centered_baseline(self, center_y, size)
+        center_y + size * 0.30
     }
 
     fn draw(
         &self,
-        pixmap: &mut Pixmap,
-        text: &str,
-        x: f32,
-        baseline: f32,
-        size: f32,
-        color: ThemeColor,
-        weight: Weight,
+        _pixmap: &mut Pixmap,
+        _text: &str,
+        _x: f32,
+        _baseline: f32,
+        _size: f32,
+        _color: ThemeColor,
+        _weight: Weight,
     ) {
-        FontStack::draw(self, pixmap, text, x, baseline, size, color, weight);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct FixedWidthText;
+
+    impl TextBackend for FixedWidthText {
+        fn is_available(&self) -> bool {
+            true
+        }
+
+        fn measure(&self, text: &str, size: f32, _weight: Weight) -> f32 {
+            text.chars().count() as f32 * size * 0.5
+        }
+
+        fn centered_baseline(&self, center_y: f32, size: f32) -> f32 {
+            center_y + size * 0.30
+        }
+
+        fn draw(
+            &self,
+            _pixmap: &mut Pixmap,
+            _text: &str,
+            _x: f32,
+            _baseline: f32,
+            _size: f32,
+            _color: ThemeColor,
+            _weight: Weight,
+        ) {
+        }
     }
 
-    fn ellipsize(&self, text: &str, max_width: f32, size: f32, weight: Weight) -> String {
-        FontStack::ellipsize(self, text, max_width, size, weight)
+    #[test]
+    fn no_text_is_safe_and_inert() {
+        let fonts = NoText;
+        assert!(!fonts.is_available());
+        assert_eq!(fonts.measure("hello", 14.0, Weight::Regular), 0.0);
+        assert_eq!(fonts.centered_baseline(16.0, 10.0), 19.0);
+        let mut pixmap = Pixmap::new(32, 32).expect("pixmap");
+        fonts.draw(
+            &mut pixmap,
+            "hello",
+            0.0,
+            20.0,
+            14.0,
+            ThemeColor::rgb(255, 255, 255),
+            Weight::Regular,
+        );
+        assert!(pixmap.pixels().iter().all(|pixel| pixel.alpha() == 0));
     }
 
-    fn draw_line_centered(
-        &self,
-        pixmap: &mut Pixmap,
-        text: &str,
-        center_x: f32,
-        center_y: f32,
-        size: f32,
-        color: ThemeColor,
-        weight: Weight,
-    ) {
-        FontStack::draw_line_centered(self, pixmap, text, center_x, center_y, size, color, weight);
+    #[test]
+    fn ellipsize_fits_budget() {
+        let fonts = FixedWidthText;
+        let text = "A very long application name that will not fit";
+        let max = 120.0;
+        let short = fonts.ellipsize(text, max, 14.0, Weight::Regular);
+        assert!(short.ends_with("..."));
+        assert!(fonts.measure(&short, 14.0, Weight::Regular) <= max + 0.5);
     }
 }

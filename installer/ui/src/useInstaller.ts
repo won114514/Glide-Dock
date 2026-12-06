@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { invoke, setupWindow } from './backend';
-import type { DestinationCheck, Mode, OperationStatus, Page, Scope, SetupInfo, SetupSubPage, StartupMode, Theme } from './backend';
+import type { DestinationCheck, FontCatalogResponse, FontOption, Mode, OperationStatus, Page, RouteMode, Scope, SetupInfo, SetupSubPage, StartupMode, Theme } from './backend';
 import { createSmoothProgress, stepSmoothProgress } from './progressSmoothing';
 import type { SmoothProgressState } from './progressSmoothing';
 
@@ -8,9 +8,9 @@ export type FeedbackIntent = 'info' | 'success' | 'warning' | 'error';
 export type AppSourceFilter = 'all' | 'start' | 'desktop';
 export type FontLangFilter = 'all' | 'zh' | 'en';
 
-export const CHROME_EXIT_MS = 320;
-export const PROGRESS_SETTLE_MS = 360;
-export const COMPLETION_SETTLE_MS = 220;
+const CHROME_EXIT_MS = 320;
+const PROGRESS_SETTLE_MS = 360;
+const COMPLETION_SETTLE_MS = 220;
 
 const pageOrder: Page[] = ['location', 'setup', 'confirm'];
 const setupSubOrder: SetupSubPage[] = ['preferences', 'apps', 'fonts'];
@@ -37,6 +37,13 @@ export function useInstaller() {
   const [appSourceFilter, setAppSourceFilter] = useState<AppSourceFilter>('all');
   const [appIcons, setAppIcons] = useState<Record<string, string>>({});
   const requestedIconsRef = useRef<Set<string>>(new Set());
+  const [fonts, setFonts] = useState<FontOption[]>([]);
+  const [fontCatalogTag, setFontCatalogTag] = useState('');
+  const [fontCatalogSource, setFontCatalogSource] = useState('');
+  const [fontsLoading, setFontsLoading] = useState(false);
+  const [fontsError, setFontsError] = useState('');
+  const [fontRouteMode, setFontRouteMode] = useState<RouteMode>('smart');
+  const fontRequestRef = useRef(0);
   const [selectedFonts, setSelectedFonts] = useState<Set<string>>(new Set());
   const [fontQuery, setFontQuery] = useState('');
   const [fontLangFilter, setFontLangFilter] = useState<FontLangFilter>('all');
@@ -48,7 +55,6 @@ export function useInstaller() {
   const [browsing, setBrowsing] = useState(false);
   const browsingRef = useRef(false);
   const [token, setToken] = useState<string | null>(null);
-  const [progress, setProgress] = useState<number | null>(null);
   const [displayProgress, setDisplayProgress] = useState(0);
   const [phase, setPhase] = useState<'idle' | 'running' | 'complete' | 'failed'>('idle');
   const [launchOnFinish, setLaunchOnFinish] = useState(true);
@@ -64,6 +70,7 @@ export function useInstaller() {
   const lastProgress = useRef(0);
   const busy = pending || token !== null;
   const complete = phase === 'complete';
+  const isAutoUpdate = mode === 'update' && !!info?.auto_update;
   const canInstall = !!info?.payload_ready && info.checks.every(check => check.passed) && (mode !== 'update' || !!info.update_eligibility?.allowed);
 
   useEffect(() => {
@@ -104,6 +111,9 @@ export function useInstaller() {
         message: blockedUpdate ? result.update_eligibility?.message ?? '无法读取版本信息。' : '',
         intent: blockedUpdate ? 'warning' : 'info',
       });
+      if (result.mode === 'install') {
+        void refreshFonts('smart');
+      }
     }).catch(error => {
       if (disposed) return;
       setLoadError('无法读取安装信息：' + errorText(error));
@@ -207,7 +217,6 @@ export function useInstaller() {
         if (status.phase === 'complete') {
           smoothRef.current.completing = true;
         }
-        setProgress(percent);
         setFeedback({ message: status.message, intent: status.phase === 'failed' ? 'error' : status.warnings?.length ? 'warning' : status.phase === 'complete' ? 'success' : 'info' });
         if (status.phase === 'running') {
           timer = window.setTimeout(poll, 120);
@@ -228,8 +237,15 @@ export function useInstaller() {
         busyRef.current = false;
         setToken(null);
         setPhase(status.phase);
+        if (status.phase === 'complete' && info?.auto_update && mode === 'update' && !(status.warnings?.length)) {
+          setFeedback({ message: '更新已完成，正在启动新版 Glide-Dock…', intent: 'success' });
+          const closeDelay = prefersReducedMotion() ? 0 : 800;
+          if (await waitMs(closeDelay)) {
+            await setupWindow.close();
+          }
+          return;
+        }
         if (status.phase === 'failed') {
-          setProgress(null);
           setDisplayProgress(0);
           smoothRef.current = createSmoothProgress(0);
         }
@@ -380,6 +396,38 @@ export function useInstaller() {
     return () => { cancelled = true; };
   }, [info, mode, page, subPage, query, appSourceFilter]);
 
+  async function refreshFonts(route: RouteMode = fontRouteMode) {
+    const request = ++fontRequestRef.current;
+    setFontsLoading(true);
+    setFontsError('');
+    try {
+      const response = await invoke<FontCatalogResponse>('fetch_font_catalog', { routeMode: route });
+      if (disposedRef.current || request !== fontRequestRef.current) return;
+      const list = response.fonts ?? [];
+      setFonts(list);
+      setFontCatalogTag(response.tag ?? '');
+      setFontCatalogSource(response.source ?? '');
+      setFontsError('');
+      if (list.length > 0) {
+        const validIds = new Set(list.map(font => font.id));
+        setSelectedFonts(previous => new Set(Array.from(previous).filter(id => validIds.has(id))));
+      }
+    } catch (error) {
+      if (disposedRef.current || request !== fontRequestRef.current) return;
+      setFontsError(errorText(error));
+    } finally {
+      if (!disposedRef.current && request === fontRequestRef.current) {
+        setFontsLoading(false);
+      }
+    }
+  }
+
+  function changeFontRoute(next: RouteMode) {
+    if (busyRef.current) return;
+    setFontRouteMode(next);
+    void refreshFonts(next);
+  }
+
   function toggleFont(id: string, checked: boolean) {
     setSelectedFonts(previous => {
       const next = new Set(previous);
@@ -388,14 +436,18 @@ export function useInstaller() {
     });
   }
   const normalizedFontQuery = fontQuery.trim().toLocaleLowerCase();
-  const visibleFonts = (info?.fonts ?? []).filter(font => {
+  const visibleFonts = fonts.filter(font => {
     if (fontLangFilter === 'zh' && font.language === 'en') return false;
     if (fontLangFilter === 'en' && font.language === 'zh') return false;
     const langLabel = font.language === 'zh' ? '中文' : font.language === 'en' ? '英文' : '中英';
     return (font.name + ' ' + font.id + ' ' + langLabel).toLocaleLowerCase().includes(normalizedFontQuery);
   });
+  const selectedFontsBytes = fonts.reduce(
+    (sum, font) => (selectedFonts.has(font.id) ? sum + (font.archive_bytes ?? 0) : sum),
+    0,
+  );
   function selectRecommendedFonts() {
-    setSelectedFonts(previous => new Set([...previous, ...(info?.fonts ?? []).filter(font => font.bundled).map(font => font.id)]));
+    setSelectedFonts(previous => new Set([...previous, ...fonts.filter(font => font.bundled).map(font => font.id)]));
   }
   function selectVisibleFonts() {
     setSelectedFonts(previous => new Set([...previous, ...visibleFonts.map(font => font.id)]));
@@ -405,7 +457,6 @@ export function useInstaller() {
     if (busyRef.current || !info) return;
     busyRef.current = true;
     setPending(true);
-    setProgress(0);
     setDisplayProgress(0);
     lastProgress.current = 0;
     smoothRef.current = createSmoothProgress(0);
@@ -436,7 +487,6 @@ export function useInstaller() {
       busyRef.current = false;
       setExitingChrome(false);
       setPhase('failed');
-      setProgress(null);
       setDisplayProgress(0);
       smoothRef.current = createSmoothProgress(0);
       setFeedback({ message: errorText(error), intent: 'error' });
@@ -454,6 +504,7 @@ export function useInstaller() {
       launch_after_install: updating && !!info.auto_update, theme,
       selected_apps: updating ? [] : info.apps.filter((_, index) => selected.has(index)),
       selected_fonts: updating ? [] : Array.from(selectedFonts),
+      font_route_mode: fontRouteMode,
       update: updating,
     }, update: updating }, updating ? 'update' : 'install');
   }
@@ -483,7 +534,7 @@ export function useInstaller() {
   }
 
   async function finishComplete() {
-    if (mode !== 'uninstall' && launchOnFinish) {
+    if (mode !== 'uninstall' && !isAutoUpdate && launchOnFinish) {
       await launchAndClose();
     } else {
       await close();
@@ -495,7 +546,6 @@ export function useInstaller() {
   let primaryDisabled = !info || busy;
   let primaryAction = nextPage;
   if (loadError) primaryLabel = '暂时无法继续';
-  else if (complete) { primaryLabel = '关闭'; primaryDisabled = false; primaryAction = () => { void close(); }; }
   else if (busy) primaryLabel = mode === 'uninstall' ? '正在卸载…' : mode === 'update' ? '正在更新…' : '正在安装…';
   else if (info) {
     if (mode === 'uninstall') { primaryLabel = phase === 'failed' ? '重试卸载' : '确认卸载…'; primaryAction = () => setUninstallOpen(true); }
@@ -514,11 +564,12 @@ export function useInstaller() {
   return {
     info, loadError, mode, page, subPage, furthestPage, scope, installPath, destination, checking, theme, startupEnabled,
     startupMode, desktopShortcut, selected, query, appSourceFilter, setAppSourceFilter,
-    uninstallOpen, deletePersonalData, feedback, busy, exitingChrome, browsing, complete, launchOnFinish, launching, canInstall, progress, displayProgress, phase, visibleApps, appIcons,
+    uninstallOpen, deletePersonalData, feedback, busy, exitingChrome, browsing, complete, isAutoUpdate, launchOnFinish, launching, displayProgress, phase, visibleApps, appIcons,
+    fonts, fontCatalogTag, fontCatalogSource, fontsLoading, fontsError, fontRouteMode, selectedFontsBytes,
     selectedFonts, setSelectedFonts, fontQuery, setFontQuery, fontLangFilter, setFontLangFilter, visibleFonts,
-    toggleFont, selectRecommendedFonts, selectVisibleFonts,
+    toggleFont, selectRecommendedFonts, selectVisibleFonts, refreshFonts, changeFontRoute,
     primaryLabel, primaryDisabled: primaryDisabled || browsing, primaryAction,
-    changeScope, changePath, browse, navigate, navigateSubPage, nextPage, prevPage, toggleApp, selectVisible, close, beginUninstall, launchAndClose, finishComplete,
+    changeScope, changePath, browse, navigate, navigateSubPage, prevPage, toggleApp, selectVisible, close, beginUninstall, finishComplete,
     setTheme, setStartupEnabled, setStartupMode, setDesktopShortcut, setLaunchOnFinish, setQuery,
     setSelected, setUninstallOpen, setDeletePersonalData,
   };

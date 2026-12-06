@@ -108,18 +108,6 @@ pub enum DrawCommand {
     },
 }
 
-/// Cached menu pixels and their composition transform for this frame.
-pub struct MenuOverlay<'a> {
-    /// Rounded bubble (excluding its shadow), in Dock window coordinates.
-    pub hit: Option<HitShape>,
-    /// Last rasterized menu, reused while only position or opacity changes.
-    pub pixels: &'a Arc<Pixmap>,
-    /// Top-left corner after applying the opening/closing motion.
-    pub position: Point,
-    /// Opening/closing opacity.
-    pub opacity: f32,
-}
-
 impl DockFrame {
     pub(crate) fn new(width: u32, height: u32) -> Self {
         Self {

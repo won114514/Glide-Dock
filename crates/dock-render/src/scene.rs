@@ -9,11 +9,10 @@ use dock_core::{DockGeometry, DockItem, DockState, FrameLayout, IconMotion, Metr
 use tiny_skia::{Pixmap, Transform};
 
 use crate::cache::{RasterKey, RenderCaches};
-use crate::frame::{DockFrame, MenuOverlay};
+use crate::frame::DockFrame;
 use crate::icons::{self, IconSource};
 use crate::painter;
-use crate::text::Weight;
-use crate::text_backend::TextBackend;
+use crate::text_backend::{TextBackend, Weight};
 
 /// A drag in progress, prepared for rendering.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -79,7 +78,6 @@ pub(crate) fn prepare_dock_frame(
     caches: &mut RenderCaches,
     start_style: StartMenuStyle,
     scene: &DockScene<'_>,
-    menu: Option<MenuOverlay<'_>>,
 ) -> DockFrame {
     let width = scene.geometry.window.width.ceil().max(1.0) as u32;
     let height = scene.geometry.window.height.ceil().max(1.0) as u32;
@@ -102,16 +100,6 @@ pub(crate) fn prepare_dock_frame(
         draw_drag(text, caches, start_style, &mut frame, scene);
         draw_tooltip(text, caches, &mut frame, scene);
         draw_error(text, caches, &mut frame, scene);
-    }
-    if let Some(menu) = menu {
-        if let Some(hit) = menu.hit {
-            frame.hit_shapes.push(hit);
-        }
-        frame.bitmap(
-            Arc::clone(menu.pixels),
-            Transform::from_translate(menu.position.x, menu.position.y),
-            menu.opacity,
-        );
     }
     frame
 }

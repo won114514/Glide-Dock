@@ -12,6 +12,7 @@ use windows::Win32::Security::{
     GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TOKEN_ELEVATION,
     TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TOKEN_USER, TokenElevation, TokenIntegrityLevel, TokenUser,
 };
+#[cfg(test)]
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
@@ -27,12 +28,17 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, FindWindowW, GetWindowThreadProcessId, IsWindowVisible, MB_ICONINFORMATION,
-    MB_ICONWARNING, MB_OK, MessageBoxW, SPI_GETCLIENTAREAANIMATION, SW_RESTORE,
-    SetForegroundWindow, ShowWindow, SystemParametersInfoW,
+    MB_ICONWARNING, MB_OK, MessageBoxW, SPI_GETCLIENTAREAANIMATION, SystemParametersInfoW,
 };
 use windows::core::{BOOL, PCWSTR};
 
 use crate::window::wide;
+
+/// Named manual-reset Win32 event set by Setup/Uninstall to stop `--guard` cleanly.
+pub const GUARD_STOP_EVENT: &str = r"Local\Glide-Dock.Guard.Stop";
+
+/// Named Win32 mutex acquired exclusively while Setup or Uninstall is mutating an install tree.
+pub const SETUP_OPERATION_MUTEX: &str = r"Local\Glide-Dock.Setup.Operation";
 
 /// Waits until Explorer's desktop window exists, or `timeout` expires.
 ///
@@ -336,21 +342,6 @@ fn is_packaged_path(path: &str) -> bool {
         .any(|window| window.eq_ignore_ascii_case(NEEDLE))
 }
 
-/// Finds a top-level window by its exact title.
-#[must_use]
-pub fn find_window_by_title(title: &str) -> Option<HWND> {
-    let title = wide(title);
-    unsafe { FindWindowW(PCWSTR::null(), PCWSTR::from_raw(title.as_ptr())).ok() }
-}
-
-/// Brings a window to the foreground.
-pub fn activate_window(hwnd: HWND) {
-    unsafe {
-        let _ = ShowWindow(hwnd, SW_RESTORE);
-        let _ = SetForegroundWindow(hwnd);
-    }
-}
-
 /// Returns `true` when Windows is configured with light app mode.
 ///
 /// Reads `HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize`
@@ -398,6 +389,7 @@ pub fn prefers_light_theme() -> bool {
 ///
 /// Returns a de-duplicated, lowercased set. Failures to open individual
 /// processes are ignored (many system processes are protected).
+#[cfg(test)]
 #[must_use]
 pub fn running_executables() -> Vec<String> {
     let mut paths = BTreeSet::new();

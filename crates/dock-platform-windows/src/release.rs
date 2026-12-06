@@ -1,25 +1,40 @@
-//! Shared GitHub / CNB release endpoint resolution and typed payload parsing.
+//! Shared GitHub / CNB release endpoint resolution and OpenAPI payload parsing.
 
 use serde::{Deserialize, Serialize};
 
 use crate::http::http_get;
 
-/// Canonical GitHub repository path (`owner/repo`).
-pub const GITHUB_REPOSITORY: &str = "won114514/Glide-Dock";
-/// Canonical CNB repository path (`owner/repo`).
-pub const CNB_REPOSITORY: &str = "won114514/Glide-Dock";
-/// GitHub REST endpoint returning published releases.
-pub const GITHUB_RELEASES_API: &str = "https://api.github.com/repos/won114514/Glide-Dock/releases";
-/// CNB web release list page containing embedded `__NEXT_DATA__`.
-pub const CNB_RELEASES_PAGE: &str = "https://cnb.cool/won114514/Glide-Dock/-/releases";
+/// Canonical GitHub and CNB repository coordinates for a release stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReleaseRepo {
+    /// GitHub `owner/repo` slug.
+    pub github: &'static str,
+    /// CNB `org/repo` slug.
+    pub cnb: &'static str,
+}
+
+/// Official Glide-Dock application repository pair (installer releases).
+pub const APP_RELEASE_REPO: ReleaseRepo = ReleaseRepo {
+    github: "won114514/Glide-Dock",
+    cnb: "won114514/Glide-Dock",
+};
+
+/// Official Glide-Dock standalone font repository pair (`catalog.json` + zip packs).
+pub const FONTS_RELEASE_REPO: ReleaseRepo = ReleaseRepo {
+    github: "won114514/fonts",
+    cnb: "won114514/fonts",
+};
+
+/// Public read-only CNB OpenAPI token used exclusively when querying `https://api.cnb.cool`.
+pub const CNB_CLIENT_READ_TOKEN: &str = "5M4p2Z19735ghGZ9BdToHbQdaQA";
 
 /// Official Release mirror source providing installer and font assets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ReleaseSource {
-    /// CNB mirror (`cnb.cool`).
+    /// CNB mirror (`cnb.cool` / `api.cnb.cool`).
     Cnb,
-    /// GitHub Releases (`github.com`).
+    /// GitHub Releases (`github.com` / `api.github.com`).
     Github,
 }
 
@@ -42,54 +57,99 @@ impl ReleaseSource {
         }
     }
 
-    /// Endpoint used to inspect the latest published release.
+    /// Endpoint used to inspect the latest published release for `repo`.
     #[must_use]
-    pub fn latest_url(self) -> String {
-        match self {
-            Self::Cnb => CNB_RELEASES_PAGE.into(),
-            Self::Github => format!("{GITHUB_RELEASES_API}/latest"),
-        }
-    }
-
-    /// Endpoint listing recent releases.
-    #[must_use]
-    pub const fn releases_list_url(self) -> &'static str {
-        match self {
-            Self::Cnb => CNB_RELEASES_PAGE,
-            Self::Github => GITHUB_RELEASES_API,
-        }
-    }
-
-    /// Direct download URL for asset `name` under `tag`.
-    #[must_use]
-    pub fn asset_url(self, tag: &str, name: &str) -> String {
+    pub fn latest_url_for(self, repo: ReleaseRepo) -> String {
         match self {
             Self::Cnb => {
-                format!("https://cnb.cool/{CNB_REPOSITORY}/-/releases/download/{tag}/{name}")
+                format!(
+                    "https://api.cnb.cool/{}/-/releases?page=1&page_size=20",
+                    repo.cnb
+                )
+            }
+            Self::Github => format!(
+                "https://api.github.com/repos/{}/releases/latest",
+                repo.github
+            ),
+        }
+    }
+
+    /// Endpoint listing recent releases for `repo`.
+    #[must_use]
+    pub fn releases_list_url_for(self, repo: ReleaseRepo) -> String {
+        match self {
+            Self::Cnb => {
+                format!(
+                    "https://api.cnb.cool/{}/-/releases?page=1&page_size=20",
+                    repo.cnb
+                )
+            }
+            Self::Github => format!(
+                "https://api.github.com/repos/{}/releases?per_page=15",
+                repo.github
+            ),
+        }
+    }
+
+    /// Direct download URL for asset `name` under `tag` in `repo`.
+    #[must_use]
+    pub fn asset_url_for(self, repo: ReleaseRepo, tag: &str, name: &str) -> String {
+        match self {
+            Self::Cnb => {
+                format!(
+                    "https://cnb.cool/{}/-/releases/download/{tag}/{name}",
+                    repo.cnb
+                )
             }
             Self::Github => {
-                format!("https://github.com/{GITHUB_REPOSITORY}/releases/download/{tag}/{name}")
+                format!(
+                    "https://github.com/{}/releases/download/{tag}/{name}",
+                    repo.github
+                )
             }
         }
+    }
+
+    /// Direct download URL for Glide-Dock application asset `name` under `tag`.
+    #[must_use]
+    pub fn asset_url(self, tag: &str, name: &str) -> String {
+        self.asset_url_for(APP_RELEASE_REPO, tag, name)
     }
 }
 
-/// Normalized release entry decoded from GitHub REST API or CNB release payloads.
+/// Normalized release attachment metadata decoded from CNB OpenAPI or GitHub REST payloads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteReleaseAsset {
+    /// Exact asset filename published in the release.
+    pub name: String,
+    /// Declared byte size from the API payload (`0` if omitted).
+    pub size: u64,
+    /// Optional lowercase hex SHA-256 digest supplied by CNB `hash_value` or GitHub `digest`.
+    pub sha256: Option<String>,
+}
+
+/// Normalized release entry decoded from CNB OpenAPI `ListReleases` or GitHub REST payloads.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemoteRelease {
-    /// Tag name (for example `v0.4.8`).
+    /// Tag name (for example `v0.5.0` or `v1.0.0`).
     pub tag_name: String,
     /// Release notes markdown body.
     pub body: String,
-    /// Exact asset filenames published under this release.
-    pub asset_names: Vec<String>,
+    /// Exact asset entries published under this release.
+    pub assets: Vec<RemoteReleaseAsset>,
 }
 
 impl RemoteRelease {
     /// Returns `true` when `name` appears among the published release assets.
     #[must_use]
     pub fn has_asset(&self, name: &str) -> bool {
-        self.asset_names.iter().any(|asset| asset == name)
+        self.find_asset(name).is_some()
+    }
+
+    /// Finds an asset entry by exact filename.
+    #[must_use]
+    pub fn find_asset(&self, name: &str) -> Option<&RemoteReleaseAsset> {
+        self.assets.iter().find(|asset| asset.name == name)
     }
 }
 
@@ -97,6 +157,43 @@ impl RemoteRelease {
 struct RawReleaseAsset {
     #[serde(default)]
     name: Option<String>,
+    #[serde(default)]
+    size: Option<u64>,
+    #[serde(default)]
+    hash_algo: Option<String>,
+    #[serde(default)]
+    hash_value: Option<String>,
+    #[serde(default)]
+    digest: Option<String>,
+}
+
+impl RawReleaseAsset {
+    fn into_asset(self) -> Option<RemoteReleaseAsset> {
+        let name = self.name?;
+        let sha256 = if self
+            .hash_algo
+            .as_deref()
+            .is_some_and(|algo| algo.eq_ignore_ascii_case("sha256"))
+        {
+            normalize_hex_sha256(self.hash_value.as_deref())
+        } else {
+            self.digest
+                .as_deref()
+                .and_then(|digest| digest.strip_prefix("sha256:"))
+                .and_then(|hex| normalize_hex_sha256(Some(hex)))
+        };
+        Some(RemoteReleaseAsset {
+            name,
+            size: self.size.unwrap_or(0),
+            sha256,
+        })
+    }
+}
+
+fn normalize_hex_sha256(raw: Option<&str>) -> Option<String> {
+    let hex = raw?.trim();
+    (hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| hex.to_ascii_lowercase())
 }
 
 #[derive(Deserialize)]
@@ -185,8 +282,10 @@ fn convert_entry(entry: RawReleaseEntry) -> Result<Option<RemoteRelease>, String
         .ok_or_else(|| "发布信息缺少版本标签".to_string())?;
     let assets = entry
         .assets
-        .ok_or_else(|| "发布信息缺少安装包附件".to_string())?;
-    let asset_names = assets.into_iter().filter_map(|asset| asset.name).collect();
+        .ok_or_else(|| "发布信息缺少附件列表".to_string())?
+        .into_iter()
+        .filter_map(RawReleaseAsset::into_asset)
+        .collect();
     let body = entry
         .body
         .or(entry.description)
@@ -197,77 +296,35 @@ fn convert_entry(entry: RawReleaseEntry) -> Result<Option<RemoteRelease>, String
     Ok(Some(RemoteRelease {
         tag_name: tag,
         body,
-        asset_names,
+        assets,
     }))
 }
 
-/// Fetches and parses published releases from `source` (`latest` endpoint for GitHub,
-/// `__NEXT_DATA__` page or JSON wrapper for CNB).
-pub fn fetch_latest_releases(
+/// Fetches and parses published releases for `repo` from `source`.
+pub fn fetch_latest_releases_for(
     source: ReleaseSource,
+    repo: ReleaseRepo,
     max_bytes: usize,
 ) -> Result<Vec<RemoteRelease>, String> {
-    let bytes = http_get(&source.latest_url(), max_bytes)?;
+    let bytes = http_get(&source.latest_url_for(repo), max_bytes)?;
     parse_releases(source, &bytes)
 }
 
-/// Fetches and parses the release list from `source`.
-pub fn fetch_release_list(
+/// Fetches and parses the release list for `repo` from `source`.
+pub fn fetch_release_list_for(
     source: ReleaseSource,
+    repo: ReleaseRepo,
     max_bytes: usize,
 ) -> Result<Vec<RemoteRelease>, String> {
-    let bytes = http_get(source.releases_list_url(), max_bytes)?;
+    let bytes = http_get(&source.releases_list_url_for(repo), max_bytes)?;
     parse_releases(source, &bytes)
 }
 
-/// Decodes GitHub REST JSON or CNB HTML/JSON release payloads into normalized releases.
-pub fn parse_releases(source: ReleaseSource, bytes: &[u8]) -> Result<Vec<RemoteRelease>, String> {
-    if source == ReleaseSource::Cnb && bytes.windows(5).any(|window| window == b"<html") {
-        return parse_cnb_html_releases(bytes);
-    }
+/// Decodes CNB OpenAPI JSON or GitHub REST JSON release payloads into normalized releases.
+pub fn parse_releases(_source: ReleaseSource, bytes: &[u8]) -> Result<Vec<RemoteRelease>, String> {
     let payload: RawPayload =
         serde_json::from_slice(bytes).map_err(|error| format!("发布信息格式无效：{error}"))?;
     payload.into_releases()
-}
-
-fn parse_cnb_html_releases(bytes: &[u8]) -> Result<Vec<RemoteRelease>, String> {
-    let html = std::str::from_utf8(bytes).map_err(|error| format!("CNB 页面编码无效：{error}"))?;
-    let marker = "id=\"__NEXT_DATA__\"";
-    let start = html
-        .find(marker)
-        .and_then(|index| html[index..].find('>').map(|end| index + end + 1))
-        .ok_or_else(|| "CNB 页面缺少发布数据".to_string())?;
-    let end = html[start..]
-        .find("</script>")
-        .map(|index| start + index)
-        .ok_or_else(|| "CNB 页面发布数据不完整".to_string())?;
-    let mut root: serde_json::Value = serde_json::from_str(&html[start..end])
-        .map_err(|error| format!("CNB 发布页面数据无效：{error}"))?;
-    let releases_value =
-        take_cnb_releases(&mut root).ok_or_else(|| "CNB 发布页未包含 Release 列表".to_string())?;
-    let entries: Vec<RawReleaseEntry> = serde_json::from_value(releases_value)
-        .map_err(|error| format!("CNB 发布列表格式无效：{error}"))?;
-    convert_entries(entries)
-}
-
-fn take_cnb_releases(value: &mut serde_json::Value) -> Option<serde_json::Value> {
-    match value {
-        serde_json::Value::Object(object) => {
-            if let Some(releases) = object.get_mut("releases")
-                && releases.is_array()
-            {
-                return Some(releases.take());
-            }
-            for val in object.values_mut() {
-                if let Some(found) = take_cnb_releases(val) {
-                    return Some(found);
-                }
-            }
-            None
-        }
-        serde_json::Value::Array(items) => items.iter_mut().find_map(take_cnb_releases),
-        _ => None,
-    }
 }
 
 #[cfg(test)]
@@ -275,57 +332,84 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_cnb_next_data_without_reserializing() {
-        let html = format!(
-            r#"<html><script id="__NEXT_DATA__" type="application/json" nonce="abc">{}</script></html>"#,
-            serde_json::json!({
-                "props": {
-                    "pageProps": {
-                        "initialState": {
-                            "releasesInfo": {
-                                "releases": [
-                                    {
-                                        "tag_ref": "refs/tags/v0.4.7",
-                                        "is_draft": false,
-                                        "is_prerelease": false,
-                                        "body": "release notes",
-                                        "assets": [
-                                            { "name": "Glide-Dock-v0.4.7-Setup.exe" },
-                                            { "name": "Glide-Dock-fonts-manifest.json" }
-                                        ]
-                                    },
-                                    {
-                                        "tag_ref": "refs/tags/v0.4.8-rc.1",
-                                        "is_draft": false,
-                                        "is_prerelease": true,
-                                        "assets": []
-                                    }
-                                ]
-                            }
-                        }
+    fn parses_cnb_openapi_list_releases_payload_and_extracts_hashes() {
+        let payload = serde_json::json!([
+            {
+                "id": "2129376135733903360",
+                "tag_name": "v0.5.0",
+                "tag_commitish": "refs/tags/v0.5.0",
+                "name": "Glide-Dock v0.5.0",
+                "body": "release notes",
+                "draft": false,
+                "prerelease": false,
+                "is_latest": true,
+                "assets": [
+                    {
+                        "name": "Glide-Dock-v0.5.0-Setup.exe",
+                        "size": 31482880,
+                        "hash_algo": "sha256",
+                        "hash_value": "5be00449f3b84076edd6f5d6793d281584e2ab24c91432d1decf3cabb819ed9d"
+                    },
+                    {
+                        "name": "Glide-Dock-v0.5.0-Setup.exe.sha256",
+                        "size": 95,
+                        "hash_algo": "sha256",
+                        "hash_value": "53ff88cee13ae50557da9311c609138d1d23e3adb9db2e580c84fc0693d805f7"
                     }
-                }
-            })
-        );
-        let releases = parse_releases(ReleaseSource::Cnb, html.as_bytes()).unwrap();
+                ]
+            },
+            {
+                "id": "2129376135733903361",
+                "tag_name": "v0.5.1-rc.1",
+                "draft": false,
+                "prerelease": true,
+                "assets": []
+            },
+            {
+                "id": "2129376135733903362",
+                "tag_name": "v0.5.1",
+                "draft": true,
+                "prerelease": false,
+                "assets": []
+            }
+        ]);
+        let releases = parse_releases(ReleaseSource::Cnb, payload.to_string().as_bytes()).unwrap();
         assert_eq!(releases.len(), 1);
-        assert_eq!(releases[0].tag_name, "v0.4.7");
+        assert_eq!(releases[0].tag_name, "v0.5.0");
         assert_eq!(releases[0].body, "release notes");
-        assert!(releases[0].has_asset("Glide-Dock-fonts-manifest.json"));
+        let exe = releases[0]
+            .find_asset("Glide-Dock-v0.5.0-Setup.exe")
+            .unwrap();
+        assert_eq!(exe.size, 31_482_880);
+        assert_eq!(
+            exe.sha256.as_deref(),
+            Some("5be00449f3b84076edd6f5d6793d281584e2ab24c91432d1decf3cabb819ed9d")
+        );
     }
 
     #[test]
-    fn parses_github_wrapper_and_rejects_drafts() {
+    fn parses_empty_cnb_release_array_without_error() {
+        let releases = parse_releases(ReleaseSource::Cnb, b"[]").unwrap();
+        assert!(releases.is_empty());
+    }
+
+    #[test]
+    fn parses_github_wrapper_and_extracts_digest() {
+        let digest = "a".repeat(64);
         let payload = serde_json::json!([
             {
-                "tag_name": "v0.4.7",
+                "tag_name": "v1.0.0",
                 "draft": false,
                 "prerelease": false,
-                "body": "notes",
-                "assets": [{ "name": "Glide-Dock-v0.4.7-Setup.exe" }]
+                "body": "fonts notes",
+                "assets": [{
+                    "name": "catalog.json",
+                    "size": 4200,
+                    "digest": format!("sha256:{digest}")
+                }]
             },
             {
-                "tag_name": "v0.4.8",
+                "tag_name": "v1.0.1",
                 "draft": true,
                 "prerelease": false,
                 "assets": []
@@ -334,6 +418,25 @@ mod tests {
         let releases =
             parse_releases(ReleaseSource::Github, payload.to_string().as_bytes()).unwrap();
         assert_eq!(releases.len(), 1);
-        assert_eq!(releases[0].tag_name, "v0.4.7");
+        assert_eq!(releases[0].tag_name, "v1.0.0");
+        let cat = releases[0].find_asset("catalog.json").unwrap();
+        assert_eq!(cat.size, 4200);
+        assert_eq!(cat.sha256.as_deref(), Some(digest.as_str()));
+    }
+
+    #[test]
+    fn repo_urls_resolve_for_both_app_and_fonts() {
+        assert_eq!(
+            ReleaseSource::Cnb.latest_url_for(APP_RELEASE_REPO),
+            "https://api.cnb.cool/won114514/Glide-Dock/-/releases?page=1&page_size=20"
+        );
+        assert_eq!(
+            ReleaseSource::Cnb.latest_url_for(FONTS_RELEASE_REPO),
+            "https://api.cnb.cool/won114514/fonts/-/releases?page=1&page_size=20"
+        );
+        assert_eq!(
+            ReleaseSource::Github.asset_url_for(FONTS_RELEASE_REPO, "v1.0.0", "catalog.json"),
+            "https://github.com/won114514/fonts/releases/download/v1.0.0/catalog.json"
+        );
     }
 }

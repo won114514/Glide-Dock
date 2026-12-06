@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-fetch-font-catalog"
+description = "Enables the fetch_font_catalog command without any pre-configured scope."
+commands.allow = ["fetch_font_catalog"]
+
+[[permission]]
+identifier = "deny-fetch-font-catalog"
+description = "Denies the fetch_font_catalog command without any pre-configured scope."
+commands.deny = ["fetch_font_catalog"]

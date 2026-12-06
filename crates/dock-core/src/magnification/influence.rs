@@ -23,6 +23,7 @@ pub fn target_scale(cursor_x: f32, anchor_x: f32, max_scale: f32, radius: f32) -
 }
 
 /// Target scales for every anchor.
+#[cfg(test)]
 #[must_use]
 pub fn target_scales(
     anchors: &[f32],

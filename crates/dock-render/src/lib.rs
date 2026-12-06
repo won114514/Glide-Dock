@@ -8,25 +8,23 @@ pub mod glyphs;
 pub mod icons;
 mod menu;
 pub mod painter;
+#[cfg(any(debug_assertions, feature = "preview"))]
 pub mod preview;
 mod scene;
 pub mod shadow;
-pub mod text;
-pub mod text_backend;
+mod text_backend;
 
 use std::sync::Arc;
 
-pub use frame::{DockFrame, DrawCommand, HitShape, MenuOverlay};
+pub use frame::{DockFrame, DrawCommand, HitShape};
 pub use menu::{MenuFrame, MenuLayout, MenuRow, MenuScene, menu_layout};
 pub use scene::{DockScene, DragVisual, StartMenuStyle};
-pub use text::Weight;
-pub use text_backend::TextBackend;
+pub use text_backend::{NoText, TextBackend, Weight};
 
 use dock_core::state::MenuEntry;
 use tiny_skia::{Color, FilterQuality, Pixmap, PixmapPaint};
 
 use crate::cache::RenderCaches;
-use crate::text::FontStack;
 
 /// The Glide-Dock renderer. Owns the active text backend and render caches.
 pub struct Renderer {
@@ -36,24 +34,7 @@ pub struct Renderer {
     canvas: Option<Pixmap>,
 }
 
-impl Default for Renderer {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl Renderer {
-    /// Creates a renderer with the built-in system font stack.
-    #[must_use]
-    pub fn new() -> Self {
-        Self {
-            text: Arc::new(FontStack::system()),
-            caches: RenderCaches::default(),
-            start_style: StartMenuStyle::Windows11,
-            canvas: None,
-        }
-    }
-
     /// Creates a renderer backed by a custom [`TextBackend`] without loading
     /// font files into heap memory.
     #[must_use]
@@ -69,17 +50,6 @@ impl Renderer {
     /// Selects the Windows 10/11 Start artwork style.
     pub fn set_start_style(&mut self, style: StartMenuStyle) {
         self.start_style = style;
-    }
-
-    /// Creates a renderer with an explicit font stack.
-    #[must_use]
-    pub fn with_fonts(fonts: FontStack) -> Self {
-        Self {
-            text: Arc::new(fonts),
-            caches: RenderCaches::default(),
-            start_style: StartMenuStyle::Windows11,
-            canvas: None,
-        }
     }
 
     /// Releases cached shadow and glyph rasters while keeping the pooled frame buffer.
@@ -106,20 +76,17 @@ impl Renderer {
     }
 
     /// Renders the dock into a transparent window-sized pixmap.
+    #[cfg(test)]
     #[must_use]
     pub fn render_dock(&mut self, scene: &DockScene<'_>) -> Option<Pixmap> {
-        let frame = self.prepare_frame(scene, None);
+        let frame = self.prepare_frame(scene);
         self.render_frame(&frame)
     }
 
     /// Builds the ordered draw commands and the input geometry once per frame.
     #[must_use]
-    pub fn prepare_frame(
-        &mut self,
-        scene: &DockScene<'_>,
-        menu: Option<MenuOverlay<'_>>,
-    ) -> DockFrame {
-        scene::prepare_dock_frame(&*self.text, &mut self.caches, self.start_style, scene, menu)
+    pub fn prepare_frame(&mut self, scene: &DockScene<'_>) -> DockFrame {
+        scene::prepare_dock_frame(&*self.text, &mut self.caches, self.start_style, scene)
     }
 
     /// Executes the prepared frame with tiny-skia into a fresh pixmap.
@@ -248,6 +215,10 @@ mod tests {
     use dock_core::{DockGeometry, DockItem, DockState, FrameLayout, Metrics};
     use icons::NoIcons;
 
+    fn test_renderer() -> Renderer {
+        Renderer::with_text_backend(Arc::new(NoText))
+    }
+
     fn scene_config() -> DockConfig {
         let mut config = DockConfig::default();
         for index in 0..5 {
@@ -266,7 +237,7 @@ mod tests {
         let geometry = DockGeometry::new(config.items.len(), &metrics);
         let layout = FrameLayout::compute(&geometry, &metrics, &[1.0; 5]);
         let state = DockState::default();
-        let mut renderer = Renderer::new();
+        let mut renderer = test_renderer();
         let scene = DockScene {
             config: &config,
             metrics: &metrics,
@@ -290,7 +261,7 @@ mod tests {
     fn start_widget_and_separator_draw_pixels() {
         let mut frame = DockFrame::new(64, 64);
         let rect = Rect::new(8.0, 8.0, 48.0, 48.0);
-        let mut renderer = Renderer::new();
+        let mut renderer = test_renderer();
         scene::draw_start_widget(&mut frame, rect, 1.0, renderer.start_style);
         let pixmap = renderer.render_frame(&frame).expect("pixmap");
         assert!(pixmap.pixels().iter().any(|pixel| pixel.blue() > 150));
@@ -333,7 +304,7 @@ mod tests {
         let geometry = DockGeometry::new(0, &metrics);
         let layout = FrameLayout::compute(&geometry, &metrics, &[]);
         let state = DockState::default();
-        let mut renderer = Renderer::new();
+        let mut renderer = test_renderer();
         let scene = DockScene {
             config: &config,
             metrics: &metrics,
@@ -356,7 +327,7 @@ mod tests {
 
     #[test]
     fn menu_layout_measures_rows() {
-        let renderer = Renderer::new();
+        let renderer = test_renderer();
         let entries = vec![
             MenuEntry::action("Open", dock_core::MenuAction::Activate(1), MenuIcon::Open),
             MenuEntry::Separator,
@@ -373,7 +344,7 @@ mod tests {
 
     #[test]
     fn menu_renders_with_hover() {
-        let mut renderer = Renderer::new();
+        let mut renderer = test_renderer();
         let entries = vec![
             MenuEntry::action("Open", dock_core::MenuAction::Activate(1), MenuIcon::Open),
             MenuEntry::action(
@@ -410,7 +381,7 @@ mod tests {
         let geometry = DockGeometry::new(config.items.len(), &metrics);
         let layout = FrameLayout::compute(&geometry, &metrics, &[1.0; 5]);
         let state = DockState::default();
-        let mut renderer = Renderer::new();
+        let mut renderer = test_renderer();
         let scene = DockScene {
             config: &config,
             metrics: &metrics,
@@ -433,7 +404,7 @@ mod tests {
 
     #[test]
     fn menu_layout_min_width() {
-        let fonts = FontStack::empty();
+        let fonts = NoText;
         let layout = menu_layout(&fonts, &[], 1.0);
         assert!(layout.bubble.width >= 168.0);
         assert!(layout.rows.is_empty());
@@ -441,7 +412,7 @@ mod tests {
 
     #[test]
     fn menu_separator_is_not_clickable_and_backdrop_caches() {
-        let mut renderer = Renderer::new();
+        let mut renderer = test_renderer();
         let entries = vec![
             MenuEntry::action("打开", dock_core::MenuAction::Activate(1), MenuIcon::Open),
             MenuEntry::Separator,
@@ -488,7 +459,7 @@ mod tests {
         let layout = FrameLayout::compute(&geometry, &metrics, &[1.0; 5]);
         let mut state = DockState::default();
         state.tooltip.index = Some(0);
-        let mut renderer = Renderer::new();
+        let mut renderer = test_renderer();
         let scene = DockScene {
             config: &config,
             metrics: &metrics,
@@ -505,7 +476,7 @@ mod tests {
             error_progress: 0.0,
             drag: None,
         };
-        let frame = renderer.prepare_frame(&scene, None);
+        let frame = renderer.prepare_frame(&scene);
         let fresh = renderer.render_frame(&frame).expect("fresh");
         let reused = renderer.render_frame_reusing(&frame).expect("reused");
         assert_eq!(reused.pixels(), fresh.pixels());
@@ -518,7 +489,7 @@ mod tests {
         let geometry = DockGeometry::new(config.items.len(), &metrics);
         let layout = FrameLayout::compute(&geometry, &metrics, &[1.0; 5]);
         let state = DockState::default();
-        let mut renderer = Renderer::new();
+        let mut renderer = test_renderer();
         let palette = Palette::dark();
         let scene = DockScene {
             config: &config,
@@ -536,7 +507,7 @@ mod tests {
             error_progress: 0.0,
             drag: None,
         };
-        let frame = renderer.prepare_frame(&scene, None);
+        let frame = renderer.prepare_frame(&scene);
         assert!(frame.native_glass_dock.is_none());
         assert!(
             !frame

@@ -1,13 +1,19 @@
-//! Release candidate discovery, route ranking, and verified streaming installer downloads.
+//! Release candidate discovery, route ranking, and resumable verified installer downloads.
 
 use std::fs;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use dock_core::{LockRecover, ReleaseRouteMode};
-use dock_platform_windows::http::{http_download_to_file_with_progress, http_get, sha256_matches};
-use dock_platform_windows::release::{ReleaseSource, RemoteRelease, parse_releases};
+use dock_core::{LockRecover, ReleaseRouteMode, format_byte_size};
+use dock_platform_windows::http::{
+    ResumableDownloadRequest, http_download_resumable, http_get, sha256_matches,
+};
+#[cfg(test)]
+use dock_platform_windows::release::parse_releases;
+use dock_platform_windows::release::{
+    APP_RELEASE_REPO, ReleaseSource, RemoteRelease, fetch_latest_releases_for,
+};
 use semver::Version;
 
 use super::notify_owner;
@@ -26,6 +32,8 @@ pub(super) struct ReleaseCandidate {
     pub tag: String,
     pub notes: String,
     pub elapsed: Duration,
+    pub installer_size: u64,
+    pub installer_sha256: Option<String>,
 }
 
 pub(super) fn available_candidates(
@@ -62,7 +70,7 @@ pub(super) fn add_origin_fallback(
     version: Version,
     tag: &str,
 ) {
-    let Some(preferred) = candidates.first() else {
+    let Some(preferred) = candidates.first().cloned() else {
         return;
     };
     let alternate = preferred.source.other();
@@ -76,6 +84,8 @@ pub(super) fn add_origin_fallback(
             tag: tag.to_owned(),
             notes: String::new(),
             elapsed: Duration::MAX,
+            installer_size: preferred.installer_size,
+            installer_sha256: preferred.installer_sha256,
         });
     }
 }
@@ -107,6 +117,7 @@ pub(super) fn order_candidates_by_route(
     });
 }
 
+#[cfg(test)]
 pub(super) fn download_with_fallback(
     candidates: &[ReleaseCandidate],
     mut download: impl FnMut(&ReleaseCandidate) -> Result<String, String>,
@@ -137,33 +148,30 @@ pub(super) fn check_latest_releases() -> (ReleaseResult, ReleaseResult) {
 
 fn query_latest_release(source: ReleaseSource) -> ReleaseResult {
     let started = Instant::now();
-    let bytes =
-        http_get(&source.latest_url(), MAX_METADATA_BYTES).map_err(|error| (source, error))?;
-    parse_latest_candidates(source, &bytes, started.elapsed()).map_err(|error| (source, error))
+    let releases = fetch_latest_releases_for(source, APP_RELEASE_REPO, MAX_METADATA_BYTES)
+        .map_err(|error| (source, error))?;
+    select_latest_candidate_from_releases(source, releases, started.elapsed())
+        .map_err(|error| (source, error))
 }
 
+#[cfg(test)]
 pub(super) fn parse_latest_candidates(
     source: ReleaseSource,
     bytes: &[u8],
     elapsed: Duration,
 ) -> Result<Option<ReleaseCandidate>, String> {
     let releases = parse_releases(source, bytes)?;
-    if releases.len() == 1
-        && bytes.windows(5).all(|w| w != b"<html")
-        && bytes.first() == Some(&b'{')
-    {
-        return match candidate_from_release(source, releases.into_iter().next().unwrap(), elapsed) {
-            Ok(candidate) => Ok(candidate),
-            Err(err) => {
-                // Single JSON release object (e.g. GitHub `/releases/latest`) reports asset errors.
-                if is_list_wrapper(bytes) {
-                    Ok(None)
-                } else {
-                    Err(err)
-                }
-            }
-        };
+    if releases.len() == 1 && bytes.first() == Some(&b'{') && !is_list_wrapper(bytes) {
+        return candidate_from_release(source, releases.into_iter().next().unwrap(), elapsed);
     }
+    select_latest_candidate_from_releases(source, releases, elapsed)
+}
+
+fn select_latest_candidate_from_releases(
+    source: ReleaseSource,
+    releases: Vec<RemoteRelease>,
+    elapsed: Duration,
+) -> Result<Option<ReleaseCandidate>, String> {
     let mut candidates = releases
         .into_iter()
         .filter_map(|release| {
@@ -176,6 +184,7 @@ pub(super) fn parse_latest_candidates(
     Ok(candidates.into_iter().next())
 }
 
+#[cfg(test)]
 fn is_list_wrapper(bytes: &[u8]) -> bool {
     bytes.windows(10).any(|w| w == b"\"releases\"")
 }
@@ -203,7 +212,10 @@ fn candidate_from_release(
     };
     let expected_exe = format!("Glide-Dock-{}-Setup.exe", release.tag_name);
     let expected_checksum = format!("{expected_exe}.sha256");
-    if !release.has_asset(&expected_exe) || !release.has_asset(&expected_checksum) {
+    let Some(exe_asset) = release.find_asset(&expected_exe).cloned() else {
+        return Err("发布版缺少预期的安装包或 SHA-256 文件".into());
+    };
+    if !release.has_asset(&expected_checksum) {
         return Err("发布版缺少预期的安装包或 SHA-256 文件".into());
     }
     Ok(Some(ReleaseCandidate {
@@ -212,6 +224,8 @@ fn candidate_from_release(
         tag: release.tag_name,
         notes: release.body,
         elapsed,
+        installer_size: exe_asset.size,
+        installer_sha256: exe_asset.sha256,
     }))
 }
 
@@ -223,56 +237,147 @@ pub(super) fn stable_release_version(tag: &str) -> Option<Version> {
     Some(version)
 }
 
-pub(super) fn download_verified(
-    candidate: &ReleaseCandidate,
+pub(super) fn download_verified_resumable<'a>(
+    candidates: &'a [ReleaseCandidate],
     snapshot: &Arc<Mutex<UpdateSnapshot>>,
     owner: isize,
-    last_progress: &mut i32,
-) -> Result<String, String> {
-    let directory = updates_directory().ok_or_else(|| "无法确定本机更新缓存目录".to_string())?;
-    fs::create_dir_all(&directory).map_err(|error| format!("无法创建更新缓存目录：{error}"))?;
-    let installer_name = format!("Glide-Dock-{}-Setup.exe", candidate.tag);
+) -> Result<(&'a ReleaseCandidate, String), Vec<String>> {
+    let Some(primary) = candidates.first() else {
+        return Err(vec!["没有可用的发布源".into()]);
+    };
+    let directory = match updates_directory() {
+        Some(dir) => dir,
+        None => return Err(vec!["无法确定本机更新缓存目录".into()]),
+    };
+    if let Err(error) = fs::create_dir_all(&directory) {
+        return Err(vec![format!("无法创建更新缓存目录：{error}")]);
+    }
+
+    let installer_name = format!("Glide-Dock-{}-Setup.exe", primary.tag);
     let checksum_name = format!("{installer_name}.sha256");
     let installer_path = directory.join(&installer_name);
     let partial_path = directory.join(format!("{installer_name}.download"));
     let checksum_path = directory.join(&checksum_name);
 
-    let checksum = http_get(
-        &candidate.source.asset_url(&candidate.tag, &checksum_name),
-        MAX_CHECKSUM_BYTES,
-    )?;
-    let expected = parse_sha256(&checksum, &installer_name)
-        .ok_or_else(|| "发布源提供的 SHA-256 文件格式错误或文件名不匹配".to_string())?;
-    let _ = fs::remove_file(&partial_path);
-    let (_, actual) = http_download_to_file_with_progress(
-        &candidate.source.asset_url(&candidate.tag, &installer_name),
-        &partial_path,
-        MAX_INSTALLER_BYTES,
-        |received, total| {
-            let progress = received
+    let mut checksum_failures = Vec::new();
+    let mut fetched_checksum: Option<(Vec<u8>, String)> = None;
+    for candidate in candidates {
+        match http_get(
+            &candidate.source.asset_url(&candidate.tag, &checksum_name),
+            MAX_CHECKSUM_BYTES,
+        ) {
+            Ok(bytes) => match parse_sha256(&bytes, &installer_name) {
+                Some(expected) => {
+                    if let Some(api_hash) = candidate.installer_sha256.as_deref()
+                        && !sha256_matches(&expected, api_hash)
+                    {
+                        checksum_failures.push(format!(
+                            "{}：.sha256 与 API 记录不一致",
+                            candidate.source.label()
+                        ));
+                        continue;
+                    }
+                    fetched_checksum = Some((bytes, expected));
+                    break;
+                }
+                None => checksum_failures.push(format!(
+                    "{}：SHA-256 文件格式错误或文件名不匹配",
+                    candidate.source.label()
+                )),
+            },
+            Err(error) => checksum_failures.push(format!("{}：{error}", candidate.source.label())),
+        }
+    }
+
+    let Some((checksum_bytes, expected_sha256)) = fetched_checksum else {
+        return Err(checksum_failures);
+    };
+
+    let expected_bytes = candidates
+        .iter()
+        .find_map(|c| (c.installer_size > 0).then_some(c.installer_size))
+        .unwrap_or(0);
+
+    let urls: Vec<(ReleaseSource, String)> = candidates
+        .iter()
+        .map(|candidate| {
+            (
+                candidate.source,
+                candidate.source.asset_url(&candidate.tag, &installer_name),
+            )
+        })
+        .collect();
+
+    let mut last_progress = -1i32;
+    let mut last_source = None;
+    let outcome = http_download_resumable(
+        &ResumableDownloadRequest {
+            urls: &urls,
+            dest: &partial_path,
+            maximum_bytes: MAX_INSTALLER_BYTES,
+            expected_bytes,
+            expected_sha256: &expected_sha256,
+            cancel: None,
+        },
+        |progress| {
+            let total = if progress.total > 0 {
+                progress.total
+            } else {
+                expected_bytes
+            };
+            let pct = progress
+                .received
                 .saturating_mul(100)
                 .checked_div(total)
                 .map_or(0, |percent| percent.min(99) as i32);
-            if progress != *last_progress {
-                *last_progress = progress;
-                snapshot.lock_recover().progress = progress;
+            if pct != last_progress || last_source != Some(progress.source) {
+                last_progress = pct;
+                last_source = Some(progress.source);
+                let speed_text = if progress.bytes_per_sec > 0 {
+                    format!(" · {}/s", format_byte_size(progress.bytes_per_sec))
+                } else {
+                    String::new()
+                };
+                let resume_note = if progress.resumed {
+                    "（断点续传）"
+                } else {
+                    ""
+                };
+                let mut state = snapshot.lock_recover();
+                state.progress = pct;
+                state.status = format!(
+                    "正在从 {} 下载{} v{}（{pct}%{speed_text}）…",
+                    progress.source.label(),
+                    resume_note,
+                    primary.version
+                );
+                let msg = format!("正在下载（{pct}%{speed_text}）");
+                match progress.source {
+                    ReleaseSource::Cnb => state.cnb_status = format!("CNB：{msg}"),
+                    ReleaseSource::Github => state.github_status = format!("GitHub：{msg}"),
+                }
+                drop(state);
                 notify_owner(owner);
             }
         },
-    )?;
-    if !sha256_matches(&actual, &expected) {
-        let _ = fs::remove_file(&partial_path);
-        return Err("安装包 SHA-256 校验失败".into());
+    )
+    .map_err(|error| vec![error.into_message()])?;
+
+    if let Err(error) = fs::rename(&partial_path, &installer_path).or_else(|_| {
+        let _ = fs::remove_file(&installer_path);
+        fs::rename(&partial_path, &installer_path)
+    }) {
+        return Err(vec![format!("无法完成更新文件保存：{error}")]);
+    }
+    if let Err(error) = fs::write(&checksum_path, checksum_bytes) {
+        return Err(vec![format!("无法保存校验记录：{error}")]);
     }
 
-    fs::rename(&partial_path, &installer_path)
-        .or_else(|_| {
-            let _ = fs::remove_file(&installer_path);
-            fs::rename(&partial_path, &installer_path)
-        })
-        .map_err(|error| format!("无法完成更新文件保存：{error}"))?;
-    fs::write(&checksum_path, checksum).map_err(|error| format!("无法保存校验记录：{error}"))?;
-    Ok(actual)
+    let winner = candidates
+        .iter()
+        .find(|candidate| candidate.source == outcome.source)
+        .unwrap_or(primary);
+    Ok((winner, outcome.sha256))
 }
 
 pub(super) fn parse_sha256(content: &[u8], expected_name: &str) -> Option<String> {

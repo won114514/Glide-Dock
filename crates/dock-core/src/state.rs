@@ -24,34 +24,18 @@ pub enum MenuIcon {
     Trash,
     /// Settings.
     Settings,
-    /// Reload configuration.
-    Refresh,
-    /// Reveal the configuration folder.
-    Edit,
     /// Quit the application.
     Power,
     /// Appearance / theme.
     Appearance,
     /// Dock layer.
     Layers,
-    /// Tips and tricks.
-    Tips,
     /// Check mark for a selected option.
     Check,
     /// No glyph, used to keep option columns aligned.
     Blank,
-    /// Desktop-only display.
-    Desktop,
-    /// Any-window display.
-    Window,
-    /// Maximized-window display.
-    Maximize,
     /// Start menu display.
     Start,
-    /// Search display.
-    Search,
-    /// Task view display.
-    TaskView,
     /// Visual separator insertion.
     Separator,
     /// Packaged / Store application grid.
@@ -71,16 +55,12 @@ pub enum MenuAction {
     Remove(u32),
     /// Open the settings window.
     OpenSettings,
-    /// Open the configuration folder.
-    OpenConfigDir,
     /// Add the built-in Windows Start menu widget.
     AddStartWidget,
     /// Add a visual separator.
     AddSeparator,
     /// Scan installed Store / packaged apps and add one.
     AddStoreApp,
-    /// Reload the configuration from disk.
-    ReloadConfig,
     /// Quit Glide-Dock.
     Quit,
     /// Follow the Windows app theme.
@@ -156,19 +136,6 @@ impl MenuEntry {
             danger: false,
             chevron: true,
             checked: false,
-        }
-    }
-
-    /// Creates an entry with a check mark in the icon column.
-    #[must_use]
-    pub fn checked(label: impl Into<String>, action: MenuAction) -> Self {
-        Self::Action {
-            label: label.into(),
-            action,
-            icon: MenuIcon::Check,
-            danger: false,
-            chevron: false,
-            checked: true,
         }
     }
 

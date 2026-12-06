@@ -2,13 +2,15 @@ export type Mode = 'install' | 'update' | 'uninstall';
 export type Scope = 'current-user' | 'all-users';
 export type Theme = 'system' | 'light' | 'dark';
 export type StartupMode = 'task' | 'run';
+export type RouteMode = 'smart' | 'cnb' | 'github';
 export type Page = 'location' | 'setup' | 'confirm';
 export type SetupSubPage = 'preferences' | 'apps' | 'fonts';
-export interface RecommendedApp { name: string; path: string; source: string }
-export interface FontOption { id: string; name: string; language: 'zh' | 'en' | 'both'; bundled?: boolean; installed?: boolean }
-export interface PreflightCheck { name: string; message: string; passed: boolean }
-export interface InstallRecord { scope: Scope; install_directory: string; version: string | null }
-export interface UpdateEligibility { allowed: boolean; title: string; message: string }
+interface RecommendedApp { name: string; path: string; source: string }
+export interface FontOption { id: string; name: string; language: 'zh' | 'en' | 'both'; bundled?: boolean; archive_bytes?: number }
+export interface FontCatalogResponse { fonts: FontOption[]; tag: string; source: string }
+interface PreflightCheck { name: string; message: string; passed: boolean }
+interface InstallRecord { scope: Scope; install_directory: string; version: string | null }
+interface UpdateEligibility { allowed: boolean; title: string; message: string }
 export interface SetupInfo {
   version: string;
   mode: Mode;
@@ -19,7 +21,6 @@ export interface SetupInfo {
   existing: InstallRecord | null;
   checks: PreflightCheck[];
   apps: RecommendedApp[];
-  fonts: FontOption[];
 }
 export interface DestinationCheck { valid: boolean; message: string; space: string }
 export interface OperationStatus { percent: number; message: string; phase: 'running' | 'complete' | 'failed'; warnings?: string[] }

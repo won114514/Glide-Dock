@@ -121,17 +121,6 @@ impl Color {
             channel(self.a, other.a),
         )
     }
-
-    /// Converts the color to floats in the `0.0..=1.0` range.
-    #[must_use]
-    pub fn to_floats(self) -> [f32; 4] {
-        [
-            f32::from(self.r) / 255.0,
-            f32::from(self.g) / 255.0,
-            f32::from(self.b) / 255.0,
-            f32::from(self.a) / 255.0,
-        ]
-    }
 }
 
 /// User facing accent color.
@@ -212,30 +201,20 @@ impl AccentColor {
 pub struct Palette {
     /// Which theme this palette belongs to.
     pub theme: ResolvedTheme,
-    /// Base tint color for live acrylic glass and borderless clear glass.
-    pub dock_glass_tint: Color,
     /// Visual separator color inside the dock.
     pub dock_separator: Color,
     /// Outer drop shadow.
     pub shadow: Color,
     /// Primary text.
     pub text: Color,
-    /// Secondary text.
-    pub text_dim: Color,
     /// Tertiary text / hints.
     pub text_faint: Color,
-    /// Hover overlay for icons.
-    pub hover: Color,
     /// Hover overlay for menu entries.
     pub menu_hover: Color,
-    /// Pressed overlay.
-    pub pressed: Color,
     /// Accent color (indicators, sliders, selection).
     pub accent: Color,
     /// Blue-violet accent used by glow, ripple and launch light effects.
     pub motion_accent: Color,
-    /// Running application indicator.
-    pub running: Color,
     /// Tooltip background.
     pub tooltip_bg: Color,
     /// Tooltip border.
@@ -266,10 +245,6 @@ pub struct Palette {
     pub separator: Color,
     /// Empty state dashed border.
     pub empty_border: Color,
-    /// Empty state glyph.
-    pub empty_glyph: Color,
-    /// Placeholder tile base color.
-    pub placeholder: Color,
     /// Error toast background.
     pub error_bg: Color,
     /// Error toast text.
@@ -291,18 +266,13 @@ impl Palette {
     pub fn dark() -> Self {
         Self {
             theme: ResolvedTheme::Dark,
-            dock_glass_tint: ResolvedTheme::Dark.glass_tint_base(),
             dock_separator: Color::rgba(255, 255, 255, 110),
             shadow: Color::rgba(0, 0, 0, 150),
             text: Color::rgba(245, 245, 248, 242),
-            text_dim: Color::rgba(178, 178, 188, 220),
             text_faint: Color::rgba(138, 138, 150, 190),
-            hover: Color::rgba(255, 255, 255, 18),
             menu_hover: Color::rgba(255, 255, 255, 22),
-            pressed: Color::rgba(255, 255, 255, 14),
             accent: Color::rgb(96, 205, 255),
             motion_accent: Color::rgb(96, 205, 255).mix(Color::rgb(167, 139, 250), 0.45),
-            running: Color::rgba(236, 236, 242, 235),
             tooltip_bg: Color::rgba(26, 26, 32, 250),
             tooltip_border: Color::rgba(255, 255, 255, 30),
             tooltip_text: Color::rgba(250, 250, 252, 248),
@@ -318,8 +288,6 @@ impl Palette {
             danger_hover_bg: Color::rgba(232, 68, 68, 46),
             separator: Color::rgba(255, 255, 255, 22),
             empty_border: Color::rgba(255, 255, 255, 34),
-            empty_glyph: Color::rgba(160, 160, 172, 210),
-            placeholder: Color::rgb(70, 70, 82),
             error_bg: Color::rgba(58, 28, 32, 252),
             error_text: Color::rgba(255, 214, 214, 250),
         }
@@ -330,18 +298,13 @@ impl Palette {
     pub fn light() -> Self {
         Self {
             theme: ResolvedTheme::Light,
-            dock_glass_tint: ResolvedTheme::Light.glass_tint_base(),
             dock_separator: Color::rgba(0, 0, 0, 110),
             shadow: Color::rgba(0, 0, 0, 64),
             text: Color::rgba(26, 26, 30, 246),
-            text_dim: Color::rgba(92, 92, 102, 230),
             text_faint: Color::rgba(128, 128, 138, 210),
-            hover: Color::rgba(0, 0, 0, 12),
             menu_hover: Color::rgba(0, 0, 0, 12),
-            pressed: Color::rgba(0, 0, 0, 10),
             accent: Color::rgb(0, 103, 192),
             motion_accent: Color::rgb(0, 103, 192).mix(Color::rgb(124, 58, 237), 0.40),
-            running: Color::rgba(30, 30, 34, 210),
             tooltip_bg: Color::rgba(252, 252, 255, 252),
             tooltip_border: Color::rgba(0, 0, 0, 22),
             tooltip_text: Color::rgba(24, 24, 28, 250),
@@ -357,8 +320,6 @@ impl Palette {
             danger_hover_bg: Color::rgba(214, 42, 42, 24),
             separator: Color::rgba(0, 0, 0, 20),
             empty_border: Color::rgba(0, 0, 0, 40),
-            empty_glyph: Color::rgba(90, 90, 100, 210),
-            placeholder: Color::rgb(210, 210, 218),
             error_bg: Color::rgba(255, 235, 235, 252),
             error_text: Color::rgba(160, 30, 30, 250),
         }

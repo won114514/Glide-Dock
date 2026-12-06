@@ -78,12 +78,6 @@ impl Size {
     pub fn is_empty(self) -> bool {
         self.width <= 0.0 || self.height <= 0.0
     }
-
-    /// Grows the size by `amount` on every side.
-    #[must_use]
-    pub fn outset(self, amount: f32) -> Self {
-        Self::new(self.width + 2.0 * amount, self.height + 2.0 * amount)
-    }
 }
 
 /// An axis-aligned rectangle.
@@ -175,15 +169,6 @@ impl Rect {
         point.x >= self.x && point.x < self.right() && point.y >= self.y && point.y < self.bottom()
     }
 
-    /// Returns `true` when the two rectangles overlap.
-    #[must_use]
-    pub fn intersects(self, other: Self) -> bool {
-        self.x < other.right()
-            && other.x < self.right()
-            && self.y < other.bottom()
-            && other.y < self.bottom()
-    }
-
     /// Grows the rectangle by `amount` on every side (negative shrinks).
     #[must_use]
     pub fn inset(self, amount: f32) -> Self {
@@ -207,24 +192,9 @@ impl Rect {
         self.translate(center_x - self.center().x, 0.0)
     }
 
-    /// Sets the bottom edge while keeping the size.
-    #[must_use]
-    pub fn with_bottom(self, bottom: f32) -> Self {
-        self.translate(0.0, bottom - self.bottom())
-    }
-
-    /// Smallest rectangle containing both inputs.
-    #[must_use]
-    pub fn union(self, other: Self) -> Self {
-        let left = self.x.min(other.x);
-        let top = self.y.min(other.y);
-        let right = self.right().max(other.right());
-        let bottom = self.bottom().max(other.bottom());
-        Self::from_ltrb(left, top, right, bottom)
-    }
-
     /// Moves the rectangle horizontally so it lies inside `bounds` when
     /// possible. Rectangles wider than the bounds are centered.
+    #[cfg(test)]
     #[must_use]
     pub fn clamp_x(self, min_x: f32, max_x: f32) -> Self {
         let width = self.width;
@@ -278,13 +248,6 @@ pub fn lerp(a: f32, b: f32, t: f32) -> f32 {
 pub fn smoothstep(t: f32) -> f32 {
     let t = clamp01(t);
     t * t * (3.0 - 2.0 * t)
-}
-
-/// Hermite `ease-out` easing used for fades.
-#[must_use]
-pub fn ease_out_cubic(t: f32) -> f32 {
-    let t = clamp01(t);
-    1.0 - (1.0 - t).powi(3)
 }
 
 #[cfg(test)]

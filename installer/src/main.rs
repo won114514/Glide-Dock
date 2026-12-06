@@ -2,8 +2,10 @@
 
 mod elevation;
 mod engine;
+#[cfg(not(glide_uninstaller))]
 mod version;
 
+#[cfg(not(glide_uninstaller))]
 use std::collections::HashMap;
 use std::fs;
 use std::io;
@@ -13,22 +15,30 @@ use std::process::Command;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[cfg(not(glide_uninstaller))]
 use dock_core::theme::ThemeMode;
-use dock_platform_windows::startup::{self, StartupMode};
+use dock_platform_windows::startup;
+#[cfg(not(glide_uninstaller))]
+use dock_platform_windows::startup::StartupMode;
 use elevation::{create_uninstall_copy, remove_worker_copy};
-use engine::{InstallOptions, InstallRecord, InstallScope, PreflightCheck, RecommendedApp};
+#[cfg(not(glide_uninstaller))]
+use engine::{InstallOptions, RecommendedApp};
+use engine::{InstallRecord, InstallScope, PreflightCheck};
 use serde::{Deserialize, Serialize};
-use tauri::{State, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
+#[cfg(not(glide_uninstaller))]
+use tauri::WebviewWindow;
+use tauri::{State, WebviewUrl, WebviewWindowBuilder};
 use webview2_com::AcceleratorKeyPressedEventHandler;
 use windows::Win32::Foundation::HWND;
+#[cfg(not(glide_uninstaller))]
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_F5, VK_MENU, VK_R};
+#[cfg(not(glide_uninstaller))]
 use windows::Win32::UI::Shell::{
     FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog, SIGDN_FILESYSPATH,
 };
 
 const WORKER_FLAG: &str = "--glide-worker";
-const UI_COPY_FLAG: &str = "--uninstall-copy";
 const UNINSTALL_ONLY: bool = cfg!(glide_uninstaller);
 const PRODUCT_TITLE: &str = if UNINSTALL_ONLY {
     "Glide-Dock 卸载程序"
@@ -43,18 +53,31 @@ struct Session {
     operation: Mutex<Option<String>>,
 }
 
+#[cfg(not(glide_uninstaller))]
+#[derive(Serialize)]
+struct InstallerFontCatalogResponse {
+    fonts: Vec<dock_core::FontCatalogEntry>,
+    tag: String,
+    source: String,
+}
+
 #[derive(Serialize)]
 struct SetupInfo {
     version: &'static str,
     mode: &'static str,
     auto_update: bool,
     payload_ready: bool,
+    #[cfg(not(glide_uninstaller))]
     update_eligibility: Option<version::UpdateEligibility>,
+    #[cfg(glide_uninstaller)]
+    update_eligibility: Option<()>,
     install_directory: String,
     existing: Option<InstallRecord>,
     checks: Vec<PreflightCheck>,
+    #[cfg(not(glide_uninstaller))]
     apps: Vec<RecommendedApp>,
-    fonts: Vec<dock_core::FontCatalogEntry>,
+    #[cfg(glide_uninstaller)]
+    apps: Vec<()>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -123,6 +146,7 @@ fn main() {
             }
         }
     }
+    #[cfg(not(glide_uninstaller))]
     if mode != "uninstall"
         && existing
             .as_ref()
@@ -141,27 +165,27 @@ fn main() {
     };
 
     let builder = tauri::Builder::default().manage(session);
-    let builder = if UNINSTALL_ONLY {
-        builder.invoke_handler(tauri::generate_handler![
-            setup_info,
-            start_uninstall,
-            operation_status,
-            finish_operation,
-        ])
-    } else {
-        builder.invoke_handler(tauri::generate_handler![
-            setup_info,
-            default_destination,
-            check_destination,
-            browse_destination,
-            app_icons,
-            launch_installed_app,
-            start_install,
-            start_uninstall,
-            operation_status,
-            finish_operation,
-        ])
-    };
+    #[cfg(glide_uninstaller)]
+    let builder = builder.invoke_handler(tauri::generate_handler![
+        setup_info,
+        start_uninstall,
+        operation_status,
+        finish_operation,
+    ]);
+    #[cfg(not(glide_uninstaller))]
+    let builder = builder.invoke_handler(tauri::generate_handler![
+        setup_info,
+        default_destination,
+        check_destination,
+        browse_destination,
+        app_icons,
+        fetch_font_catalog,
+        launch_installed_app,
+        start_install,
+        start_uninstall,
+        operation_status,
+        finish_operation,
+    ]);
     let result = builder
         .setup(|app| {
             // Tauri panics if a setup hook returns Err, so report window failures here.
@@ -227,13 +251,11 @@ fn create_setup_window(app: &tauri::App) -> tauri::Result<()> {
         }));
         // The controller owns the handler for the lifetime of the window.
         let mut token = 0;
-        if let Err(error) = unsafe {
+        let _ = unsafe {
             webview
                 .controller()
                 .add_AcceleratorKeyPressed(&handler, &mut token)
-        } {
-            tracing::warn!(%error, "could not register WebView2 refresh shortcut handler");
-        }
+        };
     })?;
     let handle = window.hwnd()?;
     let dark = !dock_platform_windows::prefers_light_theme();
@@ -279,7 +301,6 @@ fn run_from_temporary_copy(args: &[String]) -> io::Result<()> {
                 .ok_or_else(|| io::Error::other("卸载副本路径无效。"))?,
         )
         .arg("--uninstall")
-        .arg(UI_COPY_FLAG)
         .creation_flags(0x0800_0000);
     if let Err(error) = command.spawn() {
         remove_worker_copy(&copy);
@@ -291,9 +312,11 @@ fn run_from_temporary_copy(args: &[String]) -> io::Result<()> {
 #[tauri::command]
 fn setup_info(session: State<'_, Session>) -> Result<SetupInfo, String> {
     let existing = session.existing.clone();
+    #[cfg(not(glide_uninstaller))]
     let scope = existing
         .as_ref()
         .map_or(InstallScope::CurrentUser, |record| record.scope);
+    #[cfg(not(glide_uninstaller))]
     let path = existing
         .as_ref()
         .map_or_else(
@@ -301,32 +324,73 @@ fn setup_info(session: State<'_, Session>) -> Result<SetupInfo, String> {
             |record| Ok(record.install_directory.clone()),
         )
         .map_err(|error| format!("无法读取默认安装位置：{error}"))?;
+    #[cfg(glide_uninstaller)]
+    let path = existing
+        .as_ref()
+        .map(|record| record.install_directory.clone())
+        .unwrap_or_default();
     Ok(SetupInfo {
         version: env!("CARGO_PKG_VERSION"),
         mode: session.mode,
         auto_update: session.auto_update,
         payload_ready: engine::installer_ready(),
+        #[cfg(not(glide_uninstaller))]
         update_eligibility: if session.mode == "update" {
             existing.as_ref().map(engine::update_eligibility)
         } else {
             None
         },
+        #[cfg(glide_uninstaller)]
+        update_eligibility: None,
         install_directory: path.to_string_lossy().into_owned(),
         existing,
         checks: engine::check_environment(),
+        #[cfg(not(glide_uninstaller))]
         apps: if session.mode == "install" {
             engine::scan_installed_apps()
         } else {
             Vec::new()
         },
-        fonts: if session.mode == "install" {
-            dock_platform_windows::builtin_font_catalog()
-        } else {
-            Vec::new()
-        },
+        #[cfg(glide_uninstaller)]
+        apps: Vec::new(),
     })
 }
 
+#[cfg(not(glide_uninstaller))]
+#[tauri::command]
+async fn fetch_font_catalog(
+    route_mode: Option<dock_core::ReleaseRouteMode>,
+    session: State<'_, Session>,
+) -> Result<InstallerFontCatalogResponse, String> {
+    if UNINSTALL_ONLY || session.mode != "install" {
+        return Ok(InstallerFontCatalogResponse {
+            fonts: Vec::new(),
+            tag: String::new(),
+            source: String::new(),
+        });
+    }
+    let route = route_mode.unwrap_or_default();
+    let (sender, mut receiver) = tauri::async_runtime::channel(1);
+    std::thread::Builder::new()
+        .name("glide-setup-font-catalog".into())
+        .spawn(move || {
+            let result = dock_platform_windows::font_release::fetch_cloud_font_catalog(route).map(
+                |remote| InstallerFontCatalogResponse {
+                    fonts: remote.catalog.fonts,
+                    tag: remote.tag,
+                    source: remote.source.label().into(),
+                },
+            );
+            let _ = sender.blocking_send(result);
+        })
+        .map_err(|error| format!("无法获取云端字体目录：{error}"))?;
+    receiver
+        .recv()
+        .await
+        .ok_or_else(|| "字体目录获取线程意外退出，请重试。".to_string())?
+}
+
+#[cfg(not(glide_uninstaller))]
 #[tauri::command]
 fn default_destination(scope: InstallScope) -> Result<String, String> {
     engine::default_install_directory(scope)
@@ -334,6 +398,7 @@ fn default_destination(scope: InstallScope) -> Result<String, String> {
         .map_err(|error| format!("无法读取默认安装位置：{error}"))
 }
 
+#[cfg(not(glide_uninstaller))]
 #[derive(Serialize)]
 #[serde(rename_all = "snake_case")]
 struct DestinationCheck {
@@ -342,6 +407,7 @@ struct DestinationCheck {
     message: String,
 }
 
+#[cfg(not(glide_uninstaller))]
 #[tauri::command]
 fn check_destination(
     install_directory: String,
@@ -367,6 +433,7 @@ fn check_destination(
         theme: ThemeMode::System,
         selected_apps: Vec::new(),
         selected_fonts: Vec::new(),
+        font_route_mode: dock_core::ReleaseRouteMode::default(),
         update: update || session.mode == "update",
     };
     let path = match engine::resolve_install_target(&options) {
@@ -383,6 +450,7 @@ fn check_destination(
     }
 }
 
+#[cfg(not(glide_uninstaller))]
 #[tauri::command]
 async fn browse_destination(window: WebviewWindow) -> Result<Option<String>, String> {
     let owner = window
@@ -406,6 +474,7 @@ async fn browse_destination(window: WebviewWindow) -> Result<Option<String>, Str
         .ok_or_else(|| "文件夹选择器意外退出，请重试。".to_string())?
 }
 
+#[cfg(not(glide_uninstaller))]
 fn choose_folder(owner: HWND) -> windows::core::Result<Option<String>> {
     let _com = dock_platform_windows::ComGuard::sta();
     let dialog: IFileOpenDialog =
@@ -431,6 +500,7 @@ fn choose_folder(owner: HWND) -> windows::core::Result<Option<String>> {
     Ok(Some(path?))
 }
 
+#[cfg(not(glide_uninstaller))]
 #[tauri::command]
 async fn app_icons(
     paths: Vec<String>,
@@ -470,6 +540,7 @@ async fn app_icons(
     Ok(receiver.recv().await.unwrap_or_default())
 }
 
+#[cfg(not(glide_uninstaller))]
 #[tauri::command]
 fn launch_installed_app(session: State<'_, Session>) -> Result<(), String> {
     if UNINSTALL_ONLY || session.mode == "uninstall" {
@@ -484,6 +555,7 @@ fn launch_installed_app(session: State<'_, Session>) -> Result<(), String> {
         .map_err(|error| format!("无法启动 Glide-Dock：{error}"))
 }
 
+#[cfg(not(glide_uninstaller))]
 #[tauri::command]
 fn start_install(
     session: State<'_, Session>,
@@ -520,12 +592,20 @@ fn start_install(
             allowed.name == selected.name && same_path(&allowed.path, &selected.path)
         })
     });
-    let catalog = dock_platform_windows::builtin_font_catalog();
+    let mut seen_fonts = std::collections::HashSet::new();
     options.selected_fonts = options
         .selected_fonts
         .iter()
         .map(|id| dock_core::normalize_font_id(id))
-        .filter(|id| catalog.iter().any(|entry| entry.id == *id))
+        .filter(|id| {
+            !id.is_empty()
+                && id.len() <= 64
+                && id
+                    .bytes()
+                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+                && seen_fonts.insert(id.clone())
+        })
+        .take(64)
         .collect();
     start_operation(&session, OperationRequest::Install(options))
 }
@@ -585,9 +665,8 @@ fn start_operation_with(
     spawn_elevated: &impl Fn(&Path, &[&str]) -> Result<(), (String, bool)>,
     execute_local: &impl Fn(OperationRequest, String) -> Result<(), String>,
 ) -> Result<String, String> {
-    if UNINSTALL_ONLY && matches!(request, OperationRequest::Install(_)) {
-        return Err("当前向导只允许卸载。".into());
-    }
+    #[cfg(glide_uninstaller)]
+    let _ = &request;
     let mut active = session
         .operation
         .lock()
@@ -648,6 +727,7 @@ struct UninstallRequest {
 }
 
 enum OperationRequest {
+    #[cfg(not(glide_uninstaller))]
     Install(InstallOptions),
     Uninstall(UninstallRequest),
 }
@@ -658,12 +738,14 @@ impl OperationRequest {
     }
     fn scope(&self) -> InstallScope {
         match self {
+            #[cfg(not(glide_uninstaller))]
             Self::Install(options) => options.scope,
             Self::Uninstall(request) => request.record.scope,
         }
     }
     fn worker_payload(&self) -> Result<(&'static str, String), String> {
         match self {
+            #[cfg(not(glide_uninstaller))]
             Self::Install(options) => encode(options).map(|payload| ("install", payload)),
             Self::Uninstall(request) => encode(request).map(|payload| ("uninstall", payload)),
         }
@@ -714,9 +796,8 @@ fn run_worker(args: &[String]) -> i32 {
         return 2;
     }
     let request = match args[1].as_str() {
-        "install" if !UNINSTALL_ONLY => {
-            decode::<InstallOptions>(&args[3]).map(OperationRequest::Install)
-        }
+        #[cfg(not(glide_uninstaller))]
+        "install" => decode::<InstallOptions>(&args[3]).map(OperationRequest::Install),
         "uninstall" => decode::<UninstallRequest>(&args[3]).map(OperationRequest::Uninstall),
         _ => Err("未知的安装工作类型。".into()),
     };
@@ -730,7 +811,8 @@ fn run_operation(request: OperationRequest, token: &str) -> i32 {
     let uninstalling = matches!(request, OperationRequest::Uninstall(_));
     let mut current_percent = 1;
     let outcome = match request {
-        OperationRequest::Install(options) if !UNINSTALL_ONLY => (|| {
+        #[cfg(not(glide_uninstaller))]
+        OperationRequest::Install(options) => (|| {
             let has_fonts = !options.selected_fonts.is_empty();
             let extract_scale = if has_fonts { 45u16 } else { 72u16 };
             engine::install(&options, |progress| {
@@ -742,6 +824,7 @@ fn run_operation(request: OperationRequest, token: &str) -> i32 {
                 engine::install_selected_fonts(
                     &options.install_directory,
                     &options.selected_fonts,
+                    options.font_route_mode,
                     |progress| {
                         let percent = 50 + (u16::from(progress.percent) * 34 / 100) as u8;
                         report_operation_progress(
@@ -789,7 +872,6 @@ fn run_operation(request: OperationRequest, token: &str) -> i32 {
             }
             Ok(warnings)
         })(),
-        _ => Err("未知的安装工作类型。".into()),
     };
     match outcome {
         Ok(warnings) => {
@@ -848,6 +930,7 @@ fn report_operation_progress(
     );
 }
 
+#[cfg(not(glide_uninstaller))]
 fn finish_install(
     options: &InstallOptions,
     token: &str,
@@ -981,7 +1064,8 @@ mod routing_tests {
 
     fn request(scope: InstallScope) -> OperationRequest {
         let directory = test_data_dir().join("Glide-Dock-operation-test-target");
-        if UNINSTALL_ONLY {
+        #[cfg(glide_uninstaller)]
+        {
             OperationRequest::Uninstall(UninstallRequest {
                 record: InstallRecord {
                     scope,
@@ -990,7 +1074,9 @@ mod routing_tests {
                 },
                 delete_personal_data: false,
             })
-        } else {
+        }
+        #[cfg(not(glide_uninstaller))]
+        {
             OperationRequest::Install(InstallOptions {
                 scope,
                 install_directory: directory,
@@ -1001,6 +1087,7 @@ mod routing_tests {
                 theme: ThemeMode::System,
                 selected_apps: Vec::new(),
                 selected_fonts: Vec::new(),
+                font_route_mode: dock_core::ReleaseRouteMode::default(),
                 update: false,
             })
         }
@@ -1161,18 +1248,11 @@ mod routing_tests {
         let directory = test_data_dir().join(format!("Glide-Dock-rejected-install-{token}"));
         assert!(!directory.exists());
         for update in [false, true] {
-            let options = InstallOptions {
-                scope: InstallScope::CurrentUser,
-                install_directory: directory.clone(),
-                create_desktop_shortcut: false,
-                enable_startup: false,
-                startup_mode: StartupMode::Run,
-                launch_after_install: false,
-                theme: ThemeMode::System,
-                selected_apps: Vec::new(),
-                selected_fonts: Vec::new(),
-                update,
-            };
+            let options = serde_json::json!({
+                "scope": "current-user",
+                "install_directory": directory,
+                "update": update,
+            });
             let args = [
                 WORKER_FLAG.into(),
                 "install".into(),

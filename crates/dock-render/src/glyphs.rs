@@ -18,34 +18,18 @@ pub enum MenuGlyph {
     Trash,
     /// Sliders.
     Settings,
-    /// Rotating arrow.
-    Refresh,
-    /// Pencil.
-    Edit,
     /// Power symbol.
     Power,
     /// Color palette.
     Appearance,
     /// Stacked layers.
     Layers,
-    /// Light bulb.
-    Tips,
     /// Check mark.
     Check,
     /// Empty icon slot.
     Blank,
-    /// Desktop monitor.
-    Desktop,
-    /// Window.
-    Window,
-    /// Maximize arrow.
-    Maximize,
     /// Start grid.
     Start,
-    /// Search.
-    Search,
-    /// Task view.
-    TaskView,
     /// Vertical separator insertion.
     Separator,
     /// Packaged / Store app grid.
@@ -203,40 +187,6 @@ pub fn menu_glyph(pixmap: &mut Pixmap, kind: MenuGlyph, box_rect: Rect, glyph_co
                 filled_circle(pixmap, p(knob, y), 1.65 * scale, glyph_color);
             }
         }
-        MenuGlyph::Refresh => {
-            let start = -0.35 * std::f32::consts::PI;
-            let end = 1.35 * std::f32::consts::PI;
-            round_arc(pixmap, p(8.0, 8.0), 4.9 * scale, start, end, w, glyph_color);
-            let tip = p(8.0 + 4.9 * end.cos(), 8.0 + 4.9 * end.sin());
-            round_polyline(
-                pixmap,
-                &[
-                    (tip.0 - 2.3 * scale, tip.1 - 0.5 * scale),
-                    tip,
-                    (tip.0 - 0.4 * scale, tip.1 - 2.4 * scale),
-                ],
-                w,
-                glyph_color,
-            );
-        }
-        MenuGlyph::Edit => {
-            let mut builder = PathBuilder::new();
-            let pts = [
-                p(3.2, 12.8),
-                p(3.7, 10.2),
-                p(10.8, 3.1),
-                p(12.9, 5.2),
-                p(5.8, 12.3),
-            ];
-            builder.move_to(pts[0].0, pts[0].1);
-            for pt in &pts[1..] {
-                builder.line_to(pt.0, pt.1);
-            }
-            builder.close();
-            if let Some(path) = builder.finish() {
-                stroke_round_path(pixmap, &path, w, glyph_color);
-            }
-        }
         MenuGlyph::Power => {
             round_arc(
                 pixmap,
@@ -283,22 +233,6 @@ pub fn menu_glyph(pixmap: &mut Pixmap, kind: MenuGlyph, box_rect: Rect, glyph_co
                 glyph_color,
             );
         }
-        MenuGlyph::Tips => {
-            round_arc(
-                pixmap,
-                p(8.0, 6.8),
-                3.8 * scale,
-                0.0,
-                std::f32::consts::TAU,
-                w,
-                glyph_color,
-            );
-            round_polyline(pixmap, &[p(6.2, 11.2), p(9.8, 11.2)], w, glyph_color);
-            round_polyline(pixmap, &[p(6.8, 13.0), p(9.2, 13.0)], w, glyph_color);
-            round_polyline(pixmap, &[p(8.0, 1.4), p(8.0, 2.2)], w, glyph_color);
-            round_polyline(pixmap, &[p(3.2, 3.2), p(3.8, 3.8)], w, glyph_color);
-            round_polyline(pixmap, &[p(12.8, 3.2), p(12.2, 3.8)], w, glyph_color);
-        }
         MenuGlyph::Check => {
             round_polyline(
                 pixmap,
@@ -308,50 +242,6 @@ pub fn menu_glyph(pixmap: &mut Pixmap, kind: MenuGlyph, box_rect: Rect, glyph_co
             );
         }
         MenuGlyph::Blank => {}
-        MenuGlyph::Desktop => {
-            if let Some(path) = rounded_rect_path(
-                Rect::new(
-                    ox + 2.6 * scale,
-                    oy + 3.2 * scale,
-                    10.8 * scale,
-                    7.6 * scale,
-                ),
-                1.4 * scale,
-            ) {
-                stroke_round_path(pixmap, &path, w, glyph_color);
-            }
-            round_polyline(pixmap, &[p(8.0, 10.8), p(8.0, 13.0)], w, glyph_color);
-            round_polyline(pixmap, &[p(5.6, 13.0), p(10.4, 13.0)], w, glyph_color);
-        }
-        MenuGlyph::Window => {
-            if let Some(path) = rounded_rect_path(
-                Rect::new(
-                    ox + 2.8 * scale,
-                    oy + 3.6 * scale,
-                    10.4 * scale,
-                    8.8 * scale,
-                ),
-                1.4 * scale,
-            ) {
-                stroke_round_path(pixmap, &path, w, glyph_color);
-            }
-            round_polyline(pixmap, &[p(3.0, 6.6), p(13.0, 6.6)], w, glyph_color);
-        }
-        MenuGlyph::Maximize => {
-            round_polyline(
-                pixmap,
-                &[p(9.0, 3.0), p(13.0, 3.0), p(13.0, 7.0)],
-                w,
-                glyph_color,
-            );
-            round_polyline(
-                pixmap,
-                &[p(7.0, 13.0), p(3.0, 13.0), p(3.0, 9.0)],
-                w,
-                glyph_color,
-            );
-            round_polyline(pixmap, &[p(3.2, 12.8), p(12.8, 3.2)], w, glyph_color);
-        }
         MenuGlyph::Start => {
             for (x, y) in [(3.0, 3.0), (8.8, 3.0), (3.0, 8.8), (8.8, 8.8)] {
                 if let Some(path) = rounded_rect_path(
@@ -361,32 +251,6 @@ pub fn menu_glyph(pixmap: &mut Pixmap, kind: MenuGlyph, box_rect: Rect, glyph_co
                     stroke_round_path(pixmap, &path, w * 0.9, glyph_color);
                 }
             }
-        }
-        MenuGlyph::Search => {
-            round_arc(
-                pixmap,
-                p(7.1, 7.1),
-                3.9 * scale,
-                0.0,
-                std::f32::consts::TAU,
-                w,
-                glyph_color,
-            );
-            round_polyline(pixmap, &[p(10.0, 10.0), p(13.1, 13.1)], w, glyph_color);
-        }
-        MenuGlyph::TaskView => {
-            if let Some(path) = rounded_rect_path(
-                Rect::new(ox + 2.8 * scale, oy + 5.2 * scale, 7.8 * scale, 7.4 * scale),
-                1.2 * scale,
-            ) {
-                stroke_round_path(pixmap, &path, w, glyph_color);
-            }
-            round_polyline(
-                pixmap,
-                &[p(5.8, 3.0), p(12.6, 3.0), p(13.2, 3.6), p(13.2, 10.2)],
-                w,
-                glyph_color,
-            );
         }
         MenuGlyph::Separator => {
             round_polyline(pixmap, &[p(8.0, 2.6), p(8.0, 13.4)], w * 1.15, glyph_color);

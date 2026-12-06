@@ -20,17 +20,17 @@ pub mod state;
 pub mod sync;
 pub mod theme;
 
-pub use animation::{ScalarSpring, Spring, SpringSet};
-pub use events::{DockCommand, DockEvent};
+pub use animation::{ScalarSpring, Spring};
+pub use events::DockCommand;
 pub use fonts::{
-    BUILTIN_FONT_CATALOG_JSON, DEFAULT_BUNDLED_FONT_ID, FOLLOW_ZH_FONT_ID, FontCatalogEntry,
-    FontLanguage, FontReleaseAsset, FontReleaseManifest, SYSTEM_FONT_ID, normalize_en_font_id,
+    CloudFontCatalog, DEFAULT_BUNDLED_FONT_ID, FOLLOW_ZH_FONT_ID, FontCatalogEntry, FontLanguage,
+    InstalledFontSidecar, SYSTEM_FONT_ID, format_byte_size, normalize_en_font_id,
     normalize_font_id,
 };
 pub use geometry::{Point, Rect, Size};
 pub use layout::{
-    DockGeometry, FrameLayout, Metrics, insertion_index, insertion_index_excluding, insertion_x,
-    insertion_x_excluding, target_scales, tooltip_rect,
+    DockGeometry, FrameLayout, Metrics, insertion_index, insertion_index_excluding,
+    insertion_x_excluding, tooltip_rect,
 };
 pub use models::{
     Appearance, Behavior, CONFIG_VERSION, DockConfig, DockFont, DockItem, DockLayer, DockPosition,

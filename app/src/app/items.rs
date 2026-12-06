@@ -40,30 +40,7 @@ impl DockApp {
                 self.activate(id);
             }
             DockCommand::OpenItemLocation { id } => self.open_item_location(id),
-            DockCommand::SetHovered(index) => {
-                self.state.hovered = index;
-                self.motion
-                    .set_pointer(self.now(), self.state.cursor, index);
-                self.animate();
-            }
-            DockCommand::PointerDown(point) => self.on_left_down(point),
-            DockCommand::PointerUp(point) => self.on_left_up(point),
-            DockCommand::PointerMove(point) => {
-                self.state.cursor = Some(point);
-                self.motion
-                    .set_pointer(self.now(), Some(point), self.state.hovered);
-                self.animate();
-            }
             DockCommand::OpenMenu { target, at } => self.open_menu(target, at),
-            DockCommand::CloseMenu => self.close_menu(),
-            DockCommand::ReloadConfig => {
-                self.reload_config();
-            }
-            DockCommand::RefreshItems => {
-                self.refresh_all_icons();
-                self.animate();
-            }
-            DockCommand::Shutdown => self.quit(),
         }
     }
 

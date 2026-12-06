@@ -4,7 +4,7 @@ export interface SmoothProgressState {
   completing: boolean;
 }
 
-export interface SmoothStepOptions {
+interface SmoothStepOptions {
   hasToken: boolean;
   reducedMotion: boolean;
 }

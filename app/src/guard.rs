@@ -10,12 +10,18 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use dock_platform_windows::{SingleInstance, SingleInstanceOutcome};
-use windows::Win32::Foundation::{CloseHandle, HANDLE};
-use windows::Win32::System::Threading::{
-    GetExitCodeProcess, INFINITE, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
-    PROCESS_SYNCHRONIZE, WaitForSingleObject,
+use dock_platform_windows::{
+    GUARD_STOP_EVENT, SETUP_OPERATION_MUTEX, SingleInstance, SingleInstanceOutcome, wide,
 };
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+};
+use windows::Win32::System::Threading::{
+    CreateEventW, GetExitCodeProcess, INFINITE, OpenMutexW, OpenProcess,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, WaitForMultipleObjects,
+    WaitForSingleObject,
+};
+use windows::core::PCWSTR;
 
 const GUARD_MUTEX: &str = "Local\\Glide-Dock.Guard";
 const GUARD_ENV: &str = "GLIDE_DOCK_GUARDED";
@@ -78,12 +84,39 @@ pub fn run(
         }
     };
 
+    let stop_signal = GuardStopSignal::create_named(GUARD_STOP_EVENT);
+    if stop_signal
+        .as_ref()
+        .is_some_and(GuardStopSignal::is_signaled)
+        || setup_operation_in_progress()
+    {
+        tracing::info!("setup stop signal active; guard stopping before wait");
+        return Ok(());
+    }
+
     let mut pid = dock_pid.ok_or("guard requires --guard-pid")?;
     let config = config.map(absolute_path).transpose()?;
     let mut policy = RestartPolicy::new(Instant::now());
     loop {
         dock_platform_windows::trim_working_set();
-        let code = wait_for_process(pid)?;
+        let code = match wait_for_process(pid, stop_signal.as_ref())? {
+            WaitOutcome::StopRequested => {
+                tracing::info!(pid, "setup stop signal received; guard stopping");
+                return Ok(());
+            }
+            WaitOutcome::Exited(code) => code,
+        };
+        if stop_signal
+            .as_ref()
+            .is_some_and(GuardStopSignal::is_signaled)
+            || setup_operation_in_progress()
+        {
+            tracing::info!(
+                pid,
+                "setup operation detected after dock exit; guard stopping"
+            );
+            return Ok(());
+        }
         let decision = policy.decide(code, Instant::now());
         let delay = match decision {
             RestartDecision::StopNormally => {
@@ -107,13 +140,89 @@ pub fn run(
             delay_seconds = delay.as_secs(),
             "dock exited unexpectedly"
         );
-        std::thread::sleep(delay);
+        let interrupted = match stop_signal.as_ref() {
+            Some(signal) => signal.wait_timeout(delay),
+            None => {
+                std::thread::sleep(delay);
+                false
+            }
+        };
+        if interrupted || setup_operation_in_progress() {
+            tracing::info!("setup stop signal received during backoff; guard stopping");
+            return Ok(());
+        }
         let child = spawn_dock(config.as_deref(), autostart)?;
         pid = child.id();
         policy.record_restart(Instant::now());
         tracing::info!(pid, "guard restarted dock");
         // Dropping the Child handle does not terminate the process on Windows.
         drop(child);
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WaitOutcome {
+    Exited(u32),
+    StopRequested,
+}
+
+struct GuardStopSignal(HANDLE);
+
+impl GuardStopSignal {
+    fn create_named(name: &str) -> Option<Self> {
+        let wide_name = wide(name);
+        let handle = unsafe { CreateEventW(None, true, false, PCWSTR(wide_name.as_ptr())) };
+        match handle {
+            Ok(event) => {
+                // Preserve signaled state if Setup created/signaled the event first.
+                let _already_exists = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
+                Some(Self(event))
+            }
+            Err(error) => {
+                tracing::warn!(%error, name, "guard stop event unavailable");
+                None
+            }
+        }
+    }
+
+    fn is_signaled(&self) -> bool {
+        unsafe { WaitForSingleObject(self.0, 0) == WAIT_OBJECT_0 }
+    }
+
+    fn wait_timeout(&self, duration: Duration) -> bool {
+        let millis = duration.as_millis().min(u128::from(u32::MAX - 1)) as u32;
+        let wait = unsafe { WaitForSingleObject(self.0, millis) };
+        if wait == WAIT_OBJECT_0 {
+            true
+        } else {
+            debug_assert!(wait == WAIT_TIMEOUT || wait == WAIT_OBJECT_0);
+            false
+        }
+    }
+}
+
+impl Drop for GuardStopSignal {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
+fn setup_operation_in_progress() -> bool {
+    let wide_name = wide(SETUP_OPERATION_MUTEX);
+    match unsafe {
+        OpenMutexW(
+            windows::Win32::System::Threading::SYNCHRONIZATION_ACCESS_RIGHTS(PROCESS_SYNCHRONIZE.0),
+            false,
+            PCWSTR(wide_name.as_ptr()),
+        )
+    } {
+        Ok(handle) => {
+            let _guard = ProcessHandle(handle);
+            true
+        }
+        Err(_) => false,
     }
 }
 
@@ -195,7 +304,13 @@ fn spawn_dock(config: Option<&Path>, autostart: bool) -> std::io::Result<std::pr
     command.spawn()
 }
 
-fn wait_for_process(pid: u32) -> Result<u32, Box<dyn std::error::Error>> {
+fn wait_for_process(
+    pid: u32,
+    stop_signal: Option<&GuardStopSignal>,
+) -> Result<WaitOutcome, Box<dyn std::error::Error>> {
+    if stop_signal.is_some_and(GuardStopSignal::is_signaled) || setup_operation_in_progress() {
+        return Ok(WaitOutcome::StopRequested);
+    }
     let handle = unsafe {
         OpenProcess(
             PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
@@ -205,16 +320,27 @@ fn wait_for_process(pid: u32) -> Result<u32, Box<dyn std::error::Error>> {
     }
     .map_err(|error| format!("OpenProcess({pid}) failed: {error}"))?;
     let _handle = ProcessHandle(handle);
-    let wait = unsafe { WaitForSingleObject(handle, INFINITE) };
-    if wait != windows::Win32::Foundation::WAIT_OBJECT_0 {
-        return Err(format!("WaitForSingleObject({pid}) returned {wait:?}").into());
+    if let Some(signal) = stop_signal {
+        let handles = [handle, signal.0];
+        let wait = unsafe { WaitForMultipleObjects(&handles, false, INFINITE) };
+        if wait.0 == WAIT_OBJECT_0.0 + 1 {
+            return Ok(WaitOutcome::StopRequested);
+        }
+        if wait != WAIT_OBJECT_0 {
+            return Err(format!("WaitForMultipleObjects({pid}) returned {wait:?}").into());
+        }
+    } else {
+        let wait = unsafe { WaitForSingleObject(handle, INFINITE) };
+        if wait != WAIT_OBJECT_0 {
+            return Err(format!("WaitForSingleObject({pid}) returned {wait:?}").into());
+        }
     }
     let mut code = 0u32;
     unsafe {
         GetExitCodeProcess(handle, &mut code)
             .map_err(|error| format!("GetExitCodeProcess({pid}) failed: {error}"))?;
     }
-    Ok(code)
+    Ok(WaitOutcome::Exited(code))
 }
 
 fn absolute_path(path: &Path) -> std::io::Result<PathBuf> {
@@ -320,5 +446,29 @@ mod tests {
             RestartDecision::RestartAfter(RESTART_DELAYS[0])
         );
         assert_eq!(policy.restart_count_in_window(stable_exit), 0);
+    }
+
+    #[test]
+    fn stop_signal_interrupts_wait_and_reports_signaled() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        use windows::Win32::System::Threading::SetEvent;
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let name = format!(
+            "Local\\Glide-Dock.Guard.StopTest.{}.{nanos}",
+            std::process::id()
+        );
+        let signal = super::GuardStopSignal::create_named(&name).expect("test event created");
+        assert!(!signal.is_signaled());
+        assert!(!signal.wait_timeout(Duration::from_millis(10)));
+
+        unsafe { SetEvent(signal.0) }.expect("signal event");
+        assert!(signal.is_signaled());
+        let started = Instant::now();
+        assert!(signal.wait_timeout(Duration::from_secs(5)));
+        assert!(started.elapsed() < Duration::from_secs(1));
     }
 }

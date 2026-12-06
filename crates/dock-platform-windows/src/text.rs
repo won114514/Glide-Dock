@@ -4,7 +4,9 @@
 
 use std::cell::RefCell;
 use std::ffi::c_void;
-use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::path::Path;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{Mutex, OnceLock};
 
@@ -109,12 +111,14 @@ impl TextRenderer {
     /// Loads a single font file into a scoped DirectWrite font collection for both scripts.
     ///
     /// Dropping the returned renderer releases the custom font collection reference.
+    #[cfg(test)]
     #[must_use]
     pub fn from_font_file(path: &Path, preferred_family: &str) -> Option<Self> {
         Self::from_font_files(&[path.to_path_buf()], preferred_family)
     }
 
     /// Loads multiple weight/style files of one font family into a scoped DirectWrite collection.
+    #[cfg(test)]
     #[must_use]
     pub fn from_font_files(paths: &[PathBuf], preferred_family: &str) -> Option<Self> {
         let custom = load_custom_font(paths, preferred_family)?;
@@ -584,6 +588,7 @@ impl IDWriteTextRenderer_Impl for GlyphCollector_Impl {
 }
 
 /// Measures single-line advance width using Windows DirectWrite system font fallback.
+#[cfg(test)]
 #[must_use]
 pub fn measure_text(text: &str, px_size: f32, weight: TextWeight) -> f32 {
     TextRenderer::system().measure(text, px_size, weight)
@@ -596,6 +601,7 @@ pub fn centered_baseline(center_y: f32, px_size: f32) -> f32 {
 }
 
 /// Rasterizes `text` into a transient grayscale alpha mask with baseline metrics.
+#[cfg(test)]
 #[must_use]
 pub fn rasterize_text(text: &str, px_size: f32, weight: TextWeight) -> Option<TextBitmap> {
     TextRenderer::system().rasterize(text, px_size, weight)
@@ -626,12 +632,14 @@ mod tests {
 
     #[test]
     fn loads_and_rasterizes_custom_ttf_font() {
-        let font_path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../assets/fonts/NotoSansSC/NotoSansSC-VF.ttf");
-        assert!(font_path.is_file(), "bundled font asset should exist");
+        let win_fonts =
+            PathBuf::from(std::env::var_os("WINDIR").unwrap_or_else(|| "C:\\Windows".into()))
+                .join("Fonts");
+        let font_path = win_fonts.join("segoeui.ttf");
+        assert!(font_path.is_file(), "Windows Segoe UI font should exist");
 
         let renderer =
-            TextRenderer::from_font_file(&font_path, "Noto Sans SC").expect("custom font loads");
+            TextRenderer::from_font_file(&font_path, "Segoe UI").expect("custom font loads");
         assert!(renderer.is_custom());
         assert!(renderer.measure("退出 Glide-Dock", 14.0, TextWeight::Semibold) > 50.0);
         let bmp = renderer
@@ -641,38 +649,44 @@ mod tests {
         assert!(bmp.alpha.iter().any(|&a| a > 180));
 
         assert!(
-            TextRenderer::from_font_file(&font_path.with_file_name("missing.ttf"), "Noto Sans SC")
+            TextRenderer::from_font_file(&font_path.with_file_name("missing.ttf"), "Segoe UI")
                 .is_none()
         );
     }
 
     #[test]
     fn loads_multi_weight_ttf_and_otf_paired_fonts() {
-        let fonts_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts");
-        let zh_paths = vec![fonts_root.join("SmileySans/SmileySans-Oblique.ttf")];
-        let en_otf_paths = vec![
-            fonts_root.join("OpenRunde/OpenRunde-Regular.otf"),
-            fonts_root.join("OpenRunde/OpenRunde-Semibold.otf"),
-            fonts_root.join("OpenRunde/OpenRunde-Bold.otf"),
-        ];
+        let win_fonts =
+            PathBuf::from(std::env::var_os("WINDIR").unwrap_or_else(|| "C:\\Windows".into()))
+                .join("Fonts");
+        let zh_paths = [win_fonts.join("msyh.ttc"), win_fonts.join("simsun.ttc")]
+            .into_iter()
+            .filter(|path| path.is_file())
+            .take(1)
+            .collect::<Vec<_>>();
+        let en_paths = [
+            win_fonts.join("segoeui.ttf"),
+            win_fonts.join("segoeuib.ttf"),
+        ]
+        .into_iter()
+        .filter(|path| path.is_file())
+        .collect::<Vec<_>>();
+        assert!(!zh_paths.is_empty(), "system CJK font should exist");
+        assert!(!en_paths.is_empty(), "system Latin font should exist");
+
         let paired = TextRenderer::from_paired_fonts(
-            Some((&zh_paths, "Smiley Sans")),
-            Some((&en_otf_paths, "Open Runde")),
+            Some((&zh_paths, "Microsoft YaHei")),
+            Some((&en_paths, "Segoe UI")),
             false,
         );
         assert!(paired.is_custom());
         let bmp = paired
             .rasterize("退出 Glide-Dock", 14.0, TextWeight::Semibold)
-            .expect("paired zh+otf rasterizes");
+            .expect("paired zh+en rasterizes");
         assert!(bmp.width > 40 && bmp.height > 10);
 
-        let zh_multi_ttf = vec![
-            fonts_root.join("LxgwWenKai/LXGWWenKai-Light.ttf"),
-            fonts_root.join("LxgwWenKai/LXGWWenKai-Regular.ttf"),
-            fonts_root.join("LxgwWenKai/LXGWWenKai-Medium.ttf"),
-        ];
         let follow =
-            TextRenderer::from_paired_fonts(Some((&zh_multi_ttf, "LXGW WenKai")), None, true);
+            TextRenderer::from_paired_fonts(Some((&zh_paths, "Microsoft YaHei")), None, true);
         assert!(follow.measure("打开 Glide-Dock 设置", 14.0, TextWeight::Regular) > 60.0);
     }
 }

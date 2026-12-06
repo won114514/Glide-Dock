@@ -8,6 +8,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::io::Read;
 use std::process::ExitCode;
 use std::sync::mpsc::Sender;
@@ -31,11 +32,12 @@ use windows::Win32::UI::HiDpi::{
 mod fonts;
 mod ipc;
 mod notice;
+#[cfg(any(debug_assertions, feature = "preview"))]
 mod preview;
 mod settings_window;
 
 use fonts::{
-    FontCatalogLists, FontManager, ResolvedFontPair, apply_font_catalog_to_window,
+    FontCatalogLists, FontManager, ResolvedFontPair, apply_font_catalog_to_window_with_selection,
     apply_notice_font_family,
 };
 use notice::{apply_notice_update, create_notice_dialog};
@@ -64,6 +66,7 @@ struct UiAppState {
     font_lists: Arc<FontCatalogLists>,
     font_manager: Arc<FontManager>,
     font_manage: SettingsFontManageView,
+    selected_font_ids: HashSet<String>,
     diagnostics_view: SettingsDiagnosticsView,
     app_version: String,
     startup_enabled: bool,
@@ -177,6 +180,89 @@ pub(crate) fn on_settings_page_changed() {
     });
 }
 
+pub(crate) fn on_font_toggle_select(id: &str) {
+    UI_STATE.with_borrow_mut(|slot| {
+        let Some(state) = slot.as_mut() else {
+            return;
+        };
+        if state.font_manage.busy {
+            return;
+        }
+        let normalized = dock_core::normalize_font_id(id);
+        if !state.selected_font_ids.remove(&normalized) {
+            state.selected_font_ids.insert(normalized);
+        }
+        if let Some(window) = state.settings.as_ref() {
+            apply_font_catalog_to_window_with_selection(
+                window,
+                &state.font_catalog,
+                &state.font_lists,
+                &state.selected_font_ids,
+            );
+        }
+    });
+}
+
+pub(crate) fn on_font_clear_selection() {
+    UI_STATE.with_borrow_mut(|slot| {
+        let Some(state) = slot.as_mut() else {
+            return;
+        };
+        if state.font_manage.busy {
+            return;
+        }
+        state.selected_font_ids.clear();
+        if let Some(window) = state.settings.as_ref() {
+            apply_font_catalog_to_window_with_selection(
+                window,
+                &state.font_catalog,
+                &state.font_lists,
+                &state.selected_font_ids,
+            );
+        }
+    });
+}
+
+pub(crate) fn on_font_batch_download() {
+    UI_STATE.with_borrow(|slot| {
+        let Some(state) = slot.as_ref() else {
+            return;
+        };
+        if state.font_manage.busy {
+            return;
+        }
+        let ids: Vec<String> = state
+            .font_catalog
+            .iter()
+            .filter(|entry| !entry.installed && state.selected_font_ids.contains(&entry.id))
+            .map(|entry| entry.id.clone())
+            .collect();
+        if !ids.is_empty() {
+            let _ = state.commands.send(SettingsCommand::DownloadFonts(ids));
+        }
+    });
+}
+
+pub(crate) fn on_font_batch_remove() {
+    UI_STATE.with_borrow(|slot| {
+        let Some(state) = slot.as_ref() else {
+            return;
+        };
+        if state.font_manage.busy {
+            return;
+        }
+        let ids: Vec<String> = state
+            .font_catalog
+            .iter()
+            .filter(|entry| entry.installed && state.selected_font_ids.contains(&entry.id))
+            .map(|entry| entry.id.clone())
+            .collect();
+        if !ids.is_empty() {
+            let _ = state.commands.send(SettingsCommand::RemoveFonts(ids));
+        }
+    });
+}
+
 pub(crate) fn current_font_lists(fallback: &Arc<FontCatalogLists>) -> Arc<FontCatalogLists> {
     UI_STATE
         .with_borrow(|slot| slot.as_ref().map(|state| Arc::clone(&state.font_lists)))
@@ -190,7 +276,6 @@ pub(crate) fn apply_ui_font_state(resolved: &ResolvedFontPair, nudge: bool) {
             state.font_en_id = resolved.en_id.clone();
             state.font_family = resolved.primary_family.clone();
             if let Some(dialog) = state.notice.as_ref() {
-                dialog.set_font_id(state.font_id.clone().into());
                 apply_notice_font_family(dialog, &state.font_family, nudge);
             }
         }
@@ -199,15 +284,18 @@ pub(crate) fn apply_ui_font_state(resolved: &ResolvedFontPair, nudge: bool) {
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.iter().any(|arg| arg == "--selftest") {
-        return run_selftest();
-    }
-    if let Some(dir) = parse_render_preview_dir(&args) {
-        if let Err(error) = preview::render_settings_previews(std::path::Path::new(&dir)) {
-            eprintln!("failed to render settings previews: {error}");
-            return ExitCode::FAILURE;
+    #[cfg(any(debug_assertions, feature = "preview"))]
+    {
+        if args.iter().any(|arg| arg == "--selftest") {
+            return run_selftest();
         }
-        return ExitCode::SUCCESS;
+        if let Some(dir) = parse_render_preview_dir(&args) {
+            if let Err(error) = preview::render_settings_previews(std::path::Path::new(&dir)) {
+                eprintln!("failed to render settings previews: {error}");
+                return ExitCode::FAILURE;
+            }
+            return ExitCode::SUCCESS;
+        }
     }
 
     unsafe {
@@ -257,6 +345,7 @@ fn main() -> ExitCode {
         font_lists,
         font_manager,
         font_manage: boot.font_manage.clone(),
+        selected_font_ids: HashSet::new(),
         diagnostics_view: boot.diagnostics_view.clone(),
         app_version: boot.app_version.clone(),
         startup_enabled: boot.startup_enabled,
@@ -280,7 +369,6 @@ fn main() -> ExitCode {
         UiLaunchMode::Notice(kind) => {
             let Ok(dialog) = create_notice_dialog(
                 &state.commands,
-                &state.font_id,
                 &state.font_family,
                 boot.values.appearance.theme,
                 boot.system_dark,
@@ -335,6 +423,7 @@ fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
+#[cfg(any(debug_assertions, feature = "preview"))]
 fn run_selftest() -> ExitCode {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -356,6 +445,7 @@ fn parse_dock_hwnd(args: &[String]) -> Option<isize> {
     None
 }
 
+#[cfg(any(debug_assertions, feature = "preview"))]
 fn parse_render_preview_dir(args: &[String]) -> Option<String> {
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
@@ -388,16 +478,28 @@ pub(crate) fn handle_dock_event(event: DockToUiEvent) {
             }
             DockToUiEvent::UpdateSettings(update) => {
                 let mut update = *update;
+                let was_busy = state.font_manage.busy;
+                if let Some(font_manage) = update.font_manage.as_ref() {
+                    state.font_manage = font_manage.clone();
+                    if was_busy && !state.font_manage.busy && update.available_fonts.is_some() {
+                        state.selected_font_ids.clear();
+                    }
+                }
                 if let Some(catalog) = update.available_fonts.take() {
                     state.font_catalog = catalog.clone();
+                    state
+                        .selected_font_ids
+                        .retain(|id| catalog.iter().any(|entry| &entry.id == id));
                     state.font_lists = Arc::new(FontCatalogLists::from_catalog(&catalog));
                     state.font_manager.update_catalog(catalog.clone());
                     if let Some(window) = state.settings.as_ref() {
-                        apply_font_catalog_to_window(window, &catalog, &state.font_lists);
+                        apply_font_catalog_to_window_with_selection(
+                            window,
+                            &catalog,
+                            &state.font_lists,
+                            &state.selected_font_ids,
+                        );
                     }
-                }
-                if let Some(font_manage) = update.font_manage.as_ref() {
-                    state.font_manage = font_manage.clone();
                 }
                 if let Some(diagnostics_view) = update.diagnostics_view.as_ref() {
                     state.diagnostics_view = diagnostics_view.clone();
@@ -413,7 +515,6 @@ pub(crate) fn handle_dock_event(event: DockToUiEvent) {
                     update.font_id = Some(resolved.zh_id);
                     update.font_en_id = Some(resolved.en_id);
                     if let Some(dialog) = state.notice.as_ref() {
-                        dialog.set_font_id(state.font_id.clone().into());
                         apply_notice_font_family(
                             dialog,
                             &state.font_family,
@@ -450,13 +551,9 @@ pub(crate) fn handle_dock_event(event: DockToUiEvent) {
                 if state.notice.is_none() && update.show {
                     let theme = update.theme.unwrap_or(ThemeMode::System);
                     let sys_dark = update.system_dark.unwrap_or_else(|| !prefers_light_theme());
-                    if let Ok(dialog) = create_notice_dialog(
-                        &state.commands,
-                        &state.font_id,
-                        &state.font_family,
-                        theme,
-                        sys_dark,
-                    ) {
+                    if let Ok(dialog) =
+                        create_notice_dialog(&state.commands, &state.font_family, theme, sys_dark)
+                    {
                         state.notice = Some(dialog);
                     }
                 }
@@ -478,7 +575,7 @@ mod update_view_tests {
     use dock_core::settings_ipc::ReleaseRouteMode;
 
     use super::*;
-    use crate::fonts::apply_font_manage_view;
+    use crate::fonts::{apply_font_catalog_to_window, apply_font_manage_view};
     use crate::settings_window::{
         apply_diagnostics_view, apply_update_view, populate_values, values_from_window,
     };
@@ -564,7 +661,38 @@ mod update_view_tests {
         assert_eq!(window.get_diag_memory().as_str(), "12.5 MiB");
         assert_eq!(window.get_diag_guard().as_str(), "运行中");
 
-        let catalog = load_font_catalog();
+        let catalog = vec![
+            FontCatalogEntry {
+                id: "noto-sans-sc".into(),
+                name: "思源黑体 (Noto Sans SC)".into(),
+                family: "Noto Sans SC".into(),
+                language: dock_core::FontLanguage::Zh,
+                dir: "NotoSansSC".into(),
+                files: vec!["NotoSansSC-VF.ttf".into()],
+                license: "SIL OFL 1.1".into(),
+                bundled: true,
+                archive: "Glide-Dock-font-noto-sans-sc.zip".into(),
+                archive_bytes: 8_400_000,
+                sha256: "a".repeat(64),
+                total_bytes: 16_000_000,
+                installed: true,
+            },
+            FontCatalogEntry {
+                id: "open-runde".into(),
+                name: "Open Runde".into(),
+                family: "Open Runde".into(),
+                language: dock_core::FontLanguage::En,
+                dir: "OpenRunde".into(),
+                files: vec!["OpenRunde-Regular.otf".into()],
+                license: "SIL OFL 1.1".into(),
+                bundled: true,
+                archive: "Glide-Dock-font-open-runde.zip".into(),
+                archive_bytes: 1_200_000,
+                sha256: "b".repeat(64),
+                total_bytes: 2_400_000,
+                installed: true,
+            },
+        ];
         let lists = FontCatalogLists::from_catalog(&catalog);
         assert!(
             lists
@@ -579,11 +707,17 @@ mod update_view_tests {
                 busy: false,
                 active_id: String::new(),
                 progress: 0,
-                status: "可从 Release 下载".into(),
+                status: "可从云端下载".into(),
                 requires_uac: true,
+                can_cancel: false,
+                catalog_loading: false,
+                catalog_tag: "v1.0.0".into(),
+                catalog_source: "CNB（25 ms）".into(),
+                catalog_error: String::new(),
             },
         );
         assert!(window.get_font_manage_requires_uac());
+        assert_eq!(window.get_font_catalog_tag().as_str(), "v1.0.0");
         let initial = SettingsValues::default();
         populate_values(&window, &initial, &lists);
         assert_eq!(window.get_dock_font().as_str(), "system");

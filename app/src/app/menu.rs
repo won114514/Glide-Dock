@@ -485,8 +485,6 @@ impl DockApp {
             MenuAction::AddStartWidget => self.add_start_widget(insert_at),
             MenuAction::AddSeparator => self.add_separator(insert_at),
             MenuAction::AddStoreApp => self.begin_store_scan(insert_at),
-            MenuAction::OpenConfigDir => self.open_config_dir(),
-            MenuAction::ReloadConfig => self.dispatch(DockCommand::ReloadConfig),
             MenuAction::ThemeSystem => self.set_theme(ThemeMode::System),
             MenuAction::ThemeLight => self.set_theme(ThemeMode::Light),
             MenuAction::ThemeDark => self.set_theme(ThemeMode::Dark),

@@ -279,7 +279,7 @@ pub struct SettingsDiagnosticsView {
 pub struct SettingsFontManageView {
     /// Whether a font download or elevated install/removal is currently active.
     pub busy: bool,
-    /// Font catalog ID currently being downloaded or removed (empty when idle).
+    /// Font catalog ID currently being downloaded or removed (empty or `"batch"` when idle/batch).
     pub active_id: String,
     /// Download/install progress percentage in `0..=100`.
     pub progress: i32,
@@ -287,6 +287,21 @@ pub struct SettingsFontManageView {
     pub status: String,
     /// Whether modifying `<install_dir>/assets/fonts` currently requires UAC elevation.
     pub requires_uac: bool,
+    /// Whether the active download task can currently be canceled.
+    #[serde(default)]
+    pub can_cancel: bool,
+    /// Whether the cloud font catalog is currently being fetched.
+    #[serde(default)]
+    pub catalog_loading: bool,
+    /// Tag of the loaded cloud font catalog (for example `"v1.0.0"`).
+    #[serde(default)]
+    pub catalog_tag: String,
+    /// Mirror source label that supplied the cloud catalog (`"CNB"` / `"GitHub"` / `"本地缓存"`).
+    #[serde(default)]
+    pub catalog_source: String,
+    /// Non-empty when the last cloud catalog fetch failed.
+    #[serde(default)]
+    pub catalog_error: String,
 }
 
 /// Incremental update pushed from `glide-dock.exe` to the open settings window.
@@ -294,8 +309,6 @@ pub struct SettingsFontManageView {
 pub struct SettingsUpdate {
     /// Optional status banner text.
     pub status: Option<String>,
-    /// Optional diagnostics dump.
-    pub diagnostics: Option<String>,
     /// Optional structured diagnostics view.
     #[serde(default)]
     pub diagnostics_view: Option<SettingsDiagnosticsView>,
@@ -416,6 +429,14 @@ pub enum SettingsCommand {
     DownloadFont(String),
     /// Removes a downloaded font package directory by catalog ID (using UAC if needed).
     RemoveFont(String),
+    /// Refreshes the cloud font catalog from `won114514/fonts`.
+    RefreshFontCatalog,
+    /// Downloads and installs multiple font packages in a batch with merged UAC elevation.
+    DownloadFonts(Vec<String>),
+    /// Removes multiple installed font packages in a batch with merged UAC elevation.
+    RemoveFonts(Vec<String>),
+    /// Cancels an active font download while preserving resumable `.download` checkpoints.
+    CancelFontManage,
     /// Requests a fresh runtime diagnostics report.
     RefreshDiagnostics,
     /// Copies runtime diagnostics to the clipboard.
@@ -450,8 +471,6 @@ pub enum SettingsCommand {
     CopyNoticeCommand,
     /// Requests `glide-dock.exe` to exit cleanly.
     QuitDock,
-    /// Reports an async UI error from the helper process.
-    LaunchFailed(String),
 }
 
 /// Messages pushed from `glide-dock.exe` -> `glide-settings.exe` via `WM_COPYDATA`.

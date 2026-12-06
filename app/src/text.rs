@@ -3,11 +3,12 @@
 //! Defaults to `DWRITE_FACTORY_TYPE_SHARED` (zero heap font retention) and can
 //! optionally load paired Chinese / English catalog fonts on user request.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use dock_core::{Color as ThemeColor, DockFont, FontCatalogEntry};
 use dock_platform_windows::{
     TextRenderer, TextWeight, centered_baseline, find_font_by_id, resolve_font_files,
+    resolve_font_files_from,
 };
 use dock_render::{TextBackend, Weight};
 use tiny_skia::{Pixmap, PremultipliedColorU8};
@@ -17,6 +18,7 @@ pub(crate) struct NativeText {
 }
 
 impl NativeText {
+    #[cfg(any(debug_assertions, test, feature = "preview"))]
     pub(crate) fn system() -> Self {
         Self {
             inner: TextRenderer::system(),
@@ -27,6 +29,15 @@ impl NativeText {
         zh: &DockFont,
         en: &DockFont,
         catalog: &[FontCatalogEntry],
+    ) -> Self {
+        Self::for_dock_fonts_with_root(zh, en, catalog, None)
+    }
+
+    fn for_dock_fonts_with_root(
+        zh: &DockFont,
+        en: &DockFont,
+        catalog: &[FontCatalogEntry],
+        fonts_root: Option<&Path>,
     ) -> Self {
         let resolve_entry = |font: &DockFont| -> Option<(Vec<PathBuf>, String)> {
             if font.is_system() || font.is_follow_zh() {
@@ -39,7 +50,10 @@ impl NativeText {
                 );
                 return None;
             };
-            let paths = resolve_font_files(entry);
+            let paths = match fonts_root {
+                Some(root) => resolve_font_files_from(root, entry),
+                None => resolve_font_files(entry),
+            };
             if paths.is_empty() {
                 tracing::warn!(
                     font_id = font.as_id(),
@@ -186,14 +200,68 @@ mod tests {
 
     #[test]
     fn renders_light_menu_with_directwrite_text() {
-        let catalog = dock_platform_windows::load_font_catalog();
+        use dock_core::FontLanguage;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let windir = std::env::var_os("WINDIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        let source_font = ["segoeui.ttf", "msyh.ttc", "arial.ttf"]
+            .into_iter()
+            .map(|name| windir.join("Fonts").join(name))
+            .find(|path| path.is_file())
+            .expect("Windows system font fixture exists");
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let temp_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("workspace root exists")
+            .join("target")
+            .join("test-data")
+            .join(format!("app-text-test-{}-{nanos}", std::process::id()));
+        let font_dir = temp_root.join("TestFont");
+        std::fs::create_dir_all(&font_dir).expect("create temp font test dir");
+        let _cleanup = Cleanup(temp_root.clone());
+        std::fs::copy(&source_font, font_dir.join("TestFont-Regular.ttf"))
+            .expect("copy system font fixture");
+
+        let catalog = vec![FontCatalogEntry {
+            id: "test-custom".into(),
+            name: "Segoe UI".into(),
+            family: "Segoe UI".into(),
+            language: FontLanguage::Both,
+            dir: "TestFont".into(),
+            files: vec!["TestFont-Regular.ttf".into()],
+            license: "Test".into(),
+            bundled: true,
+            archive: String::new(),
+            archive_bytes: 0,
+            sha256: String::new(),
+            total_bytes: 0,
+            installed: true,
+        }];
+
         let system = NativeText::system();
         assert!(!system.uses_custom_font());
-        let noto =
-            NativeText::for_dock_fonts(&DockFont::noto_sans_sc(), &DockFont::system(), &catalog);
-        assert!(noto.uses_custom_font());
+        let custom = NativeText::for_dock_fonts_with_root(
+            &DockFont::from_id("test-custom"),
+            &DockFont::system(),
+            &catalog,
+            Some(&temp_root),
+        );
+        assert!(custom.uses_custom_font());
 
-        let mut renderer = Renderer::with_text_backend(Arc::new(noto));
+        let mut renderer = Renderer::with_text_backend(Arc::new(custom));
         renderer.trim_caches();
         let entries = vec![
             MenuEntry::action("设置...", MenuAction::OpenSettings, MenuIcon::Settings),

@@ -15,6 +15,7 @@
     "allow-check-destination",
     "allow-browse-destination",
     "allow-app-icons",
+    "allow-fetch-font-catalog",
     "allow-launch-installed-app",
     "allow-start-install",
     "allow-start-uninstall",

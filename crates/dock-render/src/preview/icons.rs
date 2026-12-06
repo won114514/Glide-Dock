@@ -3,7 +3,7 @@
 use dock_core::Color as ThemeColor;
 use dock_core::Rect;
 use tiny_skia::{
-    BlendMode, Color, FillRule, GradientStop, LineCap, LineJoin, LinearGradient, Mask, Paint, Path,
+    BlendMode, Color, FillRule, GradientStop, LineCap, LineJoin, LinearGradient, Mask, Paint,
     PathBuilder, Pixmap, Point, PremultipliedColorU8, RadialGradient, Shader, SpreadMode, Stroke,
     Transform,
 };
@@ -918,10 +918,6 @@ fn draw_settings(pixmap: &mut Pixmap, s: f32) {
         Color::from_rgba8(56, 189, 248, 235),
     );
 }
-
-/// Helper to build a single-segment rounded path if callers need icon geometry.
-#[allow(dead_code)]
-fn _unused_path_hint(_p: Path) {}
 
 #[cfg(test)]
 mod tests {

@@ -196,6 +196,32 @@ pub(crate) fn create_settings_window(
         let _ = actions.send(SettingsCommand::RemoveFont(id.to_string()));
     });
 
+    let actions = init.commands.clone();
+    window.on_font_refresh(move || {
+        let _ = actions.send(SettingsCommand::RefreshFontCatalog);
+    });
+
+    window.on_font_toggle_select(move |id| {
+        crate::on_font_toggle_select(id.as_str());
+    });
+
+    window.on_font_batch_download(move || {
+        crate::on_font_batch_download();
+    });
+
+    window.on_font_batch_remove(move || {
+        crate::on_font_batch_remove();
+    });
+
+    window.on_font_clear_selection(move || {
+        crate::on_font_clear_selection();
+    });
+
+    let actions = init.commands.clone();
+    window.on_font_cancel(move || {
+        let _ = actions.send(SettingsCommand::CancelFontManage);
+    });
+
     let weak = window.as_weak();
     let actions = init.commands.clone();
     window.on_update_config_changed(move || {
@@ -218,14 +244,6 @@ pub(crate) fn create_settings_window(
                 window
                     .window()
                     .with_winit_window(|native| native.set_minimized(true));
-            }
-            return;
-        }
-        if action == "window-toggle-maximize" {
-            if let Some(window) = weak.upgrade() {
-                window.window().with_winit_window(|native| {
-                    native.set_maximized(!native.is_maximized());
-                });
             }
             return;
         }
@@ -335,9 +353,6 @@ pub(crate) fn apply_settings_update(
     if let Some(status) = update.status {
         window.set_status_message(status.into());
     }
-    if let Some(diagnostics) = update.diagnostics {
-        window.set_diagnostics(diagnostics.into());
-    }
     if let Some(diagnostics_view) = update.diagnostics_view {
         apply_diagnostics_view(window, &diagnostics_view);
     }
@@ -405,9 +420,6 @@ pub(crate) fn apply_update_view(window: &SettingsWindow, update: &SettingsUpdate
 }
 
 pub(crate) fn apply_diagnostics_view(window: &SettingsWindow, view: &SettingsDiagnosticsView) {
-    if !view.report.is_empty() {
-        window.set_diagnostics(view.report.clone().into());
-    }
     window.set_diag_version(view.version.clone().into());
     window.set_diag_pid(view.pid.clone().into());
     window.set_diag_memory(view.memory.clone().into());
@@ -455,7 +467,7 @@ pub(crate) fn populate_values(
     window.set_system_dark(!prefers_light_theme());
     window.set_system_animations(animations_enabled());
     window.set_theme(theme_id(appearance.theme).into());
-    window.set_accent(accent_id(appearance.accent).into());
+    window.set_accent(appearance.accent.id().into());
     window.set_layer(layer_id(appearance.layer).into());
     populate_dock_font_fields(window, values, lists);
     window.set_icon_size(appearance.icon_size);
@@ -537,16 +549,6 @@ pub(crate) fn theme_id(theme: ThemeMode) -> &'static str {
         ThemeMode::System => "system",
         ThemeMode::Light => "light",
         ThemeMode::Dark => "dark",
-    }
-}
-
-fn accent_id(accent: AccentColor) -> &'static str {
-    match accent {
-        AccentColor::Blue => "blue",
-        AccentColor::Teal => "teal",
-        AccentColor::Violet => "violet",
-        AccentColor::Orange => "orange",
-        AccentColor::Pink => "pink",
     }
 }
 

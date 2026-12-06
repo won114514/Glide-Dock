@@ -6,8 +6,7 @@ use std::sync::Arc;
 use dock_core::theme::Palette;
 use tiny_skia::Pixmap;
 
-use crate::text::Weight;
-use crate::text_backend::TextBackend;
+use crate::text_backend::{TextBackend, Weight};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct MenuBackdropKey {

@@ -52,10 +52,7 @@ pub fn scan_installed_apps() -> Vec<RecommendedApp> {
                 .join()
                 .map_err(|_| io::Error::other("应用扫描线程意外退出。"))
         })
-        .unwrap_or_else(|error| {
-            tracing::warn!(%error, "could not scan installed applications");
-            Vec::new()
-        })
+        .unwrap_or_default()
 }
 
 fn scan_installed_apps_sta() -> Vec<RecommendedApp> {

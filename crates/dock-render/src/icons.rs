@@ -8,8 +8,7 @@ use dock_core::models::{DockItem, ItemKind};
 use tiny_skia::{Color, Pixmap};
 
 use crate::painter;
-use crate::text::Weight;
-use crate::text_backend::TextBackend;
+use crate::text_backend::{TextBackend, Weight};
 
 /// Supplies application icons to the renderer.
 ///
@@ -21,9 +20,11 @@ pub trait IconSource {
 }
 
 /// An icon source that never returns icons (placeholder tiles are drawn).
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct NoIcons;
 
+#[cfg(test)]
 impl IconSource for NoIcons {
     fn icon(&self, _item: &DockItem) -> Option<Arc<Pixmap>> {
         None
@@ -339,7 +340,7 @@ mod tests {
     fn placeholder_draws_pixels() {
         let item = DockItem::application(1, "Editor", "C:\\Apps\\editor.exe");
         let mut pixmap = Pixmap::new(64, 64).expect("pixmap");
-        let fonts = crate::text::FontStack::empty();
+        let fonts = crate::text_backend::NoText;
         draw_placeholder(
             &mut pixmap,
             &item,

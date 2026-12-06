@@ -11,6 +11,8 @@ use std::time::Duration;
 
 use dock_core::{LockRecover, ReleaseRouteMode};
 use dock_platform_windows::http::{file_sha256_hex as file_sha256, sha256_matches};
+#[cfg(test)]
+use dock_platform_windows::release::APP_RELEASE_REPO;
 use dock_platform_windows::release::ReleaseSource;
 use semver::Version;
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
@@ -19,7 +21,7 @@ use crate::app::WM_APP_SETTINGS_COMMAND;
 
 use provider::{
     add_origin_fallback, available_candidates, candidates_for_latest, check_latest_releases,
-    clean_release_notes, download_verified, download_with_fallback, order_candidates_by_route,
+    clean_release_notes, download_verified_resumable, order_candidates_by_route,
 };
 pub(super) use storage::UpdateSnapshot;
 use storage::{
@@ -323,17 +325,7 @@ fn check_and_download(snapshot: &Arc<Mutex<UpdateSnapshot>>, state_file: &Path, 
     }
     notify_owner(owner);
 
-    let result = download_with_fallback(&candidates, |candidate| {
-        set_source_status(snapshot, candidate.source, "正在下载…");
-        notify_owner(owner);
-        let mut last_progress = -1;
-        let result = download_verified(candidate, snapshot, owner, &mut last_progress);
-        if result.is_err() {
-            set_source_status(snapshot, candidate.source, "下载或校验失败");
-            notify_owner(owner);
-        }
-        result
-    });
+    let result = download_verified_resumable(&candidates, snapshot, owner);
     match result {
         Ok((candidate, hash)) => {
             let mut state = snapshot.lock_recover();
@@ -437,10 +429,6 @@ fn source_index(source: ReleaseSource) -> usize {
     }
 }
 
-fn set_source_status(snapshot: &Arc<Mutex<UpdateSnapshot>>, source: ReleaseSource, message: &str) {
-    set_source_status_locked(&mut snapshot.lock_recover(), source, message);
-}
-
 fn set_source_status_locked(snapshot: &mut UpdateSnapshot, source: ReleaseSource, message: &str) {
     let status = format!("{}：{message}", source.label());
     match source {
@@ -451,11 +439,13 @@ fn set_source_status_locked(snapshot: &mut UpdateSnapshot, source: ReleaseSource
 
 #[cfg(test)]
 mod tests {
-    use dock_platform_windows::http::{HTTP_TIMEOUTS_MS, sha256_hex as sha256, split_https_url};
+    use dock_platform_windows::http::{
+        DOWNLOAD_TIMEOUTS_MS, METADATA_TIMEOUTS_MS, sha256_hex as sha256, split_https_url,
+    };
 
     use super::provider::{
-        ReleaseCandidate, parse_candidate, parse_latest_candidates, parse_sha256,
-        stable_release_version,
+        ReleaseCandidate, download_with_fallback, parse_candidate, parse_latest_candidates,
+        parse_sha256, stable_release_version,
     };
     use super::storage::should_check_for_interval;
     use super::*;
@@ -487,6 +477,8 @@ mod tests {
             version,
             notes: String::new(),
             elapsed: Duration::from_millis(elapsed_ms),
+            installer_size: 30_000_000,
+            installer_sha256: None,
         }
     }
 
@@ -536,7 +528,8 @@ mod tests {
 
     #[test]
     fn http_timeout_is_bounded_and_checksum_mismatch_is_rejected() {
-        assert_eq!(HTTP_TIMEOUTS_MS, [10_000; 4]);
+        assert_eq!(METADATA_TIMEOUTS_MS, [10_000, 10_000, 15_000, 20_000]);
+        assert_eq!(DOWNLOAD_TIMEOUTS_MS, [15_000, 15_000, 30_000, 45_000]);
         let expected = sha256(b"known installer bytes");
         assert!(sha256_matches(&expected, &expected.to_ascii_uppercase()));
         assert!(!sha256_matches(
@@ -628,29 +621,35 @@ mod tests {
     }
 
     #[test]
-    fn public_cnb_release_page_selects_latest_published_stable_release() {
-        let html = format!(
-            r#"<html><script nonce="test" id="__NEXT_DATA__" type="application/json">{}</script></html>"#,
-            serde_json::json!({"props": {"pageProps": {"initialState": {"releasesInfo": {"releases": [
-                {"tag_ref": "refs/tags/v1.2.0", "is_draft": false, "is_prerelease": false,
-                 "body": "old notes", "assets": []},
-                {"tag_ref": "refs/tags/v1.3.0", "is_draft": false, "is_prerelease": false,
-                 "body": "latest notes", "assets": [
-                    {"name": "Glide-Dock-v1.3.0-Setup.exe"},
-                    {"name": "Glide-Dock-v1.3.0-Setup.exe.sha256"}
-                 ]},
-                {"tag_ref": "refs/tags/v1.4.0-beta.1", "is_draft": false, "is_prerelease": true,
-                 "body": "preview", "assets": []},
-                {"tag_ref": "refs/tags/v1.5.0", "is_draft": true, "is_prerelease": false,
-                 "body": "draft", "assets": []}
-            ]}}}}})
-        );
-        let latest = parse_latest_candidates(ReleaseSource::Cnb, html.as_bytes(), Duration::ZERO)
-            .unwrap()
-            .unwrap();
+    fn public_cnb_openapi_list_selects_latest_published_stable_release() {
+        let payload = serde_json::json!([
+            {"tag_name": "v1.2.0", "draft": false, "prerelease": false,
+             "body": "old notes", "assets": []},
+            {"tag_name": "v1.3.0", "draft": false, "prerelease": false,
+             "body": "latest notes", "assets": [
+                {"name": "Glide-Dock-v1.3.0-Setup.exe", "size": 31457280, "hash_algo": "sha256", "hash_value": "a".repeat(64)},
+                {"name": "Glide-Dock-v1.3.0-Setup.exe.sha256", "size": 96}
+             ]},
+            {"tag_name": "v1.4.0-beta.1", "draft": false, "prerelease": true,
+             "body": "preview", "assets": []},
+            {"tag_name": "v1.5.0", "draft": true, "prerelease": false,
+             "body": "draft", "assets": []}
+        ]);
+        let latest = parse_latest_candidates(
+            ReleaseSource::Cnb,
+            payload.to_string().as_bytes(),
+            Duration::ZERO,
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(latest.version, Version::new(1, 3, 0));
         assert_eq!(latest.tag, "v1.3.0");
         assert_eq!(latest.notes, "latest notes");
+        assert_eq!(latest.installer_size, 31_457_280);
+        assert_eq!(
+            latest.installer_sha256.as_deref(),
+            Some("a".repeat(64).as_str())
+        );
     }
 
     #[test]
@@ -740,11 +739,14 @@ mod tests {
     #[test]
     fn source_urls_are_https_and_point_to_expected_release_paths() {
         assert_eq!(
-            split_https_url(&ReleaseSource::Cnb.latest_url()).unwrap(),
-            ("cnb.cool", "/won114514/Glide-Dock/-/releases")
+            split_https_url(&ReleaseSource::Cnb.latest_url_for(APP_RELEASE_REPO)).unwrap(),
+            (
+                "api.cnb.cool",
+                "/won114514/Glide-Dock/-/releases?page=1&page_size=20"
+            )
         );
         assert_eq!(
-            split_https_url(&ReleaseSource::Github.latest_url()).unwrap(),
+            split_https_url(&ReleaseSource::Github.latest_url_for(APP_RELEASE_REPO)).unwrap(),
             (
                 "api.github.com",
                 "/repos/won114514/Glide-Dock/releases/latest"

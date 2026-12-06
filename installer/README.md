@@ -74,6 +74,7 @@ user and all-user installation, custom folders, optional desktop shortcuts,
 first-run preferences, updates, and uninstall. Updates keep existing settings;
 uninstall preserves personal data unless the user explicitly selects deletion.
 
-The Dock payload includes the bundled Chinese font and its OFL license under
-`assets/fonts`. The executable is not code signed, so Windows SmartScreen may
-warn about locally built releases.
+Optional font packages are hosted in the standalone `won114514/fonts` repository and
+fetched on demand from cloud Releases (no built-in `assets/fonts/catalog.json` is
+embedded in the Dock or installer payload). The executable is not code signed, so Windows
+SmartScreen may warn about locally built releases.

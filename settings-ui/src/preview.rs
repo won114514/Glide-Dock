@@ -179,11 +179,59 @@ pub(crate) fn render_settings_previews(directory: &Path) -> Result<(), Box<dyn s
 
 fn preview_font_catalog() -> Vec<FontCatalogEntry> {
     let mut catalog = load_font_catalog();
-    // Mark two popular fonts as installed in previews so the font library card
-    // and pickers illustrate both installed and downloadable states realistically.
-    for entry in &mut catalog {
-        if matches!(entry.id.as_str(), "noto-sans-sc" | "inter") {
-            entry.installed = true;
+    if catalog.is_empty() {
+        catalog = vec![
+            FontCatalogEntry {
+                id: "noto-sans-sc".into(),
+                name: "思源黑体 (Noto Sans SC)".into(),
+                family: "Noto Sans SC".into(),
+                language: dock_core::FontLanguage::Zh,
+                dir: "NotoSansSC".into(),
+                files: vec!["NotoSansSC-VF.ttf".into()],
+                license: "SIL OFL 1.1".into(),
+                bundled: true,
+                archive: "Glide-Dock-font-noto-sans-sc.zip".into(),
+                archive_bytes: 8_400_000,
+                sha256: String::new(),
+                total_bytes: 16_800_000,
+                installed: true,
+            },
+            FontCatalogEntry {
+                id: "smiley-sans".into(),
+                name: "得意黑 (Smiley Sans)".into(),
+                family: "Smiley Sans".into(),
+                language: dock_core::FontLanguage::Zh,
+                dir: "SmileySans".into(),
+                files: vec!["SmileySans-Oblique.ttf".into()],
+                license: "SIL OFL 1.1".into(),
+                bundled: true,
+                archive: "Glide-Dock-font-smiley-sans.zip".into(),
+                archive_bytes: 1_632_000,
+                sha256: String::new(),
+                total_bytes: 0,
+                installed: false,
+            },
+            FontCatalogEntry {
+                id: "open-runde".into(),
+                name: "Open Runde".into(),
+                family: "Open Runde".into(),
+                language: dock_core::FontLanguage::En,
+                dir: "OpenRunde".into(),
+                files: vec!["OpenRunde-Regular.otf".into()],
+                license: "SIL OFL 1.1".into(),
+                bundled: true,
+                archive: "Glide-Dock-font-open-runde.zip".into(),
+                archive_bytes: 1_180_000,
+                sha256: String::new(),
+                total_bytes: 0,
+                installed: false,
+            },
+        ];
+    } else {
+        for entry in &mut catalog {
+            if matches!(entry.id.as_str(), "noto-sans-sc" | "open-runde") {
+                entry.installed = true;
+            }
         }
     }
     catalog
@@ -194,8 +242,13 @@ fn preview_font_manage_view() -> SettingsFontManageView {
         busy: false,
         active_id: String::new(),
         progress: 0,
-        status: "支持从内置字体清单按需下载并即时应用，卸载后自动恢复默认系统字体。".to_string(),
+        status: "支持从云端仓库按需批量下载并即时应用，卸载后自动恢复默认系统字体。".to_string(),
         requires_uac: false,
+        can_cancel: false,
+        catalog_loading: false,
+        catalog_tag: "v1.0.0".into(),
+        catalog_source: "CNB（28 ms）".into(),
+        catalog_error: String::new(),
     }
 }
 

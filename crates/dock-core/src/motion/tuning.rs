@@ -105,6 +105,7 @@ impl MotionTuning {
     }
 
     /// A tuning where every visual channel is neutral.
+    #[cfg(test)]
     #[must_use]
     pub fn disabled() -> Self {
         let mut tuning = Self::new(&Behavior::default(), &MotionConfig::default(), true);
@@ -130,12 +131,6 @@ pub fn spring_stiffness(duration: f32, damping: f32) -> f32 {
     let damping = damping.clamp(0.2, 1.5);
     let omega = 3.912 / (damping * duration);
     (omega * omega).clamp(80.0, 6000.0)
-}
-
-/// Scales a duration relative to the 180 ms baseline.
-#[must_use]
-pub fn scale_for_time_scale(time_scale: f32, seconds: f32) -> f32 {
-    (seconds * time_scale.clamp(0.5, 2.5)).max(0.0)
 }
 
 /// Cubic ease-out.

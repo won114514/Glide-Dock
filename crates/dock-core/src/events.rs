@@ -1,4 +1,4 @@
-//! Commands and events exchanged between the platform layer, the application
+//! Commands exchanged between the platform layer, the application
 //! state machine and the renderer.
 
 use crate::geometry::Point;
@@ -36,14 +36,6 @@ pub enum DockCommand {
         /// Item id.
         id: u32,
     },
-    /// Update the hovered item index.
-    SetHovered(Option<usize>),
-    /// Pointer button pressed.
-    PointerDown(Point),
-    /// Pointer button released.
-    PointerUp(Point),
-    /// Pointer moved.
-    PointerMove(Point),
     /// Open the context menu.
     OpenMenu {
         /// What the menu applies to.
@@ -51,30 +43,4 @@ pub enum DockCommand {
         /// Screen-space anchor point.
         at: Point,
     },
-    /// Close the context menu.
-    CloseMenu,
-    /// Reload the configuration from disk.
-    ReloadConfig,
-    /// Reload and send items to the renderer.
-    RefreshItems,
-    /// Quit the application.
-    Shutdown,
-}
-
-/// Asynchronous notifications emitted by the application.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum DockEvent {
-    /// The item list or its order changed and should be persisted.
-    ItemsChanged,
-    /// A launch attempt failed.
-    LaunchFailed {
-        /// Item id.
-        id: u32,
-        /// Human readable reason.
-        message: String,
-    },
-    /// Configuration was saved successfully.
-    ConfigSaved,
-    /// The application should exit.
-    Quit,
 }

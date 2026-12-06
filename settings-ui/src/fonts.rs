@@ -1,13 +1,14 @@
 //! Font catalog lists, on-demand fontique registration, and live Slint font switching.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 
 use dock_core::LockRecover;
 use dock_core::fonts::{
-    FOLLOW_ZH_FONT_ID, FontCatalogEntry, SYSTEM_FONT_ID, normalize_en_font_id, normalize_font_id,
+    FOLLOW_ZH_FONT_ID, FontCatalogEntry, SYSTEM_FONT_ID, format_byte_size, normalize_en_font_id,
+    normalize_font_id,
 };
 use dock_core::settings_ipc::{SettingsCommand, SettingsFontManageView};
 use dock_platform_windows::fonts::{find_font_by_id, resolve_font_files};
@@ -249,20 +250,54 @@ pub(crate) fn apply_font_catalog_to_window(
     catalog: &[FontCatalogEntry],
     lists: &FontCatalogLists,
 ) {
+    apply_font_catalog_to_window_with_selection(window, catalog, lists, &HashSet::new());
+}
+
+pub(crate) fn apply_font_catalog_to_window_with_selection(
+    window: &SettingsWindow,
+    catalog: &[FontCatalogEntry],
+    lists: &FontCatalogLists,
+    selected_ids: &HashSet<String>,
+) {
     window.set_dock_zh_labels(lists.zh_model());
     window.set_dock_en_labels(lists.en_model());
     window.set_settings_zh_labels(lists.zh_model());
     window.set_settings_en_labels(lists.en_model());
+    let mut selected_install_count = 0i32;
+    let mut selected_remove_count = 0i32;
+    let mut selected_install_bytes = 0u64;
     let rows: Vec<FontCatalogItem> = catalog
         .iter()
-        .map(|entry| FontCatalogItem {
-            id: entry.id.clone().into(),
-            name: entry.name.clone().into(),
-            badge: entry.language.badge().into(),
-            installed: entry.installed,
+        .map(|entry| {
+            let selected = selected_ids.contains(&entry.id);
+            if selected {
+                if entry.installed {
+                    selected_remove_count += 1;
+                } else {
+                    selected_install_count += 1;
+                    selected_install_bytes =
+                        selected_install_bytes.saturating_add(entry.archive_bytes);
+                }
+            }
+            let size_bytes = if entry.installed && entry.total_bytes > 0 {
+                entry.total_bytes
+            } else {
+                entry.archive_bytes
+            };
+            FontCatalogItem {
+                id: entry.id.clone().into(),
+                name: entry.name.clone().into(),
+                badge: entry.language.badge().into(),
+                size_text: format_byte_size(size_bytes).into(),
+                installed: entry.installed,
+                selected,
+            }
         })
         .collect();
     window.set_font_library_items(Rc::new(slint::VecModel::from(rows)).into());
+    window.set_font_selected_install_count(selected_install_count);
+    window.set_font_selected_remove_count(selected_remove_count);
+    window.set_font_selected_install_size(format_byte_size(selected_install_bytes).into());
     window.set_dock_zh_index(lists.zh_index(window.get_dock_font().as_str()));
     window.set_dock_en_index(lists.en_index(window.get_dock_font_en().as_str()));
     window.set_settings_zh_index(lists.zh_index(window.get_font_id().as_str()));
@@ -275,6 +310,11 @@ pub(crate) fn apply_font_manage_view(window: &SettingsWindow, view: &SettingsFon
     window.set_font_manage_progress(view.progress as f32 / 100.0);
     window.set_font_manage_status(view.status.clone().into());
     window.set_font_manage_requires_uac(view.requires_uac);
+    window.set_font_manage_can_cancel(view.can_cancel);
+    window.set_font_catalog_loading(view.catalog_loading);
+    window.set_font_catalog_tag(view.catalog_tag.clone().into());
+    window.set_font_catalog_source(view.catalog_source.clone().into());
+    window.set_font_catalog_error(view.catalog_error.clone().into());
 }
 
 pub(crate) fn apply_settings_ui_font_props(

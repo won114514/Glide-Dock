@@ -188,6 +188,7 @@ pub fn place_dock(
 }
 
 /// Clamps a window rectangle into the work area.
+#[cfg(test)]
 #[must_use]
 pub fn clamp_window(x: i32, y: i32, width: u32, height: u32, work: WorkArea) -> (i32, i32) {
     let width = width as i32;

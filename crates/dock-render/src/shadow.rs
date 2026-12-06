@@ -64,22 +64,14 @@ pub fn shadow_layer_cropped(
     offset_y: f32,
     shadow_color: ThemeColor,
 ) -> Option<CroppedShadow> {
-    shadow_layer_cropped_inner(
-        width,
-        height,
-        value,
-        radius,
-        blur,
-        offset_y,
-        shadow_color,
-        None,
-    )
+    shadow_layer_cropped_inner(width, height, value, radius, blur, offset_y, shadow_color)
 }
 
 /// Renders a complete soft shadow layer for a rounded rectangle.
 ///
 /// The returned pixmap is the size of the destination and already colorized and
 /// premultiplied, so it can be cached and blitted directly.
+#[cfg(test)]
 #[must_use]
 pub fn shadow_layer(
     width: u32,
@@ -104,6 +96,7 @@ pub fn shadow_layer(
 
 /// Like [`shadow_layer`], but leaves the rectangle itself transparent. Used
 /// when a DWM glass window already paints the interior.
+#[cfg(test)]
 #[must_use]
 pub fn shadow_layer_outside(
     width: u32,
@@ -126,6 +119,7 @@ pub fn shadow_layer_outside(
     )
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn shadow_layer_inner(
     width: u32,
@@ -137,16 +131,19 @@ fn shadow_layer_inner(
     shadow_color: ThemeColor,
     hole: Option<Rect>,
 ) -> Option<Pixmap> {
-    let cropped = shadow_layer_cropped_inner(
-        width,
-        height,
-        value,
-        radius,
-        blur,
-        offset_y,
-        shadow_color,
-        hole,
-    )?;
+    let mut prepared =
+        prepare_shadow_alpha(width, height, value, radius, blur, offset_y, shadow_color)?;
+    if let Some(hole) = hole {
+        clear_shadow_hole(
+            &mut prepared.alpha,
+            prepared.crop_w,
+            prepared.crop_h,
+            prepared.left,
+            prepared.top,
+            hole,
+        );
+    }
+    let cropped = finish_cropped_shadow(prepared, shadow_color)?;
     let mut full = Pixmap::new(width, height)?;
     let paint = PixmapPaint {
         opacity: 1.0,
@@ -164,8 +161,18 @@ fn shadow_layer_inner(
     Some(full)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn shadow_layer_cropped_inner(
+struct PreparedShadowAlpha {
+    left: i32,
+    top: i32,
+    #[cfg(test)]
+    crop_w: u32,
+    #[cfg(test)]
+    crop_h: u32,
+    pixmap: Pixmap,
+    alpha: Vec<u8>,
+}
+
+fn prepare_shadow_alpha(
     width: u32,
     height: u32,
     value: Rect,
@@ -173,8 +180,7 @@ fn shadow_layer_cropped_inner(
     blur: f32,
     offset_y: f32,
     shadow_color: ThemeColor,
-    hole: Option<Rect>,
-) -> Option<CroppedShadow> {
+) -> Option<PreparedShadowAlpha> {
     if width == 0 || height == 0 || shadow_color.a == 0 {
         return None;
     }
@@ -201,26 +207,43 @@ fn shadow_layer_cropped_inner(
 
     let mut alpha: Vec<u8> = pixmap.pixels().iter().map(|pixel| pixel.alpha()).collect();
     box_blur(&mut alpha, crop_w as usize, crop_h as usize, blur_radius, 3);
-    if let Some(hole) = hole {
-        let local_hole = hole.translate(-(left as f32), -(top as f32));
-        let min_x = (local_hole.x.floor() as i32).clamp(0, crop_w as i32) as u32;
-        let min_y = (local_hole.y.floor() as i32).clamp(0, crop_h as i32) as u32;
-        let max_x = (local_hole.right().ceil() as i32).clamp(0, crop_w as i32) as u32;
-        let max_y = (local_hole.bottom().ceil() as i32).clamp(0, crop_h as i32) as u32;
-        for y in min_y..max_y {
-            for x in min_x..max_x {
-                if local_hole.contains(dock_core::geometry::Point::new(
-                    x as f32 + 0.5,
-                    y as f32 + 0.5,
-                )) {
-                    alpha[(y * crop_w + x) as usize] = 0;
-                }
+    Some(PreparedShadowAlpha {
+        left,
+        top,
+        #[cfg(test)]
+        crop_w,
+        #[cfg(test)]
+        crop_h,
+        pixmap,
+        alpha,
+    })
+}
+
+#[cfg(test)]
+fn clear_shadow_hole(alpha: &mut [u8], crop_w: u32, crop_h: u32, left: i32, top: i32, hole: Rect) {
+    let local_hole = hole.translate(-(left as f32), -(top as f32));
+    let min_x = (local_hole.x.floor() as i32).clamp(0, crop_w as i32) as u32;
+    let min_y = (local_hole.y.floor() as i32).clamp(0, crop_h as i32) as u32;
+    let max_x = (local_hole.right().ceil() as i32).clamp(0, crop_w as i32) as u32;
+    let max_y = (local_hole.bottom().ceil() as i32).clamp(0, crop_h as i32) as u32;
+    for y in min_y..max_y {
+        for x in min_x..max_x {
+            if local_hole.contains(dock_core::geometry::Point::new(
+                x as f32 + 0.5,
+                y as f32 + 0.5,
+            )) {
+                alpha[(y * crop_w + x) as usize] = 0;
             }
         }
     }
+}
 
+fn finish_cropped_shadow(
+    mut prepared: PreparedShadowAlpha,
+    shadow_color: ThemeColor,
+) -> Option<CroppedShadow> {
     let alpha_scale = u32::from(shadow_color.a);
-    for (pixel, mask_alpha) in pixmap.pixels_mut().iter_mut().zip(alpha) {
+    for (pixel, mask_alpha) in prepared.pixmap.pixels_mut().iter_mut().zip(prepared.alpha) {
         let a = (u32::from(mask_alpha) * alpha_scale / 255) as u8;
         if a == 0 {
             *pixel = PremultipliedColorU8::TRANSPARENT;
@@ -234,10 +257,24 @@ fn shadow_layer_cropped_inner(
     }
 
     Some(CroppedShadow {
-        x: left,
-        y: top,
-        pixmap,
+        x: prepared.left,
+        y: prepared.top,
+        pixmap: prepared.pixmap,
     })
+}
+
+fn shadow_layer_cropped_inner(
+    width: u32,
+    height: u32,
+    value: Rect,
+    radius: f32,
+    blur: f32,
+    offset_y: f32,
+    shadow_color: ThemeColor,
+) -> Option<CroppedShadow> {
+    let prepared =
+        prepare_shadow_alpha(width, height, value, radius, blur, offset_y, shadow_color)?;
+    finish_cropped_shadow(prepared, shadow_color)
 }
 
 fn box_blur(alpha: &mut [u8], width: usize, height: usize, radius: usize, passes: usize) {

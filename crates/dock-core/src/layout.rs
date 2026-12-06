@@ -5,7 +5,9 @@
 //! background "breathes": it grows upward and sideways as icons magnify, which
 //! keeps the bottom edge of the dock anchored to the screen edge.
 
-use crate::geometry::{Point, Rect, Size, clamp01, smoothstep};
+use crate::geometry::{Point, Rect, Size};
+#[cfg(test)]
+use crate::geometry::{clamp01, smoothstep};
 use crate::models::{Appearance, Behavior, DockItem, ItemKind, MAX_HOVER_SCALE, MotionConfig};
 
 /// Width of the empty-state hint area, in DIP.
@@ -109,12 +111,6 @@ impl Metrics {
             separator_width: 12.0 * scale,
             separator_gap: 18.0 * scale,
         }
-    }
-
-    /// Converts a DIP value to device pixels.
-    #[must_use]
-    pub fn dip(&self, value: f32) -> f32 {
-        value * self.scale
     }
 
     /// Total layered-window width for `item_count` icons at rest.
@@ -300,6 +296,7 @@ impl DockGeometry {
     }
 
     /// Rectangle of a slot at rest.
+    #[cfg(test)]
     #[must_use]
     pub fn slot_rects(&self) -> Vec<Rect> {
         let mut rects = Vec::with_capacity(self.item_count);
@@ -478,24 +475,10 @@ impl FrameLayout {
     pub fn hit_background(&self, point: Point) -> bool {
         self.dock.contains(point)
     }
-
-    /// Closest icon index to a point, used for hover intent between slots.
-    #[must_use]
-    pub fn nearest_icon(&self, point: Point) -> Option<usize> {
-        self.icons
-            .iter()
-            .enumerate()
-            .filter(|(_, rect)| point.y >= rect.top() - 8.0 && point.y <= self.dock.bottom())
-            .min_by(|(_, a), (_, b)| {
-                let da = (a.center().x - point.x).abs();
-                let db = (b.center().x - point.x).abs();
-                da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
-            })
-            .map(|(index, _)| index)
-    }
 }
 
 /// Computes the target scale for every icon under the cursor.
+#[cfg(test)]
 #[must_use]
 pub fn target_scales(
     count: usize,
@@ -623,6 +606,7 @@ pub fn insertion_x_excluding(
 }
 
 /// Horizontal position of the insertion indicator.
+#[cfg(test)]
 #[must_use]
 pub fn insertion_x(icons: &[Rect], index: usize, gap: f32) -> Option<f32> {
     if icons.is_empty() {

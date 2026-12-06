@@ -1,70 +1,117 @@
-//! Background Release font download, removal, and UAC elevation service for Settings UI.
+//! Background cloud font catalog refresh, resumable batch downloads, and single-UAC installation.
 
 use std::fs;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use dock_core::settings_ipc::SettingsFontManageView;
-use dock_core::{FontCatalogEntry, LockRecover, ReleaseRouteMode};
+use dock_core::{FontCatalogEntry, LockRecover, ReleaseRouteMode, format_byte_size};
 use dock_platform_windows::font_release::{
-    FontWorkerAction, RemoteFontManifest, apply_with_optional_elevation,
-    download_and_extract_font_with_route, fetch_remote_font_manifest_with_route,
+    FontWorkerBatch, FontWorkerOp, RemoteFontCatalog, apply_batch_with_optional_elevation,
+    download_and_stage_font, fetch_cloud_font_catalog,
 };
-use dock_platform_windows::{fonts_dir_writable, fonts_root, is_elevated};
+use dock_platform_windows::http::DownloadError;
+use dock_platform_windows::{
+    fonts_dir_writable, fonts_root, is_elevated, load_cached_cloud_catalog,
+};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 use crate::app::WM_APP_FONT_MANAGE;
 
+const CATALOG_REFRESH_COOLDOWN: Duration = Duration::from_secs(5 * 60);
+const MAX_CONCURRENT_FONT_DOWNLOADS: usize = 2;
+
 enum FontTask {
-    Download(FontCatalogEntry),
-    Remove(FontCatalogEntry),
+    RefreshCatalog,
+    BatchDownload(Vec<FontCatalogEntry>),
+    BatchRemove(Vec<FontCatalogEntry>),
 }
 
 struct FontManageInner {
     view: SettingsFontManageView,
-    manifest: Option<RemoteFontManifest>,
+    remote_catalog: Option<RemoteFontCatalog>,
     route_mode: ReleaseRouteMode,
     catalog_dirty: bool,
-    removed_id: Option<String>,
+    removed_ids: Vec<String>,
+    last_catalog_refresh: Option<Instant>,
+    last_catalog_failed: bool,
 }
 
-/// Asynchronous coordinator for installing/removing font packs from Release.
+/// Asynchronous coordinator for cloud font discovery, resumable batch downloads, and merged UAC.
 pub(super) struct FontManageService {
     inner: Arc<Mutex<FontManageInner>>,
     tx: Sender<FontTask>,
+    cancel_flag: Arc<AtomicBool>,
     owner: isize,
 }
 
 impl FontManageService {
     pub(super) fn new(owner: isize, route_mode: ReleaseRouteMode) -> Self {
         let (tx, rx) = mpsc::channel();
+        let cancel_flag = Arc::new(AtomicBool::new(false));
         let requires_uac = Self::check_requires_uac();
+        let cached = load_cached_cloud_catalog();
+        let (catalog_tag, catalog_source) = cached
+            .as_ref()
+            .map(|c| {
+                (
+                    c.tag.clone(),
+                    if c.tag.is_empty() {
+                        format!("{} 缓存", c.source.label())
+                    } else {
+                        format!("{}（{} · 缓存）", c.source.label(), c.tag)
+                    },
+                )
+            })
+            .unwrap_or_default();
+
         let inner = Arc::new(Mutex::new(FontManageInner {
             view: SettingsFontManageView {
                 busy: false,
                 active_id: String::new(),
                 progress: 0,
                 status: if requires_uac {
-                    "当前安装目录需要管理员权限，安装或删除字体时会请求 Windows UAC 确认。".into()
+                    "当前安装目录需要管理员权限；批量下载或移除仅需确认一次 UAC。".into()
                 } else {
-                    "可从 Release 按需下载或移除开源中英文字体包。".into()
+                    "可勾选多套字体批量下载或移除，支持断点续传。".into()
                 },
                 requires_uac,
+                can_cancel: false,
+                catalog_loading: false,
+                catalog_tag,
+                catalog_source,
+                catalog_error: String::new(),
             },
-            manifest: None,
+            remote_catalog: cached.map(|c| RemoteFontCatalog {
+                source: c.source,
+                tag: c.tag,
+                catalog: c.catalog,
+                elapsed: Duration::ZERO,
+            }),
             route_mode,
             catalog_dirty: false,
-            removed_id: None,
+            removed_ids: Vec::new(),
+            last_catalog_refresh: None,
+            last_catalog_failed: false,
         }));
+
         let worker_inner = Arc::clone(&inner);
+        let worker_cancel = Arc::clone(&cancel_flag);
         let _ = thread::Builder::new()
             .name("glide-font-manager".into())
-            .spawn(move || run_worker(rx, worker_inner, owner));
-        Self { inner, tx, owner }
+            .spawn(move || run_worker(rx, worker_inner, worker_cancel, owner));
+
+        Self {
+            inner,
+            tx,
+            cancel_flag,
+            owner,
+        }
     }
 
     pub(super) fn set_route_mode(&self, route_mode: ReleaseRouteMode) {
@@ -73,7 +120,7 @@ impl FontManageService {
             return;
         }
         guard.route_mode = route_mode;
-        guard.manifest = None;
+        guard.last_catalog_refresh = None;
     }
 
     pub(super) fn snapshot(&self) -> SettingsFontManageView {
@@ -83,43 +130,107 @@ impl FontManageService {
         guard.view.clone()
     }
 
-    pub(super) fn take_updates(&self) -> (SettingsFontManageView, bool, Option<String>) {
+    pub(super) fn take_updates(&self) -> (SettingsFontManageView, bool, Vec<String>) {
         let requires_uac = Self::check_requires_uac();
         let mut guard = self.inner.lock_recover();
         guard.view.requires_uac = requires_uac;
         let dirty = std::mem::take(&mut guard.catalog_dirty);
-        let removed_id = guard.removed_id.take();
-        (guard.view.clone(), dirty, removed_id)
+        let removed_ids = std::mem::take(&mut guard.removed_ids);
+        (guard.view.clone(), dirty, removed_ids)
     }
 
-    pub(super) fn start_download(&self, entry: FontCatalogEntry) {
+    pub(super) fn refresh_catalog(&self, force: bool) {
+        let should_send = {
+            let mut guard = self.inner.lock_recover();
+            let recent_ok = !force
+                && !guard.last_catalog_failed
+                && guard
+                    .last_catalog_refresh
+                    .is_some_and(|at| at.elapsed() < CATALOG_REFRESH_COOLDOWN);
+            if guard.view.catalog_loading || guard.view.busy || recent_ok {
+                false
+            } else {
+                guard.view.catalog_loading = true;
+                guard.view.catalog_error.clear();
+                true
+            }
+        };
+        if should_send {
+            notify_owner(self.owner);
+            let _ = self.tx.send(FontTask::RefreshCatalog);
+        }
+    }
+
+    pub(super) fn start_batch_download(&self, entries: Vec<FontCatalogEntry>) {
+        if entries.is_empty() {
+            return;
+        }
         {
             let mut guard = self.inner.lock_recover();
             if guard.view.busy {
                 return;
             }
+            self.cancel_flag.store(false, Ordering::Relaxed);
             guard.view.busy = true;
-            guard.view.active_id = entry.id.clone();
+            guard.view.can_cancel = true;
+            guard.view.active_id = if entries.len() == 1 {
+                entries[0].id.clone()
+            } else {
+                "batch".into()
+            };
             guard.view.progress = 2;
-            guard.view.status = format!("准备下载字体：{}…", entry.name);
+            guard.view.status = if entries.len() == 1 {
+                format!("准备下载字体：{}…", entries[0].name)
+            } else {
+                format!("准备批量下载 {} 套字体…", entries.len())
+            };
         }
         notify_owner(self.owner);
-        let _ = self.tx.send(FontTask::Download(entry));
+        let _ = self.tx.send(FontTask::BatchDownload(entries));
     }
 
-    pub(super) fn start_remove(&self, entry: FontCatalogEntry) {
+    pub(super) fn start_batch_remove(&self, entries: Vec<FontCatalogEntry>) {
+        if entries.is_empty() {
+            return;
+        }
         {
             let mut guard = self.inner.lock_recover();
             if guard.view.busy {
                 return;
             }
             guard.view.busy = true;
-            guard.view.active_id = entry.id.clone();
+            guard.view.can_cancel = false;
+            guard.view.active_id = if entries.len() == 1 {
+                entries[0].id.clone()
+            } else {
+                "batch".into()
+            };
             guard.view.progress = 25;
-            guard.view.status = format!("准备移除字体：{}…", entry.name);
+            guard.view.status = if entries.len() == 1 {
+                format!("准备移除字体：{}…", entries[0].name)
+            } else {
+                format!("准备批量移除 {} 套字体…", entries.len())
+            };
         }
         notify_owner(self.owner);
-        let _ = self.tx.send(FontTask::Remove(entry));
+        let _ = self.tx.send(FontTask::BatchRemove(entries));
+    }
+
+    pub(super) fn cancel(&self) {
+        let should_notify = {
+            let mut guard = self.inner.lock_recover();
+            if !guard.view.busy || !guard.view.can_cancel {
+                false
+            } else {
+                self.cancel_flag.store(true, Ordering::Relaxed);
+                guard.view.can_cancel = false;
+                guard.view.status = "正在取消下载（将保留已下载断点）…".into();
+                true
+            }
+        };
+        if should_notify {
+            notify_owner(self.owner);
+        }
     }
 
     fn check_requires_uac() -> bool {
@@ -136,46 +247,141 @@ fn target_fonts_root() -> PathBuf {
     })
 }
 
-fn run_worker(rx: Receiver<FontTask>, inner: Arc<Mutex<FontManageInner>>, owner: isize) {
+fn run_worker(
+    rx: Receiver<FontTask>,
+    inner: Arc<Mutex<FontManageInner>>,
+    cancel_flag: Arc<AtomicBool>,
+    owner: isize,
+) {
     while let Ok(task) = rx.recv() {
         match task {
-            FontTask::Download(entry) => handle_download(entry, &inner, owner),
-            FontTask::Remove(entry) => handle_remove(entry, &inner, owner),
+            FontTask::RefreshCatalog => handle_refresh_catalog(&inner, owner),
+            FontTask::BatchDownload(entries) => {
+                handle_batch_download(entries, &inner, &cancel_flag, owner);
+            }
+            FontTask::BatchRemove(entries) => handle_batch_remove(entries, &inner, owner),
         }
     }
 }
 
-fn handle_download(entry: FontCatalogEntry, inner: &Arc<Mutex<FontManageInner>>, owner: isize) {
-    let (cached, route_mode) = {
+fn handle_refresh_catalog(inner: &Arc<Mutex<FontManageInner>>, owner: isize) {
+    let route_mode = inner.lock_recover().route_mode;
+    match fetch_cloud_font_catalog(route_mode) {
+        Ok(remote) => {
+            {
+                let mut guard = inner.lock_recover();
+                guard.last_catalog_refresh = Some(Instant::now());
+                guard.last_catalog_failed = false;
+                guard.view.catalog_loading = false;
+                guard.view.catalog_tag = remote.tag.clone();
+                guard.view.catalog_source = format!(
+                    "{}（{} ms）",
+                    remote.source.label(),
+                    remote.elapsed.as_millis().max(1)
+                );
+                guard.view.catalog_error.clear();
+                guard.remote_catalog = Some(remote);
+                guard.catalog_dirty = true;
+            }
+            notify_owner(owner);
+        }
+        Err(error) => {
+            {
+                let mut guard = inner.lock_recover();
+                guard.last_catalog_refresh = Some(Instant::now());
+                guard.last_catalog_failed = true;
+                guard.view.catalog_loading = false;
+                guard.view.catalog_error = error;
+            }
+            notify_owner(owner);
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+struct SlotProgress {
+    received: u64,
+    total: u64,
+    bytes_per_sec: u64,
+    done: bool,
+    active_name: String,
+    resumed: bool,
+}
+
+fn handle_batch_download(
+    mut entries: Vec<FontCatalogEntry>,
+    inner: &Arc<Mutex<FontManageInner>>,
+    cancel_flag: &Arc<AtomicBool>,
+    owner: isize,
+) {
+    let (cached_remote, route_mode) = {
         let guard = inner.lock_recover();
-        (guard.manifest.clone(), guard.route_mode)
+        (guard.remote_catalog.clone(), guard.route_mode)
     };
-    let remote = {
-        if let Some(manifest) = cached {
-            Ok(manifest)
-        } else {
-            update_progress(inner, owner, 5, "正在获取 Release 字体清单…".into());
-            fetch_remote_font_manifest_with_route(env!("CARGO_PKG_VERSION"), route_mode)
+
+    let needs_refresh = cached_remote.as_ref().is_none()
+        || entries
+            .iter()
+            .any(|entry| entry.sha256.is_empty() || entry.archive.is_empty());
+
+    let remote = if !needs_refresh {
+        cached_remote.unwrap()
+    } else {
+        update_progress(
+            inner,
+            owner,
+            5,
+            "正在获取云端字体目录（won114514/fonts）…".into(),
+        );
+        match fetch_cloud_font_catalog(route_mode) {
+            Ok(fresh) => {
+                {
+                    let mut guard = inner.lock_recover();
+                    guard.last_catalog_refresh = Some(Instant::now());
+                    guard.last_catalog_failed = false;
+                    guard.view.catalog_tag = fresh.tag.clone();
+                    guard.view.catalog_source = format!(
+                        "{}（{} ms）",
+                        fresh.source.label(),
+                        fresh.elapsed.as_millis().max(1)
+                    );
+                    guard.view.catalog_error.clear();
+                    guard.remote_catalog = Some(fresh.clone());
+                    guard.catalog_dirty = true;
+                }
+                fresh
+            }
+            Err(error) => {
+                finish_task(
+                    inner,
+                    owner,
+                    0,
+                    format!("无法获取云端字体目录：{error}"),
+                    false,
+                    Vec::new(),
+                );
+                return;
+            }
         }
     };
 
-    let remote = match remote {
-        Ok(manifest) => {
-            inner.lock_recover().manifest = Some(manifest.clone());
-            manifest
+    for entry in &mut entries {
+        if let Some(cloud_entry) = remote.find_entry(&entry.id) {
+            *entry = cloud_entry.clone();
         }
-        Err(error) => {
-            finish_task(
-                inner,
-                owner,
-                0,
-                format!("无法获取 Release 字体清单：{error}"),
-                false,
-                None,
-            );
-            return;
-        }
-    };
+    }
+
+    if cancel_flag.load(Ordering::Relaxed) {
+        finish_task(
+            inner,
+            owner,
+            0,
+            "已取消字体下载（已保留断点，下次可继续）。".into(),
+            false,
+            Vec::new(),
+        );
+        return;
+    }
 
     let staging_root = std::env::temp_dir().join(format!(
         "glide-dock-font-stage-{}-{}",
@@ -185,41 +391,216 @@ fn handle_download(entry: FontCatalogEntry, inner: &Arc<Mutex<FontManageInner>>,
             .unwrap_or_default()
             .as_nanos()
     ));
-    let mut last_notified_pct = 5u8;
-    let staged_result = download_and_extract_font_with_route(
-        &remote,
-        &entry,
-        &staging_root,
-        route_mode,
-        |source, pct| {
-            let mapped = 8 + (u16::from(pct) * 78 / 100) as u8;
-            if mapped >= last_notified_pct.saturating_add(3) || pct == 100 {
-                last_notified_pct = mapped;
-                update_progress(
+
+    let total_count = entries.len();
+    let initial_slots: Vec<SlotProgress> = entries
+        .iter()
+        .map(|entry| SlotProgress {
+            total: entry.archive_bytes,
+            ..Default::default()
+        })
+        .collect();
+    let slots = Arc::new(Mutex::new(initial_slots));
+    let next_index = Arc::new(Mutex::new(0usize));
+    let last_ui_emit = Arc::new(Mutex::new(Instant::now() - Duration::from_secs(1)));
+    type StagedFontResults = Vec<(usize, FontCatalogEntry, Result<PathBuf, DownloadError>)>;
+    let results: Arc<Mutex<StagedFontResults>> =
+        Arc::new(Mutex::new(Vec::with_capacity(total_count)));
+
+    let workers = total_count.clamp(1, MAX_CONCURRENT_FONT_DOWNLOADS);
+    thread::scope(|scope| {
+        for _ in 0..workers {
+            let entries_ref = &entries;
+            let remote_ref = &remote;
+            let staging_ref = &staging_root;
+            let slots = Arc::clone(&slots);
+            let next_index = Arc::clone(&next_index);
+            let last_ui_emit = Arc::clone(&last_ui_emit);
+            let results = Arc::clone(&results);
+            let cancel = cancel_flag.as_ref();
+
+            scope.spawn(move || {
+                loop {
+                    if cancel.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let index = {
+                        let mut idx_guard = next_index.lock_recover();
+                        if *idx_guard >= entries_ref.len() {
+                            break;
+                        }
+                        let current = *idx_guard;
+                        *idx_guard += 1;
+                        current
+                    };
+
+                    let entry = &entries_ref[index];
+                    {
+                        let mut s_guard = slots.lock_recover();
+                        s_guard[index].active_name = entry.name.clone();
+                    }
+
+                    let stage_res = download_and_stage_font(
+                        &remote_ref.tag,
+                        remote_ref.source,
+                        entry,
+                        staging_ref,
+                        route_mode,
+                        Some(cancel),
+                        |progress| {
+                            let summary = {
+                                let mut s_guard = slots.lock_recover();
+                                let slot = &mut s_guard[index];
+                                slot.received = progress.received;
+                                if progress.total > 0 {
+                                    slot.total = progress.total;
+                                }
+                                slot.bytes_per_sec = progress.bytes_per_sec;
+                                slot.resumed = progress.resumed;
+
+                                let mut completed = 0usize;
+                                let mut sum_received = 0u64;
+                                let mut sum_total = 0u64;
+                                let mut sum_speed = 0u64;
+                                for item in s_guard.iter() {
+                                    if item.done {
+                                        completed += 1;
+                                    }
+                                    sum_received = sum_received.saturating_add(item.received);
+                                    sum_total =
+                                        sum_total.saturating_add(item.total.max(item.received));
+                                    if !item.done {
+                                        sum_speed = sum_speed.saturating_add(item.bytes_per_sec);
+                                    }
+                                }
+                                let pct = sum_received
+                                    .saturating_mul(100)
+                                    .checked_div(sum_total)
+                                    .map_or_else(
+                                        || ((completed * 100 / total_count).min(99)) as u8,
+                                        |p| p.min(99) as u8,
+                                    );
+                                let speed_str = if sum_speed > 0 {
+                                    format!(" · {}/s", format_byte_size(sum_speed))
+                                } else {
+                                    String::new()
+                                };
+                                let resume_note =
+                                    if progress.resumed { "（续传）" } else { "" };
+                                let msg = if total_count == 1 {
+                                    format!(
+                                        "正在从 {} 下载{} {}（{pct}%{speed_str}）",
+                                        progress.source.label(),
+                                        resume_note,
+                                        entry.name
+                                    )
+                                } else {
+                                    format!(
+                                        "正在从 {} 下载（{}/{total_count}）{} · {pct}%{speed_str}",
+                                        progress.source.label(),
+                                        (completed + 1).min(total_count),
+                                        entry.name
+                                    )
+                                };
+                                (pct, msg)
+                            };
+
+                            let should_emit = {
+                                let mut emit_guard = last_ui_emit.lock_recover();
+                                if emit_guard.elapsed() >= Duration::from_millis(120) {
+                                    *emit_guard = Instant::now();
+                                    true
+                                } else {
+                                    false
+                                }
+                            };
+                            if should_emit {
+                                let mapped = 6 + (u16::from(summary.0) * 80 / 100) as i32;
+                                update_progress(inner, owner, mapped, summary.1);
+                            }
+                        },
+                    );
+
+                    {
+                        let mut s_guard = slots.lock_recover();
+                        s_guard[index].done = true;
+                        s_guard[index].bytes_per_sec = 0;
+                        if stage_res.is_ok() && s_guard[index].total > 0 {
+                            s_guard[index].received = s_guard[index].total;
+                        }
+                    }
+                    results
+                        .lock_recover()
+                        .push((index, entry.clone(), stage_res));
+                }
+            });
+        }
+    });
+
+    if cancel_flag.load(Ordering::Relaxed) {
+        let _ = fs::remove_dir_all(&staging_root);
+        finish_task(
+            inner,
+            owner,
+            0,
+            "已取消字体下载（已保留断点，下次可继续）。".into(),
+            false,
+            Vec::new(),
+        );
+        return;
+    }
+
+    let mut collected = std::mem::take(&mut *results.lock_recover());
+    collected.sort_by_key(|(idx, _, _)| *idx);
+
+    let mut ops = Vec::new();
+    let mut staged_names = Vec::new();
+    let mut failures = Vec::new();
+
+    for (_, entry, res) in collected {
+        match res {
+            Ok(staged_dir) => {
+                staged_names.push(entry.name);
+                ops.push(FontWorkerOp::Install {
+                    dir: entry.dir,
+                    staged_dir,
+                });
+            }
+            Err(DownloadError::Cancelled) => {
+                let _ = fs::remove_dir_all(&staging_root);
+                finish_task(
                     inner,
                     owner,
-                    i32::from(mapped),
-                    format!("正在从 {} 下载 {}（{pct}%）", source.label(), entry.name),
+                    0,
+                    "已取消字体下载（已保留断点，下次可继续）。".into(),
+                    false,
+                    Vec::new(),
                 );
+                return;
             }
-        },
-    );
-
-    let staged_dir = match staged_result {
-        Ok(path) => path,
-        Err(error) => {
-            let _ = fs::remove_dir_all(&staging_root);
-            finish_task(
-                inner,
-                owner,
-                0,
-                format!("下载 {} 失败：{error}", entry.name),
-                false,
-                None,
-            );
-            return;
+            Err(DownloadError::Failed(err)) => {
+                failures.push(format!("{}：{err}", entry.name));
+            }
         }
-    };
+    }
+
+    if ops.is_empty() {
+        let _ = fs::remove_dir_all(&staging_root);
+        finish_task(
+            inner,
+            owner,
+            0,
+            format!("下载字体失败：{}", failures.join("；")),
+            false,
+            Vec::new(),
+        );
+        return;
+    }
+
+    {
+        let mut guard = inner.lock_recover();
+        guard.view.can_cancel = false;
+    }
 
     let target_root = target_fonts_root();
     let needs_uac = !is_elevated() && !fonts_dir_writable(&target_root);
@@ -228,59 +609,99 @@ fn handle_download(entry: FontCatalogEntry, inner: &Arc<Mutex<FontManageInner>>,
         owner,
         92,
         if needs_uac {
-            format!("正在请求 Windows UAC 管理员权限以安装 {}…", entry.name)
+            if ops.len() == 1 {
+                format!("正在请求 Windows UAC 管理员权限以安装 {}…", staged_names[0])
+            } else {
+                format!(
+                    "正在请求一次 Windows UAC 管理员权限以安装 {} 套字体…",
+                    ops.len()
+                )
+            }
+        } else if ops.len() == 1 {
+            format!("正在安装字体 {}…", staged_names[0])
         } else {
-            format!("正在安装字体 {}…", entry.name)
+            format!("正在安装 {} 套字体…", ops.len())
         },
     );
 
-    let install_res = apply_with_optional_elevation(FontWorkerAction::Install {
+    let install_res = apply_batch_with_optional_elevation(FontWorkerBatch {
         target_root,
-        dir: entry.dir.clone(),
-        staged_dir,
+        operations: ops,
     });
     let _ = fs::remove_dir_all(&staging_root);
 
     match install_res {
-        Ok(()) => finish_task(
-            inner,
-            owner,
-            100,
-            format!("字体包 {} 已安装就绪。", entry.name),
-            true,
-            None,
-        ),
-        Err(error) => finish_task(inner, owner, 0, error, false, None),
+        Ok(()) => {
+            let status = if failures.is_empty() {
+                if staged_names.len() == 1 {
+                    format!("字体包 {} 已安装就绪。", staged_names[0])
+                } else {
+                    format!("已批量安装 {} 套字体包。", staged_names.len())
+                }
+            } else {
+                format!(
+                    "已安装 {} 套字体；{} 套下载失败（{}）。",
+                    staged_names.len(),
+                    failures.len(),
+                    failures.join("；")
+                )
+            };
+            finish_task(inner, owner, 100, status, true, Vec::new());
+        }
+        Err(error) => finish_task(inner, owner, 0, error, false, Vec::new()),
     }
 }
 
-fn handle_remove(entry: FontCatalogEntry, inner: &Arc<Mutex<FontManageInner>>, owner: isize) {
+fn handle_batch_remove(
+    entries: Vec<FontCatalogEntry>,
+    inner: &Arc<Mutex<FontManageInner>>,
+    owner: isize,
+) {
     let target_root = target_fonts_root();
     let needs_uac = !is_elevated() && !fonts_dir_writable(&target_root);
+    let count = entries.len();
     update_progress(
         inner,
         owner,
         55,
         if needs_uac {
-            format!("正在请求 Windows UAC 管理员权限以移除 {}…", entry.name)
+            if count == 1 {
+                format!("正在请求 Windows UAC 管理员权限以移除 {}…", entries[0].name)
+            } else {
+                format!("正在请求一次 Windows UAC 管理员权限以移除 {count} 套字体…")
+            }
+        } else if count == 1 {
+            format!("正在移除字体 {}…", entries[0].name)
         } else {
-            format!("正在移除字体 {}…", entry.name)
+            format!("正在移除 {count} 套字体…")
         },
     );
 
-    match apply_with_optional_elevation(FontWorkerAction::Remove {
+    let operations = entries
+        .iter()
+        .map(|entry| FontWorkerOp::Remove {
+            dir: entry.dir.clone(),
+        })
+        .collect();
+    let removed_ids: Vec<String> = entries.iter().map(|entry| entry.id.clone()).collect();
+
+    match apply_batch_with_optional_elevation(FontWorkerBatch {
         target_root,
-        dir: entry.dir.clone(),
+        operations,
     }) {
         Ok(()) => finish_task(
             inner,
             owner,
             100,
-            format!("已移除字体包 {}。", entry.name),
+            if count == 1 {
+                format!("已移除字体包 {}。", entries[0].name)
+            } else {
+                format!("已批量移除 {count} 套字体包。")
+            },
             true,
-            Some(entry.id),
+            removed_ids,
         ),
-        Err(error) => finish_task(inner, owner, 0, error, false, None),
+        Err(error) => finish_task(inner, owner, 0, error, false, Vec::new()),
     }
 }
 
@@ -304,11 +725,12 @@ fn finish_task(
     progress: i32,
     status: String,
     catalog_dirty: bool,
-    removed_id: Option<String>,
+    removed_ids: Vec<String>,
 ) {
     {
         let mut guard = inner.lock_recover();
         guard.view.busy = false;
+        guard.view.can_cancel = false;
         guard.view.active_id.clear();
         guard.view.progress = progress;
         guard.view.status = status;
@@ -316,8 +738,8 @@ fn finish_task(
         if catalog_dirty {
             guard.catalog_dirty = true;
         }
-        if removed_id.is_some() {
-            guard.removed_id = removed_id;
+        if !removed_ids.is_empty() {
+            guard.removed_ids.extend(removed_ids);
         }
     }
     notify_owner(owner);

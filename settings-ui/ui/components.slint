@@ -5,7 +5,9 @@ export struct FontCatalogItem {
     id: string,
     name: string,
     badge: string,
+    size-text: string,
     installed: bool,
+    selected: bool,
 }
 
 export component AccentSwitch inherits Rectangle {
@@ -528,7 +530,6 @@ export component SettingRow inherits VerticalLayout {
     in property <string> title;
     in property <string> description;
     in property <bool> divider: false;
-    in property <bool> stacked: self.width < 520px;
 
     min-width: 0px;
     vertical-stretch: 0;
@@ -658,43 +659,6 @@ export component SliderRow inherits VerticalLayout {
     }
 
     if root.divider: RowDivider {}
-}
-
-export component SettingCard inherits SettingsGroup {
-    in property <string> title;
-    in property <string> description;
-    in property <length> control-width: SettingsStyle.control-width;
-    in property <bool> stacked: false;
-
-    SettingRow {
-        title: root.title;
-        description: root.description;
-        @children
-    }
-}
-
-export component SliderCard inherits SettingsGroup {
-    in property <string> title;
-    in property <string> description;
-    in property <string> value-label;
-    in property <float> minimum;
-    in property <float> maximum;
-    in property <float> step: 1;
-    in-out property <float> value;
-    in property <bool> enabled: true;
-    callback edited();
-
-    SliderRow {
-        title: root.title;
-        description: root.description;
-        value-label: root.value-label;
-        minimum: root.minimum;
-        maximum: root.maximum;
-        step: root.step;
-        value <=> root.value;
-        enabled: root.enabled;
-        edited => { root.edited(); }
-    }
 }
 
 export component ContentCard inherits Rectangle {
@@ -914,8 +878,22 @@ export component FontLibraryCard inherits Rectangle {
     in property <float> progress: 0;
     in property <string> status: "";
     in property <bool> requires-uac: false;
+    in property <bool> can-cancel: false;
+    in property <bool> catalog-loading: false;
+    in property <string> catalog-tag: "";
+    in property <string> catalog-source: "";
+    in property <string> catalog-error: "";
+    in property <int> selected-install-count: 0;
+    in property <int> selected-remove-count: 0;
+    in property <string> selected-install-size: "";
     callback download-font(string);
     callback remove-font(string);
+    callback refresh-catalog();
+    callback toggle-select(string);
+    callback batch-download();
+    callback batch-remove();
+    callback clear-selection();
+    callback cancel-manage();
 
     min-width: 0px;
     preferred-height: content.preferred-height;
@@ -931,10 +909,86 @@ export component FontLibraryCard inherits Rectangle {
         padding: SettingsStyle.card-padding;
         spacing: 12px;
         CardHeader {
-            title: "字体资源库（在线下载 / 管理）";
+            title: "云端字体资源库（批量下载 / 管理）";
             description: root.requires-uac
-                ? "当前安装目录需要管理员权限；点击下载或删除字体时会请求 Windows UAC 授权。已下载的字体会自动加入上方下拉列表。"
-                : "从官方 Release 按需下载或移除开源中英文字体包，下载后自动加入上方下拉列表。";
+                ? "当前安装目录需要管理员权限；批量下载或移除多套字体仅需确认一次 UAC。已下载的字体会自动加入上方列表。"
+                : "从 won114514/fonts 云端仓库按需获取或批量管理 SIL OFL 1.1 开源中英文字体，支持断点续传。";
+            badge-text: root.catalog-loading
+                ? "同步中"
+                : root.catalog-tag != ""
+                    ? ("云端 " + root.catalog-tag)
+                    : "未同步";
+            badge-tone: root.catalog-loading
+                ? "neutral"
+                : root.catalog-error != ""
+                    ? "warn"
+                    : root.catalog-tag != ""
+                        ? "good"
+                        : "neutral";
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: space-between;
+            Text {
+                horizontal-stretch: 1;
+                min-width: 0px;
+                text: root.catalog-loading
+                    ? "正在连接 CNB / GitHub 获取最新云端字体目录…"
+                    : root.catalog-source != ""
+                        ? ("目录来源：" + root.catalog-source)
+                        : "当前显示本地已安装字体；点击右侧刷新同步云端列表。";
+                color: SettingsStyle.muted;
+                font-size: 12px;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+            HorizontalLayout {
+                horizontal-stretch: 0;
+                spacing: 6px;
+                if root.selected-install-count > 0 : DockButton {
+                    text: root.selected-install-size != ""
+                        ? ("批量下载 (" + root.selected-install-count + " · " + root.selected-install-size + ")")
+                        : ("批量下载 (" + root.selected-install-count + ")");
+                    height: 28px;
+                    horizontal-padding: 10px;
+                    primary: true;
+                    enabled: !root.busy;
+                    clicked => { root.batch-download(); }
+                }
+                if root.selected-remove-count > 0 : DockButton {
+                    text: "批量移除 (" + root.selected-remove-count + ")";
+                    height: 28px;
+                    horizontal-padding: 10px;
+                    enabled: !root.busy;
+                    clicked => { root.batch-remove(); }
+                }
+                if root.selected-install-count + root.selected-remove-count > 0 : DockButton {
+                    text: "清空";
+                    height: 28px;
+                    horizontal-padding: 10px;
+                    enabled: !root.busy;
+                    clicked => { root.clear-selection(); }
+                }
+                if root.busy && root.can-cancel : DockButton {
+                    text: "取消下载";
+                    height: 28px;
+                    horizontal-padding: 10px;
+                    clicked => { root.cancel-manage(); }
+                }
+                DockButton {
+                    text: root.catalog-loading ? "刷新中…" : "刷新";
+                    height: 28px;
+                    horizontal-padding: 10px;
+                    enabled: !root.busy && !root.catalog-loading;
+                    clicked => { root.refresh-catalog(); }
+                }
+            }
+        }
+        if root.catalog-error != "" : Text {
+            text: "云端目录拉取失败：" + root.catalog-error;
+            color: SettingsStyle.warn-fg;
+            font-size: 12px;
+            wrap: word-wrap;
         }
         if root.busy : AccentProgressBar {
             progress: root.progress;
@@ -947,8 +1001,25 @@ export component FontLibraryCard inherits Rectangle {
             font-size: 12px;
             wrap: word-wrap;
         }
-        ScrollView {
-            height: 236px;
+        if root.items.length == 0 : Rectangle {
+            min-height: 76px;
+            border-radius: SettingsStyle.control-radius;
+            border-width: 1px;
+            border-color: SettingsStyle.line-subtle;
+            background: SettingsStyle.surface-subtle;
+            Text {
+                text: root.catalog-loading
+                    ? "正在从云端加载字体列表…"
+                    : "暂无可用字体条目，请检查网络后点击“刷新”。";
+                color: SettingsStyle.muted;
+                font-size: 12.5px;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                wrap: word-wrap;
+            }
+        }
+        if root.items.length > 0 : ScrollView {
+            height: 248px;
             horizontal-scrollbar-policy: always-off;
             VerticalLayout {
                 spacing: 6px;
@@ -957,15 +1028,45 @@ export component FontLibraryCard inherits Rectangle {
                     min-height: 44px;
                     border-radius: SettingsStyle.control-radius;
                     border-width: 1px;
-                    border-color: SettingsStyle.line;
-                    background: SettingsStyle.surface-subtle;
+                    border-color: item.selected ? SettingsStyle.accent : SettingsStyle.line;
+                    background: item.selected ? SettingsStyle.accent-soft : SettingsStyle.surface-subtle;
                     animate background, border-color { duration: SettingsStyle.color-duration; easing: ease-out; }
                     HorizontalLayout {
-                        padding-left: 12px;
+                        padding-left: 10px;
                         padding-right: 10px;
                         padding-top: 7px;
                         padding-bottom: 7px;
                         spacing: 10px;
+                        VerticalLayout {
+                            alignment: center;
+                            horizontal-stretch: 0;
+                            Rectangle {
+                                width: 18px;
+                                height: 18px;
+                                border-radius: 5px;
+                                border-width: item.selected ? 0px : 1.5px;
+                                border-color: SettingsStyle.line-hover;
+                                background: item.selected ? SettingsStyle.accent : SettingsStyle.surface;
+                                opacity: root.busy ? 0.5 : 1.0;
+                                if item.selected : Path {
+                                    width: 12px;
+                                    height: 12px;
+                                    x: 3px;
+                                    y: 3px;
+                                    viewbox-width: 12;
+                                    viewbox-height: 12;
+                                    fill: transparent;
+                                    stroke: SettingsStyle.accent-fg;
+                                    stroke-width: 1.8px;
+                                    commands: "M 2.2 6.2 L 4.9 9 L 9.8 3.2";
+                                }
+                                TouchArea {
+                                    enabled: !root.busy;
+                                    mouse-cursor: root.busy ? default : pointer;
+                                    clicked => { root.toggle-select(item.id); }
+                                }
+                            }
+                        }
                         Text {
                             horizontal-stretch: 1;
                             min-width: 0px;
@@ -996,6 +1097,23 @@ export component FontLibraryCard inherits Rectangle {
                                     }
                                 }
                             }
+                            if item.size-text != "" : VerticalLayout {
+                                alignment: center;
+                                Rectangle {
+                                    width: size-badge.preferred-width + 12px;
+                                    height: 22px;
+                                    border-radius: SettingsStyle.pill-radius;
+                                    background: SettingsStyle.dark ? #222934 : #eef2f6;
+                                    size-badge := Text {
+                                        text: item.size-text;
+                                        color: SettingsStyle.muted;
+                                        font-size: 11px;
+                                        font-weight: 500;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                            }
                             if item.installed : VerticalLayout {
                                 alignment: center;
                                 Rectangle {
@@ -1018,17 +1136,17 @@ export component FontLibraryCard inherits Rectangle {
                             alignment: center;
                             horizontal-stretch: 0;
                             if item.installed : DockButton {
-                                text: root.busy && root.active-id == item.id ? "处理中…" : "移除";
+                                text: root.busy && (root.active-id == item.id || root.active-id == "batch") ? "处理中…" : "移除";
                                 height: 28px;
-                                min-width: 82px;
+                                min-width: 78px;
                                 horizontal-padding: 12px;
                                 enabled: !root.busy;
                                 clicked => { root.remove-font(item.id); }
                             }
                             if !item.installed : DockButton {
-                                text: root.busy && root.active-id == item.id ? "下载中…" : "下载安装";
+                                text: root.busy && (root.active-id == item.id || root.active-id == "batch") ? "下载中…" : "下载安装";
                                 height: 28px;
-                                min-width: 82px;
+                                min-width: 78px;
                                 horizontal-padding: 12px;
                                 primary: true;
                                 enabled: !root.busy;

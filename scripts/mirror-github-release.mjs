@@ -79,25 +79,6 @@ export async function mirrorGithubRelease({
   if (!checksum || checksum[1].toLowerCase() !== hash(files.get(executableName)) || checksum[2] !== executableName) {
     throw new Error('Downloaded installer does not match its SHA-256 file.');
   }
-  const fontManifestName = 'Glide-Dock-fonts-manifest.json';
-  if (release.assets.some(asset => asset.name === fontManifestName)) {
-    const manifestBytes = await downloadVerifiedAsset(fontManifestName);
-    let manifest;
-    try { manifest = JSON.parse(manifestBytes.toString('utf8')); }
-    catch { throw new Error('Downloaded font manifest JSON is invalid.'); }
-    if (manifest?.version !== 1 || !Array.isArray(manifest?.fonts)) {
-      throw new Error('Downloaded font manifest format is invalid.');
-    }
-    for (const font of manifest.fonts) {
-      if (!/^Glide-Dock-font-[a-z0-9-]+\.zip$/.test(font?.archive ?? '') || !/^[a-fA-F0-9]{64}$/.test(font?.sha256 ?? '')) {
-        throw new Error('Downloaded font manifest contains an invalid archive entry.');
-      }
-      const archiveBytes = await downloadVerifiedAsset(font.archive);
-      if (archiveBytes.length !== Number(font.archive_bytes) || hash(archiveBytes) !== font.sha256.toLowerCase()) {
-        throw new Error('Downloaded font archive checksum mismatch: ' + font.archive);
-      }
-    }
-  }
   const sourceDirectory = path.join(scratch, 'source');
   runGit(['worktree', 'add', '--detach', sourceDirectory, commit]);
   log('Verified GitHub installer SHA-256: ' + hash(files.get(executableName)));

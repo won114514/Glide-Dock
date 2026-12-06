@@ -6,11 +6,13 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+preview = []
+
 [dependencies]
 dock-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-semver.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
 tracing.workspace = true

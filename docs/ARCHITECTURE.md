@@ -92,7 +92,7 @@ flowchart LR
     Dock -->|"1. stdin 写入 UiBootstrap JSON\n2. WM_COPYDATA (DockToUiEvent)"| Settings
     Settings -->|"WM_COPYDATA (SettingsCommand)\n连续 Apply 自动合并"| Dock
     Dock -.->|"UAC runas (仅需要权限时)"| UacWorker
-    Setup -.->|"WM_CLOSE 优雅停机 (10s)\n或 --auto-update 自动接管"| Dock
+    Setup -.->|"Local\Glide-Dock.Guard.Stop\n全目录枚举 + WM_CLOSE + 强退兜底\n或 --auto-update 自动关闭收尾"| Dock
 ```
 
 ### 设置中心 IPC 握手与生命周期时序
@@ -290,30 +290,29 @@ flowchart LR
 
 ---
 
-## 8. 双源自动更新与按需字体交付架构
+## 8. 双源自动更新与云端字体交付架构
 
-自动更新与可选字体包共用 `dock_core::ReleaseRouteMode`（`Smart` / `Cnb` / `Github`）、`dock_platform_windows::http`（白名单 HTTPS WinHTTP）和流式 SHA-256 校验基础设施。
+自动更新（`won114514/Glide-Dock`）与独立云端字体仓库（`won114514/fonts`）共用 `dock_core::ReleaseRouteMode`（`Smart` / `Cnb` / `Github`）、`dock_platform_windows::release`（CNB OpenAPI v1 `api.cnb.cool` 与 GitHub Releases API）、`dock_platform_windows::http`（差异化超时 + HTTP Range 断点续传 + `<dest>.meta.json` 跨源校验 + 3 次指数退避重试）和全量 SHA-256 校验基础设施。
 
 ```mermaid
 sequenceDiagram
     participant Dock as UpdateService / FontManageService
-    participant CNB as CNB Release (cnb.cool)
+    participant CNB as CNB OpenAPI (api.cnb.cool)
     participant GH as GitHub Release (api.github.com)
-    participant Local as 本地磁盘 (%LOCALAPPDATA% / %TEMP%)
+    participant Local as 本地磁盘 (%LOCALAPPDATA% / assets/fonts)
 
     par Smart 路由并发探测
-        Dock->>CNB: HTTPS GET (allowlist + 禁 HTTPS→HTTP 降级 + 10s 超时)
+        Dock->>CNB: HTTPS GET (仅对 api.cnb.cool 附带只读 Bearer，禁重定向)
         Dock->>GH: HTTPS GET (allowlist + 重定向终点复核 validate_final_url)
     end
-    Note over Dock: 更新检测：CNB 享 350ms 延迟偏好；字体清单：CNB 享 400ms 优先宽限期
-    Dock->>Local: 流式下载至本地文件并同步计算 SHA-256（更新上限 128 MiB / 字体上限 160 MiB）
-    Dock->>Dock: 比对官方 .sha256 / Glide-Dock-fonts-manifest.json，不匹配立即删除
+    Note over Dock: 更新检测：CNB 享 350ms 延迟偏好；字体目录：CNB 享 400ms 优先宽限期
+    Dock->>Local: HTTP Range 分段断点续传 + 流式哈希（跨源自动切换 + 全量 SHA-256 校验）
+    Dock->>Dock: 更新包校验 .sha256；字体压缩包校验云端 catalog.json (v2) sha256 与字节数
     alt 更新安装 (仅 managed 安装版可用)
-        Dock->>Dock: 启动前再次对磁盘安装包全量 file_sha256 复核
-        Dock->>Local: 启动 Setup.exe --auto-update
-    else 字体包安装/移除
-        Dock->>Local: 解压到 %TEMP% 并校验单层安全文件名 (.ttf/.otf/LICENSE.txt)
-        Note over Dock: 若安装目录只读，拉起 --glide-font-worker 请求 UAC 写入 exe_dir\assets\fonts
+        Dock->>Local: 启动 Setup.exe --auto-update → 静默升级并拉起新版后自动关闭向导
+    else 字体包批量管理
+        Dock->>Local: 2 路并发解压至 %TEMP% 并写出 <Dir>/font.json 独立元数据
+        Note over Dock: 若安装目录只读，合并为单次 --glide-font-worker (UAC) 批量安装/卸载
     end
 ```
 
@@ -328,13 +327,13 @@ flowchart TD
     UI["installer/ui (React 19 + Fluent UI v9 + Vite)\n构建至 target/installer-ui"] --> Tauri["Tauri 2 主进程 (installer/src/main.rs)\n严格 CSP / 禁刷新与右键 / 校验 Medium 完整性"]
 
     Tauri --> Mode{"编译模式\n#[cfg(glide_uninstaller)]?"}
-    Mode -->|"否: glide-setup\n9 个 Tauri 命令\n嵌入 payload.zip + 卸载程序"| EngineAll["完整引擎\n安装 / 升级 / 首次配置 / 常用应用与字体 / 卸载"]
+    Mode -->|"否: glide-setup\n11 个 Tauri 命令\n嵌入 payload.zip + 卸载程序"| EngineAll["完整引擎\n安装 / 升级 / 首次配置 / 云端字体 / 卸载"]
     Mode -->|"是: glide-uninstall\n仅 4 个 Tauri 命令\n空嵌入载荷"| EngineUn["纯卸载引擎\n仅保留 setup_info / start_uninstall\noperation_status / finish_operation"]
 
     subgraph TxInstall["事务化安装 / 升级 (engine/install.rs)"]
         Lock["互斥锁 Local\\Glide-Dock.Setup.Operation\n+ validation.rs 路径/重解析点/容量校验"]
-        Stage["解压载荷至同盘 .Glide-Dock-stage-{token}\n+ 优雅关闭运行中 Dock (WM_CLOSE 10s)"]
-        Swap["旧目录移至 .Glide-Dock-backup-{token}\n保留既有字体 → 原子切换 stage → 写快捷方式与注册表"]
+        Stage["解压载荷至同盘 .Glide-Dock-stage-{token}\n+ 四阶段停机（Guard.Stop / WM_CLOSE 6s / 无窗进程优先强退 4s）"]
+        Swap["旧目录带重试移至 .Glide-Dock-backup-{token}\n迁移已有字体 + 补写 font.json → 原子切换 stage"]
         Commit["成功: 清理 backup 与旧版 Inno Setup 注册表\n失败: 基于目录与注册表快照自动回滚"]
         Lock --> Stage --> Swap --> Commit
     end

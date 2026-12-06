@@ -80,6 +80,14 @@ export component SettingsWindow inherits Window {
     in-out property <float> font-manage-progress: 0;
     in-out property <string> font-manage-status: "";
     in-out property <bool> font-manage-requires-uac: false;
+    in-out property <bool> font-manage-can-cancel: false;
+    in-out property <bool> font-catalog-loading: false;
+    in-out property <string> font-catalog-tag: "";
+    in-out property <string> font-catalog-source: "";
+    in-out property <string> font-catalog-error: "";
+    in-out property <int> font-selected-install-count: 0;
+    in-out property <int> font-selected-remove-count: 0;
+    in-out property <string> font-selected-install-size: "";
     in-out property <float> icon-size: 48;
     in-out property <float> spacing: 18;
     in-out property <float> dock-padding: 14;
@@ -90,8 +98,6 @@ export component SettingsWindow inherits Window {
     in-out property <float> edge-margin: 10;
     in-out property <float> monitor-offset: 0;
     in-out property <bool> magnification: true;
-    in-out property <bool> auto-hide: false;
-    in-out property <int> auto-hide-delay: 450;
     in-out property <bool> launch-animation: true;
     in-out property <bool> show-tooltips: true;
     in-out property <bool> show-running-indicator: true;
@@ -106,7 +112,6 @@ export component SettingsWindow inherits Window {
     in-out property <bool> startup-enabled: false;
     in-out property <string> startup-mode: "task";
     in-out property <string> status-message: "设置已连接到 Glide-Dock 主程序。";
-    in-out property <string> diagnostics: "";
     in-out property <string> diag-version: "";
     in-out property <string> diag-pid: "";
     in-out property <string> diag-memory: "";
@@ -131,6 +136,12 @@ export component SettingsWindow inherits Window {
     callback settings-en-selected(int);
     callback font-download(string);
     callback font-remove(string);
+    callback font-refresh();
+    callback font-toggle-select(string);
+    callback font-batch-download();
+    callback font-batch-remove();
+    callback font-clear-selection();
+    callback font-cancel();
     callback update-config-changed();
     callback page-changed(int);
 
@@ -373,6 +384,14 @@ export component SettingsWindow inherits Window {
                                             font-manage-progress: root.font-manage-progress;
                                             font-manage-status: root.font-manage-status;
                                             font-manage-requires-uac: root.font-manage-requires-uac;
+                                            font-manage-can-cancel: root.font-manage-can-cancel;
+                                            font-catalog-loading: root.font-catalog-loading;
+                                            font-catalog-tag: root.font-catalog-tag;
+                                            font-catalog-source: root.font-catalog-source;
+                                            font-catalog-error: root.font-catalog-error;
+                                            font-selected-install-count: root.font-selected-install-count;
+                                            font-selected-remove-count: root.font-selected-remove-count;
+                                            font-selected-install-size: root.font-selected-install-size;
                                             startup-enabled <=> root.startup-enabled;
                                             startup-mode <=> root.startup-mode;
                                             layer <=> root.layer;
@@ -384,6 +403,12 @@ export component SettingsWindow inherits Window {
                                             settings-en-selected(idx) => { root.settings-en-selected(idx); }
                                             font-download(id) => { root.font-download(id); }
                                             font-remove(id) => { root.font-remove(id); }
+                                            font-refresh => { root.font-refresh(); }
+                                            font-toggle-select(id) => { root.font-toggle-select(id); }
+                                            font-batch-download => { root.font-batch-download(); }
+                                            font-batch-remove => { root.font-batch-remove(); }
+                                            font-clear-selection => { root.font-clear-selection(); }
+                                            font-cancel => { root.font-cancel(); }
                                         }
                                         if root.page == 1: AppearancePage {
                                             accent <=> root.accent;

@@ -77,7 +77,7 @@ pub fn install(
                 percent: 88,
                 message: "正在保留旧版本以便回滚…".into(),
             });
-            fs::rename(&directory, &backup)?;
+            rename_with_retry(&directory, &backup)?;
             old_moved = true;
         }
         fs::rename(&stage, &directory)?;
@@ -103,17 +103,13 @@ pub fn install(
             let _ = remove_install_tree(&directory, parent);
         }
         if old_moved && backup.exists() {
-            let _ = fs::rename(&backup, &directory);
+            let _ = rename_with_retry(&backup, &directory);
         }
         let _ = remove_install_tree(&stage, parent);
         return Err(error);
     }
-    if old_moved && let Err(error) = remove_install_tree(&backup, parent) {
-        tracing::warn!(
-            path = %backup.display(),
-            %error,
-            "installed successfully but could not remove the rollback copy"
-        );
+    if old_moved {
+        let _ = remove_install_tree(&backup, parent);
     }
     if options.update && registration_matches(options.scope, LEGACY_UNINSTALL_KEY, &directory)? {
         let _ = RegKey::delete(root, LEGACY_UNINSTALL_KEY);
@@ -129,10 +125,38 @@ pub fn install(
     })
 }
 
+fn rename_with_retry(from: &Path, to: &Path) -> io::Result<()> {
+    for attempt in 0..10 {
+        match fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(error) => {
+                if attempt == 9 || !matches!(error.raw_os_error(), Some(5 | 32 | 33 | 145)) {
+                    return Err(error);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(150));
+            }
+        }
+    }
+    unreachable!()
+}
+
 fn preserve_existing_fonts(backup_fonts: &Path, target_fonts: &Path) {
     if !backup_fonts.is_dir() {
         return;
     }
+    let legacy_entries: std::collections::HashMap<String, dock_core::FontCatalogEntry> =
+        fs::read(backup_fonts.join("catalog.json"))
+            .ok()
+            .and_then(|bytes| dock_platform_windows::parse_cloud_font_catalog(&bytes).ok())
+            .map(|catalog| {
+                catalog
+                    .fonts
+                    .into_iter()
+                    .map(|entry| (entry.dir.to_ascii_lowercase(), entry))
+                    .collect()
+            })
+            .unwrap_or_default();
+
     let _ = fs::create_dir_all(target_fonts);
     let Ok(entries) = fs::read_dir(backup_fonts) else {
         return;
@@ -145,8 +169,18 @@ fn preserve_existing_fonts(backup_fonts: &Path, target_fonts: &Path) {
             continue;
         }
         let target_subdir = target_fonts.join(entry.file_name());
-        if !target_subdir.exists() {
-            let _ = copy_font_tree(&entry.path(), &target_subdir);
+        if !target_subdir.exists() && copy_font_tree(&entry.path(), &target_subdir).is_ok() {
+            let sidecar_path = target_subdir.join("font.json");
+            if !sidecar_path.is_file()
+                && let Some(dir_name) = entry.file_name().to_str()
+                && let Some(legacy_entry) = legacy_entries.get(&dir_name.to_ascii_lowercase())
+            {
+                let sidecar =
+                    dock_core::InstalledFontSidecar::from_entry(legacy_entry, "legacy-upgrade");
+                if let Ok(bytes) = serde_json::to_vec_pretty(&sidecar) {
+                    let _ = fs::write(sidecar_path, bytes);
+                }
+            }
         }
     }
 }
@@ -166,42 +200,53 @@ fn copy_font_tree(source: &Path, destination: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Downloads and installs user-selected font packages from Release without failing core setup.
+/// Downloads and installs user-selected font packages from the cloud `won114514/fonts` Release without failing core setup.
 pub fn install_selected_fonts(
     install_directory: &Path,
     selected_fonts: &[String],
+    route_mode: dock_core::ReleaseRouteMode,
     mut report: impl FnMut(InstallProgress),
 ) -> Vec<String> {
-    let catalog = dock_platform_windows::builtin_font_catalog();
-    let mut entries = Vec::new();
+    let mut normalized_ids = Vec::new();
     for id in selected_fonts {
         let normalized = dock_core::normalize_font_id(id);
-        if let Some(entry) = catalog.iter().find(|item| item.id == normalized)
-            && !entries
+        if !normalized.is_empty()
+            && !normalized_ids
                 .iter()
-                .any(|existing: &&dock_core::FontCatalogEntry| existing.id == entry.id)
+                .any(|existing: &String| existing == &normalized)
         {
-            entries.push(entry);
+            normalized_ids.push(normalized);
         }
     }
-    if entries.is_empty() {
+    if normalized_ids.is_empty() {
         return Vec::new();
     }
 
     report(InstallProgress {
         percent: 5,
-        message: "正在连接 Release 获取字体列表…".into(),
+        message: "正在从云端获取字体目录…".into(),
     });
-    let remote = match dock_platform_windows::font_release::fetch_remote_font_manifest(env!(
-        "CARGO_PKG_VERSION"
-    )) {
+    let remote = match dock_platform_windows::font_release::fetch_cloud_font_catalog(route_mode) {
         Ok(remote) => remote,
         Err(error) => {
             return vec![format!(
-                "未能下载所选字体（{error}）；安装完成后可在设置页面重试下载。"
+                "未能获取云端字体目录（{error}）；安装完成后可在设置页面重试下载。"
             )];
         }
     };
+
+    let mut entries = Vec::new();
+    let mut warnings = Vec::new();
+    for id in &normalized_ids {
+        if let Some(entry) = remote.find_entry(id) {
+            entries.push(entry);
+        } else {
+            warnings.push(format!("云端字体目录未找到字体：{id}"));
+        }
+    }
+    if entries.is_empty() {
+        return warnings;
+    }
 
     let staging_root = std::env::temp_dir().join(format!(
         "glide-setup-fonts-{}-{}",
@@ -210,7 +255,6 @@ pub fn install_selected_fonts(
     ));
     let target_fonts_root = install_directory.join("assets").join("fonts");
     let total = entries.len();
-    let mut warnings = Vec::new();
 
     for (index, entry) in entries.iter().enumerate() {
         let base_percent = (index * 90 / total) as u8;
@@ -219,24 +263,46 @@ pub fn install_selected_fonts(
             percent: 5 + base_percent,
             message: format!("正在下载字体（{}/{total}）：{}…", index + 1, entry.name),
         });
-        let result = dock_platform_windows::font_release::download_and_extract_font(
-            &remote,
+        let result = dock_platform_windows::font_release::download_and_stage_font(
+            &remote.tag,
+            remote.source,
             entry,
             &staging_root,
-            |source, pct| {
+            route_mode,
+            None,
+            |progress| {
+                let pct = progress
+                    .received
+                    .saturating_mul(100)
+                    .checked_div(progress.total)
+                    .map_or(0, |p| p.min(100) as u8);
                 let scaled =
                     5 + base_percent + (u16::from(pct) * u16::from(span_percent) / 100) as u8;
+                let speed = if progress.bytes_per_sec > 0 {
+                    format!(
+                        " · {}/s",
+                        dock_core::format_byte_size(progress.bytes_per_sec)
+                    )
+                } else {
+                    String::new()
+                };
+                let resume = if progress.resumed {
+                    " · 断点续传"
+                } else {
+                    ""
+                };
                 report(InstallProgress {
                     percent: scaled.min(98),
                     message: format!(
-                        "正在从 {} 下载字体（{}/{total}）：{}（{pct}%）",
-                        source.label(),
+                        "正在从 {} 下载字体（{}/{total}）：{}（{pct}%{speed}{resume}）",
+                        progress.source.label(),
                         index + 1,
                         entry.name
                     ),
                 });
             },
         )
+        .map_err(|error| error.into_message())
         .and_then(|staged_dir| {
             dock_platform_windows::font_release::install_staged_font_dir(
                 &target_fonts_root,

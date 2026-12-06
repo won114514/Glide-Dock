@@ -54,7 +54,7 @@ pub(crate) fn spawn_ipc_threads(dock_hwnd: isize) -> Sender<SettingsCommand> {
 
     // Dedicated message-only IPC listener receiving live updates from glide-dock.exe.
     let listener_commands = cmd_tx.clone();
-    std::thread::spawn(move || run_ipc_listener(dock_hwnd, listener_commands, ipc_hwnd_tx));
+    std::thread::spawn(move || run_ipc_listener(listener_commands, ipc_hwnd_tx));
 
     cmd_tx
 }
@@ -165,11 +165,7 @@ unsafe extern "system" fn ipc_wndproc(
     }
 }
 
-fn run_ipc_listener(
-    dock_hwnd: isize,
-    commands: Sender<SettingsCommand>,
-    ready_tx: mpsc::SyncSender<isize>,
-) {
+fn run_ipc_listener(commands: Sender<SettingsCommand>, ready_tx: mpsc::SyncSender<isize>) {
     let Ok(instance) = register_class(UI_IPC_CLASS, Some(ipc_wndproc)) else {
         return;
     };
@@ -193,7 +189,6 @@ fn run_ipc_listener(
             DispatchMessageW(&msg);
         }
     }
-    let _ = dock_hwnd;
 }
 
 #[cfg(test)]

@@ -3,7 +3,9 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
-use dock_platform_windows::registry::{Key, Value};
+use dock_platform_windows::registry::Key;
+#[cfg(not(glide_uninstaller))]
+use dock_platform_windows::registry::Value;
 #[cfg(all(test, not(glide_uninstaller)))]
 use windows::Win32::System::Registry::REG_SAM_FLAGS;
 use windows::Win32::System::Registry::{
@@ -11,15 +13,15 @@ use windows::Win32::System::Registry::{
 };
 
 use super::validation::equal_path;
-use super::{
-    InstallRecord, InstallScope, LEGACY_UNINSTALL_KEY, PRODUCT, UNINSTALL_EXE, UNINSTALL_KEY,
-};
+use super::{InstallRecord, InstallScope, LEGACY_UNINSTALL_KEY, UNINSTALL_KEY};
+#[cfg(not(glide_uninstaller))]
+use super::{PRODUCT, UNINSTALL_EXE};
 
 #[cfg(not(all(test, not(glide_uninstaller))))]
 pub(super) type RegRoot = HKEY;
 #[cfg(not(all(test, not(glide_uninstaller))))]
 pub(super) type RegKey = Key;
-#[cfg(not(all(test, not(glide_uninstaller))))]
+#[cfg(all(not(all(test, not(glide_uninstaller))), not(glide_uninstaller)))]
 pub(super) type RegValue = Value;
 
 #[cfg(all(test, not(glide_uninstaller)))]
@@ -158,6 +160,7 @@ impl RegKey {
     }
 }
 
+#[cfg(not(glide_uninstaller))]
 pub(super) type RegistrySnapshot = Vec<(&'static str, Option<RegValue>)>;
 
 /// Finds the registered installation, preferring a machine-wide registration.
@@ -166,7 +169,7 @@ pub fn find_install() -> Option<InstallRecord> {
         .or_else(|| registered_install(InstallScope::CurrentUser))
 }
 
-pub fn registered_install(scope: InstallScope) -> Option<InstallRecord> {
+pub(super) fn registered_install(scope: InstallScope) -> Option<InstallRecord> {
     read_install(scope, UNINSTALL_KEY).or_else(|| read_install(scope, LEGACY_UNINSTALL_KEY))
 }
 
@@ -189,6 +192,7 @@ pub(super) fn registry_root(scope: InstallScope) -> RegRoot {
     }
 }
 
+#[cfg(not(glide_uninstaller))]
 pub(super) fn snapshot_registration(root: RegRoot) -> io::Result<Option<RegistrySnapshot>> {
     let Some(key) = RegKey::open(root, UNINSTALL_KEY, KEY_QUERY_VALUE)? else {
         return Ok(None);
@@ -212,6 +216,7 @@ pub(super) fn snapshot_registration(root: RegRoot) -> io::Result<Option<Registry
     Ok(Some(values))
 }
 
+#[cfg(not(glide_uninstaller))]
 pub(super) fn restore_registration(root: RegRoot, before: Option<&RegistrySnapshot>) {
     let Ok(key) = RegKey::create(root, UNINSTALL_KEY) else {
         return;
@@ -230,6 +235,7 @@ pub(super) fn restore_registration(root: RegRoot, before: Option<&RegistrySnapsh
     }
 }
 
+#[cfg(not(glide_uninstaller))]
 pub(super) fn write_registration(directory: &Path, scope: InstallScope) -> io::Result<()> {
     let root = registry_root(scope);
     let key = RegKey::create(root, UNINSTALL_KEY)?;

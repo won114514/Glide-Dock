@@ -6,19 +6,21 @@ use std::io;
 use std::os::windows::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf, Prefix};
 
-use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_REPARSE_POINT, GetDiskFreeSpaceExW};
+use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+#[cfg(not(glide_uninstaller))]
+use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 use windows::Win32::UI::Shell::{FOLDERID_LocalAppData, FOLDERID_RoamingAppData, FOLDERID_Windows};
+#[cfg(not(glide_uninstaller))]
 use windows::core::PCWSTR;
 
 use super::registry::registered_install;
 use super::shortcuts::known_folder;
-use super::{
-    InstallOptions, InstallRecord, MINIMUM_FREE_SPACE, PRODUCT, find_install, inspect_payload,
-    wide_path,
-};
+#[cfg(not(glide_uninstaller))]
+use super::{InstallOptions, MINIMUM_FREE_SPACE, find_install, inspect_payload, wide_path};
+use super::{InstallRecord, PRODUCT};
 
 /// Rejects root/system locations and non-empty directories for a new install.
-pub fn validate_install_directory(directory: &Path, update: bool) -> io::Result<PathBuf> {
+pub(super) fn validate_install_directory(directory: &Path, update: bool) -> io::Result<PathBuf> {
     let full = local_path(directory)?;
     for folder in [
         FOLDERID_Windows,
@@ -71,6 +73,7 @@ pub(super) fn local_path(directory: &Path) -> io::Result<PathBuf> {
     Err(invalid_directory())
 }
 
+#[cfg(not(glide_uninstaller))]
 pub(super) fn payload_path(entry: &zip::read::ZipFile<'_>) -> zip::result::ZipResult<PathBuf> {
     let path = entry
         .enclosed_name()
@@ -154,6 +157,7 @@ pub(super) fn existing_ancestor(path: &Path) -> io::Result<&Path> {
 }
 
 /// Verifies the selected volume has room for the extracted application and rollback copy.
+#[cfg(not(glide_uninstaller))]
 pub fn validate_capacity(directory: &Path) -> io::Result<String> {
     let payload = inspect_payload().map_err(io::Error::other)?;
     let required = payload
@@ -178,7 +182,8 @@ pub fn validate_capacity(directory: &Path) -> io::Result<String> {
     ))
 }
 
-pub fn verify_registered(record: &InstallRecord) -> io::Result<PathBuf> {
+#[cfg(not(glide_uninstaller))]
+pub(super) fn verify_registered(record: &InstallRecord) -> io::Result<PathBuf> {
     let directory = validate_install_directory(&record.install_directory, true)?;
     let matched = registered_install(record.scope)
         .is_some_and(|found| equal_path(&directory, &found.install_directory));
@@ -202,6 +207,7 @@ pub fn verify_uninstall_target(record: &InstallRecord) -> io::Result<PathBuf> {
     Err(io::Error::other("安装记录已变更。请关闭向导后重试。"))
 }
 
+#[cfg(not(glide_uninstaller))]
 pub fn resolve_install_target(options: &InstallOptions) -> io::Result<PathBuf> {
     if options.update {
         return verify_registered(&InstallRecord {
@@ -221,7 +227,7 @@ pub fn resolve_install_target(options: &InstallOptions) -> io::Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::unique_nanos;
+    use crate::unique_nanos;
 
     #[test]
     fn new_install_refuses_nonempty_directory() {

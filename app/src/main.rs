@@ -7,6 +7,7 @@ mod font_manager;
 mod guard;
 mod launcher;
 mod presenter;
+#[cfg(any(debug_assertions, feature = "preview"))]
 mod preview;
 mod render_loop;
 mod text;
@@ -77,13 +78,17 @@ fn main() -> std::process::ExitCode {
 
 #[derive(Debug, Default)]
 struct Options {
+    #[cfg(any(debug_assertions, feature = "preview"))]
     selftest: bool,
+    #[cfg(any(debug_assertions, feature = "preview"))]
     demo: bool,
     open_settings: bool,
     autostart: bool,
     guard: bool,
     guard_pid: Option<u32>,
+    #[cfg(any(debug_assertions, feature = "preview"))]
     preview: Option<PathBuf>,
+    #[cfg(any(debug_assertions, feature = "preview"))]
     preview_icons: preview::PreviewIconMode,
     config: Option<PathBuf>,
 }
@@ -99,7 +104,9 @@ impl Options {
                     print_usage();
                     return Ok(None);
                 }
+                #[cfg(any(debug_assertions, feature = "preview"))]
                 "--selftest" => options.selftest = true,
+                #[cfg(any(debug_assertions, feature = "preview"))]
                 "--demo" => options.demo = true,
                 "--settings" => options.open_settings = true,
                 "--autostart" => options.autostart = true,
@@ -116,6 +123,7 @@ impl Options {
                     );
                     index += 1;
                 }
+                #[cfg(any(debug_assertions, feature = "preview"))]
                 "--render-preview" => {
                     let next = args.get(index + 1);
                     if let Some(path) = next.filter(|value| !value.starts_with('-')) {
@@ -125,6 +133,7 @@ impl Options {
                         options.preview = Some(PathBuf::from("preview"));
                     }
                 }
+                #[cfg(any(debug_assertions, feature = "preview"))]
                 "--preview-icons" => {
                     let value = args
                         .get(index + 1)
@@ -161,6 +170,7 @@ impl Options {
 }
 
 fn print_usage() {
+    #[cfg(any(debug_assertions, feature = "preview"))]
     println!(
         "Glide-Dock {}\n\
          \n\
@@ -171,6 +181,21 @@ fn print_usage() {
            --render-preview [dir] render PNG previews into dir (default: preview)\n\
            --preview-icons <mode> icon source for --render-preview: auto (default) | showcase | system\n\
            --demo                 start with a curated sample dock\n\
+           --settings             open the settings center on launch\n\
+           --autostart            wait briefly for Explorer before showing\n\
+           --guard                run the hidden watchdog (internal)\n\
+           --guard-pid <pid>      dock process watched by --guard\n\
+           --config <path>        use an explicit configuration file\n\
+           -h, --help             show this help",
+        env!("CARGO_PKG_VERSION")
+    );
+    #[cfg(not(any(debug_assertions, feature = "preview")))]
+    println!(
+        "Glide-Dock {}\n\
+         \n\
+         Usage: glide-dock [options]\n\
+         \n\
+         Options:\n\
            --settings             open the settings center on launch\n\
            --autostart            wait briefly for Explorer before showing\n\
            --guard                run the hidden watchdog (internal)\n\
@@ -195,30 +220,25 @@ fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
     }
     let _com = ComGuard::sta();
 
+    #[cfg(any(debug_assertions, feature = "preview"))]
     if let Some(directory) = &options.preview {
         preview::render_previews_with_mode(directory, options.preview_icons)?;
         return Ok(());
     }
 
-    let store = if let Some(path) = &options.config {
-        ConfigStore::new(path.clone())
-    } else if options.demo {
-        ConfigStore::new("preview/demo-config.json")
-    } else if options.selftest {
-        // Never touch the user's configuration during a self test.
-        ConfigStore::new(
-            std::env::temp_dir().join(format!("glide-dock-selftest-{}.json", std::process::id())),
-        )
-    } else {
-        ConfigStore::default_location()
-    };
+    let store = open_config_store(&options);
     let guard_config = store.path().to_path_buf();
 
-    if options.autostart && !options.selftest {
+    #[cfg(any(debug_assertions, feature = "preview"))]
+    let selftest = options.selftest;
+    #[cfg(not(any(debug_assertions, feature = "preview")))]
+    let selftest = false;
+
+    if options.autostart && !selftest {
         repair_autostart_task();
     }
 
-    let _single_instance = if options.selftest {
+    let _single_instance = if selftest {
         None
     } else {
         match SingleInstance::acquire() {
@@ -246,7 +266,8 @@ fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
         tracing::info!(ready, "autostart desktop readiness");
     }
 
-    if options.demo && !options.selftest && !store.path().exists() {
+    #[cfg(any(debug_assertions, feature = "preview"))]
+    if options.demo && !selftest && !store.path().exists() {
         let demo = preview::demo_config();
         if let Err(error) = store.save(&demo) {
             tracing::warn!(%error, "could not write demo configuration");
@@ -259,9 +280,7 @@ fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
     let hwnd = create_layered_popup(instance, DOCK_WINDOW_CLASS, "Glide-Dock", 2, 2)
         .map_err(|error| format!("failed to create dock window: {error}"))?;
 
-    let show = !options.selftest;
-    let persist = !options.selftest;
-    let app = match DockApp::new(hwnd, store, outcome, show, persist) {
+    let app = match DockApp::new(hwnd, store, outcome, !selftest, !selftest) {
         Ok(app) => app,
         Err(error) => {
             unsafe {
@@ -279,31 +298,59 @@ fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
         );
     }
 
-    let result = if options.selftest {
-        let passed = window.app.borrow_mut().selftest();
-        window.app.borrow_mut().shutdown_without_save();
-        if passed {
-            println!("selftest: OK");
-            Ok(())
-        } else {
-            Err("selftest failed".into())
-        }
-    } else {
-        if options.open_settings {
-            window.app.borrow_mut().show_settings();
-        }
-        if let Err(error) = guard::spawn(&guard_config, options.autostart) {
-            tracing::warn!(%error, "could not start dock guard");
-        }
-        message_loop(&window);
-        window.app.borrow_mut().shutdown();
-        Ok(())
-    };
+    let result = finish_dock_run(&window, &guard_config, &options);
     unsafe {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
         let _ = DestroyWindow(hwnd);
     }
     result
+}
+
+fn open_config_store(options: &Options) -> ConfigStore {
+    if let Some(path) = &options.config {
+        return ConfigStore::new(path.clone());
+    }
+    #[cfg(any(debug_assertions, feature = "preview"))]
+    {
+        if options.demo {
+            return ConfigStore::new("preview/demo-config.json");
+        }
+        if options.selftest {
+            // Never touch the user's configuration during a self test.
+            return ConfigStore::new(
+                std::env::temp_dir()
+                    .join(format!("glide-dock-selftest-{}.json", std::process::id())),
+            );
+        }
+    }
+    ConfigStore::default_location()
+}
+
+fn finish_dock_run(
+    window: &DockWindowState,
+    guard_config: &std::path::Path,
+    options: &Options,
+) -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(any(debug_assertions, feature = "preview"))]
+    if options.selftest {
+        let passed = window.app.borrow_mut().selftest();
+        window.app.borrow_mut().shutdown_without_save();
+        return if passed {
+            println!("selftest: OK");
+            Ok(())
+        } else {
+            Err("selftest failed".into())
+        };
+    }
+    if options.open_settings {
+        window.app.borrow_mut().show_settings();
+    }
+    if let Err(error) = guard::spawn(guard_config, options.autostart) {
+        tracing::warn!(%error, "could not start dock guard");
+    }
+    message_loop(window);
+    window.app.borrow_mut().shutdown();
+    Ok(())
 }
 
 fn repair_autostart_task() {
@@ -477,6 +524,7 @@ mod tests {
         );
     }
 
+    #[cfg(any(debug_assertions, feature = "preview"))]
     #[test]
     fn parses_preview_icons_modes() {
         let default_opts = Options::parse(vec!["--render-preview".to_string()])

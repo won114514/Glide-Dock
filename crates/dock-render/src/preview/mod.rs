@@ -14,10 +14,9 @@ use dock_core::theme::{Color as ThemeColor, ResolvedTheme};
 use tiny_skia::{BlendMode, Color, FilterQuality, Pixmap, PixmapPaint, Transform};
 
 use crate::painter;
-use crate::text::Weight;
-use crate::text_backend::TextBackend;
+use crate::text_backend::{TextBackend, Weight};
 
-pub use glass::{FrostedGlassSpec, blur_menu_backdrop, draw_frosted_backdrop};
+pub use glass::{FrostedGlassSpec, draw_frosted_backdrop};
 pub use icons::{ShowcaseIcon, build_showcase_icons, render_showcase_icon};
 pub use wallpaper::generate_wallpaper;
 
@@ -40,6 +39,7 @@ pub fn wallpaper(width: u32, height: u32, theme: ResolvedTheme) -> Option<Pixmap
 
 /// Composites a rendered dock onto a generated wallpaper, centered at the
 /// bottom edge with a comfortable margin.
+#[cfg(test)]
 #[must_use]
 pub fn desktop_with_dock(
     dock: &Pixmap,
@@ -93,6 +93,7 @@ pub fn compose_frosted_dock_over(
 
 /// Composes a live-matched dock foreground (`native_glass: true`) over a modern
 /// wallpaper and offscreen HostBackdrop frosted-glass capsule anchored to `dock_base`.
+#[cfg(test)]
 #[must_use]
 #[allow(clippy::too_many_arguments)]
 pub fn compose_frosted_dock(
@@ -139,26 +140,6 @@ pub fn compose_fallback_dock_over(
     (desktop, placement)
 }
 
-/// Composes a non-glass fallback dock foreground (`frosted_glass: false`) onto a
-/// generated wallpaper using the exact same `dock_base` bottom alignment.
-#[must_use]
-pub fn compose_fallback_dock(
-    canvas_w: u32,
-    canvas_h: u32,
-    bottom_margin: u32,
-    theme: ResolvedTheme,
-    dock_base: Rect,
-    dock_foreground: &Pixmap,
-) -> Option<(Pixmap, FrostedDockPlacement)> {
-    let desktop = wallpaper(canvas_w, canvas_h, theme)?;
-    Some(compose_fallback_dock_over(
-        desktop,
-        bottom_margin,
-        dock_base,
-        dock_foreground,
-    ))
-}
-
 /// Computes the desktop placement so `dock_base` sits horizontally centered and
 /// `bottom_margin` pixels above the bottom edge of the canvas.
 #[must_use]
@@ -182,22 +163,6 @@ pub fn placement_for_dock_base(
             dock_base.height,
         ),
     }
-}
-
-/// Applies subtle backdrop blurring under a context menu bubble and overlays
-/// `menu_pixmap` at `(origin_x, origin_y)` on `desktop`.
-pub fn composite_menu_with_glass(
-    desktop: &mut Pixmap,
-    menu_pixmap: &Pixmap,
-    bubble_in_menu: Rect,
-    radius: f32,
-    origin_x: i32,
-    origin_y: i32,
-    scale: f32,
-) {
-    let canvas_bubble = bubble_in_menu.translate(origin_x as f32, origin_y as f32);
-    blur_menu_backdrop(desktop, canvas_bubble, radius, scale);
-    overlay(desktop, menu_pixmap, origin_x, origin_y);
 }
 
 /// Draws a minimal frosted pill badge in the top-left corner of motion showcase frames.
@@ -329,11 +294,6 @@ pub fn crop_pixmap(source: &Pixmap, x: i32, y: i32, width: u32, height: u32) -> 
 pub fn overlay(desktop: &mut Pixmap, layer: &Pixmap, x: i32, y: i32) {
     let paint = PixmapPaint::default();
     desktop.draw_pixmap(x, y, layer.as_ref(), &paint, Transform::identity(), None);
-}
-
-/// Helper for previews that need a solid tinted panel behind the dock.
-pub fn tint_rect(pixmap: &mut Pixmap, rect: Rect, color: Color) {
-    painter::fill_rounded(pixmap, rect, 24.0, color);
 }
 
 #[cfg(test)]

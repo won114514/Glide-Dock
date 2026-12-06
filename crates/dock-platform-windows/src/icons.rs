@@ -70,8 +70,6 @@ pub struct IconRequest {
     pub size: u32,
     /// Configuration generation; stale results are discarded by the caller.
     pub generation: u64,
-    /// When `true`, skips reading the disk cache and re-extracts via Shell.
-    pub force_refresh: bool,
 }
 
 /// The worker's answer.
@@ -176,28 +174,11 @@ impl IconService {
     /// Queues an icon extraction. Failures are silently ignored when the worker
     /// has already exited; the renderer falls back to placeholder tiles.
     pub fn request(&self, item_id: u32, paths: Vec<String>, size: u32, generation: u64) {
-        self.enqueue(item_id, paths, size, generation, false);
-    }
-
-    /// Queues a forced re-extraction bypassing any disk cache read.
-    pub fn refresh(&self, item_id: u32, paths: Vec<String>, size: u32, generation: u64) {
-        self.enqueue(item_id, paths, size, generation, true);
-    }
-
-    fn enqueue(
-        &self,
-        item_id: u32,
-        paths: Vec<String>,
-        size: u32,
-        generation: u64,
-        force_refresh: bool,
-    ) {
         let _ = self.sender.send(IconRequest {
             item_id,
             paths,
             size,
             generation,
-            force_refresh,
         });
     }
 
@@ -213,8 +194,7 @@ fn process_request(
     cache: Option<&IconCache>,
     com: &mut Option<ComGuard>,
 ) -> (IconResult, bool) {
-    if !request.force_refresh
-        && let Some(cache) = cache
+    if let Some(cache) = cache
         && let Some(image) = cache.load(&request.paths, request.size)
     {
         return (
@@ -607,7 +587,6 @@ mod tests {
             paths: vec![virtual_path.clone()],
             size: 96,
             generation: 1,
-            force_refresh: false,
         };
         cache.save(&req.paths, req.size, &cached_image);
 
@@ -624,7 +603,6 @@ mod tests {
                 paths: vec![real_exe.to_string()],
                 size: 64,
                 generation: 1,
-                force_refresh: false,
             };
             let (miss_res, miss_used_com) = process_request(&miss_req, Some(&cache), &mut com);
             assert!(miss_used_com);

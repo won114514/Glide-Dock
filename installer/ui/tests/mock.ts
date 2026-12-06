@@ -6,13 +6,13 @@ export interface MockOptions {
   setupError?: boolean;
   missingPayload?: boolean;
   failedCheck?: boolean;
-  emptyApps?: boolean;
   startError?: boolean;
   launchError?: boolean;
   holdOperation?: boolean;
   failedOperation?: boolean;
   scopeDelay?: number;
   browseResponses?: { path?: string | null; error?: string; delay?: number }[];
+  fontCatalogResponses?: { fonts?: any[]; error?: string; tag?: string; source?: string; delay?: number }[];
 }
 
 export function setupMock(options: MockOptions = {}) {
@@ -29,14 +29,14 @@ export function setupMock(options: MockOptions = {}) {
     install_directory: existing?.install_directory ?? 'C:\\Users\\演示用户\\AppData\\Local\\Programs\\Glide-Dock', existing,
     checks: [{ name: '系统兼容性', passed: true, message: 'Windows 11，64 位系统。' },
       { name: '安装文件', passed: !options.failedCheck, message: options.failedCheck ? '安装包数据不完整，请重新下载。' : '安装文件可用，磁盘空间充足。' }],
-    apps: options.emptyApps ? [] : Array.from({ length: 18 }, (_, index) => ({ name: index ? '示例应用 ' + index : '用于检查布局的很长的应用程序名称以及附加说明', path: 'C:\\Apps\\app' + index + '.exe', source: '开始菜单' })),
-    fonts: [
-      { id: 'noto-sans-sc', name: '思源黑体 (Noto Sans SC)', language: 'zh', bundled: true, installed: false },
-      { id: 'smiley-sans', name: '得意黑 (Smiley Sans)', language: 'zh', bundled: true, installed: false },
-      { id: 'open-runde', name: 'Open Runde', language: 'en', bundled: true, installed: false },
-      { id: 'lxgw-wenkai', name: '霞鹜文楷 (LXGW WenKai)', language: 'zh', bundled: false, installed: false },
-    ],
+    apps: Array.from({ length: 18 }, (_, index) => ({ name: index ? '示例应用 ' + index : '用于检查布局的很长的应用程序名称以及附加说明', path: 'C:\\Apps\\app' + index + '.exe', source: '开始菜单' })),
   };
+  const defaultFonts = [
+    { id: 'noto-sans-sc', name: '思源黑体 (Noto Sans SC)', language: 'zh', bundled: true, archive_bytes: 8_500_000 },
+    { id: 'smiley-sans', name: '得意黑 (Smiley Sans)', language: 'zh', bundled: true, archive_bytes: 3_200_000 },
+    { id: 'open-runde', name: 'Open Runde', language: 'en', bundled: true, archive_bytes: 1_100_000 },
+    { id: 'lxgw-wenkai', name: '霞鹜文楷 (LXGW WenKai)', language: 'zh', bundled: false, archive_bytes: 14_200_000 },
+  ];
   const calls: any[] = [];
   win.__calls = calls;
   win.__holdOperation = !!options.holdOperation;
@@ -44,6 +44,7 @@ export function setupMock(options: MockOptions = {}) {
   let closeRequested: ((event: any) => void) | undefined;
   let progressRead = 0;
   let browseRead = 0;
+  let fontCatalogRead = 0;
   win.__tryClose = () => {
     let prevented = false;
     closeRequested?.({ preventDefault: () => { prevented = true; } });
@@ -76,6 +77,17 @@ export function setupMock(options: MockOptions = {}) {
           icons[path] = 'data:image/svg+xml;utf8,' + encodeURIComponent(svg);
         }
         return icons;
+      }
+      if (command === 'fetch_font_catalog') {
+        const response = options.fontCatalogResponses?.[fontCatalogRead++];
+        await sleep(response?.delay ?? 5);
+        if (response?.error) throw new Error(response.error);
+        const route = args.routeMode ?? 'smart';
+        return {
+          fonts: response?.fonts ?? defaultFonts,
+          tag: response?.tag ?? 'v1.0.0',
+          source: response?.source ?? (route === 'github' ? 'GitHub' : 'CNB'),
+        };
       }
       if (command === 'check_destination') {
         await sleep(args.installDirectory.includes('slow') ? 350 : 10);
