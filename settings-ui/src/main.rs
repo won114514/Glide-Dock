@@ -18,25 +18,19 @@ use std::time::Duration;
 
 use dock_core::LockRecover;
 use dock_core::fonts::FontCatalogEntry;
-use dock_core::format_byte_size;
 use dock_core::settings_ipc::{
-    DockToUiEvent, HotkeyStatusView, NoticeUpdate, SettingsAccountView, SettingsCommand,
-    SettingsDiagnosticsView, SettingsFeedbackView, SettingsFontManageView, SettingsUpdateView,
-    SettingsValues, StartupChoice, UiBootstrap, UiLaunchMode,
+    DockToUiEvent, HotkeyStatusView, NoticeUpdate, SettingsCommand, SettingsDiagnosticsView,
+    SettingsFontManageView, SettingsUpdateView, SettingsValues, StartupChoice, UiBootstrap,
+    UiLaunchMode,
 };
 use dock_core::theme::ThemeMode;
 use dock_platform_windows::fonts::load_font_catalog;
-use dock_platform_windows::{
-    ComGuard, pick_feedback_files, prefers_light_theme, sample_hotkey_keyboard,
-};
-use slint::winit_030::WinitWindowAccessor;
-use slint::{ComponentHandle, ModelRc, VecModel};
-use windows::Win32::Foundation::HWND;
+use dock_platform_windows::{ComGuard, prefers_light_theme, sample_hotkey_keyboard};
+use slint::ComponentHandle;
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
 
-mod auth_window;
 mod font_manager_window;
 mod fonts;
 mod ipc;
@@ -46,10 +40,6 @@ mod preview;
 mod settings_window;
 mod update_window;
 
-use auth_window::{
-    AuthWindowAppearance, AuthWindowInit, apply_auth_window_view, create_auth_window,
-    show_auth_window, sync_auth_window_appearance,
-};
 use font_manager_window::{
     FontManagerWindowInit, create_font_manager_window, show_font_manager_window,
     sync_font_manager_appearance,
@@ -72,13 +62,6 @@ use update_window::{
 
 slint::include_modules!();
 
-#[derive(Clone)]
-struct SelectedFeedbackFile {
-    name: String,
-    size_text: String,
-    path: String,
-}
-
 thread_local! {
     static UI_STATE: RefCell<Option<UiAppState>> = const { RefCell::new(None) };
 }
@@ -90,14 +73,11 @@ struct UiAppState {
     settings: Option<SettingsWindow>,
     font_manager_window: Option<FontManagerWindow>,
     update_window: Option<UpdateWindow>,
-    auth_window: Option<AuthWindow>,
     notice: Option<NoticeDialog>,
     settings_open: bool,
     font_manager_open: bool,
     update_window_open: bool,
-    auth_window_open: bool,
     notice_open: bool,
-    selected_feedback_files: Vec<SelectedFeedbackFile>,
     font_id: String,
     font_en_id: String,
     font_family: String,
@@ -109,8 +89,6 @@ struct UiAppState {
     update_view: SettingsUpdateView,
     diagnostics_view: SettingsDiagnosticsView,
     toggle_hotkey_status: HotkeyStatusView,
-    account_view: SettingsAccountView,
-    feedback_view: SettingsFeedbackView,
     app_version: String,
     startup_enabled: bool,
     startup_mode: StartupChoice,
@@ -126,7 +104,7 @@ impl UiAppState {
             && self
                 .settings
                 .as_ref()
-                .is_some_and(|window| window.get_page() == 5);
+                .is_some_and(|window| window.get_page() == 4);
         if needs_live {
             if !self.live_timer_running {
                 self.live_timer
@@ -141,7 +119,7 @@ impl UiAppState {
                             let Some(window) = state.settings.as_ref() else {
                                 return;
                             };
-                            if window.get_page() == 5 {
+                            if window.get_page() == 4 {
                                 let _ = state.commands.send(SettingsCommand::RefreshDiagnostics);
                             }
                         });
@@ -171,7 +149,6 @@ impl UiAppState {
         if !self.settings_open
             && !self.font_manager_open
             && !self.update_window_open
-            && !self.auth_window_open
             && !self.notice_open
         {
             ipc::close_ipc_window();
@@ -200,8 +177,6 @@ impl UiAppState {
             update_view,
             diagnostics_view: &self.diagnostics_view,
             toggle_hotkey_status: &self.toggle_hotkey_status,
-            account_view: &self.account_view,
-            feedback_view: &self.feedback_view,
         })
     }
 
@@ -274,42 +249,6 @@ impl UiAppState {
             sync_update_window_appearance(
                 uw,
                 &UpdateWindowAppearance {
-                    theme_id: &theme_str,
-                    accent_id: &accent_str,
-                    system_dark: sys_dark,
-                    motion_enabled,
-                    respect_reduced_motion: reduced,
-                    font_family: &self.font_family,
-                },
-                nudge,
-            );
-        }
-        if let Some(aw) = self.auth_window.as_ref() {
-            let (theme_str, accent_str, sys_dark, motion_enabled, reduced) = self
-                .settings
-                .as_ref()
-                .map(|w| {
-                    (
-                        w.get_theme().to_string(),
-                        w.get_accent().to_string(),
-                        w.get_system_dark(),
-                        w.get_motion_enabled(),
-                        w.get_respect_reduced_motion(),
-                    )
-                })
-                .unwrap_or_else(|| {
-                    let g = self.latest_values.lock_recover();
-                    (
-                        theme_id(g.appearance.theme).into(),
-                        g.appearance.accent.id().into(),
-                        !prefers_light_theme(),
-                        g.motion.enabled,
-                        g.motion.respect_reduced_motion,
-                    )
-                });
-            sync_auth_window_appearance(
-                aw,
-                &AuthWindowAppearance {
                     theme_id: &theme_str,
                     accent_id: &accent_str,
                     system_dark: sys_dark,
@@ -565,267 +504,6 @@ pub(crate) fn sync_open_update_window_appearance(values: &SettingsValues, dark: 
     });
 }
 
-pub(crate) fn open_auth_window() {
-    UI_STATE.with_borrow_mut(|slot| {
-        let Some(state) = slot.as_mut() else {
-            return;
-        };
-        let (theme_id_str, accent_id_str, system_dark, motion_enabled, respect_reduced) = state
-            .settings
-            .as_ref()
-            .map(|w| {
-                (
-                    w.get_theme().to_string(),
-                    w.get_accent().to_string(),
-                    w.get_system_dark(),
-                    w.get_motion_enabled(),
-                    w.get_respect_reduced_motion(),
-                )
-            })
-            .unwrap_or_else(|| {
-                let guard = state.latest_values.lock_recover();
-                (
-                    theme_id(guard.appearance.theme).to_string(),
-                    guard.appearance.accent.id().to_string(),
-                    !prefers_light_theme(),
-                    guard.motion.enabled,
-                    guard.motion.respect_reduced_motion,
-                )
-            });
-
-        if state.auth_window.is_none() {
-            match create_auth_window(&AuthWindowInit {
-                dock_hwnd: state.dock_hwnd,
-                commands: &state.commands,
-                font_family: &state.font_family,
-                theme_id: &theme_id_str,
-                accent_id: &accent_id_str,
-                system_dark,
-                motion_enabled,
-                respect_reduced_motion: respect_reduced,
-                view: &state.account_view,
-            }) {
-                Ok(window) => state.auth_window = Some(window),
-                Err(error) => {
-                    if let Some(settings) = state.settings.as_ref() {
-                        settings.set_error_toast(format!("无法打开登录窗口：{error}").into());
-                    }
-                    return;
-                }
-            }
-        }
-
-        if let Some(window) = state.auth_window.as_ref() {
-            sync_auth_window_appearance(
-                window,
-                &AuthWindowAppearance {
-                    theme_id: &theme_id_str,
-                    accent_id: &accent_id_str,
-                    system_dark,
-                    motion_enabled,
-                    respect_reduced_motion: respect_reduced,
-                    font_family: &state.font_family,
-                },
-                false,
-            );
-            apply_auth_window_view(window, &state.account_view, false);
-            if show_auth_window(
-                window,
-                state.dock_hwnd,
-                &theme_id_str,
-                &accent_id_str,
-                system_dark,
-            ) {
-                state.auth_window_open = true;
-            }
-        }
-    });
-}
-
-pub(crate) fn on_auth_window_closed() {
-    UI_STATE.with_borrow_mut(|slot| {
-        if let Some(state) = slot.as_mut() {
-            state.auth_window_open = false;
-            state.maybe_quit_if_all_closed();
-        }
-    });
-}
-
-pub(crate) fn sync_open_auth_window_appearance(values: &SettingsValues, dark: bool) {
-    UI_STATE.with_borrow(|slot| {
-        let Some(state) = slot.as_ref() else {
-            return;
-        };
-        let Some(window) = state.auth_window.as_ref() else {
-            return;
-        };
-        let sys_dark = state
-            .settings
-            .as_ref()
-            .map(SettingsWindow::get_system_dark)
-            .unwrap_or_else(|| !prefers_light_theme());
-        sync_auth_window_appearance(
-            window,
-            &AuthWindowAppearance {
-                theme_id: theme_id(values.appearance.theme),
-                accent_id: values.appearance.accent.id(),
-                system_dark: sys_dark,
-                motion_enabled: values.motion.enabled,
-                respect_reduced_motion: values.motion.respect_reduced_motion,
-                font_family: &state.font_family,
-            },
-            false,
-        );
-        if state.auth_window_open {
-            settings_window::sync_slint_window_chrome(window.window(), dark);
-        }
-    });
-}
-
-fn sync_feedback_files_model(window: &SettingsWindow, files: &[SelectedFeedbackFile]) {
-    let items: Vec<FeedbackAttachmentItem> = files
-        .iter()
-        .map(|f| FeedbackAttachmentItem {
-            name: f.name.clone().into(),
-            size_text: f.size_text.clone().into(),
-            path: f.path.clone().into(),
-        })
-        .collect();
-    window.set_feedback_files(ModelRc::new(VecModel::from(items)));
-}
-
-pub(crate) fn pick_feedback_files_for_settings() {
-    const MAX_ATTACHMENT_BYTES: u64 = 20 * 1024 * 1024;
-    const MAX_ATTACHMENTS: usize = 5;
-
-    let owner = UI_STATE.with_borrow(|slot| {
-        let mut hwnd = HWND::default();
-        if let Some(state) = slot.as_ref()
-            && let Some(window) = state.settings.as_ref()
-        {
-            window.window().with_winit_window(|native| {
-                use slint::winit_030::winit::raw_window_handle::{
-                    HasWindowHandle, RawWindowHandle,
-                };
-                if let Ok(handle) = native.window_handle()
-                    && let RawWindowHandle::Win32(win32) = handle.as_raw()
-                {
-                    hwnd = HWND(win32.hwnd.get() as *mut _);
-                }
-            });
-        }
-        hwnd
-    });
-
-    let picked = match pick_feedback_files(owner) {
-        Ok(paths) => paths,
-        Err(error) => {
-            UI_STATE.with_borrow(|slot| {
-                if let Some(state) = slot.as_ref()
-                    && let Some(window) = state.settings.as_ref()
-                {
-                    window.set_error_toast(error.into());
-                }
-            });
-            return;
-        }
-    };
-    if picked.is_empty() {
-        return;
-    }
-
-    UI_STATE.with_borrow_mut(|slot| {
-        let Some(state) = slot.as_mut() else {
-            return;
-        };
-        let mut warning: Option<String> = None;
-        for path in picked {
-            if state.selected_feedback_files.len() >= MAX_ATTACHMENTS {
-                warning = Some("最多只能添加 5 个附件。".into());
-                break;
-            }
-            let path_str = path.to_string_lossy().into_owned();
-            if state
-                .selected_feedback_files
-                .iter()
-                .any(|item| item.path.eq_ignore_ascii_case(&path_str))
-            {
-                continue;
-            }
-            let name = path
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            if name.is_empty() {
-                continue;
-            }
-            let Ok(meta) = std::fs::metadata(&path) else {
-                warning = Some(format!("无法读取文件：{name}"));
-                continue;
-            };
-            if !meta.is_file() || meta.len() == 0 {
-                warning = Some(format!("不支持空文件：{name}"));
-                continue;
-            }
-            if meta.len() > MAX_ATTACHMENT_BYTES {
-                warning = Some(format!("文件 {name} 超过 20 MB 限制。"));
-                continue;
-            }
-            state.selected_feedback_files.push(SelectedFeedbackFile {
-                name,
-                size_text: format_byte_size(meta.len()),
-                path: path_str,
-            });
-        }
-        if let Some(window) = state.settings.as_ref() {
-            sync_feedback_files_model(window, &state.selected_feedback_files);
-            if let Some(msg) = warning {
-                window.set_error_toast(msg.into());
-            }
-        }
-    });
-}
-
-pub(crate) fn remove_feedback_file_at(index: i32) {
-    UI_STATE.with_borrow_mut(|slot| {
-        let Some(state) = slot.as_mut() else {
-            return;
-        };
-        let idx = index as usize;
-        if index >= 0 && idx < state.selected_feedback_files.len() {
-            state.selected_feedback_files.remove(idx);
-            if let Some(window) = state.settings.as_ref() {
-                sync_feedback_files_model(window, &state.selected_feedback_files);
-            }
-        }
-    });
-}
-
-pub(crate) fn submit_desktop_feedback_with_files(
-    category: String,
-    title: String,
-    description: String,
-    attach_logs: bool,
-) {
-    UI_STATE.with_borrow(|slot| {
-        let Some(state) = slot.as_ref() else {
-            return;
-        };
-        let extra_files: Vec<String> = state
-            .selected_feedback_files
-            .iter()
-            .map(|f| f.path.clone())
-            .collect();
-        let _ = state.commands.send(SettingsCommand::SubmitDesktopFeedback {
-            category,
-            title,
-            description,
-            attach_logs,
-            extra_files,
-        });
-    });
-}
-
 pub(crate) fn on_notice_closed() {
     UI_STATE.with_borrow_mut(|slot| {
         if let Some(state) = slot.as_mut() {
@@ -1078,14 +756,11 @@ fn main() -> ExitCode {
         settings: None,
         font_manager_window: None,
         update_window: None,
-        auth_window: None,
         notice: None,
         settings_open: false,
         font_manager_open: false,
         update_window_open: false,
-        auth_window_open: false,
         notice_open: false,
-        selected_feedback_files: Vec::new(),
         font_id: resolved_fonts.zh_id,
         font_en_id: resolved_fonts.en_id,
         font_family: resolved_fonts.primary_family,
@@ -1097,8 +772,6 @@ fn main() -> ExitCode {
         update_view: boot.update_view.clone(),
         diagnostics_view: boot.diagnostics_view.clone(),
         toggle_hotkey_status: boot.toggle_hotkey_status.clone(),
-        account_view: boot.account_view.clone(),
-        feedback_view: boot.feedback_view.clone(),
         app_version: boot.app_version.clone(),
         startup_enabled: boot.startup_enabled,
         startup_mode: boot.startup_mode,
@@ -1194,7 +867,6 @@ fn run_selftest() -> ExitCode {
     if SettingsWindow::new().is_err()
         || FontManagerWindow::new().is_err()
         || UpdateWindow::new().is_err()
-        || AuthWindow::new().is_err()
         || NoticeDialog::new().is_err()
     {
         return ExitCode::FAILURE;
@@ -1245,9 +917,6 @@ pub(crate) fn handle_dock_event(event: DockToUiEvent) {
                 if let Some(uw) = state.update_window.as_ref() {
                     let _ = uw.hide();
                 }
-                if let Some(aw) = state.auth_window.as_ref() {
-                    let _ = aw.hide();
-                }
                 if let Some(dialog) = state.notice.as_ref() {
                     let _ = dialog.hide();
                 }
@@ -1287,51 +956,6 @@ pub(crate) fn handle_dock_event(event: DockToUiEvent) {
                 }
                 if let Some(status) = update.toggle_hotkey_status.as_ref() {
                     state.toggle_hotkey_status = status.clone();
-                }
-                if let Some(account_view) = update.account_view.as_ref() {
-                    let just_logged_in = !state.account_view.logged_in && account_view.logged_in;
-                    state.account_view = account_view.clone();
-                    if let Some(aw) = state.auth_window.as_ref() {
-                        apply_auth_window_view(aw, account_view, just_logged_in);
-                        if just_logged_in && state.auth_window_open {
-                            let (theme_str, accent_str, sys_dark) = state
-                                .settings
-                                .as_ref()
-                                .map(|w| {
-                                    (
-                                        w.get_theme().to_string(),
-                                        w.get_accent().to_string(),
-                                        w.get_system_dark(),
-                                    )
-                                })
-                                .unwrap_or_else(|| {
-                                    let g = state.latest_values.lock_recover();
-                                    (
-                                        theme_id(g.appearance.theme).into(),
-                                        g.appearance.accent.id().into(),
-                                        !prefers_light_theme(),
-                                    )
-                                });
-                            let _ = show_auth_window(
-                                aw,
-                                state.dock_hwnd,
-                                &theme_str,
-                                &accent_str,
-                                sys_dark,
-                            );
-                        }
-                    }
-                }
-                if let Some(feedback_view) = update.feedback_view.as_ref() {
-                    let ticket_created = state.feedback_view.last_ticket_code.is_empty()
-                        && !feedback_view.last_ticket_code.is_empty();
-                    state.feedback_view = feedback_view.clone();
-                    if ticket_created {
-                        state.selected_feedback_files.clear();
-                        if let Some(window) = state.settings.as_ref() {
-                            sync_feedback_files_model(window, &state.selected_feedback_files);
-                        }
-                    }
                 }
                 if let Some((enabled, mode)) = update.startup {
                     state.startup_enabled = enabled;
@@ -1424,27 +1048,6 @@ pub(crate) fn handle_dock_event(event: DockToUiEvent) {
                             settings_window::sync_slint_window_chrome(uw.window(), dark);
                         }
                     }
-                    if let Some(aw) = state.auth_window.as_ref() {
-                        let dark = is_dark_mode(
-                            theme_mode_from_id(window.get_theme().as_str()),
-                            window.get_system_dark(),
-                        );
-                        sync_auth_window_appearance(
-                            aw,
-                            &AuthWindowAppearance {
-                                theme_id: window.get_theme().as_str(),
-                                accent_id: window.get_accent().as_str(),
-                                system_dark: window.get_system_dark(),
-                                motion_enabled: window.get_motion_enabled(),
-                                respect_reduced_motion: window.get_respect_reduced_motion(),
-                                font_family: &state.font_family,
-                            },
-                            false,
-                        );
-                        if state.auth_window_open {
-                            settings_window::sync_slint_window_chrome(aw.window(), dark);
-                        }
-                    }
                 } else if let Some(values) = values_for_sync.as_ref() {
                     let sys_dark = sys_dark_override.unwrap_or_else(|| !prefers_light_theme());
                     let dark = is_dark_mode(values.appearance.theme, sys_dark);
@@ -1477,23 +1080,6 @@ pub(crate) fn handle_dock_event(event: DockToUiEvent) {
                         );
                         if state.update_window_open {
                             settings_window::sync_slint_window_chrome(uw.window(), dark);
-                        }
-                    }
-                    if let Some(aw) = state.auth_window.as_ref() {
-                        sync_auth_window_appearance(
-                            aw,
-                            &AuthWindowAppearance {
-                                theme_id: theme_id(values.appearance.theme),
-                                accent_id: values.appearance.accent.id(),
-                                system_dark: sys_dark,
-                                motion_enabled: values.motion.enabled,
-                                respect_reduced_motion: values.motion.respect_reduced_motion,
-                                font_family: &state.font_family,
-                            },
-                            false,
-                        );
-                        if state.auth_window_open {
-                            settings_window::sync_slint_window_chrome(aw.window(), dark);
                         }
                     }
                 }
@@ -1702,8 +1288,8 @@ mod update_view_tests {
         assert!(update_win.get_launching());
 
         // Switch UI to About page and confirm all properties bind cleanly.
-        window.set_page(6);
-        assert_eq!(window.get_page(), 6);
+        window.set_page(5);
+        assert_eq!(window.get_page(), 5);
 
         let diag = SettingsDiagnosticsView {
             version: env!("CARGO_PKG_VERSION").into(),
@@ -1725,8 +1311,8 @@ mod update_view_tests {
             ..Default::default()
         };
         apply_diagnostics_view(&window, &diag);
-        window.set_page(5);
-        assert_eq!(window.get_page(), 5);
+        window.set_page(4);
+        assert_eq!(window.get_page(), 4);
         assert_eq!(window.get_diag_pid().as_str(), "1234");
         assert_eq!(window.get_diag_memory().as_str(), "12.5 MiB");
         assert_eq!(window.get_diag_guard().as_str(), "运行中");

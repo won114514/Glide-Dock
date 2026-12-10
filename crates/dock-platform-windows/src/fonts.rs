@@ -168,25 +168,6 @@ pub fn pick_local_font_files(owner: HWND) -> Result<Vec<PathBuf>, String> {
     pick_files_with_filters(owner, "选择本地字体文件", &filters)
 }
 
-/// Opens a native Windows multi-select dialog to pick feedback attachments (logs, text, JSON, ZIP, images).
-pub fn pick_feedback_files(owner: HWND) -> Result<Vec<PathBuf>, String> {
-    let filters = [
-        COMDLG_FILTERSPEC {
-            pszName: w!("支持的反馈附件 (*.log; *.txt; *.json; *.zip; *.png; *.jpg; *.webp)"),
-            pszSpec: w!("*.log;*.txt;*.json;*.zip;*.png;*.jpg;*.jpeg;*.webp"),
-        },
-        COMDLG_FILTERSPEC {
-            pszName: w!("日志文件 (*.log; *.txt; *.zip)"),
-            pszSpec: w!("*.log;*.txt;*.zip"),
-        },
-        COMDLG_FILTERSPEC {
-            pszName: w!("截图文件 (*.png; *.jpg; *.webp)"),
-            pszSpec: w!("*.png;*.jpg;*.jpeg;*.webp"),
-        },
-    ];
-    pick_files_with_filters(owner, "选择反馈附件（单文件 ≤ 20 MB）", &filters)
-}
-
 fn pick_files_with_filters(
     owner: HWND,
     title_text: &str,

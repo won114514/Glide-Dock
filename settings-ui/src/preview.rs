@@ -14,26 +14,22 @@ use std::time::Duration;
 
 use dock_core::fonts::FontCatalogEntry;
 use dock_core::settings_ipc::{
-    ReleaseRouteMode, SettingsAccountView, SettingsDiagnosticsView, SettingsFeedbackView,
-    SettingsFontManageView, SettingsUpdateView, SettingsValues, StartupChoice,
+    ReleaseRouteMode, SettingsDiagnosticsView, SettingsFontManageView, SettingsUpdateView,
+    SettingsValues, StartupChoice,
 };
 use dock_platform_windows::fonts::load_font_catalog;
 use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
 use slint::platform::{Platform, WindowAdapter, WindowEvent};
 use slint::{ComponentHandle, PhysicalSize, Rgb8Pixel, SharedPixelBuffer};
 
-use crate::auth_window::apply_auth_window_view;
 use crate::fonts::{
     FontCatalogLists, FontManager, apply_font_catalog_to_font_manager,
     apply_font_manage_view_to_font_manager, apply_font_pickers_to_settings_window,
     apply_settings_font_family,
 };
-use crate::settings_window::{
-    apply_account_view, apply_diagnostics_view, apply_feedback_view, apply_update_view,
-    populate_values,
-};
+use crate::settings_window::{apply_diagnostics_view, apply_update_view, populate_values};
 use crate::update_window::apply_update_window_view;
-use crate::{AuthWindow, FontManagerWindow, SettingsWindow, UpdateWindow};
+use crate::{FontManagerWindow, SettingsWindow, UpdateWindow};
 
 const PREVIEW_SCALE_FACTOR: f32 = 1.5;
 const PREVIEW_LOGICAL_W: f32 = 980.0;
@@ -107,8 +103,6 @@ pub(crate) fn render_settings_previews(directory: &Path) -> Result<(), Box<dyn s
     apply_settings_font_family(&window, &resolved_fonts.primary_family, false);
     window.set_error_toast("".into());
     apply_diagnostics_view(&window, &preview_diagnostics_view());
-    apply_account_view(&window, &preview_account_view());
-    apply_feedback_view(&window, &preview_feedback_view());
     apply_update_view(&window, &preview_update_view());
 
     window.show()?;
@@ -148,23 +142,15 @@ pub(crate) fn render_settings_previews(directory: &Path) -> Result<(), Box<dyn s
         },
         PreviewShotSpec {
             filename: "32-settings-diagnostics-dark.png",
-            page: 5,
+            page: 4,
             subpage: "",
             theme: "dark",
             system_dark: true,
             accent: "blue",
         },
         PreviewShotSpec {
-            filename: "36-settings-account-light.png",
-            page: 4,
-            subpage: "",
-            theme: "light",
-            system_dark: false,
-            accent: "blue",
-        },
-        PreviewShotSpec {
             filename: "33-settings-about-light.png",
-            page: 6,
+            page: 5,
             subpage: "",
             theme: "light",
             system_dark: false,
@@ -172,7 +158,7 @@ pub(crate) fn render_settings_previews(directory: &Path) -> Result<(), Box<dyn s
         },
         PreviewShotSpec {
             filename: "35-settings-open-source-light.png",
-            page: 6,
+            page: 5,
             subpage: "open-source",
             theme: "light",
             system_dark: false,
@@ -263,41 +249,6 @@ pub(crate) fn render_settings_previews(directory: &Path) -> Result<(), Box<dyn s
         &preview_ready_update_view(),
     )?;
 
-    // Render standalone AuthWindow previews (`38-auth-idle-light.png`, `39-auth-waiting-light.png`, `40-auth-success-dark.png`).
-    let mut auth_idle_view = preview_account_view();
-    auth_idle_view.logged_in = false;
-    auth_idle_view.authorizing = false;
-    render_auth_preview(
-        directory,
-        "38-auth-idle-light.png",
-        &elapsed_ms,
-        &resolved_fonts.primary_family,
-        "light",
-        &auth_idle_view,
-        false,
-    )?;
-    let mut auth_waiting_view = preview_account_view();
-    auth_waiting_view.logged_in = false;
-    auth_waiting_view.authorizing = true;
-    render_auth_preview(
-        directory,
-        "39-auth-waiting-light.png",
-        &elapsed_ms,
-        &resolved_fonts.primary_family,
-        "light",
-        &auth_waiting_view,
-        false,
-    )?;
-    render_auth_preview(
-        directory,
-        "40-auth-success-dark.png",
-        &elapsed_ms,
-        &resolved_fonts.primary_family,
-        "dark",
-        &preview_account_view(),
-        true,
-    )?;
-
     Ok(())
 }
 
@@ -329,50 +280,6 @@ fn render_update_preview(
     uw.show()?;
     for _ in 0..4 {
         elapsed_ms.fetch_add(120, Ordering::Relaxed);
-        slint::platform::update_timers_and_animations();
-    }
-    msw.window().request_redraw();
-    let mut buffer = SharedPixelBuffer::<Rgb8Pixel>::new(w, h);
-    let redrawn = msw.draw_if_needed(|renderer| {
-        let stride = buffer.width() as usize;
-        renderer.render(buffer.make_mut_slice(), stride);
-    });
-    if !redrawn {
-        return Err(format!("Slint did not render {filename}").into());
-    }
-    let png = encode_png_rgb(w, h, buffer.as_bytes());
-    std::fs::write(directory.join(filename), png)?;
-    Ok(())
-}
-
-fn render_auth_preview(
-    directory: &Path,
-    filename: &str,
-    elapsed_ms: &Arc<AtomicU64>,
-    font_family: &str,
-    theme: &str,
-    view: &SettingsAccountView,
-    just_logged_in: bool,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let aw = AuthWindow::new()?;
-    let msw = LAST_PREVIEW_ADAPTER
-        .with(|slot| slot.borrow().clone())
-        .ok_or("missing AuthWindow software adapter")?;
-    let w = (448.0 * PREVIEW_SCALE_FACTOR).round() as u32;
-    let h = (420.0 * PREVIEW_SCALE_FACTOR).round() as u32;
-    msw.window()
-        .dispatch_event(WindowEvent::ScaleFactorChanged {
-            scale_factor: PREVIEW_SCALE_FACTOR,
-        });
-    msw.set_size(PhysicalSize::new(w, h));
-    aw.set_theme(theme.into());
-    aw.set_accent("blue".into());
-    aw.set_system_dark(theme == "dark");
-    aw.set_font_family(font_family.into());
-    apply_auth_window_view(&aw, view, just_logged_in);
-    aw.show()?;
-    for _ in 0..35 {
-        elapsed_ms.fetch_add(16, Ordering::Relaxed);
         slint::platform::update_timers_and_animations();
     }
     msw.window().request_redraw();
@@ -487,41 +394,12 @@ fn preview_diagnostics_view() -> SettingsDiagnosticsView {
         config_path: "%APPDATA%\\Glide-Dock\\config.json".to_string(),
         log_dir: "%LOCALAPPDATA%\\Glide-Dock\\logs".to_string(),
         report: format!("Glide-Dock v{version} diagnostics OK"),
-        hwid_short: "A3F9-8C21-D4E0".to_string(),
         device_model: "Lenovo ThinkBook 16+ G6 AHP".to_string(),
         os_version: "Windows 11 24H2 (Build 26100.2605)".to_string(),
         cpu_memory: "AMD Ryzen 7 8845H（16 核心 / 32.0 GB）".to_string(),
         gpu_name: "AMD Radeon 780M Graphics（2048 MB 显存）".to_string(),
         displays: "主屏 2560×1600 @120Hz (150%)".to_string(),
         renderer_mode: "Direct2D GPU 硬件加速".to_string(),
-    }
-}
-
-fn preview_account_view() -> SettingsAccountView {
-    SettingsAccountView {
-        logged_in: true,
-        authorizing: false,
-        user_name: "won".into(),
-        user_email: "won@example.com".into(),
-        user_role: "user".into(),
-        hwid_short: "A3F9-8C21-D4E0".into(),
-        device_model: "Lenovo ThinkBook 16+ G6 AHP".into(),
-        os_version: "Windows 11 24H2 (Build 26100.2605)".into(),
-        gpu_name: "AMD Radeon 780M Graphics".into(),
-        status: "已授权登录：won".into(),
-        error: String::new(),
-        api_origin: "https://dock.xiaowon.cn".into(),
-    }
-}
-
-fn preview_feedback_view() -> SettingsFeedbackView {
-    SettingsFeedbackView {
-        submitting: false,
-        stage: String::new(),
-        recent_logs_summary: "最近 3 次会话日志（约 42.3 KB）".into(),
-        last_ticket_code: String::new(),
-        last_ticket_url: String::new(),
-        error: String::new(),
     }
 }
 
@@ -558,11 +436,11 @@ fn preview_available_update_view() -> SettingsUpdateView {
     SettingsUpdateView {
         managed: true,
         current_version: version,
-        latest_version: "0.6.0".into(),
+        latest_version: "0.6.1".into(),
         source: "CNB（36 ms）".into(),
         installer_size: 24_800_000,
         release_notes: "【新特性】\n• 全局字体配置统一同步至所有设置与弹窗界面\n• 独立软件更新窗口，支持手动检查后按需下载与断点续传\n\n【修复与优化】\n• 精简关于页结构，减少常驻布局开销".into(),
-        status: "发现新版本 v0.6.0，可在更新窗口中下载安装。".into(),
+        status: "发现新版本 v0.6.1，可在更新窗口中下载安装。".into(),
         ..Default::default()
     }
 }
@@ -574,11 +452,11 @@ fn preview_ready_update_view() -> SettingsUpdateView {
         ready: true,
         progress: 100,
         current_version: version,
-        latest_version: "0.6.0".into(),
+        latest_version: "0.6.1".into(),
         source: "CNB（36 ms）".into(),
         installer_size: 24_800_000,
         release_notes: "【新特性】\n• 全局字体配置统一同步至所有设置与弹窗界面\n• 独立软件更新窗口，支持后台静默下载后直接一键安装".into(),
-        status: "v0.6.0 已下载并校验完成，确认后即可安装。".into(),
+        status: "v0.6.1 已下载并校验完成，确认后即可安装。".into(),
         ..Default::default()
     }
 }

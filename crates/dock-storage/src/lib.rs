@@ -336,19 +336,10 @@ pub const MAX_RETAINED_LOG_SESSIONS: usize = 5;
 /// Hard maximum byte size per per-session log file (2 MiB).
 pub const MAX_LOG_SESSION_BYTES: usize = 2 * 1024 * 1024;
 
-/// Maximum number of recent session log files bundled when submitting feedback.
-pub const MAX_UPLOAD_LOG_SESSIONS: usize = 3;
-
 /// Returns `%LOCALAPPDATA%\Glide-Dock\logs`, falling back to the config dir.
 #[must_use]
 pub fn log_dir() -> PathBuf {
     local_data_dir().join("logs")
-}
-
-/// Returns `%LOCALAPPDATA%\Glide-Dock\auth-session.bin`, storing DPAPI-encrypted desktop tokens.
-#[must_use]
-pub fn auth_session_path() -> PathBuf {
-    local_data_dir().join("auth-session.bin")
 }
 
 /// Returns `true` when `path` matches a rotated session log filename (`glide-dock-*.log`).

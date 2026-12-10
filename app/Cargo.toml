@@ -35,7 +35,6 @@ thiserror.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 semver.workspace = true
-zip.workspace = true
 
 [build-dependencies]
 winres = "0.1"

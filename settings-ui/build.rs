@@ -1,7 +1,6 @@
 fn main() {
     for path in [
         "ui/settings.slint",
-        "ui/auth-window.slint",
         "ui/font-manager.slint",
         "ui/components.slint",
         "ui/notice-dialog.slint",
@@ -12,7 +11,6 @@ fn main() {
         "ui/pages/appearance.slint",
         "ui/pages/behavior.slint",
         "ui/pages/motion.slint",
-        "ui/pages/account.slint",
         "ui/pages/diagnostics.slint",
         "ui/pages/about.slint",
         "ui/pages/open-source.slint",

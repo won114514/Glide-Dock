@@ -9,10 +9,9 @@ use dock_core::FontCatalogEntry;
 use dock_core::layout::Metrics;
 use dock_core::models::{Appearance, Behavior, DockFont, MonitorConfig, MotionConfig};
 use dock_core::settings_ipc::{
-    COPYDATA_UI_MAGIC, DockToUiEvent, HotkeyStatusView, NoticeKind, NoticeUpdate,
-    SettingsAccountView, SettingsCommand, SettingsDiagnosticsView, SettingsFeedbackView,
-    SettingsFontManageView, SettingsUpdate, SettingsUpdateView, SettingsValues, StartupChoice,
-    UiBootstrap, UiLaunchMode, UpdateWindowUpdate,
+    COPYDATA_UI_MAGIC, DockToUiEvent, HotkeyStatusView, NoticeKind, NoticeUpdate, SettingsCommand,
+    SettingsDiagnosticsView, SettingsFontManageView, SettingsUpdate, SettingsUpdateView,
+    SettingsValues, StartupChoice, UiBootstrap, UiLaunchMode, UpdateWindowUpdate,
 };
 use dock_platform_windows::{
     find_catalog_entry, fonts_dir_writable, fonts_root, is_builtin_admin_without_approval,
@@ -46,8 +45,6 @@ pub(super) struct SettingsUiContext<'a> {
     pub(super) font_manage: &'a SettingsFontManageView,
     pub(super) diagnostics_view: &'a SettingsDiagnosticsView,
     pub(super) toggle_hotkey_status: &'a HotkeyStatusView,
-    pub(super) account_view: &'a SettingsAccountView,
-    pub(super) feedback_view: &'a SettingsFeedbackView,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -184,8 +181,6 @@ impl SettingsHost {
             font_manage: ctx.font_manage.clone(),
             diagnostics_view: ctx.diagnostics_view.clone(),
             toggle_hotkey_status: ctx.toggle_hotkey_status.clone(),
-            account_view: ctx.account_view.clone(),
-            feedback_view: ctx.feedback_view.clone(),
         };
         let payload = serde_json::to_vec(&boot).map_err(std::io::Error::other)?;
         let mut child = Command::new(&helper)
@@ -225,8 +220,6 @@ impl SettingsHost {
             update_view: Some(update_view_from_snapshot(ctx.update_snapshot)),
             diagnostics_view: Some(ctx.diagnostics_view.clone()),
             toggle_hotkey_status: Some(ctx.toggle_hotkey_status.clone()),
-            account_view: Some(ctx.account_view.clone()),
-            feedback_view: Some(ctx.feedback_view.clone()),
             show: true,
             ..Default::default()
         };
@@ -357,8 +350,6 @@ impl DockApp {
         }
         let font_manage = self.font_service.snapshot();
         let diagnostics_view = self.settings_diagnostics_view();
-        let account_view = self.cloud.account_view();
-        let feedback_view = self.cloud.feedback_view();
         let ctx = SettingsUiContext {
             owner: self.hwnd,
             values: SettingsValues::from_config(&self.config),
@@ -368,8 +359,6 @@ impl DockApp {
             font_manage: &font_manage,
             diagnostics_view: &diagnostics_view,
             toggle_hotkey_status: &self.toggle_hotkey_status,
-            account_view: &account_view,
-            feedback_view: &feedback_view,
         };
         match mode {
             UiLaunchMode::Settings => self.settings.open(&ctx),
@@ -482,14 +471,6 @@ impl DockApp {
             available_fonts: Some(self.font_catalog.clone()),
             font_manage: Some(view),
             diagnostics_view: Some(diagnostics_view),
-            ..Default::default()
-        });
-    }
-
-    pub(super) fn on_cloud_updated(&mut self) {
-        self.settings.update(SettingsUpdate {
-            account_view: Some(self.cloud.account_view()),
-            feedback_view: Some(self.cloud.feedback_view()),
             ..Default::default()
         });
     }
@@ -741,6 +722,9 @@ impl DockApp {
             SettingsCommand::OpenGithubReleases => {
                 let _ = open_path("https://github.com/won114514/Glide-Dock/releases");
             }
+            SettingsCommand::OpenGithubIssues => {
+                let _ = open_path("https://github.com/won114514/Glide-Dock/issues");
+            }
             SettingsCommand::OpenLocalSecurityPolicy => {
                 if let Err(secpol_error) = open_path("secpol.msc")
                     && let Err(gpedit_error) = open_path("gpedit.msc")
@@ -773,52 +757,6 @@ impl DockApp {
                 if self.hotkeys_suspended != suspended {
                     self.hotkeys_suspended = suspended;
                     self.sync_hotkeys(true);
-                }
-            }
-            SettingsCommand::StartDesktopAuth => {
-                self.cloud.start_auth();
-            }
-            SettingsCommand::CancelDesktopAuth => {
-                self.cloud.cancel_auth();
-            }
-            SettingsCommand::SubmitManualAuthCode(code) => {
-                self.cloud.submit_manual_code(code);
-            }
-            SettingsCommand::LogoutDesktopAuth => {
-                self.cloud.logout();
-            }
-            SettingsCommand::OpenAccountPortal => {
-                let url = format!("{}/settings?tab=devices", self.cloud.api_origin());
-                let _ = open_path(&url);
-            }
-            SettingsCommand::SubmitDesktopFeedback {
-                category,
-                title,
-                description,
-                attach_logs,
-                extra_files,
-            } => {
-                let diag = self.settings_diagnostics_view();
-                let runtime = self.runtime_diagnostics_snapshot();
-                self.cloud.submit_feedback(
-                    category,
-                    title,
-                    description,
-                    attach_logs,
-                    extra_files,
-                    diag.report,
-                    runtime,
-                );
-            }
-            SettingsCommand::ClearAccountError => {
-                self.cloud.clear_account_error();
-            }
-            SettingsCommand::ClearFeedbackNotice => {
-                self.cloud.clear_feedback_notice();
-            }
-            SettingsCommand::OpenFeedbackTicket(url) => {
-                if url.starts_with("https://") || url.starts_with("http://") {
-                    let _ = open_path(&url);
                 }
             }
         }

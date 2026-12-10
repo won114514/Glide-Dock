@@ -216,6 +216,7 @@ export component AboutPage inherits VerticalLayout {
         }
         ActionBar {
             DockButton { text: "打开配置目录"; clicked => { root.action("open-config"); } }
+            DockButton { text: "GitHub 问题反馈"; clicked => { root.action("open-github-issues"); } }
         }
     }
     SettingsGroup {

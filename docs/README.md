@@ -1,6 +1,6 @@
 # Glide-Dock 文档中心
 
-本目录维护 Glide-Dock（当前工作区版本 `v0.6.0`，Rust Edition `2024` / `rust-version = "1.95"`）的架构设计、代码开发规范、核心子系统说明、发版流程及历史发布说明。所有技术细节与常量均直接对照仓库源码核实。
+本目录维护 Glide-Dock（当前工作区版本 `v0.6.1`，Rust Edition `2024` / `rust-version = "1.95"`）的架构设计、代码开发规范、核心子系统说明、发版流程及历史发布说明。所有技术细节与常量均直接对照仓库源码核实。
 
 ## 文档导航
 
@@ -11,7 +11,7 @@
 | [动效、帧调度与渲染管线](ANIMATION.md) | 动效与图形渲染开发者 | `MotionEngine` 五层架构、`Glide Zoom` 连续放大场、6 套悬停与 4 套启动预设、高精度帧调度、`DockFrame` / `DrawCommand` 双后端呈现、GPU 单向回退与性能验收基准 |
 | [应用启动、图标缓存与商店应用](LAUNCHER.md) | Shell/启动器与性能开发者 | `LaunchType` 分派矩阵、`LauncherService` 异步启动队列、`ResolveService` 快捷方式解析、`StoreAppService` `AppsFolder` 扫描、`.gdi` 图标磁盘缓存与延迟 COM 卸载、`WindowTracker` 运行态追踪 |
 | [GitHub 与 CNB 双平台发布](RELEASING.md) | 维护者与发版负责人 | CI/CD 6 任务流水线、版本号校验、字体包并行打包与缓存复用、Medium 完整性标签验证、GitHub Release 与 CNB Release 双源发布及故障恢复 |
-| [版本发布说明](releases/) | 用户与维护者 | `v0.4.2` 至 `v0.6.0` 各版本变更记录（供 GitHub / CNB Release 自动引用） |
+| [版本发布说明](releases/) | 用户与维护者 | `v0.4.2` 至 `v0.6.1` 各版本变更记录（供 GitHub / CNB Release 自动引用） |
 | [隐私政策](PRIVACY_POLICY.md) | 所有用户与合规审查者 | 零后台遥测承诺、桌面端按需授权与反馈数据范围、磁盘与注册表存储路径、HTTPS 白名单请求与清理机制 |
 | [用户协议](USER_AGREEMENT.md) | 所有用户与分发者 | 最终用户许可、MIT OR Apache-2.0 与 SIL OFL 1.1 许可边界、系统操作授权、用户义务及免责与责任限制条款 |
 

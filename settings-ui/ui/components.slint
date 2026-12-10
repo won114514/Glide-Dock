@@ -679,10 +679,6 @@ export component SidebarNavItem inherits Rectangle {
                     stroke-color: root.active ? SettingsStyle.accent : SettingsStyle.muted;
                     commands: "M 8 2 L 13 4.2 V 7.8 C 13 11 10.8 13.2 8 14 C 5.2 13.2 3 11 3 7.8 V 4.2 Z M 5.5 8 L 7.2 9.7 L 10.8 6.1";
                 }
-                if root.icon-id == "account": NavGlyph {
-                    stroke-color: root.active ? SettingsStyle.accent : SettingsStyle.muted;
-                    commands: "M 8 2.4 C 9.7 2.4 11 3.7 11 5.4 C 11 7.1 9.7 8.4 8 8.4 C 6.3 8.4 5 7.1 5 5.4 C 5 3.7 6.3 2.4 8 2.4 Z M 3.2 13.6 C 3.8 11.2 5.7 10 8 10 C 10.3 10 12.2 11.2 12.8 13.6";
-                }
                 if root.icon-id == "about": NavGlyph {
                     stroke-color: root.active ? SettingsStyle.accent : SettingsStyle.muted;
                     commands: "M 8 2.2 C 11.2 2.2 13.8 4.8 13.8 8 C 13.8 11.2 11.2 13.8 8 13.8 C 4.8 13.8 2.2 11.2 2.2 8 C 2.2 4.8 4.8 2.2 8 2.2 Z M 8 7.2 V 11.2 M 8 4.6 V 5.1";
@@ -1513,12 +1509,6 @@ export component HotkeyRow inherits VerticalLayout {
     }
 
     if root.divider: RowDivider {}
-}
-
-export struct FeedbackAttachmentItem {
-    name: string,
-    size-text: string,
-    path: string,
 }
 
 export component DockLineInput inherits Rectangle {

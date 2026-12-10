@@ -1,10 +1,9 @@
-//! Read-only Windows hardware fingerprint (HWID) and full device/display inventory.
+//! Read-only local Windows device, OS, GPU, and display inventory for diagnostics.
 
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
 
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use windows::Win32::Foundation::{LPARAM, RECT};
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIFactory1,
@@ -12,7 +11,6 @@ use windows::Win32::Graphics::Dxgi::{
 use windows::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO,
 };
-use windows::Win32::Storage::FileSystem::GetVolumeInformationW;
 use windows::Win32::System::Registry::{HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE};
 use windows::Win32::System::SystemInformation::{
     ComputerNamePhysicalDnsHostname, GetComputerNameExW, GetSystemFirmwareTable, GetSystemInfo,
@@ -23,7 +21,6 @@ use windows::core::{BOOL, PWSTR};
 use crate::monitor::metrics_for_window;
 use crate::registry::Key;
 use crate::system::windows_build;
-use crate::wide;
 
 /// Snapshot of a single attached display monitor.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -41,12 +38,10 @@ pub struct DisplaySnapshot {
     pub is_primary: bool,
 }
 
-/// Complete deterministic device profile & HWID payload shared with the server.
+/// Local device and display snapshot used by the diagnostics page.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DeviceProfile {
-    /// Deterministic 64-character lowercase SHA-256 hardware fingerprint.
-    pub hwid: String,
     /// Local host / computer name.
     pub device_name: String,
     /// System manufacturer from SMBIOS/BIOS.
@@ -75,88 +70,14 @@ pub struct DeviceProfile {
     pub displays: Vec<DisplaySnapshot>,
     /// Glide-Dock semantic version string.
     pub app_version: String,
-    /// `"installed"` or `"portable"`.
-    pub install_mode: String,
-}
-
-/// Returns an uppercase 12-hex grouped short identifier like `"A3F9-8C21-D4E0"`.
-#[must_use]
-pub fn short_hwid(hwid: &str) -> String {
-    let clean: String = hwid
-        .trim()
-        .chars()
-        .filter(char::is_ascii_hexdigit)
-        .take(12)
-        .collect();
-    let upper = clean.to_ascii_uppercase();
-    if upper.len() <= 4 {
-        upper
-    } else if upper.len() <= 8 {
-        format!("{}-{}", &upper[..4], &upper[4..])
-    } else {
-        format!("{}-{}-{}", &upper[..4], &upper[4..8], &upper[8..])
-    }
-}
-
-/// Computes a deterministic 64-char hex HWID from normalized hardware factors.
-#[must_use]
-pub fn compute_hwid_sha256(
-    machine_guid: &str,
-    smbios_uuid: &str,
-    board_serial: &str,
-    board_product: &str,
-    cpu_model: &str,
-    volume_serial: &str,
-) -> String {
-    let mut parts = [
-        normalize_factor(machine_guid),
-        normalize_factor(smbios_uuid),
-        normalize_factor(board_serial),
-        normalize_factor(board_product),
-        normalize_factor(cpu_model),
-        normalize_factor(volume_serial),
-    ];
-    // Ensure non-empty canonical delimiter structure so identical components always hash identically.
-    if parts.iter().all(String::is_empty) {
-        parts[0] = "fallback-unknown-host".to_string();
-    }
-    let canonical = format!("glide-dock-hwid-v1:{}", parts.join("|"));
-    let digest = Sha256::digest(canonical.as_bytes());
-    hex_lower(&digest)
-}
-
-fn normalize_factor(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || trimmed.eq_ignore_ascii_case("to be filled by o.e.m.")
-        || trimmed.eq_ignore_ascii_case("default string")
-        || trimmed.eq_ignore_ascii_case("none")
-        || trimmed.eq_ignore_ascii_case("00000000-0000-0000-0000-000000000000")
-        || trimmed.eq_ignore_ascii_case("ffffffff-ffff-ffff-ffff-ffffffffffff")
-    {
-        return String::new();
-    }
-    trimmed.to_ascii_lowercase()
-}
-
-fn hex_lower(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut output = String::with_capacity(bytes.len() * 2);
-    for &byte in bytes {
-        output.push(HEX[(byte >> 4) as usize] as char);
-        output.push(HEX[(byte & 0x0f) as usize] as char);
-    }
-    output
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
 struct SmbiosInfo {
     system_manufacturer: String,
     system_product: String,
-    system_uuid: String,
     board_manufacturer: String,
     board_product: String,
-    board_serial: String,
 }
 
 #[repr(C, packed)]
@@ -248,18 +169,12 @@ fn parse_smbios_table(data: &[u8]) -> SmbiosInfo {
             if info.system_product.is_empty() {
                 info.system_product = str_at(0x05);
             }
-            if info.system_uuid.is_empty() {
-                info.system_uuid = format_smbios_uuid(&formatted[0x08..0x18]);
-            }
         } else if kind == 2 && formatted_len >= 0x08 {
             if info.board_manufacturer.is_empty() {
                 info.board_manufacturer = str_at(0x04);
             }
             if info.board_product.is_empty() {
                 info.board_product = str_at(0x05);
-            }
-            if info.board_serial.is_empty() {
-                info.board_serial = str_at(0x07);
             }
         } else if kind == 127 {
             break;
@@ -272,35 +187,6 @@ fn parse_smbios_table(data: &[u8]) -> SmbiosInfo {
     }
 
     info
-}
-
-fn format_smbios_uuid(bytes: &[u8]) -> String {
-    if bytes.len() < 16 {
-        return String::new();
-    }
-    if bytes.iter().all(|&b| b == 0) || bytes.iter().all(|&b| b == 0xff) {
-        return String::new();
-    }
-    // SMBIOS 2.6+ encodes time_low/mid/hi in little-endian.
-    format!(
-        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-        bytes[3],
-        bytes[2],
-        bytes[1],
-        bytes[0],
-        bytes[5],
-        bytes[4],
-        bytes[7],
-        bytes[6],
-        bytes[8],
-        bytes[9],
-        bytes[10],
-        bytes[11],
-        bytes[12],
-        bytes[13],
-        bytes[14],
-        bytes[15]
-    )
 }
 
 fn reg_text(path: &str, name: &str) -> String {
@@ -341,28 +227,6 @@ fn read_computer_name() -> String {
             .to_string()
     } else {
         std::env::var("COMPUTERNAME").unwrap_or_default()
-    }
-}
-
-fn read_system_volume_serial() -> String {
-    let sys_drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
-    let root = format!("{}\\", sys_drive.trim_end_matches('\\'));
-    let root_wide = wide(&root);
-    let mut serial = 0u32;
-    let ok = unsafe {
-        GetVolumeInformationW(
-            windows::core::PCWSTR::from_raw(root_wide.as_ptr()),
-            None,
-            Some(&mut serial),
-            None,
-            None,
-            None,
-        )
-    };
-    if ok.is_ok() && serial != 0 {
-        format!("{serial:08x}")
-    } else {
-        String::new()
     }
 }
 
@@ -502,10 +366,9 @@ fn read_displays() -> Vec<DisplaySnapshot> {
     list
 }
 
-/// Collects a full local hardware fingerprint (`HWID`) and OS/GPU/display snapshot.
+/// Collects local OS/CPU/GPU/display snapshot for the diagnostics view.
 #[must_use]
-pub fn collect_device_profile(install_mode: &str) -> DeviceProfile {
-    let machine_guid = reg_text(r"SOFTWARE\Microsoft\Cryptography", "MachineGuid");
+pub fn collect_device_profile() -> DeviceProfile {
     let smbios = read_smbios_info();
     let bios_manufacturer = if smbios.system_manufacturer.is_empty() {
         reg_text(r"HARDWARE\DESCRIPTION\System\BIOS", "SystemManufacturer")
@@ -532,15 +395,6 @@ pub fn collect_device_profile(install_mode: &str) -> DeviceProfile {
         r"HARDWARE\DESCRIPTION\System\CentralProcessor\0",
         "ProcessorNameString",
     );
-    let volume_serial = read_system_volume_serial();
-    let hwid = compute_hwid_sha256(
-        &machine_guid,
-        &smbios.system_uuid,
-        &smbios.board_serial,
-        &board_product,
-        &cpu_model,
-        &volume_serial,
-    );
 
     let device_name = read_computer_name();
     let device_model = [bios_manufacturer.trim(), bios_product.trim()]
@@ -559,7 +413,6 @@ pub fn collect_device_profile(install_mode: &str) -> DeviceProfile {
     let displays = read_displays();
 
     DeviceProfile {
-        hwid,
         device_name,
         manufacturer: bios_manufacturer,
         device_model,
@@ -574,36 +427,12 @@ pub fn collect_device_profile(install_mode: &str) -> DeviceProfile {
         gpu_vram_mb,
         displays,
         app_version: env!("CARGO_PKG_VERSION").to_string(),
-        install_mode: install_mode.to_string(),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn hwid_is_deterministic_and_normalizes_placeholder_strings() {
-        let a = compute_hwid_sha256(
-            "1111-2222",
-            "To Be Filled By O.E.M.",
-            "SN1234",
-            "B650M",
-            "AMD Ryzen 7",
-            "ABCD1234",
-        );
-        let b = compute_hwid_sha256(
-            " 1111-2222 ",
-            "Default string",
-            "sn1234",
-            "b650m",
-            "amd ryzen 7",
-            "abcd1234",
-        );
-        assert_eq!(a.len(), 64);
-        assert_eq!(a, b);
-        assert_eq!(short_hwid(&a).len(), 14);
-    }
 
     #[test]
     fn windows_11_label_upgrades_reported_win10_product_name() {
@@ -615,28 +444,23 @@ mod tests {
     #[test]
     fn parses_smbios_type_1_and_type_2_records() {
         let mut blob = Vec::new();
-        // Type 1: formatted length 0x19 (25 bytes), Manufacturer=1, Product=2, UUID at 0x08..0x18
+        // Type 1: formatted length 0x19 (25 bytes), Manufacturer=1, Product=2
         let mut t1 = vec![0u8; 0x19];
         t1[0] = 1;
         t1[1] = 0x19;
         t1[4] = 1;
         t1[5] = 2;
-        t1[0x08..0x18].copy_from_slice(&[
-            0x78, 0x56, 0x34, 0x12, 0xcd, 0xab, 0xef, 0xbe, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06,
-            0x07, 0x08,
-        ]);
         blob.extend_from_slice(&t1);
         blob.extend_from_slice(b"ASUS\0ROG Strix\0\0");
 
-        // Type 2: formatted length 8, Manufacturer=1, Product=2, Serial=3
+        // Type 2: formatted length 8, Manufacturer=1, Product=2
         let mut t2 = vec![0u8; 8];
         t2[0] = 2;
         t2[1] = 8;
         t2[4] = 1;
         t2[5] = 2;
-        t2[7] = 3;
         blob.extend_from_slice(&t2);
-        blob.extend_from_slice(b"ASUSTeK\0B650M-PLUS\0BSN-9988\0\0");
+        blob.extend_from_slice(b"ASUSTeK\0B650M-PLUS\0\0");
 
         // Type 127 End-of-table
         blob.extend_from_slice(&[127, 4, 0, 0, 0, 0]);
@@ -644,16 +468,13 @@ mod tests {
         let parsed = parse_smbios_table(&blob);
         assert_eq!(parsed.system_manufacturer, "ASUS");
         assert_eq!(parsed.system_product, "ROG Strix");
-        assert_eq!(parsed.system_uuid, "12345678-abcd-beef-0102-030405060708");
         assert_eq!(parsed.board_manufacturer, "ASUSTeK");
         assert_eq!(parsed.board_product, "B650M-PLUS");
-        assert_eq!(parsed.board_serial, "BSN-9988");
     }
 
     #[test]
     fn collects_live_windows_device_profile() {
-        let profile = collect_device_profile("installed");
-        assert_eq!(profile.hwid.len(), 64);
+        let profile = collect_device_profile();
         assert!(profile.cpu_cores >= 1);
         assert!(profile.memory_total_mb > 0);
         assert!(!profile.os_version.is_empty());

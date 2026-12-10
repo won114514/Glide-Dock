@@ -3,13 +3,12 @@
 use std::path::{Path, PathBuf};
 
 use dock_core::FontCatalogEntry;
-use dock_core::models::{AutoHideMode, DockFont, DockLayer};
+use dock_core::models::DockFont;
 use dock_core::settings_ipc::SettingsDiagnosticsView;
-use dock_core::theme::{ResolvedTheme, ThemeMode};
 use dock_platform_windows::{
-    SingleInstance, SingleInstanceOutcome, find_font_by_id, is_elevated, is_low_integrity,
+    SingleInstance, SingleInstanceOutcome, collect_device_profile, find_font_by_id, is_elevated,
+    is_low_integrity,
     registry::Key,
-    short_hwid,
     startup::{self, StartupMode},
 };
 use windows::Win32::Foundation::{HANDLE, HGLOBAL, HWND};
@@ -306,8 +305,7 @@ impl DockApp {
             explorer_pid.to_string()
         };
         let log_dir_str = log_directory.display().to_string();
-        let profile = self.cloud.profile();
-        let hwid_short = short_hwid(&profile.hwid);
+        let profile = collect_device_profile();
         let device_model = match (profile.manufacturer.trim(), profile.device_model.trim()) {
             ("", "") => profile.device_name.clone(),
             ("", model) => model.to_string(),
@@ -361,9 +359,8 @@ impl DockApp {
             "tiny-skia CPU".to_string()
         };
         let report = format!(
-            "版本：{}\n设备 ID（HWID）：{}\n设备型号：{}\n操作系统：{}\nCPU / 内存：{}\n显卡：{}\n显示器：{}\n当前渲染引擎：{}\n进程 ID：{}\n内存占用：{}\n中文字体：{}\n英文字体：{}\n运行权限：{}\nExplorer 进程 ID：{}\n守护进程：{}\nUAC：{}\n开机启动：{}\n呼出快捷键：{}\n开始菜单快捷方式：{}\n兼容性标记：{}\n程序路径：{}\n配置文件：{}\n日志目录：{}\n",
+            "版本：{}\n设备型号：{}\n操作系统：{}\nCPU / 内存：{}\n显卡：{}\n显示器：{}\n当前渲染引擎：{}\n进程 ID：{}\n内存占用：{}\n中文字体：{}\n英文字体：{}\n运行权限：{}\nExplorer 进程 ID：{}\n守护进程：{}\nUAC：{}\n开机启动：{}\n呼出快捷键：{}\n开始菜单快捷方式：{}\n兼容性标记：{}\n程序路径：{}\n配置文件：{}\n日志目录：{}\n",
             version,
-            hwid_short,
             device_model,
             os_version,
             cpu_memory,
@@ -403,7 +400,6 @@ impl DockApp {
             config_path: config,
             log_dir: log_dir_str,
             report,
-            hwid_short,
             device_model,
             os_version,
             cpu_memory,
@@ -411,98 +407,6 @@ impl DockApp {
             displays,
             renderer_mode,
         }
-    }
-
-    pub(crate) fn runtime_diagnostics_snapshot(&self) -> serde_json::Value {
-        let mem = process_memory_snapshot();
-        let mut explorer_pid = 0;
-        unsafe {
-            let _ = GetWindowThreadProcessId(GetShellWindow(), Some(&mut explorer_pid));
-        }
-        let guard_running = matches!(
-            SingleInstance::acquire_named(GUARD_MUTEX_NAME),
-            SingleInstanceOutcome::AlreadyRunning
-        );
-        let uac_enabled = diagnostic_dword(HKEY_LOCAL_MACHINE, UAC_REGISTRY_KEY, "EnableLUA")
-            .ok()
-            .flatten()
-            .map(|v| v == 1);
-        let privilege_level = if is_low_integrity() {
-            "low"
-        } else if is_elevated() {
-            "elevated"
-        } else {
-            "standard"
-        };
-        let startup_state =
-            startup::query(self.store.path().parent().unwrap_or_else(|| Path::new("."))).ok();
-        let (recent_log_count, recent_log_bytes, _) =
-            crate::logging::recent_logs_summary(&dock_storage::log_dir());
-
-        let theme_mode = match self.config.appearance.theme {
-            ThemeMode::System => "system",
-            ThemeMode::Light => "light",
-            ThemeMode::Dark => "dark",
-        };
-        let resolved_theme = match self.theme {
-            ResolvedTheme::Light => "light",
-            ResolvedTheme::Dark => "dark",
-        };
-        let layer = match self.config.appearance.layer {
-            DockLayer::Desktop => "desktop",
-            DockLayer::Dynamic => "dynamic",
-            DockLayer::Topmost => "topmost",
-        };
-        let auto_hide_mode = match self.config.behavior.auto_hide_mode {
-            AutoHideMode::Always => "always",
-            AutoHideMode::Smart => "smart",
-        };
-
-        serde_json::json!({
-            "pid": std::process::id(),
-            "uptimeSeconds": self.started_at.elapsed().as_secs(),
-            "privateWorkingSetBytes": mem.as_ref().and_then(|m| m.private_working_set),
-            "workingSetBytes": mem.as_ref().map(|m| m.working_set),
-            "privateCommitBytes": mem.as_ref().and_then(|m| m.private_commit),
-            "explorerPid": (explorer_pid != 0).then_some(explorer_pid),
-            "guardRunning": guard_running,
-            "privilegeLevel": privilege_level,
-            "uacEnabled": uac_enabled,
-            "rendererActive": if self.presenter.gpu_active() { "d2d_gpu" } else { "cpu" },
-            "gpuAccelerationConfigured": self.config.appearance.gpu_acceleration,
-            "gpuFallbackTriggered": self.presenter.gpu_fallback_occurred(),
-            "frostedGlass": self.config.appearance.frosted_glass,
-            "themeMode": theme_mode,
-            "resolvedTheme": resolved_theme,
-            "accentColor": serde_json::to_value(self.config.appearance.accent)
-                .ok()
-                .and_then(|v| v.as_str().map(str::to_string)),
-            "dockFontZh": self.config.appearance.dock_font.as_id(),
-            "dockFontEn": self.config.appearance.dock_font_en.as_id(),
-            "dockOpacity": (f64::from(self.config.appearance.opacity) * 100.0).round() as i64,
-            "iconSize": self.config.appearance.icon_size,
-            "layer": layer,
-            "autoHide": self.config.behavior.auto_hide,
-            "autoHideMode": auto_hide_mode,
-            "edgeReveal": self.config.behavior.edge_reveal,
-            "yieldToFullscreen": self.config.behavior.yield_to_fullscreen,
-            "locked": self.config.behavior.locked,
-            "motionEnabled": self.config.motion.enabled,
-            "hoverPreset": serde_json::to_value(self.config.motion.hover_preset)
-                .ok()
-                .and_then(|v| v.as_str().map(str::to_string)),
-            "launchPreset": serde_json::to_value(self.config.motion.launch_preset)
-                .ok()
-                .and_then(|v| v.as_str().map(str::to_string)),
-            "toggleHotkeyStatus": self.toggle_hotkey_status.status,
-            "dockItemCount": self.config.items.len(),
-            "runningWindowCount": self.state.running.len(),
-            "startupEnabled": startup_state.as_ref().map(|s| s.enabled),
-            "startupMode": startup_state.as_ref().map(|s| startup_mode_label(s.preferred)),
-            "compatibilityFlag": diagnostic_executable_registry_value(),
-            "recentLogCount": recent_log_count,
-            "recentLogBytes": recent_log_bytes,
-        })
     }
 }
 

@@ -3,7 +3,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
-mod cloud;
 mod font_manager;
 mod guard;
 mod launcher;

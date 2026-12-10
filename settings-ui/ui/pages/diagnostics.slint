@@ -17,7 +17,6 @@ export component DiagnosticsPage inherits VerticalLayout {
     in property <string> diag-config-path;
     in property <string> diag-log-dir;
     in property <string> diag-shortcut;
-    in property <string> diag-hwid-short;
     in property <string> diag-device-model;
     in property <string> diag-os-version;
     in property <string> diag-cpu-memory;
@@ -31,11 +30,12 @@ export component DiagnosticsPage inherits VerticalLayout {
     ActionBar {
         DockButton { text: "打开配置目录"; clicked => { root.action("open-config"); } }
         DockButton { text: "打开日志目录"; clicked => { root.action("open-logs"); } }
+        DockButton { text: "GitHub 问题反馈"; clicked => { root.action("open-github-issues"); } }
         DockButton { text: "复制诊断报告"; primary: true; clicked => { root.action("copy-diagnostics"); } }
     }
     SectionLabel { text: "硬件与设备信息"; first: true; }
     SettingsGroup {
-        DiagRow { label: "设备标识 (HWID)"; value: root.diag-hwid-short; }
+        DiagRow { label: "设备型号"; value: root.diag-device-model; }
         DiagRow { label: "设备型号"; value: root.diag-device-model; }
         DiagRow { label: "操作系统"; value: root.diag-os-version; }
         DiagRow { label: "处理器与内存"; value: root.diag-cpu-memory; }

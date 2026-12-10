@@ -7,9 +7,8 @@ use dock_core::models::{
     AutoHideMode, DockFont, DockLayer, HotkeyBinding, HotkeyModifiers, HoverPreset, LaunchPreset,
 };
 use dock_core::settings_ipc::{
-    HotkeyStatusView, ReleaseRouteMode, SettingsAccountView, SettingsCommand,
-    SettingsDiagnosticsView, SettingsFeedbackView, SettingsUpdate, SettingsUpdateView,
-    SettingsValues, StartupChoice,
+    HotkeyStatusView, ReleaseRouteMode, SettingsCommand, SettingsDiagnosticsView, SettingsUpdate,
+    SettingsUpdateView, SettingsValues, StartupChoice,
 };
 use dock_core::theme::{AccentColor, ThemeMode};
 use dock_core::{FontCatalogEntry, LockRecover};
@@ -41,8 +40,6 @@ pub(crate) struct SettingsWindowInit<'a> {
     pub(crate) update_view: &'a SettingsUpdateView,
     pub(crate) diagnostics_view: &'a SettingsDiagnosticsView,
     pub(crate) toggle_hotkey_status: &'a HotkeyStatusView,
-    pub(crate) account_view: &'a SettingsAccountView,
-    pub(crate) feedback_view: &'a SettingsFeedbackView,
 }
 
 pub(crate) fn create_settings_window(
@@ -64,8 +61,6 @@ pub(crate) fn create_settings_window(
     apply_diagnostics_view(&window, init.diagnostics_view);
     apply_update_view(&window, init.update_view);
     apply_hotkey_statuses(&window, Some(init.toggle_hotkey_status));
-    apply_account_view(&window, init.account_view);
-    apply_feedback_view(&window, init.feedback_view);
 
     window.window().on_close_requested(|| {
         crate::on_settings_closed();
@@ -82,18 +77,6 @@ pub(crate) fn create_settings_window(
 
     window.on_open_update_window(|| {
         crate::open_update_window();
-    });
-
-    window.on_open_auth_window(|| {
-        crate::open_auth_window();
-    });
-
-    window.on_pick_feedback_files(|| {
-        crate::pick_feedback_files_for_settings();
-    });
-
-    window.on_remove_feedback_file(|idx| {
-        crate::remove_feedback_file_at(idx);
     });
 
     let weak = window.as_weak();
@@ -113,7 +96,6 @@ pub(crate) fn create_settings_window(
         sync_slint_window_chrome(window.window(), dark);
         crate::sync_open_font_manager_appearance(&next, dark);
         crate::sync_open_update_window_appearance(&next, dark);
-        crate::sync_open_auth_window_appearance(&next, dark);
         let _ = changes.send(SettingsCommand::Apply(Box::new(next)));
     });
 
@@ -282,35 +264,10 @@ pub(crate) fn create_settings_window(
             "install-update" => SettingsCommand::InstallUpdate,
             "open-cnb-releases" => SettingsCommand::OpenCnbReleases,
             "open-github-releases" => SettingsCommand::OpenGithubReleases,
-            "logout-desktop-auth" => SettingsCommand::LogoutDesktopAuth,
-            "open-account-portal" => SettingsCommand::OpenAccountPortal,
+            "open-github-issues" => SettingsCommand::OpenGithubIssues,
             _ => return,
         };
         let _ = actions.send(command);
-    });
-
-    let actions = init.commands.clone();
-    window.on_dismiss_account_error(move || {
-        let _ = actions.send(SettingsCommand::ClearAccountError);
-    });
-
-    let actions = init.commands.clone();
-    window.on_dismiss_feedback_notice(move || {
-        let _ = actions.send(SettingsCommand::ClearFeedbackNotice);
-    });
-
-    window.on_submit_desktop_feedback(move |category, title, description, attach_logs| {
-        crate::submit_desktop_feedback_with_files(
-            category.to_string(),
-            title.to_string(),
-            description.to_string(),
-            attach_logs,
-        );
-    });
-
-    let actions = init.commands.clone();
-    window.on_open_feedback_ticket(move |url| {
-        let _ = actions.send(SettingsCommand::OpenFeedbackTicket(url.to_string()));
     });
     Ok(window)
 }
@@ -391,12 +348,6 @@ pub(crate) fn apply_settings_update(
     if let Some(update_view) = update.update_view {
         apply_update_view(window, &update_view);
     }
-    if let Some(account_view) = update.account_view {
-        apply_account_view(window, &account_view);
-    }
-    if let Some(feedback_view) = update.feedback_view {
-        apply_feedback_view(window, &feedback_view);
-    }
     apply_hotkey_statuses(window, update.toggle_hotkey_status.as_ref());
     if let Some(values) = update.values {
         populate_values(window, &values, font_lists);
@@ -449,32 +400,12 @@ pub(crate) fn apply_diagnostics_view(window: &SettingsWindow, view: &SettingsDia
     window.set_diag_exe_path(view.exe_path.clone().into());
     window.set_diag_config_path(view.config_path.clone().into());
     window.set_diag_log_dir(view.log_dir.clone().into());
-    window.set_diag_hwid_short(view.hwid_short.clone().into());
     window.set_diag_device_model(view.device_model.clone().into());
     window.set_diag_os_version(view.os_version.clone().into());
     window.set_diag_cpu_memory(view.cpu_memory.clone().into());
     window.set_diag_gpu_name(view.gpu_name.clone().into());
     window.set_diag_displays(view.displays.clone().into());
     window.set_diag_renderer_mode(view.renderer_mode.clone().into());
-}
-
-pub(crate) fn apply_account_view(window: &SettingsWindow, view: &SettingsAccountView) {
-    window.set_account_logged_in(view.logged_in);
-    window.set_account_authorizing(view.authorizing);
-    window.set_account_user_name(view.user_name.clone().into());
-    window.set_account_user_email(view.user_email.clone().into());
-    window.set_account_user_role(view.user_role.clone().into());
-    window.set_account_status(view.status.clone().into());
-    window.set_account_error(view.error.clone().into());
-}
-
-pub(crate) fn apply_feedback_view(window: &SettingsWindow, view: &SettingsFeedbackView) {
-    window.set_feedback_submitting(view.submitting);
-    window.set_feedback_stage(view.stage.clone().into());
-    window.set_feedback_logs_summary(view.recent_logs_summary.clone().into());
-    window.set_feedback_ticket_code(view.last_ticket_code.clone().into());
-    window.set_feedback_ticket_url(view.last_ticket_url.clone().into());
-    window.set_feedback_error(view.error.clone().into());
 }
 
 fn startup_choice_from_window(weak: &slint::Weak<SettingsWindow>) -> StartupChoice {

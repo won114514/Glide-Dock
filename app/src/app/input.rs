@@ -33,9 +33,9 @@ use super::frame_stats::FrameStats;
 use super::menu::MenuView;
 use super::{
     DISPLAY_SYNC_DEBOUNCE_MS, DRAG_REMOVE_GAP_DIP, DRAG_THRESHOLD_DIP, DockApp, EDGE_DWELL_SECS,
-    EDGE_WAKE_GRACE_SECS, HOTKEY_TOGGLE_ID, TIMER_DISPLAY_SYNC, TIMER_TOOLTIP, WM_APP_CLOUD_EVENT,
-    WM_APP_ENSURE_TRAY, WM_APP_FONT_MANAGE, WM_APP_OPEN_SETTINGS, WM_APP_SETTINGS_COMMAND,
-    WM_MOUSELEAVE, key_down, mouse_point, screen_point,
+    EDGE_WAKE_GRACE_SECS, HOTKEY_TOGGLE_ID, TIMER_DISPLAY_SYNC, TIMER_TOOLTIP, WM_APP_ENSURE_TRAY,
+    WM_APP_FONT_MANAGE, WM_APP_OPEN_SETTINGS, WM_APP_SETTINGS_COMMAND, WM_MOUSELEAVE, key_down,
+    mouse_point, screen_point,
 };
 
 impl DockApp {
@@ -192,10 +192,6 @@ impl DockApp {
             }
             WM_APP_FONT_MANAGE => {
                 self.on_font_manage_updated();
-                LRESULT(0)
-            }
-            WM_APP_CLOUD_EVENT => {
-                self.on_cloud_updated();
                 LRESULT(0)
             }
             WM_APP_OPEN_SETTINGS => {
