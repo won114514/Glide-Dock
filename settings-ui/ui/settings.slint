@@ -81,7 +81,7 @@ export component SettingsWindow inherits Window {
     in-out property <float> dock-padding: 14;
     in-out property <float> corner-radius: 20;
     in-out property <float> dock-opacity: 78;
-    in-out property <bool> frosted-glass: true;
+    in-out property <string> background-style: "frosted";
     in-out property <bool> gpu-acceleration: false;
     in-out property <float> edge-margin: 10;
     in-out property <float> monitor-offset: 0;
@@ -511,7 +511,7 @@ export component SettingsWindow inherits Window {
                                                 }
                                                 if root.page == 1: AppearancePage {
                                                     accent <=> root.accent;
-                                                    frosted-glass <=> root.frosted-glass;
+                                                    background-style <=> root.background-style;
                                                     dock-opacity <=> root.dock-opacity;
                                                     gpu-acceleration <=> root.gpu-acceleration;
                                                     icon-size <=> root.icon-size;

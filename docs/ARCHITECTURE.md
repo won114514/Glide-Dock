@@ -66,7 +66,7 @@ flowchart TD
 | 成员 | 产物名 | `unsafe` 策略 | 关键职责与子模块 |
 | --- | --- | --- | --- |
 | `crates/dock-core` | library | `#![forbid(unsafe_code)]` | `models`、`state`、`layout`、`geometry`、`animation`、`events`、`fonts`、`settings_ipc`、`sync`、`theme`、`motion/*`、`magnification/*` |
-| `crates/dock-storage` | library | 0 `unsafe` | `ConfigStore` 原子写入、Schema `v0→v1→v2→v3` 迁移、只读高版本保护、损坏备份、`config_dir`/`log_dir`/`icon_cache_dir` |
+| `crates/dock-storage` | library | 0 `unsafe` | `ConfigStore` 原子写入、Schema `v0→v1→v2→v3→v4` 迁移、只读高版本保护、损坏备份、`config_dir`/`log_dir`/`icon_cache_dir` |
 | `crates/dock-render` | library | 0 `unsafe` | `scene`、`frame`（`DockFrame`/`DrawCommand`/`HitShape`）、`painter`、`cache`、`icons`、`menu`、`shadow`、`text`、`text_backend`、`glyphs`、`preview` |
 | `crates/dock-platform-windows` | library | Win32/COM/WUC/WinHTTP 封装层 | `window`、`surface`、`glass`、`monitor`、`text`、`icons`、`icon_cache`、`resolver`、`shell`、`store`、`tracker`、`tray`、`dragdrop`、`startup`、`http`、`release`、`font_release`、`fonts`、`registry`、`process`、`system`、`com`、`error` |
 | `app` | `glide-dock.exe` | 系统胶水 + D3D11/D2D/DComp 边界 | `main`、`wndproc`、`render_loop`、`guard`、`launcher`、`font_manager`、`text`、`preview`、`presenter/{mod,gpu,d2d,mask}`、`update/{mod,provider,storage}`、`app/{mod,input,items,menu,tray_menu,render,settings,diagnostics,frame_stats}` |
@@ -188,7 +188,7 @@ flowchart TD
 ```mermaid
 flowchart LR
     State["DockState + MotionSnapshot\n+ FrameLayout + IconMap"] --> Prepare["dock_render::Renderer::prepare_frame()\n生成 DockFrame"]
-    Prepare --> Cmds["DrawCommand 列表 (8 种命令)\nFill / Stroke / Line / Circle\nPolygon / Glow / Shadow / Bitmap"]
+    Prepare --> Cmds["DrawCommand 列表 (10 种命令)\nFill / FillVerticalGradient / Stroke / StrokeVerticalGradient\nLine / Circle / Polygon / Glow / Shadow / Bitmap"]
     Prepare --> Hits["HitShape 列表\n(扫描线精确圆角命中几何)"]
 
     subgraph Presenter["app/src/presenter/DockPresenter"]
@@ -196,7 +196,7 @@ flowchart LR
         CPU["CPU 路径 (默认)\ntiny-skia 光栅化复用 Canvas\n→ LayeredSurface::present()\n(UpdateLayeredWindow)"]
         GPU["GPU 路径 (可选)\nD3D11 + Direct2D (D2dPainter)\n→ DXGI Flip-Sequential SwapChain\n→ DirectComposition Visual"]
         Mask["InputMask 增量扫描行差分\n→ UpdateLayeredWindowIndirect\n写入 alpha=1 命中区 / alpha=0 穿透区"]
-        Glass["GlassBackdrop (底层独立 HWND)\nWUC HostBackdropBrush + D2D1GaussianBlur + Saturation\n关闭或不支持时绘制无边框半透明玻璃"]
+        Glass["GlassBackdrop (底层独立 HWND)\nWUC HostBackdropBrush + D2D1GaussianBlur + Saturation\nfrosted(18·DPI) / liquid_glass(4·DPI+高光折射层) / crystal(6·DPI)，其余走无边框半透或纯透明热区"]
     end
 
     Cmds --> Gate
@@ -281,8 +281,8 @@ flowchart LR
     Exists -->|"是"| Parse{"合法 JSON Object\n且版本合法?"}
 
     Parse -->|"语法损坏 / 非对象 / 结构无法反序列化"| Corrupt["复制备份为\nconfig.json.corrupt-ms.json\n重建默认配置"]
-    Parse -->|"version > 3 或非整数版本"| ReadOnly["尽最大努力解析 + normalize()\n标记 read_only = true\n禁止静默覆盖新版配置"]
-    Parse -->|"0 <= version <= 3"| Migrate["Value 层顺序迁移\nv0 → v1 → v2 → v3\n保留未知字段"]
+    Parse -->|"version > 4 或非整数版本"| ReadOnly["尽最大努力解析 + normalize()\n标记 read_only = true\n禁止静默覆盖新版配置"]
+    Parse -->|"0 <= version <= 4"| Migrate["Value 层顺序迁移\nv0 → v1 → v2 → v3 → v4\n保留未知字段"]
 
     Migrate --> Norm["DockConfig::normalize()\n校验 finite/clamp / 推断 launch_type\n去重路径 / 分配唯一 ID"]
     Norm --> Save["主进程防抖 300ms 原子写入\nconfig.json.tmp → sync_all() → rename()"]

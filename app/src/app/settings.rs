@@ -775,7 +775,7 @@ impl DockApp {
         values.normalize();
         let previous_metrics = self.metrics;
         let previous_offset = self.config.monitor.offset;
-        let previous_glass = self.config.appearance.frosted_glass;
+        let previous_style = self.config.appearance.background_style;
         let previous_layer = self.config.appearance.layer;
         let previous_auto_hide = self.config.behavior.auto_hide;
         let previous_auto_hide_mode = self.config.behavior.auto_hide_mode;
@@ -805,8 +805,12 @@ impl DockApp {
         self.apply_motion_config();
         self.theme = resolve_theme(self.config.appearance.theme);
         self.palette = palette_for(&self.config, self.theme);
+        if self.config.appearance.background_style != previous_style {
+            self.refresh_glass_state();
+        }
         self.update_native_glass();
         self.refresh_fullscreen_state();
+        self.sync_window_activatable();
         self.apply_dock_layer_with_force(true);
         self.sync_hotkeys(true);
         self.sync_auto_hide_state();
@@ -818,9 +822,6 @@ impl DockApp {
             &self.config.motion,
             self.monitor.dpi_scale,
         );
-        if self.config.appearance.frosted_glass != previous_glass {
-            self.refresh_glass_state();
-        }
         if next_metrics != previous_metrics
             || (self.config.monitor.offset - previous_offset).abs() > f32::EPSILON
         {

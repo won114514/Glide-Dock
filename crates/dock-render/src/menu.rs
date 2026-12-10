@@ -409,6 +409,7 @@ fn glyph_for(icon: MenuIcon) -> MenuGlyph {
         MenuIcon::Settings => MenuGlyph::Settings,
         MenuIcon::Power => MenuGlyph::Power,
         MenuIcon::Appearance => MenuGlyph::Appearance,
+        MenuIcon::Backdrop => MenuGlyph::Backdrop,
         MenuIcon::Layers => MenuGlyph::Layers,
         MenuIcon::Check => MenuGlyph::Check,
         MenuIcon::Blank => MenuGlyph::Blank,

@@ -429,6 +429,7 @@ fn migrate_value(mut value: Value, from: u32) -> Result<Value, StorageError> {
             0 => migrate_v0_to_v1(object),
             1 => migrate_v1_to_v2(object),
             2 => migrate_v2_to_v3(object),
+            3 => migrate_v3_to_v4(object),
             other => return Err(StorageError::UnsupportedVersion(other)),
         }
         version += 1;
@@ -519,10 +520,26 @@ fn migrate_v1_to_v2(object: &mut serde_json::Map<String, Value>) {
 /// `auto`; `DockConfig::normalize` resolves them from their target/shortcut.
 fn migrate_v2_to_v3(_object: &mut serde_json::Map<String, Value>) {}
 
+/// v3 → v4 replaces boolean `appearance.frosted_glass` with enum
+/// `appearance.background_style` while preserving unknown fields.
+fn migrate_v3_to_v4(object: &mut serde_json::Map<String, Value>) {
+    let Some(appearance) = object.get_mut("appearance").and_then(Value::as_object_mut) else {
+        return;
+    };
+    let legacy_frosted = appearance.remove("frosted_glass");
+    if !appearance.contains_key("background_style") {
+        let style = match legacy_frosted.as_ref().and_then(Value::as_bool) {
+            Some(false) => "translucent",
+            Some(true) | None => "frosted",
+        };
+        appearance.insert("background_style".to_string(), Value::from(style));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dock_core::{DockItem, ItemKind, LaunchType};
+    use dock_core::{BackgroundStyle, DockItem, ItemKind, LaunchType};
 
     fn temp_store(name: &str) -> (ConfigStore, PathBuf) {
         let unique = SystemTime::now()
@@ -635,7 +652,7 @@ mod tests {
         .expect("write");
         let outcome = store.load().expect("load");
         assert!(outcome.migrated);
-        assert_eq!(outcome.config.version, 3);
+        assert_eq!(outcome.config.version, CONFIG_VERSION);
         assert_eq!(outcome.config.items[0].launch_type, LaunchType::Exe);
         assert_eq!(outcome.config.items[1].launch_type, LaunchType::PackagedApp);
         let _ = fs::remove_dir_all(dir);
@@ -698,7 +715,7 @@ mod tests {
         let (store, dir) = temp_store("pretty");
         store.save(&DockConfig::default()).expect("save");
         let text = fs::read_to_string(store.path()).expect("read");
-        assert!(text.contains("\"version\": 3"));
+        assert!(text.contains("\"version\": 4"));
         assert!(text.ends_with('\n'));
         let _ = fs::remove_dir_all(dir);
     }
@@ -727,7 +744,7 @@ mod tests {
         .expect("write");
         let outcome = store.load().expect("load");
         assert!(outcome.migrated);
-        assert_eq!(outcome.config.version, 3);
+        assert_eq!(outcome.config.version, CONFIG_VERSION);
         assert!((outcome.config.motion.max_scale - 1.60).abs() < 0.001);
         assert!((outcome.config.motion.range_slots - 3.2).abs() < 0.001);
         assert_eq!(outcome.config.motion.hover_preset.id(), "glide_zoom");
@@ -770,6 +787,56 @@ mod tests {
         let outcome = store.load().expect("load");
         assert_eq!(outcome.config.motion.hover_preset.id(), "glide_zoom");
         assert_eq!(outcome.config.motion.launch_preset.id(), "glide_launch");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn v3_frosted_glass_migrates_to_v4_background_style() {
+        let (store, dir) = temp_store("migrate-v3-v4");
+        fs::create_dir_all(&dir).expect("mkdir");
+        fs::write(
+            store.path(),
+            br#"{
+                "version": 3,
+                "appearance": { "frosted_glass": false, "custom_appearance": 42 },
+                "items": []
+            }"#,
+        )
+        .expect("write");
+        let outcome = store.load().expect("load");
+        assert!(outcome.migrated);
+        assert_eq!(outcome.config.version, CONFIG_VERSION);
+        assert_eq!(
+            outcome.config.appearance.background_style,
+            BackgroundStyle::Translucent
+        );
+
+        let migrated = migrate_value(
+            serde_json::json!({
+                "version": 3,
+                "appearance": { "frosted_glass": false, "custom_appearance": 42 },
+                "items": []
+            }),
+            3,
+        )
+        .expect("migrate_value");
+        assert_eq!(migrated["version"], 4);
+        assert_eq!(migrated["appearance"]["background_style"], "translucent");
+        assert!(migrated["appearance"].get("frosted_glass").is_none());
+        assert_eq!(migrated["appearance"]["custom_appearance"], 42);
+
+        let kept_explicit = migrate_value(
+            serde_json::json!({
+                "version": 3,
+                "appearance": { "frosted_glass": false, "background_style": "crystal" },
+                "items": []
+            }),
+            3,
+        )
+        .expect("migrate_value with explicit background_style");
+        assert_eq!(kept_explicit["appearance"]["background_style"], "crystal");
+        assert!(kept_explicit["appearance"].get("frosted_glass").is_none());
+
         let _ = fs::remove_dir_all(dir);
     }
 

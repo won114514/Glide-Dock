@@ -33,9 +33,9 @@ pub use layout::{
     insertion_index_excluding, insertion_x_excluding, tooltip_rect,
 };
 pub use models::{
-    Appearance, AutoHideMode, Behavior, CONFIG_VERSION, DockConfig, DockFont, DockItem, DockLayer,
-    DockPosition, HotkeyBinding, HotkeyModifiers, HoverPreset, ItemKind, LaunchPreset, LaunchType,
-    MAX_HOVER_SCALE, MonitorConfig, MotionConfig,
+    Appearance, AutoHideMode, BackgroundStyle, Behavior, CONFIG_VERSION, DockConfig, DockFont,
+    DockItem, DockLayer, DockPosition, HotkeyBinding, HotkeyModifiers, HoverPreset, ItemKind,
+    LaunchPreset, LaunchType, MAX_HOVER_SCALE, MonitorConfig, MotionConfig,
 };
 pub use motion::{
     IconMotion, MotionEngine, MotionSnapshot, MotionTuning, RippleMotion, waiting_opacity,

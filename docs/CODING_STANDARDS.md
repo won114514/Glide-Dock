@@ -1,6 +1,6 @@
 # Glide-Dock 代码开发规范
 
-本规范依据当前工作区（`v0.6.1`，Rust Edition `2024`，`rust-version = "1.95"`）的实际架构与源码约束制定，用于指导功能开发、模块重构、代码评审与提测验收。
+本规范依据当前工作区（`v0.6.2`，Rust Edition `2024`，`rust-version = "1.95"`）的实际架构与源码约束制定，用于指导功能开发、模块重构、代码评审与提测验收。
 
 ---
 
@@ -141,7 +141,7 @@ flowchart TD
    - `LaunchType::Auto` 仅用于反序列化缺省值，归一化时必须解析为具体类型；路径去重（大小写不敏感，分隔线豁免）并修复唯一非零 `id` 与 `next_item_id`。
 2. **向后/向前兼容的 Schema 演化（`dock-storage`）**：
    - 持久化字段使用 `#[serde(default)]`，可选字段使用 `#[serde(skip_serializing_if = "Option::is_none")]`。
-   - 升级 Schema 时在 `migrate_value` 中按步递增（当前 `v0 → v1 → v2 → v3`）并保留未知 JSON 字段。
+   - 升级 Schema 时在 `migrate_value` 中按步递增（当前 `v0 → v1 → v2 → v3 → v4`）并保留未知 JSON 字段。
    - 遇到 `version > CONFIG_VERSION` 或非整数 `version` 时，自动切入 `read_only = true` 模式，**严禁**静默覆盖用户的新版配置。
 3. **原子落盘与损坏保全**：
    - 写入必须遵循“同目录 `config.json.tmp` → `write_all` → `sync_all()` → `fs::rename()`”原子替换，且在主进程做 300 ms 防抖。

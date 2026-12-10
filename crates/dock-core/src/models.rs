@@ -9,7 +9,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use crate::theme::{AccentColor, ThemeMode};
 
 /// Current configuration schema version.
-pub const CONFIG_VERSION: u32 = 3;
+pub const CONFIG_VERSION: u32 = 4;
 
 /// Largest supported hover magnification.
 pub const MAX_HOVER_SCALE: f32 = 3.5;
@@ -237,7 +237,7 @@ pub enum DockLayer {
     /// Just above the wallpaper/desktop, below normal application windows.
     #[default]
     Desktop,
-    /// Desktop level at rest, raised above normal windows during interaction.
+    /// Normal application Z-order: stays in the normal window band and rises to foreground on click.
     Dynamic,
     /// Always above normal windows.
     Topmost,
@@ -331,9 +331,133 @@ impl<'de> Deserialize<'de> for DockFont {
     }
 }
 
+/// Visual material style of the dock background capsule.
+///
+/// Most presets preserve a flat borderless, shadowless silhouette, while
+/// [`BackgroundStyle::LiquidGlass`] adds sculpted specular lens gloss and a
+/// refractive rim over a light optical backdrop.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum BackgroundStyle {
+    /// Live DWM `HostBackdropBrush` acrylic blur (`r = 18 * scale`) with theme tint.
+    #[default]
+    Frosted,
+    /// Live DWM `HostBackdropBrush` liquid glass (`r = 4 * scale`, high saturation,
+    /// top specular sheen, and gradient refractive rim).
+    LiquidGlass,
+    /// Live DWM `HostBackdropBrush` light crystal blur (`r = 6 * scale`) with sheer tint.
+    Crystal,
+    /// Borderless, shadowless sheer transparent glass without backdrop blur.
+    ClearGlass,
+    /// Borderless, shadowless translucent tinted glass without backdrop blur.
+    Translucent,
+    /// Completely transparent background (no fill, no blur); preserves invisible hit zone.
+    Transparent,
+}
+
+impl BackgroundStyle {
+    /// All presets in settings and tray menu order.
+    pub const ALL: [Self; 6] = [
+        Self::Frosted,
+        Self::LiquidGlass,
+        Self::Crystal,
+        Self::ClearGlass,
+        Self::Translucent,
+        Self::Transparent,
+    ];
+
+    /// Stable snake_case identifier persisted in `config.json` and IPC payloads.
+    #[must_use]
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Frosted => "frosted",
+            Self::LiquidGlass => "liquid_glass",
+            Self::Crystal => "crystal",
+            Self::ClearGlass => "clear_glass",
+            Self::Translucent => "translucent",
+            Self::Transparent => "transparent",
+        }
+    }
+
+    /// Concise localized label shown in tray quick-pick menus.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Frosted => "毛玻璃",
+            Self::LiquidGlass => "液态玻璃",
+            Self::Crystal => "晶透玻璃",
+            Self::ClearGlass => "清透玻璃",
+            Self::Translucent => "极简半透",
+            Self::Transparent => "纯透明",
+        }
+    }
+
+    /// Parses a persisted or UI identifier.
+    #[must_use]
+    pub fn from_id(value: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|style| style.id() == value)
+    }
+
+    /// Returns `true` when this style uses a live `Windows.UI.Composition`
+    /// `HostBackdropBrush` window behind the dock.
+    #[must_use]
+    pub const fn uses_native_backdrop(self) -> bool {
+        matches!(self, Self::Frosted | Self::LiquidGlass | Self::Crystal)
+    }
+
+    /// Nominal backdrop blur radius in DIP before DPI scaling.
+    #[must_use]
+    pub const fn blur_radius_dip(self) -> f32 {
+        match self {
+            Self::Frosted => 18.0,
+            Self::LiquidGlass => 4.0,
+            Self::Crystal => 6.0,
+            Self::ClearGlass | Self::Translucent | Self::Transparent => 0.0,
+        }
+    }
+
+    /// Direct2D `Saturation` factor applied after host-backdrop blur.
+    #[must_use]
+    pub const fn saturation(self) -> f32 {
+        match self {
+            Self::Frosted => 1.06,
+            Self::LiquidGlass => 1.28,
+            Self::Crystal => 1.12,
+            Self::ClearGlass | Self::Translucent | Self::Transparent => 1.0,
+        }
+    }
+
+    /// Effective style when native `HostBackdropBrush` is unavailable.
+    #[must_use]
+    pub const fn fallback_without_native_backdrop(self) -> Self {
+        match self {
+            Self::Frosted => Self::Translucent,
+            Self::Crystal => Self::ClearGlass,
+            other => other,
+        }
+    }
+
+    /// Returns `true` when this style renders a visible background material.
+    #[must_use]
+    pub const fn has_visible_backdrop(self) -> bool {
+        !matches!(self, Self::Transparent)
+    }
+}
+
+impl Serialize for BackgroundStyle {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.id())
+    }
+}
+
+impl<'de> Deserialize<'de> for BackgroundStyle {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = String::deserialize(deserializer)?;
+        Ok(Self::from_id(&value).unwrap_or_default())
+    }
+}
+
 /// Visual appearance, expressed in device independent pixels.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Appearance {
     /// Icon edge length in DIP.
     pub icon_size: f32,
@@ -352,26 +476,89 @@ pub struct Appearance {
     /// Dock position.
     pub position: DockPosition,
     /// Z-order behavior.
-    #[serde(default)]
     pub layer: DockLayer,
     /// Distance from the work-area edge in DIP.
     pub edge_margin: f32,
-    /// Use the Windows.UI.Composition Gaussian-blurred host-backdrop material
-    /// (`HostBackdropBrush` + Direct2D `GaussianBlur`/`Saturation`) behind the
-    /// dock glass.
-    ///
-    /// When disabled or unavailable, renders clean borderless translucent tinted
-    /// glass with no gradient, drop shadow, or border stroke.
-    #[serde(default = "default_true")]
-    pub frosted_glass: bool,
+    /// Background material style (`frosted`, `liquid_glass`, `crystal`, `clear_glass`, `translucent`, `transparent`).
+    pub background_style: BackgroundStyle,
     /// Prefer hardware rendering for the main Dock window.
     pub gpu_acceleration: bool,
     /// Chinese/CJK font used globally across the Dock, settings, update, and notice windows.
-    #[serde(default)]
     pub dock_font: DockFont,
     /// Independent Latin/English font used globally (`"system"`, `"follow-zh"`, or catalog ID).
-    #[serde(default)]
     pub dock_font_en: DockFont,
+}
+
+impl<'de> Deserialize<'de> for Appearance {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(default)]
+        struct AppearanceWire {
+            icon_size: f32,
+            spacing: f32,
+            padding: f32,
+            corner_radius: f32,
+            opacity: f32,
+            theme: ThemeMode,
+            accent: AccentColor,
+            position: DockPosition,
+            layer: DockLayer,
+            edge_margin: f32,
+            background_style: Option<BackgroundStyle>,
+            frosted_glass: Option<bool>,
+            gpu_acceleration: bool,
+            dock_font: DockFont,
+            dock_font_en: DockFont,
+        }
+
+        impl Default for AppearanceWire {
+            fn default() -> Self {
+                let defaults = Appearance::default();
+                Self {
+                    icon_size: defaults.icon_size,
+                    spacing: defaults.spacing,
+                    padding: defaults.padding,
+                    corner_radius: defaults.corner_radius,
+                    opacity: defaults.opacity,
+                    theme: defaults.theme,
+                    accent: defaults.accent,
+                    position: defaults.position,
+                    layer: defaults.layer,
+                    edge_margin: defaults.edge_margin,
+                    background_style: None,
+                    frosted_glass: None,
+                    gpu_acceleration: defaults.gpu_acceleration,
+                    dock_font: defaults.dock_font,
+                    dock_font_en: defaults.dock_font_en,
+                }
+            }
+        }
+
+        let wire = AppearanceWire::deserialize(deserializer)?;
+        let background_style = match wire.background_style {
+            Some(style) => style,
+            None => match wire.frosted_glass {
+                Some(false) => BackgroundStyle::Translucent,
+                Some(true) | None => BackgroundStyle::Frosted,
+            },
+        };
+        Ok(Self {
+            icon_size: wire.icon_size,
+            spacing: wire.spacing,
+            padding: wire.padding,
+            corner_radius: wire.corner_radius,
+            opacity: wire.opacity,
+            theme: wire.theme,
+            accent: wire.accent,
+            position: wire.position,
+            layer: wire.layer,
+            edge_margin: wire.edge_margin,
+            background_style,
+            gpu_acceleration: wire.gpu_acceleration,
+            dock_font: wire.dock_font,
+            dock_font_en: wire.dock_font_en,
+        })
+    }
 }
 
 impl Default for Appearance {
@@ -387,7 +574,7 @@ impl Default for Appearance {
             position: DockPosition::Bottom,
             layer: DockLayer::Desktop,
             edge_margin: 10.0,
-            frosted_glass: true,
+            background_style: BackgroundStyle::Frosted,
             gpu_acceleration: false,
             dock_font: DockFont::system(),
             dock_font_en: DockFont::system(),
@@ -402,7 +589,7 @@ impl Appearance {
         self.spacing = clamp_finite(self.spacing, 0.0, 48.0, 10.0);
         self.padding = clamp_finite(self.padding, 4.0, 48.0, 14.0);
         self.corner_radius = clamp_finite(self.corner_radius, 0.0, 64.0, 20.0);
-        self.opacity = clamp_finite(self.opacity, 0.2, 1.0, 0.78);
+        self.opacity = clamp_finite(self.opacity, 0.0, 1.0, 0.78);
         self.edge_margin = clamp_finite(self.edge_margin, 0.0, 200.0, 10.0);
         self.dock_font = DockFont::from_id(self.dock_font.as_id());
         self.dock_font_en = DockFont::from_en_id(self.dock_font_en.as_id());
@@ -1234,19 +1421,55 @@ mod tests {
         assert_eq!(appearance.spacing, 0.0);
         assert_eq!(appearance.padding, 48.0);
         assert_eq!(appearance.opacity, 1.0);
+
+        appearance.opacity = -0.5;
+        appearance.normalize();
+        assert_eq!(appearance.opacity, 0.0);
+
+        appearance.opacity = 0.0;
+        appearance.normalize();
+        assert_eq!(appearance.opacity, 0.0);
     }
 
     #[test]
-    fn gpu_acceleration_preference_is_backwards_compatible() {
-        let mut config: DockConfig =
-            serde_json::from_str(r#"{"appearance":{"frosted_glass":false}}"#)
-                .expect("load an existing configuration");
-        assert!(!config.appearance.gpu_acceleration);
+    fn background_style_round_trips_and_migrates_legacy_frosted_flag() {
+        for style in BackgroundStyle::ALL {
+            let json = serde_json::to_string(&style).expect("serialize");
+            let restored: BackgroundStyle = serde_json::from_str(&json).expect("deserialize");
+            assert_eq!(restored, style);
+            assert!(!style.label().is_empty());
+        }
+        let unknown: BackgroundStyle =
+            serde_json::from_str("\"unknown_material\"").expect("fallback");
+        assert_eq!(unknown, BackgroundStyle::Frosted);
 
+        let legacy_off: DockConfig =
+            serde_json::from_str(r#"{"appearance":{"frosted_glass":false}}"#)
+                .expect("load legacy frosted_glass=false");
+        assert_eq!(
+            legacy_off.appearance.background_style,
+            BackgroundStyle::Translucent
+        );
+        assert!(!legacy_off.appearance.gpu_acceleration);
+
+        let legacy_on: DockConfig =
+            serde_json::from_str(r#"{"appearance":{"frosted_glass":true}}"#)
+                .expect("load legacy frosted_glass=true");
+        assert_eq!(
+            legacy_on.appearance.background_style,
+            BackgroundStyle::Frosted
+        );
+
+        let mut config = legacy_off;
         config.appearance.gpu_acceleration = true;
-        let saved = serde_json::to_string(&config).expect("save the enabled preference");
+        config.appearance.background_style = BackgroundStyle::LiquidGlass;
+        let saved = serde_json::to_string(&config).expect("save the updated preference");
         let reloaded: DockConfig = serde_json::from_str(&saved).expect("reload the preference");
         assert!(reloaded.appearance.gpu_acceleration);
+        assert_eq!(
+            reloaded.appearance.background_style,
+            BackgroundStyle::LiquidGlass
+        );
     }
 
     #[test]

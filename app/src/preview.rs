@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use dock_core::layout::{DockGeometry, FrameLayout, Metrics};
-use dock_core::models::{DockConfig, DockItem, ItemKind, LaunchType};
+use dock_core::models::{BackgroundStyle, DockConfig, DockItem, ItemKind, LaunchType};
 use dock_core::state::{DockState, MenuAction, MenuEntry, MenuIcon};
 use dock_core::{
     HoverPreset, LaunchPreset, MotionEngine, MotionSnapshot, MotionTuning, Palette, Point,
@@ -375,30 +375,59 @@ pub fn render_previews_with_mode(
     )?;
     bg_menu_desktop.save_png(directory.join("28-dock-bg-menu.png"))?;
 
-    // 29. Clear-glass mode (`frosted_glass = false`, synced with `13-native-dark`).
-    let mut fallback_config = config.clone();
-    fallback_config.appearance.frosted_glass = false;
-    let (fallback_desktop, _) = host.render_desktop_scene(
-        &mut renderer,
-        &fallback_config,
-        &icons,
-        dark,
-        DESKTOP_WIDTH,
-        DESKTOP_HEIGHT,
-        DESKTOP_BOTTOM_MARGIN,
-        DockSample {
-            hover_index: Some(hover_index),
-            cursor_offset: Point::default(),
-            tooltip: false,
-            drag: None,
-            running: &running,
-            unresolved: None,
-            error: None,
-            motion: MotionSample::SettledHover,
-        },
-        None,
-    )?;
-    fallback_desktop.save_png(directory.join("29-dock-fallback-dark.png"))?;
+    // 29 + 38..=42: Background material variations (`Translucent`, `Crystal`, `ClearGlass`, `Transparent`, `LiquidGlass` dark/light).
+    for (style, style_theme, filename) in [
+        (
+            BackgroundStyle::Translucent,
+            dark,
+            "29-dock-fallback-dark.png",
+        ),
+        (BackgroundStyle::Crystal, dark, "38-dock-crystal-dark.png"),
+        (
+            BackgroundStyle::ClearGlass,
+            dark,
+            "39-dock-clear-glass-dark.png",
+        ),
+        (
+            BackgroundStyle::Transparent,
+            dark,
+            "40-dock-transparent-dark.png",
+        ),
+        (
+            BackgroundStyle::LiquidGlass,
+            dark,
+            "41-dock-liquid-glass-dark.png",
+        ),
+        (
+            BackgroundStyle::LiquidGlass,
+            ResolvedTheme::Light,
+            "42-dock-liquid-glass-light.png",
+        ),
+    ] {
+        let mut style_config = config.clone();
+        style_config.appearance.background_style = style;
+        let (style_desktop, _) = host.render_desktop_scene(
+            &mut renderer,
+            &style_config,
+            &icons,
+            style_theme,
+            DESKTOP_WIDTH,
+            DESKTOP_HEIGHT,
+            DESKTOP_BOTTOM_MARGIN,
+            DockSample {
+                hover_index: Some(hover_index),
+                cursor_offset: Point::default(),
+                tooltip: false,
+                drag: None,
+                running: &running,
+                unresolved: None,
+                error: None,
+                motion: MotionSample::SettledHover,
+            },
+            None,
+        )?;
+        style_desktop.save_png(directory.join(filename))?;
+    }
 
     // Motion & launch showcase gallery.
     render_motion_gallery(
@@ -687,14 +716,15 @@ impl PreviewStageHost {
 
         let backdrop = self.wallpaper_for(width, height, theme);
 
+        let style = config.appearance.background_style;
         if let Some(live) = &mut self.live {
-            let frosted = config.appearance.frosted_glass;
-            let glass = frosted.then(|| StageGlassSpec {
+            let glass = style.uses_native_backdrop().then(|| StageGlassSpec {
                 x: placement.dock_rect.x.round() as i32,
                 y: placement.dock_rect.y.round() as i32,
                 width: placement.dock_rect.width.round().max(1.0) as u32,
                 height: placement.dock_rect.height.round().max(1.0) as u32,
                 radius: prepared.geometry.radius,
+                style,
                 dark: theme == ResolvedTheme::Dark,
                 opacity: config.appearance.opacity,
                 scale: PREVIEW_SCALE,
@@ -771,11 +801,12 @@ impl PreviewStageHost {
             .render_frame_reusing(&prepared.frame)
             .ok_or("failed to render offscreen dock frame")?
             .clone();
-        let (mut desktop, placement) = if config.appearance.frosted_glass {
+        let (mut desktop, placement) = if style.uses_native_backdrop() {
             compose_frosted_dock_over(
                 backdrop,
                 bottom_margin,
                 theme,
+                style,
                 config.appearance.opacity,
                 PREVIEW_SCALE,
                 prepared.geometry.dock_base,
@@ -995,7 +1026,7 @@ fn prepare_dock_sample(
     );
 
     let mut layout = FrameLayout::compute(&geometry, &metrics, &snapshot.layout_scales);
-    let frosted = config.appearance.frosted_glass;
+    let native_glass = config.appearance.background_style.uses_native_backdrop();
     layout.dock = geometry.dock_base;
 
     let mut state = DockState {
@@ -1044,7 +1075,7 @@ fn prepare_dock_sample(
         state: &state,
         palette: palette_for(config, theme),
         icons,
-        native_glass: frosted,
+        native_glass,
         tooltip_progress: if sample.tooltip { 1.0 } else { 0.0 },
         hover_progress: snapshot.hover_progress,
         error: sample.error,
@@ -1623,7 +1654,7 @@ mod tests {
         let mut normalized = config.clone();
         normalized.normalize();
         assert_eq!(normalized.items, config.items);
-        assert!(config.appearance.frosted_glass);
+        assert_eq!(config.appearance.background_style, BackgroundStyle::Frosted);
         assert_eq!(config.items[0].kind, ItemKind::Widget);
         assert_eq!(
             config
@@ -1703,11 +1734,49 @@ mod tests {
     #[test]
     fn clear_glass_hover_preview_keeps_dock_rect_fixed_and_borderless() {
         let (mut config, pairs) = preview_config();
-        config.appearance.frosted_glass = false;
         let icons = build_showcase_icons(&pairs, 128);
         let mut renderer = Renderer::with_text_backend(Arc::new(NativeText::system()));
         let running = running_ids(&config);
-        let hovered = prepare_dock_sample(
+
+        for style in [
+            BackgroundStyle::Translucent,
+            BackgroundStyle::ClearGlass,
+            BackgroundStyle::Transparent,
+        ] {
+            config.appearance.background_style = style;
+            let hovered = prepare_dock_sample(
+                &mut renderer,
+                &config,
+                &icons,
+                ResolvedTheme::Dark,
+                DockSample {
+                    hover_index: Some(primary_hover_index(&config)),
+                    cursor_offset: Point::default(),
+                    tooltip: false,
+                    drag: None,
+                    running: &running,
+                    unresolved: None,
+                    error: None,
+                    motion: MotionSample::SettledHover,
+                },
+            )
+            .expect("hovered");
+            assert_eq!(hovered.layout.dock, hovered.geometry.dock_base);
+            assert_eq!(
+                hovered.frame.interactive_dock_backdrop.is_some(),
+                style == BackgroundStyle::Transparent
+            );
+            assert!(!hovered.frame.commands.iter().any(|cmd| {
+                matches!(
+                    cmd,
+                    dock_render::DrawCommand::Shadow { .. }
+                        | dock_render::DrawCommand::Stroke { .. }
+                )
+            }));
+        }
+
+        config.appearance.background_style = BackgroundStyle::Crystal;
+        let crystal = prepare_dock_sample(
             &mut renderer,
             &config,
             &icons,
@@ -1723,14 +1792,38 @@ mod tests {
                 motion: MotionSample::SettledHover,
             },
         )
-        .expect("hovered");
-        assert_eq!(hovered.layout.dock, hovered.geometry.dock_base);
-        assert!(hovered.frame.native_glass_dock.is_none());
-        assert!(!hovered.frame.commands.iter().any(|cmd| {
-            matches!(
-                cmd,
-                dock_render::DrawCommand::Shadow { .. } | dock_render::DrawCommand::Stroke { .. }
-            )
-        }));
+        .expect("crystal hovered");
+        assert!(crystal.frame.interactive_dock_backdrop.is_some());
+
+        config.appearance.background_style = BackgroundStyle::LiquidGlass;
+        let liquid = prepare_dock_sample(
+            &mut renderer,
+            &config,
+            &icons,
+            ResolvedTheme::Dark,
+            DockSample {
+                hover_index: Some(primary_hover_index(&config)),
+                cursor_offset: Point::default(),
+                tooltip: false,
+                drag: None,
+                running: &running,
+                unresolved: None,
+                error: None,
+                motion: MotionSample::SettledHover,
+            },
+        )
+        .expect("liquid glass hovered");
+        assert_eq!(liquid.layout.dock, liquid.geometry.dock_base);
+        assert!(liquid.frame.interactive_dock_backdrop.is_some());
+        assert!(
+            liquid.frame.commands.iter().any(|cmd| {
+                matches!(cmd, dock_render::DrawCommand::FillVerticalGradient { .. })
+            })
+        );
+        assert!(
+            liquid.frame.commands.iter().any(|cmd| {
+                matches!(cmd, dock_render::DrawCommand::StrokeVerticalGradient { .. })
+            })
+        );
     }
 }

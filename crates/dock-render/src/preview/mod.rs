@@ -10,6 +10,7 @@ pub mod icons;
 pub mod wallpaper;
 
 use dock_core::Rect;
+use dock_core::models::BackgroundStyle;
 use dock_core::theme::{Color as ThemeColor, ResolvedTheme};
 use tiny_skia::{BlendMode, Color, FilterQuality, Pixmap, PixmapPaint, Transform};
 
@@ -64,6 +65,7 @@ pub fn compose_frosted_dock_over(
     mut desktop: Pixmap,
     bottom_margin: u32,
     theme: ResolvedTheme,
+    style: BackgroundStyle,
     opacity: f32,
     scale: f32,
     dock_base: Rect,
@@ -78,6 +80,7 @@ pub fn compose_frosted_dock_over(
         radius,
         FrostedGlassSpec {
             theme,
+            style,
             opacity,
             scale,
         },
@@ -101,6 +104,7 @@ pub fn compose_frosted_dock(
     canvas_h: u32,
     bottom_margin: u32,
     theme: ResolvedTheme,
+    style: BackgroundStyle,
     opacity: f32,
     scale: f32,
     dock_base: Rect,
@@ -112,6 +116,7 @@ pub fn compose_frosted_dock(
         desktop,
         bottom_margin,
         theme,
+        style,
         opacity,
         scale,
         dock_base,
@@ -120,8 +125,8 @@ pub fn compose_frosted_dock(
     ))
 }
 
-/// Composes a non-glass fallback dock foreground (`frosted_glass: false`) onto a
-/// caller-supplied wallpaper using `dock_base` bottom alignment.
+/// Composes a non-native backdrop dock foreground (`ClearGlass`, `Translucent`,
+/// or `Transparent`) onto a caller-supplied wallpaper using `dock_base` bottom alignment.
 #[must_use]
 pub fn compose_fallback_dock_over(
     mut desktop: Pixmap,
@@ -337,6 +342,7 @@ mod tests {
             200,
             20,
             ResolvedTheme::Dark,
+            BackgroundStyle::Frosted,
             0.78,
             1.0,
             dock_base,

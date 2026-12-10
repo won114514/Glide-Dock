@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Weak};
 
 use dock_core::{Color, Rect};
-use dock_render::{DockFrame, DrawCommand};
+use dock_render::{DockFrame, DrawCommand, GradientStop};
 use tiny_skia::{Pixmap, Transform};
 use windows::Win32::Foundation::E_UNEXPECTED;
 use windows::Win32::Graphics::Direct2D::Common::*;
@@ -23,6 +23,7 @@ pub(super) struct D2dPainter {
     solid: ID2D1SolidColorBrush,
     round_cap: ID2D1StrokeStyle,
     glow: Option<([u8; 3], ID2D1RadialGradientBrush)>,
+    linear_gradients: Vec<(LinearGradientKey, ID2D1LinearGradientBrush)>,
     shadow: Option<ID2D1Effect>,
     shadow_source: Option<(D2D_SIZE_U, ID2D1Bitmap1)>,
     shadow_pending: bool,
@@ -61,6 +62,7 @@ impl D2dPainter {
                 solid,
                 round_cap,
                 glow: None,
+                linear_gradients: Vec::new(),
                 shadow: None,
                 shadow_source: None,
                 shadow_pending: false,
@@ -140,6 +142,7 @@ impl D2dPainter {
     /// while preserving live icon bitmaps, polygons, and cached dock shadow.
     pub(super) fn trim(&mut self) {
         self.shadow_source = None;
+        self.linear_gradients.clear();
         self.upload = Vec::new();
         self.textures
             .retain(|_, texture| texture.source.strong_count() != 0);
@@ -162,6 +165,15 @@ impl D2dPainter {
                     self.context
                         .FillRoundedRectangle(&round_rect(rect, radius), &self.solid);
                 }
+                DrawCommand::FillVerticalGradient {
+                    rect,
+                    radius,
+                    stops,
+                } => {
+                    let brush = self.ensure_linear_gradient(rect, &stops)?;
+                    self.context
+                        .FillRoundedRectangle(&round_rect(rect, radius), &brush);
+                }
                 DrawCommand::Stroke {
                     rect,
                     radius,
@@ -175,6 +187,22 @@ impl D2dPainter {
                         width,
                         None::<&ID2D1StrokeStyle>,
                     );
+                }
+                DrawCommand::StrokeVerticalGradient {
+                    rect,
+                    radius,
+                    width,
+                    stops,
+                } => {
+                    if width > 0.0 {
+                        let brush = self.ensure_linear_gradient(rect, &stops)?;
+                        self.context.DrawRoundedRectangle(
+                            &round_rect(rect, radius),
+                            &brush,
+                            width,
+                            None::<&ID2D1StrokeStyle>,
+                        );
+                    }
                 }
                 DrawCommand::Line {
                     from,
@@ -337,6 +365,45 @@ impl D2dPainter {
                 .FillGeometry(&geometry, &self.solid, None::<&ID2D1Brush>);
         }
         Ok(())
+    }
+
+    fn ensure_linear_gradient(
+        &mut self,
+        rect: Rect,
+        stops: &[GradientStop; 4],
+    ) -> Result<ID2D1LinearGradientBrush> {
+        let key = linear_gradient_key(stops);
+        let brush = if let Some((_, cached)) = self
+            .linear_gradients
+            .iter()
+            .find(|(cached_key, _)| *cached_key == key)
+        {
+            cached.clone()
+        } else {
+            let d2d_stops =
+                stops.map(|stop| gradient_stop(stop.position.clamp(0.0, 1.0), stop.color));
+            let created = unsafe {
+                let collection = gradient_stops(&self.context, &d2d_stops)?;
+                self.context.CreateLinearGradientBrush(
+                    &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                        startPoint: Vector2::new(0.0, rect.top()),
+                        endPoint: Vector2::new(0.0, rect.bottom()),
+                    },
+                    None,
+                    &collection,
+                )?
+            };
+            if self.linear_gradients.len() >= 8 {
+                self.linear_gradients.remove(0);
+            }
+            self.linear_gradients.push((key, created.clone()));
+            created
+        };
+        unsafe {
+            brush.SetStartPoint(Vector2::new(0.0, rect.top()));
+            brush.SetEndPoint(Vector2::new(0.0, rect.bottom().max(rect.top() + 1.0)));
+        }
+        Ok(brush)
     }
 
     fn glow(&mut self, rect: Rect, spread: f32, fill: Color, strength: f32) -> Result<()> {
@@ -552,6 +619,17 @@ impl D2dPainter {
     }
 }
 
+type LinearGradientKey = [(u32, [u8; 4]); 4];
+
+fn linear_gradient_key(stops: &[GradientStop; 4]) -> LinearGradientKey {
+    stops.map(|stop| {
+        (
+            stop.position.clamp(0.0, 1.0).to_bits(),
+            [stop.color.r, stop.color.g, stop.color.b, stop.color.a],
+        )
+    })
+}
+
 fn gradient_stops(
     context: &ID2D1DeviceContext,
     stops: &[D2D1_GRADIENT_STOP],
@@ -740,6 +818,107 @@ mod tests {
                 (cy - expected_y).abs() < 1.5,
                 "shadow Y centroid {cy} diverged from expected {expected_y}"
             );
+        }
+    }
+
+    #[test]
+    fn d2d_vertical_gradient_fill_and_stroke_render_brighter_top_than_middle() {
+        let width = 180u32;
+        let height = 90u32;
+        let mut device = None;
+        let mut immediate = None;
+        unsafe {
+            D3D11CreateDevice(
+                None::<&IDXGIAdapter>,
+                D3D_DRIVER_TYPE_WARP,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                Some(&mut immediate),
+            )
+            .expect("WARP D3D11 device");
+        }
+        let device = device.expect("device");
+        let immediate = immediate.expect("immediate context");
+        let dxgi: IDXGIDevice = device.cast().expect("dxgi");
+        let mut painter = D2dPainter::new(&dxgi).expect("painter");
+
+        let tex_desc = D3D11_TEXTURE2D_DESC {
+            Width: width,
+            Height: height,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let mut rt: Option<ID3D11Texture2D> = None;
+        unsafe { device.CreateTexture2D(&tex_desc, None, Some(&mut rt)) }.expect("render target");
+        let rt = rt.expect("rt");
+        let surface: IDXGISurface = rt.cast().expect("surface");
+        painter.bind(&surface).expect("bind");
+
+        let capsule = Rect::new(20.0, 15.0, 140.0, 60.0);
+        let mut frame = DockFrame::new(width, height);
+        frame.commands.push(DrawCommand::FillVerticalGradient {
+            rect: capsule,
+            radius: 20.0,
+            stops: [
+                GradientStop::new(0.0, Color::rgba(255, 255, 255, 80)),
+                GradientStop::new(0.3, Color::rgba(255, 255, 255, 16)),
+                GradientStop::new(0.65, Color::rgba(255, 255, 255, 0)),
+                GradientStop::new(1.0, Color::rgba(210, 230, 255, 32)),
+            ],
+        });
+        frame.commands.push(DrawCommand::StrokeVerticalGradient {
+            rect: capsule.inset(1.0),
+            radius: 19.0,
+            width: 2.0,
+            stops: [
+                GradientStop::new(0.0, Color::rgba(255, 255, 255, 200)),
+                GradientStop::new(0.35, Color::rgba(255, 255, 255, 60)),
+                GradientStop::new(0.75, Color::rgba(200, 220, 255, 40)),
+                GradientStop::new(1.0, Color::rgba(235, 245, 255, 120)),
+            ],
+        });
+        painter.draw(&frame).expect("draw liquid gradient");
+        painter.unbind();
+
+        let staging_desc = D3D11_TEXTURE2D_DESC {
+            Usage: D3D11_USAGE_STAGING,
+            BindFlags: 0,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+            ..tex_desc
+        };
+        let mut staging: Option<ID3D11Texture2D> = None;
+        unsafe { device.CreateTexture2D(&staging_desc, None, Some(&mut staging)) }
+            .expect("staging");
+        let staging = staging.expect("staging");
+        unsafe {
+            immediate.CopyResource(&staging, &rt);
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            immediate
+                .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                .expect("map staging");
+            let pitch = mapped.RowPitch as usize;
+            let bytes =
+                std::slice::from_raw_parts(mapped.pData.cast::<u8>(), pitch * height as usize);
+            let alpha_at = |x: usize, y: usize| bytes[y * pitch + x * 4 + 3];
+            let top_rim_a = alpha_at(90, 16);
+            let center_a = alpha_at(90, 50);
+            let bottom_rim_a = alpha_at(90, 74);
+            immediate.Unmap(&staging, 0);
+            assert!(top_rim_a > bottom_rim_a);
+            assert!(bottom_rim_a > center_a);
         }
     }
 }

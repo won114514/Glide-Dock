@@ -8,8 +8,9 @@ use dock_core::layout::{DockGeometry, FrameLayout, Metrics, drag_preview_slot_ce
 use dock_core::models::{DockItem, ItemKind, LaunchType};
 use dock_core::theme::ResolvedTheme;
 use dock_platform_windows::{
-    GlassBackdrop, GlassSpec, MonitorMetrics, metrics_for_window, move_dock_and_glass, paths_match,
-    place_dock, release_mouse, set_bounds, set_window_visible, trim_working_set,
+    DockZPlacement, GlassBackdrop, GlassSpec, MonitorMetrics, cursor_position, foreground_window,
+    metrics_for_window, move_dock_and_glass, paths_match, place_dock, release_mouse,
+    restore_foreground_window, set_bounds, set_window_visible, trim_working_set,
     visible_window_paths,
 };
 use dock_render::{DockFrame, DockScene, DragVisual};
@@ -17,10 +18,10 @@ use windows::Win32::Foundation::HANDLE;
 use windows::Win32::UI::WindowsAndMessaging::{KillTimer, SetTimer};
 
 use super::{
-    CACHE_TRIM_DELAY_MS, DockApp, EDGE_POLL_MS, ERROR_LIFETIME_MS, IDLE_TRIM_DELAY_MS,
-    TIMER_AUTO_HIDE, TIMER_CACHE_TRIM, TIMER_DISPLAY_SYNC, TIMER_EDGE_POLL, TIMER_ERROR,
-    TIMER_IDLE_TRIM, TIMER_MENU, TIMER_RUNNING, TIMER_SAVE, TIMER_TOOLTIP, TIMER_TRAY_RETRY,
-    TOOLTIP_DELAY_MS, icon_to_pixmap, palette_for, resolve_theme,
+    CACHE_TRIM_DELAY_MS, DockApp, EDGE_POLL_MS, EDGE_WAKE_GRACE_SECS, ERROR_LIFETIME_MS,
+    IDLE_TRIM_DELAY_MS, TIMER_AUTO_HIDE, TIMER_CACHE_TRIM, TIMER_DISPLAY_SYNC, TIMER_EDGE_POLL,
+    TIMER_ERROR, TIMER_IDLE_TRIM, TIMER_MENU, TIMER_RUNNING, TIMER_SAVE, TIMER_TOOLTIP,
+    TIMER_TRAY_RETRY, TOOLTIP_DELAY_MS, icon_to_pixmap, palette_for, resolve_theme,
 };
 use crate::presenter::Submission;
 use crate::render_loop::TIMER_FRAME;
@@ -107,7 +108,11 @@ impl DockApp {
         if self.window_visible
             && !self.native_glass
             && !self.glass_failed
-            && self.config.appearance.frosted_glass
+            && self
+                .config
+                .appearance
+                .background_style
+                .uses_native_backdrop()
         {
             self.ensure_native_glass();
         }
@@ -191,6 +196,7 @@ impl DockApp {
             width: base.width.round().max(1.0) as u32,
             height,
             radius: self.metrics.radius,
+            style: self.config.appearance.background_style,
             dark: self.theme == ResolvedTheme::Dark,
             opacity: self.config.appearance.opacity,
             dpi_scale: self.monitor.dpi_scale,
@@ -199,7 +205,14 @@ impl DockApp {
     }
 
     pub(super) fn ensure_native_glass(&mut self) {
-        if self.native_glass || self.glass_failed || !self.config.appearance.frosted_glass {
+        if self.native_glass
+            || self.glass_failed
+            || !self
+                .config
+                .appearance
+                .background_style
+                .uses_native_backdrop()
+        {
             return;
         }
         if self.glass.is_some() {
@@ -219,10 +232,11 @@ impl DockApp {
                     self.apply_dock_stack(true, true);
                 }
                 tracing::info!(
+                    style = self.config.appearance.background_style.id(),
                     width = spec.width,
                     height = spec.height,
                     dpi = spec.dpi_scale,
-                    "Windows.UI.Composition frosted glass enabled"
+                    "Windows.UI.Composition glass backdrop enabled"
                 );
             }
             None => {
@@ -242,7 +256,12 @@ impl DockApp {
     }
 
     pub(super) fn refresh_glass_state(&mut self) {
-        if !self.config.appearance.frosted_glass {
+        if !self
+            .config
+            .appearance
+            .background_style
+            .uses_native_backdrop()
+        {
             if let Some(glass) = &self.glass {
                 glass.set_visible(false);
             }
@@ -382,11 +401,16 @@ impl DockApp {
             self.menu.as_ref().is_some_and(|menu| menu.closing) && self.menu_spring.value() <= 0.01;
         if menu_finished {
             self.park_menu_window();
-            if self.summoned && !self.state.keyboard_focused && self.state.cursor.is_none() {
+            if self.summoned
+                && !self.state.keyboard_focused
+                && self.state.cursor.is_none()
+                && !(self.config.behavior.edge_reveal
+                    && cursor_position().is_some_and(|c| self.cursor_in_edge_hold_zone(c)))
+            {
                 self.summoned = false;
             }
-            self.apply_dock_layer();
             self.sync_auto_hide_state();
+            self.apply_dock_layer();
             self.sync_edge_poll_timer();
         }
 
@@ -507,6 +531,7 @@ impl DockApp {
 
     pub(super) fn begin_show_animation(&mut self) {
         self.kill_auto_hide_timer();
+        self.hide_cursor_pos = None;
         if !self.persist {
             return;
         }
@@ -518,7 +543,13 @@ impl DockApp {
         }
         if was_hidden && !self.window_visible {
             self.window_visible = true;
-            if self.config.appearance.frosted_glass && !self.glass_failed {
+            if self
+                .config
+                .appearance
+                .background_style
+                .uses_native_backdrop()
+                && !self.glass_failed
+            {
                 if self.glass.is_none() {
                     let spec = self.glass_spec();
                     if let Some(glass) = GlassBackdrop::create_hidden(spec) {
@@ -548,12 +579,16 @@ impl DockApp {
             return;
         }
         self.close_menu_immediately();
+        let now = Instant::now();
+        self.hide_cursor_pos = cursor_position();
+        self.last_hide_at = Some(now);
         self.reveal_spring.set_target(0.0);
         if !self.system_animations {
             self.reveal_spring.settle();
             self.finish_hide();
             return;
         }
+        self.apply_dock_layer();
         self.animate();
     }
 
@@ -563,6 +598,8 @@ impl DockApp {
         }
         self.dock_hidden = true;
         self.window_visible = false;
+        self.hide_cursor_pos = None;
+        self.last_hide_at = Some(Instant::now());
         self.kill_auto_hide_timer();
         self.kill_timer(TIMER_TOOLTIP);
         self.tooltip_timer = false;
@@ -580,6 +617,17 @@ impl DockApp {
         self.native_glass = false;
         set_window_visible(self.hwnd, false);
         self.dock_dirty = false;
+        self.layer_placement = DockZPlacement::Desktop;
+        self.click_prev_foreground = None;
+        if !self.summoned_interacted
+            && let Some(prev) = self.prev_foreground.take()
+            && foreground_window() == Some(self.hwnd)
+        {
+            restore_foreground_window(prev);
+        } else {
+            self.prev_foreground = None;
+        }
+        self.summoned_interacted = false;
         self.sync_edge_poll_timer();
         self.stop_frames();
     }
@@ -680,7 +728,21 @@ impl DockApp {
                 self.kill_timer(TIMER_AUTO_HIDE);
                 self.auto_hide_timer = false;
                 if self.should_auto_hide() {
-                    self.begin_hide_animation();
+                    if !self.dock_hidden
+                        && !self.manual_hidden
+                        && self.config.behavior.edge_reveal
+                        && !(self.fullscreen_active && self.config.behavior.yield_to_fullscreen)
+                        && cursor_position().is_some_and(|c| self.cursor_in_edge_hold_zone(c))
+                    {
+                        self.summoned = true;
+                        self.edge_wake_grace_until = Some(
+                            Instant::now()
+                                + std::time::Duration::from_secs_f32(EDGE_WAKE_GRACE_SECS),
+                        );
+                        self.sync_edge_poll_timer();
+                    } else {
+                        self.begin_hide_animation();
+                    }
                 }
             }
             TIMER_EDGE_POLL => self.check_edge_reveal(),

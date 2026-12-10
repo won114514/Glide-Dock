@@ -79,13 +79,14 @@ pub use tracker::{
 };
 pub use tray::{TrayEvent, TrayIcon, WM_APP_TRAY};
 pub use window::{
-    HotkeyKeyboardSample, HotkeyRegistration, apply_dwm_window_chrome, capture_mouse,
-    copydata_payload, create_layered_popup, create_message_window, cursor_position,
+    DockZPlacement, HotkeyKeyboardSample, HotkeyRegistration, apply_dwm_window_chrome,
+    capture_mouse, copydata_payload, create_layered_popup, create_message_window, cursor_position,
     focus_dock_window, foreground_window, is_desktop_or_taskbar_window, is_window,
     is_window_topmost, last_error, move_dock_and_glass, place_above_desktop, place_dock_stack,
     raise_topmost, register_class, release_mouse, restore_foreground_window,
     sample_hotkey_keyboard, screen_to_client, send_copydata_from, set_bounds, set_topmost,
-    set_window_visible, show_no_activate, wide, window_class_name, window_process_id,
+    set_window_activatable, set_window_visible, show_no_activate, wide, window_class_name,
+    window_process_id,
 };
 
 /// Window class name for the dock window.

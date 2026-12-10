@@ -1,6 +1,7 @@
 //! Offscreen Windows.UI.Composition HostBackdrop acrylic glass synthesis.
 
 use dock_core::Rect;
+use dock_core::models::BackgroundStyle;
 use dock_core::theme::ResolvedTheme;
 use tiny_skia::{
     BlendMode, FillRule, FilterQuality, Mask, Pixmap, PixmapPaint, PremultipliedColorU8, Transform,
@@ -13,6 +14,8 @@ use crate::painter;
 pub struct FrostedGlassSpec {
     /// Active light/dark theme.
     pub theme: ResolvedTheme,
+    /// Native backdrop material style (`Frosted`, `LiquidGlass`, or `Crystal`).
+    pub style: BackgroundStyle,
     /// Configured dock background opacity in `0.0..=1.0`.
     pub opacity: f32,
     /// Device scale factor (e.g., `2.0` for 2x HiDPI previews).
@@ -23,17 +26,35 @@ pub struct FrostedGlassSpec {
 /// `canvas` inside `rect`, matching `crates/dock-platform-windows/src/glass.rs`.
 pub fn draw_frosted_backdrop(canvas: &mut Pixmap, rect: Rect, radius: f32, spec: FrostedGlassSpec) {
     let scale = spec.scale.clamp(0.5, 4.0);
-    let opacity = spec.opacity.clamp(0.2, 1.0);
+    let opacity = spec.opacity.clamp(0.0, 1.0);
     if rect.width <= 1.0 || rect.height <= 1.0 {
         return;
     }
 
-    let blur_radius = (18.0 * scale).round().clamp(4.0, 48.0) as usize;
+    let effective_style = if spec.style.uses_native_backdrop() {
+        spec.style
+    } else {
+        BackgroundStyle::Frosted
+    };
+    let (min_r, max_r) = match effective_style {
+        BackgroundStyle::LiquidGlass | BackgroundStyle::Crystal => (2.0, 24.0),
+        _ => (4.0, 48.0),
+    };
+    let blur_radius = (effective_style.blur_radius_dip() * scale)
+        .round()
+        .clamp(min_r, max_r) as usize;
     let Some(mut glass_patch) = blur_canvas_region(canvas, rect, blur_radius) else {
         return;
     };
 
-    apply_acrylic_tint_and_noise(&mut glass_patch, spec.theme, opacity, rect.x, rect.y);
+    apply_acrylic_tint_and_noise(
+        &mut glass_patch,
+        spec.theme,
+        effective_style,
+        opacity,
+        rect.x,
+        rect.y,
+    );
 
     let local_rect = Rect::new(
         0.0,
@@ -135,18 +156,24 @@ fn blur_canvas_region(canvas: &Pixmap, rect: Rect, blur_radius: usize) -> Option
 fn apply_acrylic_tint_and_noise(
     patch: &mut Pixmap,
     theme: ResolvedTheme,
+    style: BackgroundStyle,
     opacity: f32,
     origin_x: f32,
     origin_y: f32,
 ) {
-    let base = theme.glass_tint_base();
+    let base = theme.background_tint_base(style);
     let tint_r = f32::from(base.r);
     let tint_g = f32::from(base.g);
     let tint_b = f32::from(base.b);
     let base_tint_alpha = f32::from(base.a) / 255.0;
-    let sat_boost = 1.06_f32;
+    let sat_boost = style.saturation();
     let tint_alpha = (base_tint_alpha * opacity).clamp(0.0, 0.92);
     let inv_tint = 1.0 - tint_alpha;
+    let noise_weight = match style {
+        BackgroundStyle::LiquidGlass => 0.0,
+        BackgroundStyle::Crystal => 0.45,
+        _ => 1.0,
+    };
 
     let width = patch.width() as usize;
     let height = patch.height() as usize;
@@ -169,7 +196,7 @@ fn apply_acrylic_tint_and_noise(
             b = (luma + (b - luma) * sat_boost).clamp(0.0, 255.0);
 
             let gx = ox + x as i32;
-            let noise = acrylic_noise(gx, gy);
+            let noise = acrylic_noise(gx, gy) * noise_weight;
             let out_r = (r * inv_tint + tint_r * tint_alpha + noise)
                 .round()
                 .clamp(0.0, 255.0) as u8;
@@ -280,6 +307,7 @@ mod tests {
             24.0,
             FrostedGlassSpec {
                 theme: ResolvedTheme::Dark,
+                style: BackgroundStyle::Frosted,
                 opacity: 0.78,
                 scale: 1.0,
             },

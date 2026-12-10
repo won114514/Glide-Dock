@@ -5,6 +5,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::models::BackgroundStyle;
+
 /// User facing theme selection.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -46,7 +48,7 @@ pub enum ResolvedTheme {
 }
 
 impl ResolvedTheme {
-    /// Shared base tint color for both live frosted glass and borderless clear glass.
+    /// Base tint color for [`BackgroundStyle::Frosted`] and [`BackgroundStyle::Translucent`].
     #[must_use]
     pub const fn glass_tint_base(self) -> Color {
         match self {
@@ -55,10 +57,40 @@ impl ResolvedTheme {
         }
     }
 
+    /// Base tint color for the given [`BackgroundStyle`].
+    #[must_use]
+    pub const fn background_tint_base(self, style: BackgroundStyle) -> Color {
+        match style {
+            BackgroundStyle::Frosted | BackgroundStyle::Translucent => self.glass_tint_base(),
+            BackgroundStyle::LiquidGlass => match self {
+                Self::Dark => Color::rgba(22, 30, 52, 32),
+                Self::Light => Color::rgba(255, 255, 255, 48),
+            },
+            BackgroundStyle::Crystal => match self {
+                Self::Dark => Color::rgba(26, 32, 54, 48),
+                Self::Light => Color::rgba(248, 250, 255, 54),
+            },
+            BackgroundStyle::ClearGlass => match self {
+                Self::Dark => Color::rgba(22, 28, 48, 44),
+                Self::Light => Color::rgba(250, 252, 255, 50),
+            },
+            BackgroundStyle::Transparent => Color::TRANSPARENT,
+        }
+    }
+
     /// Glass tint color with alpha scaled by configured dock opacity (`0.0..=1.0`).
     #[must_use]
     pub fn glass_tint(self, opacity: f32) -> Color {
-        let base = self.glass_tint_base();
+        self.background_tint(BackgroundStyle::Frosted, opacity)
+    }
+
+    /// Background tint color for `style` with alpha scaled by `opacity` (`0.0..=1.0`).
+    #[must_use]
+    pub fn background_tint(self, style: BackgroundStyle, opacity: f32) -> Color {
+        let base = self.background_tint_base(style);
+        if base.a == 0 {
+            return Color::TRANSPARENT;
+        }
         let alpha = (f32::from(base.a) * opacity.clamp(0.0, 1.0))
             .round()
             .clamp(0.0, 235.0) as u8;
@@ -331,6 +363,12 @@ impl Palette {
         self.theme.glass_tint(opacity)
     }
 
+    /// Dock background tint for the requested [`BackgroundStyle`] and opacity.
+    #[must_use]
+    pub fn dock_background(&self, style: BackgroundStyle, opacity: f32) -> Color {
+        self.theme.background_tint(style, opacity)
+    }
+
     /// Returns the palette with a user selected accent color.
     #[must_use]
     pub fn with_accent(mut self, accent: AccentColor) -> Self {
@@ -397,6 +435,57 @@ mod tests {
         assert_eq!(
             light.dock_glass(0.78),
             ResolvedTheme::Light.glass_tint(0.78)
+        );
+    }
+
+    #[test]
+    fn background_tint_scales_across_all_styles() {
+        let dark = Palette::dark();
+        let light = Palette::light();
+
+        assert_eq!(
+            dark.dock_background(BackgroundStyle::LiquidGlass, 0.78),
+            Color::rgba(22, 30, 52, 25)
+        );
+        assert_eq!(
+            light.dock_background(BackgroundStyle::LiquidGlass, 0.78),
+            Color::rgba(255, 255, 255, 37)
+        );
+        assert_eq!(
+            dark.dock_background(BackgroundStyle::LiquidGlass, 0.0),
+            Color::rgba(22, 30, 52, 0)
+        );
+        assert_eq!(
+            dark.dock_background(BackgroundStyle::Crystal, 0.78),
+            Color::rgba(26, 32, 54, 37)
+        );
+        assert_eq!(
+            light.dock_background(BackgroundStyle::Crystal, 0.78),
+            Color::rgba(248, 250, 255, 42)
+        );
+        assert_eq!(
+            dark.dock_background(BackgroundStyle::ClearGlass, 0.78),
+            Color::rgba(22, 28, 48, 34)
+        );
+        assert_eq!(
+            light.dock_background(BackgroundStyle::ClearGlass, 0.78),
+            Color::rgba(250, 252, 255, 39)
+        );
+        assert_eq!(
+            dark.dock_background(BackgroundStyle::Translucent, 0.78),
+            dark.dock_glass(0.78)
+        );
+        assert_eq!(
+            dark.dock_background(BackgroundStyle::Transparent, 1.0),
+            Color::TRANSPARENT
+        );
+        assert_eq!(
+            light.dock_background(BackgroundStyle::Transparent, 0.5),
+            Color::TRANSPARENT
+        );
+        assert_eq!(
+            dark.dock_background(BackgroundStyle::ClearGlass, 0.0),
+            Color::rgba(22, 28, 48, 0)
         );
     }
 

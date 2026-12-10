@@ -9,6 +9,7 @@
 use std::ffi::c_void;
 use std::ptr;
 
+use dock_core::models::BackgroundStyle;
 use dock_core::theme::ResolvedTheme;
 use windows::Foundation::{IPropertyValue, PropertyValue};
 use windows::Graphics::Effects::{
@@ -60,10 +61,9 @@ const DWMWA_USE_HOSTBACKDROPBRUSH: DWMWINDOWATTRIBUTE = DWMWINDOWATTRIBUTE(17);
 const DWMWA_BORDER_COLOR: DWMWINDOWATTRIBUTE = DWMWINDOWATTRIBUTE(34);
 const DWMWA_COLOR_NONE: u32 = 0xFFFF_FFFE;
 const WS_EX_NOREDIRECTION: WINDOW_EX_STYLE = WINDOW_EX_STYLE(0x0020_0000);
-const ACRYLIC_SATURATION: f32 = 1.06;
 const BACKDROP_SOURCE_NAME: &str = "Backdrop";
 
-/// Geometry, theme, opacity, and DPI parameters for [`GlassBackdrop`].
+/// Geometry, material style, theme, opacity, and DPI parameters for [`GlassBackdrop`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GlassSpec {
     /// Window X coordinate in physical screen pixels.
@@ -76,6 +76,8 @@ pub struct GlassSpec {
     pub height: u32,
     /// Corner radius in physical pixels.
     pub radius: f32,
+    /// Native backdrop material style (`Frosted`, `LiquidGlass`, or `Crystal`).
+    pub style: BackgroundStyle,
     /// Whether the active resolved theme is dark.
     pub dark: bool,
     /// Configured dock background opacity in `0.0..=1.0`.
@@ -268,8 +270,19 @@ impl IGraphicsEffectD2D1Interop_Impl for SaturationEffect_Impl {
 
 /// Computes the Gaussian blur standard deviation matching the 3-pass box blur
 /// used by offline preview synthesis (`sigma = sqrt(R * (R + 1))`).
-pub(crate) fn blur_sigma_for_scale(dpi_scale: f32) -> f32 {
-    let r = (18.0 * dpi_scale.clamp(0.5, 4.0)).round().clamp(4.0, 48.0);
+pub(crate) fn blur_sigma_for_style(style: BackgroundStyle, dpi_scale: f32) -> f32 {
+    let base = if style.uses_native_backdrop() {
+        style.blur_radius_dip()
+    } else {
+        BackgroundStyle::Frosted.blur_radius_dip()
+    };
+    let (min_r, max_r) = match style {
+        BackgroundStyle::LiquidGlass | BackgroundStyle::Crystal => (2.0, 24.0),
+        _ => (4.0, 48.0),
+    };
+    let r = (base * dpi_scale.clamp(0.5, 4.0))
+        .round()
+        .clamp(min_r, max_r);
     (r * (r + 1.0)).sqrt()
 }
 
@@ -318,6 +331,7 @@ fn create_frosted_brush(
     compositor: &Compositor,
     host_brush: &CompositionBackdropBrush,
     blur_sigma: f32,
+    saturation: f32,
 ) -> Option<CompositionBrush> {
     let source_param =
         CompositionEffectSourceParameter::Create(&HSTRING::from(BACKDROP_SOURCE_NAME)).ok()?;
@@ -331,7 +345,7 @@ fn create_frosted_brush(
     let blur_as_source: IGraphicsEffectSource = blur.cast().ok()?;
     let saturated: IGraphicsEffect = SaturationEffect {
         name: HSTRING::from("Saturation"),
-        saturation: ACRYLIC_SATURATION,
+        saturation,
         source: blur_as_source,
     }
     .into();
@@ -355,6 +369,7 @@ pub struct GlassBackdrop {
     tint: CompositionColorBrush,
     host_brush: CompositionBackdropBrush,
     blur_sigma: f32,
+    saturation: f32,
     input_bounds: (u32, u32, u32, Option<u32>),
     backdrop: SpriteVisual,
     _tint_visual: SpriteVisual,
@@ -506,8 +521,9 @@ impl GlassBackdrop {
         content.SetClip(&clip).ok()?;
 
         let host_brush = compositor.CreateHostBackdropBrush().ok()?;
-        let blur_sigma = blur_sigma_for_scale(spec.dpi_scale);
-        let frosted_brush = create_frosted_brush(&compositor, &host_brush, blur_sigma)?;
+        let blur_sigma = blur_sigma_for_style(spec.style, spec.dpi_scale);
+        let saturation = spec.style.saturation();
+        let frosted_brush = create_frosted_brush(&compositor, &host_brush, blur_sigma, saturation)?;
 
         let backdrop = compositor.CreateSpriteVisual().ok()?;
         backdrop
@@ -521,7 +537,7 @@ impl GlassBackdrop {
             .SetRelativeSizeAdjustment(Vector2::new(1.0, 1.0))
             .ok()?;
         let tint = compositor
-            .CreateColorBrushWithColor(tint_color(spec.dark, spec.opacity))
+            .CreateColorBrushWithColor(tint_color(spec.style, spec.dark, spec.opacity))
             .ok()?;
         tint_visual.SetBrush(&tint).ok()?;
         content.Children().ok()?.InsertAtTop(&tint_visual).ok()?;
@@ -537,6 +553,7 @@ impl GlassBackdrop {
             tint,
             host_brush,
             blur_sigma,
+            saturation,
             input_bounds: (0, 0, 0, None),
             backdrop,
             _tint_visual: tint_visual,
@@ -612,16 +629,25 @@ impl GlassBackdrop {
         let _ = self
             .geometry
             .SetCornerRadius(Vector2::new(corner / 2.0, corner / 2.0));
-        let _ = self.tint.SetColor(tint_color(spec.dark, spec.opacity));
+        let _ = self
+            .tint
+            .SetColor(tint_color(spec.style, spec.dark, spec.opacity));
         let _ = self._root.SetOpacity(1.0);
 
-        let next_sigma = blur_sigma_for_scale(spec.dpi_scale);
-        if (next_sigma - self.blur_sigma).abs() > 0.25
-            && let Some(brush) =
-                create_frosted_brush(&self.compositor, &self.host_brush, next_sigma)
+        let next_sigma = blur_sigma_for_style(spec.style, spec.dpi_scale);
+        let next_saturation = spec.style.saturation();
+        if ((next_sigma - self.blur_sigma).abs() > 0.25
+            || (next_saturation - self.saturation).abs() > 0.01)
+            && let Some(brush) = create_frosted_brush(
+                &self.compositor,
+                &self.host_brush,
+                next_sigma,
+                next_saturation,
+            )
         {
             let _ = self.backdrop.SetBrush(&brush);
             self.blur_sigma = next_sigma;
+            self.saturation = next_saturation;
         }
         self.last_spec = Some(spec);
     }
@@ -712,13 +738,18 @@ impl Drop for GlassBackdrop {
     }
 }
 
-fn tint_color(dark: bool, opacity: f32) -> Color {
+fn tint_color(style: BackgroundStyle, dark: bool, opacity: f32) -> Color {
     let theme = if dark {
         ResolvedTheme::Dark
     } else {
         ResolvedTheme::Light
     };
-    let c = theme.glass_tint(opacity);
+    let effective = if style.uses_native_backdrop() {
+        style
+    } else {
+        BackgroundStyle::Frosted
+    };
+    let c = theme.background_tint(effective, opacity);
     Color {
         A: c.a,
         R: c.r,
@@ -734,32 +765,73 @@ mod tests {
 
     #[test]
     fn blur_sigma_scales_with_dpi() {
-        let s1 = blur_sigma_for_scale(1.0);
-        let s15 = blur_sigma_for_scale(1.5);
-        let s2 = blur_sigma_for_scale(2.0);
+        let s1 = blur_sigma_for_style(BackgroundStyle::Frosted, 1.0);
+        let s15 = blur_sigma_for_style(BackgroundStyle::Frosted, 1.5);
+        let s2 = blur_sigma_for_style(BackgroundStyle::Frosted, 2.0);
         assert!((s1 - (18.0_f32 * 19.0).sqrt()).abs() < 0.01);
         assert!((s15 - (27.0_f32 * 28.0).sqrt()).abs() < 0.01);
         assert!((s2 - (36.0_f32 * 37.0).sqrt()).abs() < 0.01);
         assert!(s1 < s15 && s15 < s2);
+
+        let c1 = blur_sigma_for_style(BackgroundStyle::Crystal, 1.0);
+        let c2 = blur_sigma_for_style(BackgroundStyle::Crystal, 2.0);
+        assert!((c1 - (6.0_f32 * 7.0).sqrt()).abs() < 0.01);
+        assert!((c2 - (12.0_f32 * 13.0).sqrt()).abs() < 0.01);
+        assert!(c1 < s1 && c2 < s2);
+
+        let l1 = blur_sigma_for_style(BackgroundStyle::LiquidGlass, 1.0);
+        let l2 = blur_sigma_for_style(BackgroundStyle::LiquidGlass, 2.0);
+        assert!((l1 - (4.0_f32 * 5.0).sqrt()).abs() < 0.01);
+        assert!((l2 - (8.0_f32 * 9.0).sqrt()).abs() < 0.01);
+        assert!(l1 < c1 && l2 < c2);
     }
 
     #[test]
     fn tint_color_uses_shared_theme_tokens() {
-        let dark_full = tint_color(true, 1.0);
+        let dark_full = tint_color(BackgroundStyle::Frosted, true, 1.0);
         assert_eq!(
             (dark_full.R, dark_full.G, dark_full.B, dark_full.A),
             (30, 36, 60, 112)
         );
-        let dark_default = tint_color(true, 0.78);
+        let dark_default = tint_color(BackgroundStyle::Frosted, true, 0.78);
         assert_eq!(dark_default.A, 87);
 
-        let light_full = tint_color(false, 1.0);
+        let light_full = tint_color(BackgroundStyle::Frosted, false, 1.0);
         assert_eq!(
             (light_full.R, light_full.G, light_full.B, light_full.A),
             (244, 245, 250, 123)
         );
-        let light_default = tint_color(false, 0.78);
+        let light_default = tint_color(BackgroundStyle::Frosted, false, 0.78);
         assert_eq!(light_default.A, 96);
+
+        let crystal_dark = tint_color(BackgroundStyle::Crystal, true, 0.78);
+        assert_eq!(
+            (
+                crystal_dark.R,
+                crystal_dark.G,
+                crystal_dark.B,
+                crystal_dark.A
+            ),
+            (26, 32, 54, 37)
+        );
+        let crystal_zero = tint_color(BackgroundStyle::Crystal, true, 0.0);
+        assert_eq!(crystal_zero.A, 0);
+
+        let liquid_dark = tint_color(BackgroundStyle::LiquidGlass, true, 0.78);
+        assert_eq!(
+            (liquid_dark.R, liquid_dark.G, liquid_dark.B, liquid_dark.A),
+            (22, 30, 52, 25)
+        );
+        let liquid_light = tint_color(BackgroundStyle::LiquidGlass, false, 0.78);
+        assert_eq!(
+            (
+                liquid_light.R,
+                liquid_light.G,
+                liquid_light.B,
+                liquid_light.A
+            ),
+            (255, 255, 255, 37)
+        );
     }
 
     #[implement(IGraphicsEffectSource)]
@@ -805,7 +877,7 @@ mod tests {
         let blur_as_source: IGraphicsEffectSource = blur_interop.cast().expect("source");
         let sat_interop: IGraphicsEffectD2D1Interop = SaturationEffect {
             name: HSTRING::from("Sat"),
-            saturation: ACRYLIC_SATURATION,
+            saturation: BackgroundStyle::Frosted.saturation(),
             source: blur_as_source,
         }
         .into();
@@ -819,7 +891,9 @@ mod tests {
             assert_eq!(sat_interop.GetSourceCount().expect("src count"), 1);
             let p0 = sat_interop.GetProperty(0).expect("sat");
             assert_eq!(p0.Type().expect("type"), PropertyType::Single);
-            assert!((p0.GetSingle().expect("val") - ACRYLIC_SATURATION).abs() < 1e-4);
+            assert!(
+                (p0.GetSingle().expect("val") - BackgroundStyle::Frosted.saturation()).abs() < 1e-4
+            );
         }
     }
 }

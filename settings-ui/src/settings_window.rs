@@ -4,7 +4,8 @@ use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 
 use dock_core::models::{
-    AutoHideMode, DockFont, DockLayer, HotkeyBinding, HotkeyModifiers, HoverPreset, LaunchPreset,
+    AutoHideMode, BackgroundStyle, DockFont, DockLayer, HotkeyBinding, HotkeyModifiers,
+    HoverPreset, LaunchPreset,
 };
 use dock_core::settings_ipc::{
     HotkeyStatusView, ReleaseRouteMode, SettingsCommand, SettingsDiagnosticsView, SettingsUpdate,
@@ -446,7 +447,7 @@ pub(crate) fn populate_values(
     window.set_dock_padding(appearance.padding);
     window.set_corner_radius(appearance.corner_radius);
     window.set_dock_opacity(appearance.opacity * 100.0);
-    window.set_frosted_glass(appearance.frosted_glass);
+    window.set_background_style(appearance.background_style.id().into());
     window.set_gpu_acceleration(appearance.gpu_acceleration);
     window.set_edge_margin(appearance.edge_margin);
     window.set_monitor_offset(values.monitor.offset);
@@ -508,7 +509,8 @@ pub(crate) fn values_from_window(
     values.appearance.padding = window.get_dock_padding();
     values.appearance.corner_radius = window.get_corner_radius();
     values.appearance.opacity = window.get_dock_opacity() / 100.0;
-    values.appearance.frosted_glass = window.get_frosted_glass();
+    values.appearance.background_style =
+        BackgroundStyle::from_id(window.get_background_style().as_str()).unwrap_or_default();
     values.appearance.gpu_acceleration = window.get_gpu_acceleration();
     values.appearance.edge_margin = window.get_edge_margin();
     values.behavior.magnification = window.get_magnification();

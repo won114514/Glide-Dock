@@ -436,11 +436,11 @@ fn preview_available_update_view() -> SettingsUpdateView {
     SettingsUpdateView {
         managed: true,
         current_version: version,
-        latest_version: "0.6.1".into(),
+        latest_version: "0.6.2".into(),
         source: "CNB（36 ms）".into(),
         installer_size: 24_800_000,
         release_notes: "【新特性】\n• 全局字体配置统一同步至所有设置与弹窗界面\n• 独立软件更新窗口，支持手动检查后按需下载与断点续传\n\n【修复与优化】\n• 精简关于页结构，减少常驻布局开销".into(),
-        status: "发现新版本 v0.6.1，可在更新窗口中下载安装。".into(),
+        status: "发现新版本 v0.6.2，可在更新窗口中下载安装。".into(),
         ..Default::default()
     }
 }
@@ -452,11 +452,11 @@ fn preview_ready_update_view() -> SettingsUpdateView {
         ready: true,
         progress: 100,
         current_version: version,
-        latest_version: "0.6.1".into(),
+        latest_version: "0.6.2".into(),
         source: "CNB（36 ms）".into(),
         installer_size: 24_800_000,
         release_notes: "【新特性】\n• 全局字体配置统一同步至所有设置与弹窗界面\n• 独立软件更新窗口，支持后台静默下载后直接一键安装".into(),
-        status: "v0.6.1 已下载并校验完成，确认后即可安装。".into(),
+        status: "v0.6.2 已下载并校验完成，确认后即可安装。".into(),
         ..Default::default()
     }
 }

@@ -297,9 +297,10 @@ impl DockApp {
             return;
         }
         if item.kind == ItemKind::Application && self.config.behavior.focus_running_window {
+            let toggle_foreground = self.click_prev_foreground.take().or(self.prev_foreground);
             match focus_or_toggle_running_app(
                 item.target_path.trim(),
-                self.prev_foreground,
+                toggle_foreground,
                 &self.own_hwnds(),
             ) {
                 RunningWindowAction::Focused | RunningWindowAction::Minimized => {
@@ -451,6 +452,7 @@ impl DockApp {
                 self.refresh_glass_state();
                 self.relayout_window(self.window_visible);
                 self.refresh_fullscreen_state();
+                self.sync_window_activatable();
                 self.apply_dock_layer_with_force(true);
                 self.sync_hotkeys(true);
                 self.sync_auto_hide_state();

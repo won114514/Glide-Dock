@@ -7,16 +7,18 @@ use std::time::Instant;
 
 use dock_core::geometry::Point;
 use dock_core::layout::{DockGeometry, FrameLayout, Metrics};
-use dock_core::models::{DockConfig, DockFont, DockLayer, HotkeyBinding, ItemKind, LaunchType};
+use dock_core::models::{
+    BackgroundStyle, DockConfig, DockFont, DockLayer, HotkeyBinding, ItemKind, LaunchType,
+};
 use dock_core::settings_ipc::HotkeyStatusView;
 use dock_core::theme::{Palette, ResolvedTheme, ThemeMode};
 use dock_core::{DockState, FontCatalogEntry, MotionEngine, MotionTuning};
 use dock_platform_windows::{
-    GlassBackdrop, HotkeyRegistration, IconCache, IconImage, IconService, MonitorMetrics,
-    PlatformError, ResolveService, StoreAppService, TrayIcon, WindowTracker, WorkArea,
-    accept_files, animations_enabled, is_foreground_fullscreen_on, is_low_integrity,
-    load_font_catalog, metrics_for_window, prefers_light_theme, release_mouse, set_window_visible,
-    windows_build,
+    DockZPlacement, GlassBackdrop, HotkeyRegistration, IconCache, IconImage, IconService,
+    MonitorMetrics, PlatformError, ResolveService, StoreAppService, TrayIcon, WindowTracker,
+    WorkArea, accept_files, animations_enabled, is_foreground_fullscreen_on, is_low_integrity,
+    load_font_catalog, metrics_for_window, prefers_light_theme, release_mouse,
+    set_window_activatable, set_window_visible, windows_build,
 };
 use dock_render::icons::IconMap;
 use dock_render::{HitShape, Renderer, StartMenuStyle};
@@ -64,6 +66,7 @@ const EDGE_POLL_MS: u32 = 100;
 const DISPLAY_SYNC_DEBOUNCE_MS: u32 = 100;
 const EDGE_DWELL_SECS: f32 = 0.10;
 const EDGE_WAKE_GRACE_SECS: f32 = 0.45;
+const EDGE_REWAKE_COOLDOWN_SECS: f32 = 0.28;
 const HOTKEY_TOGGLE_ID: i32 = 1;
 
 const MENU_POLL_MS: u32 = 60;
@@ -143,14 +146,18 @@ pub struct DockApp {
     menu_opened_at: Option<f32>,
     menu_foreground: Option<HWND>,
     window_visible: bool,
-    layer_topmost: bool,
+    layer_placement: DockZPlacement,
     dock_hidden: bool,
     manual_hidden: bool,
     summoned: bool,
+    summoned_interacted: bool,
     prev_foreground: Option<HWND>,
+    click_prev_foreground: Option<HWND>,
     fullscreen_active: bool,
     edge_dwell_since: Option<Instant>,
     edge_wake_grace_until: Option<Instant>,
+    hide_cursor_pos: Option<POINT>,
+    last_hide_at: Option<Instant>,
     hotkeys_suspended: bool,
     toggle_hotkey_reg: Option<HotkeyRegistration>,
     registered_toggle_hotkey: Option<HotkeyBinding>,
@@ -290,14 +297,18 @@ impl DockApp {
             menu_opened_at: None,
             menu_foreground: None,
             window_visible: false,
-            layer_topmost: false,
+            layer_placement: DockZPlacement::Desktop,
             dock_hidden: false,
             manual_hidden: false,
             summoned: false,
+            summoned_interacted: false,
             prev_foreground: None,
+            click_prev_foreground: None,
             fullscreen_active: false,
             edge_dwell_since: None,
             edge_wake_grace_until: None,
+            hide_cursor_pos: None,
+            last_hide_at: None,
             hotkeys_suspended: false,
             toggle_hotkey_reg: None,
             registered_toggle_hotkey: None,
@@ -357,22 +368,31 @@ impl DockApp {
         if self.window_visible || !self.persist {
             return;
         }
-        if self.config.appearance.frosted_glass && !self.glass_failed && self.glass.is_none() {
+        if self
+            .config
+            .appearance
+            .background_style
+            .uses_native_backdrop()
+            && !self.glass_failed
+            && self.glass.is_none()
+        {
             let spec = self.glass_spec();
             if let Some(glass) = GlassBackdrop::create_hidden(spec) {
                 self.glass = Some(glass);
                 self.native_glass = true;
                 tracing::info!(
+                    style = self.config.appearance.background_style.id(),
                     width = spec.width,
                     height = spec.height,
                     dpi = spec.dpi_scale,
-                    "Windows.UI.Composition frosted glass enabled"
+                    "Windows.UI.Composition glass backdrop enabled"
                 );
             } else {
                 self.glass_failed = true;
             }
         }
         self.window_visible = true;
+        self.sync_window_activatable();
         self.dock_dirty = true;
         self.on_frame();
         if let Some(glass) = &self.glass {
@@ -422,18 +442,39 @@ impl DockApp {
         self.animate();
     }
 
+    pub(super) fn set_background_style(&mut self, style: BackgroundStyle) {
+        if self.config.appearance.background_style == style {
+            return;
+        }
+        self.config.appearance.background_style = style;
+        self.refresh_glass_state();
+        self.update_native_glass();
+        self.mark_dirty();
+        self.save_now();
+        self.sync_settings_values();
+        self.animate();
+    }
+
     fn set_layer(&mut self, layer: DockLayer) {
         if self.config.appearance.layer == layer {
             return;
         }
         self.config.appearance.layer = layer;
         self.manual_hidden = false;
+        self.sync_window_activatable();
         self.apply_dock_layer_with_force(true);
         self.sync_auto_hide_state();
         self.sync_edge_poll_timer();
         self.save_now();
         self.sync_settings_values();
         self.animate();
+    }
+
+    pub(super) fn sync_window_activatable(&self) {
+        set_window_activatable(
+            self.hwnd,
+            self.config.appearance.layer == DockLayer::Dynamic,
+        );
     }
 
     pub(super) fn own_hwnds(&self) -> Vec<HWND> {

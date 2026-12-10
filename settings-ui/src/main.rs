@@ -1403,6 +1403,33 @@ mod update_view_tests {
         assert!(window.get_font_zh_index() > 0);
         assert!(window.get_font_en_index() > 1);
 
+        // Verify all 6 background styles and 0%-100% opacity round-trip cleanly.
+        for style in dock_core::BackgroundStyle::ALL {
+            window.set_background_style(style.id().into());
+            window.set_dock_opacity(if style == dock_core::BackgroundStyle::ClearGlass {
+                0.0
+            } else {
+                42.0
+            });
+            let next = values_from_window(&window, &initial);
+            assert_eq!(next.appearance.background_style, style);
+            if style == dock_core::BackgroundStyle::ClearGlass {
+                assert!((next.appearance.opacity - 0.0).abs() < f32::EPSILON);
+            } else {
+                assert!((next.appearance.opacity - 0.42).abs() < 0.001);
+            }
+        }
+        // Switching to `transparent` preserves the stored opacity value.
+        window.set_dock_opacity(65.0);
+        window.set_background_style("transparent".into());
+        let transparent_vals = values_from_window(&window, &initial);
+        assert_eq!(
+            transparent_vals.appearance.background_style,
+            dock_core::BackgroundStyle::Transparent
+        );
+        assert!((transparent_vals.appearance.opacity - 0.65).abs() < 0.001);
+        populate_values(&window, &initial, &lists);
+
         window.set_error_toast("示例错误提示".into());
         assert_eq!(window.get_error_toast().as_str(), "示例错误提示");
 

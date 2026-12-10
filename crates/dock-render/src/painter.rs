@@ -136,6 +136,48 @@ pub fn fill_rounded_vertical(
     );
 }
 
+fn vertical_gradient_paint(value: Rect, stops: [crate::frame::GradientStop; 4]) -> Paint<'static> {
+    let tiny_stops = stops
+        .into_iter()
+        .map(|stop| GradientStop::new(stop.position.clamp(0.0, 1.0), color(stop.color)))
+        .collect();
+    let top = value.y;
+    let bottom = value.y + value.height.max(1.0);
+    let shader = LinearGradient::new(
+        Point::from_xy(0.0, top),
+        Point::from_xy(0.0, bottom),
+        tiny_stops,
+        SpreadMode::Pad,
+        Transform::identity(),
+    )
+    .unwrap_or_else(|| Shader::SolidColor(color(stops[0].color)));
+    Paint {
+        shader,
+        anti_alias: true,
+        ..Paint::default()
+    }
+}
+
+/// Fills a rounded rectangle with a 4-stop vertical linear gradient.
+pub fn fill_rounded_vertical_gradient(
+    pixmap: &mut Pixmap,
+    value: Rect,
+    radius: f32,
+    stops: [crate::frame::GradientStop; 4],
+) {
+    let Some(path) = rounded_rect_path(value, radius) else {
+        return;
+    };
+    let paint = vertical_gradient_paint(value, stops);
+    pixmap.fill_path(
+        &path,
+        &paint,
+        FillRule::Winding,
+        Transform::identity(),
+        None,
+    );
+}
+
 /// Strokes a rounded rectangle outline.
 pub fn stroke_rounded(
     pixmap: &mut Pixmap,
@@ -152,6 +194,28 @@ pub fn stroke_rounded(
         anti_alias: true,
         ..Paint::default()
     };
+    let stroke = Stroke {
+        width,
+        ..Stroke::default()
+    };
+    pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+}
+
+/// Strokes a rounded rectangle outline with a 4-stop vertical linear gradient.
+pub fn stroke_rounded_vertical_gradient(
+    pixmap: &mut Pixmap,
+    value: Rect,
+    radius: f32,
+    width: f32,
+    stops: [crate::frame::GradientStop; 4],
+) {
+    if width <= 0.0 {
+        return;
+    }
+    let Some(path) = rounded_rect_path(value, radius) else {
+        return;
+    };
+    let paint = vertical_gradient_paint(value, stops);
     let stroke = Stroke {
         width,
         ..Stroke::default()

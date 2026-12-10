@@ -16,7 +16,7 @@ mod text_backend;
 
 use std::sync::Arc;
 
-pub use frame::{DockFrame, DrawCommand, HitShape};
+pub use frame::{DockFrame, DrawCommand, GradientStop, HitShape};
 pub use menu::{MenuFrame, MenuLayout, MenuRow, MenuScene, menu_layout};
 pub use scene::{DockScene, DragVisual, StartMenuStyle};
 pub use text_backend::{NoText, TextBackend, Weight};
@@ -119,8 +119,8 @@ impl Renderer {
     }
 
     fn render_frame_into(&mut self, frame: &DockFrame, pixmap: &mut Pixmap) {
-        if let Some((dock, radius)) = frame.native_glass_dock {
-            // Keep the CPU layered surface interactive over native glass.
+        if let Some((dock, radius)) = frame.interactive_dock_backdrop {
+            // Keep the CPU layered surface interactive over native glass or transparent backgrounds.
             painter::fill_rounded(pixmap, dock, radius, Color::from_rgba8(0, 0, 0, 1));
         }
         for command in &frame.commands {
@@ -130,12 +130,23 @@ impl Renderer {
                     radius,
                     color,
                 } => painter::fill_rounded(pixmap, rect, radius, painter::color(color)),
+                DrawCommand::FillVerticalGradient {
+                    rect,
+                    radius,
+                    stops,
+                } => painter::fill_rounded_vertical_gradient(pixmap, rect, radius, stops),
                 DrawCommand::Stroke {
                     rect,
                     radius,
                     width,
                     color,
                 } => painter::stroke_rounded(pixmap, rect, radius, width, painter::color(color)),
+                DrawCommand::StrokeVerticalGradient {
+                    rect,
+                    radius,
+                    width,
+                    stops,
+                } => painter::stroke_rounded_vertical_gradient(pixmap, rect, radius, width, stops),
                 DrawCommand::Line {
                     from,
                     to,
@@ -528,14 +539,17 @@ mod tests {
     }
 
     #[test]
-    fn clear_glass_mode_draws_borderless_shadowless_tint() {
-        let config = scene_config();
-        let metrics = Metrics::new(&config.appearance, &config.behavior, &config.motion, 1.0);
-        let geometry = DockGeometry::new(config.items.len(), &metrics);
-        let layout = FrameLayout::compute(&geometry, &metrics, &[1.0; 5]);
+    fn background_styles_emit_expected_borderless_commands_and_hit_zones() {
+        let mut config = scene_config();
         let state = DockState::default();
         let mut renderer = test_renderer();
         let palette = Palette::dark();
+
+        // Translucent: single borderless fill matching dock_glass tint.
+        config.appearance.background_style = dock_core::BackgroundStyle::Translucent;
+        let metrics = Metrics::new(&config.appearance, &config.behavior, &config.motion, 1.0);
+        let geometry = DockGeometry::new(config.items.len(), &metrics);
+        let layout = FrameLayout::compute(&geometry, &metrics, &[1.0; 5]);
         let scene = DockScene {
             config: &config,
             metrics: &metrics,
@@ -553,7 +567,7 @@ mod tests {
             drag: None,
         };
         let frame = renderer.prepare_frame(&scene);
-        assert!(frame.native_glass_dock.is_none());
+        assert!(frame.interactive_dock_backdrop.is_none());
         assert!(
             !frame
                 .commands
@@ -564,7 +578,230 @@ mod tests {
             Some(DrawCommand::Fill { color, .. }) => {
                 assert_eq!(*color, palette.dock_glass(config.appearance.opacity));
             }
-            _ => panic!("expected single borderless DrawCommand::Fill for clear glass mode"),
+            _ => panic!("expected single borderless DrawCommand::Fill for translucent mode"),
         }
+
+        // ClearGlass: lighter sheer fill, still borderless and shadowless.
+        config.appearance.background_style = dock_core::BackgroundStyle::ClearGlass;
+        let clear_frame = renderer.prepare_frame(&DockScene {
+            config: &config,
+            metrics: &metrics,
+            geometry: &geometry,
+            layout: &layout,
+            animations: &[],
+            state: &state,
+            palette,
+            icons: &NoIcons,
+            native_glass: false,
+            tooltip_progress: 0.0,
+            hover_progress: 0.0,
+            error: None,
+            error_progress: 0.0,
+            drag: None,
+        });
+        assert!(clear_frame.interactive_dock_backdrop.is_none());
+        match clear_frame.commands.first() {
+            Some(DrawCommand::Fill { color, .. }) => {
+                assert_eq!(
+                    *color,
+                    palette.dock_background(
+                        dock_core::BackgroundStyle::ClearGlass,
+                        config.appearance.opacity
+                    )
+                );
+            }
+            _ => panic!("expected DrawCommand::Fill for clear glass mode"),
+        }
+
+        // Crystal fallback when native glass is unavailable degrades to ClearGlass tint.
+        config.appearance.background_style = dock_core::BackgroundStyle::Crystal;
+        let crystal_fallback = renderer.prepare_frame(&DockScene {
+            config: &config,
+            metrics: &metrics,
+            geometry: &geometry,
+            layout: &layout,
+            animations: &[],
+            state: &state,
+            palette,
+            icons: &NoIcons,
+            native_glass: false,
+            tooltip_progress: 0.0,
+            hover_progress: 0.0,
+            error: None,
+            error_progress: 0.0,
+            drag: None,
+        });
+        match crystal_fallback.commands.first() {
+            Some(DrawCommand::Fill { color, .. }) => {
+                assert_eq!(
+                    *color,
+                    palette.dock_background(
+                        dock_core::BackgroundStyle::ClearGlass,
+                        config.appearance.opacity
+                    )
+                );
+            }
+            _ => panic!("expected ClearGlass fallback fill when Crystal native glass unavailable"),
+        }
+
+        // Transparent: zero background fill commands, yet interactive hit zone is preserved.
+        config.appearance.background_style = dock_core::BackgroundStyle::Transparent;
+        let transparent_frame = renderer.prepare_frame(&DockScene {
+            config: &config,
+            metrics: &metrics,
+            geometry: &geometry,
+            layout: &layout,
+            animations: &[],
+            state: &state,
+            palette,
+            icons: &NoIcons,
+            native_glass: false,
+            tooltip_progress: 0.0,
+            hover_progress: 0.0,
+            error: None,
+            error_progress: 0.0,
+            drag: None,
+        });
+        assert!(transparent_frame.interactive_dock_backdrop.is_some());
+        assert!(!transparent_frame.hit_shapes.is_empty());
+        assert!(
+            !transparent_frame
+                .commands
+                .iter()
+                .any(|cmd| matches!(cmd, DrawCommand::Fill { rect, .. } if *rect == layout.dock))
+        );
+        let transparent_pixmap = renderer
+            .render_frame(&transparent_frame)
+            .expect("render transparent");
+        let center_pixel = transparent_pixmap
+            .pixel(
+                layout.dock.center().x.round() as u32,
+                layout.dock.center().y.round() as u32,
+            )
+            .expect("center pixel");
+        assert!(center_pixel.alpha() >= 1);
+
+        // Zero opacity on ClearGlass also keeps the interactive hit zone.
+        config.appearance.background_style = dock_core::BackgroundStyle::ClearGlass;
+        config.appearance.opacity = 0.0;
+        let zero_opacity_frame = renderer.prepare_frame(&DockScene {
+            config: &config,
+            metrics: &metrics,
+            geometry: &geometry,
+            layout: &layout,
+            animations: &[],
+            state: &state,
+            palette,
+            icons: &NoIcons,
+            native_glass: false,
+            tooltip_progress: 0.0,
+            hover_progress: 0.0,
+            error: None,
+            error_progress: 0.0,
+            drag: None,
+        });
+        assert!(zero_opacity_frame.interactive_dock_backdrop.is_some());
+
+        // LiquidGlass: emits sculpted sheen + gradient specular rim on both native and fallback paths.
+        config.appearance.background_style = dock_core::BackgroundStyle::LiquidGlass;
+        config.appearance.opacity = 0.78;
+        let liquid_native = renderer.prepare_frame(&DockScene {
+            config: &config,
+            metrics: &metrics,
+            geometry: &geometry,
+            layout: &layout,
+            animations: &[],
+            state: &state,
+            palette,
+            icons: &NoIcons,
+            native_glass: true,
+            tooltip_progress: 0.0,
+            hover_progress: 0.0,
+            error: None,
+            error_progress: 0.0,
+            drag: None,
+        });
+        assert!(liquid_native.interactive_dock_backdrop.is_some());
+        assert!(
+            liquid_native
+                .commands
+                .iter()
+                .any(|cmd| matches!(cmd, DrawCommand::FillVerticalGradient { .. }))
+        );
+        assert!(
+            liquid_native
+                .commands
+                .iter()
+                .any(|cmd| matches!(cmd, DrawCommand::StrokeVerticalGradient { .. }))
+        );
+        assert!(
+            !liquid_native
+                .commands
+                .iter()
+                .any(|cmd| matches!(cmd, DrawCommand::Shadow { .. }))
+        );
+
+        let liquid_fallback = renderer.prepare_frame(&DockScene {
+            config: &config,
+            metrics: &metrics,
+            geometry: &geometry,
+            layout: &layout,
+            animations: &[],
+            state: &state,
+            palette,
+            icons: &NoIcons,
+            native_glass: false,
+            tooltip_progress: 0.0,
+            hover_progress: 0.0,
+            error: None,
+            error_progress: 0.0,
+            drag: None,
+        });
+        assert!(
+            liquid_fallback
+                .commands
+                .iter()
+                .any(|cmd| matches!(cmd, DrawCommand::Fill { .. }))
+        );
+        assert!(
+            liquid_fallback
+                .commands
+                .iter()
+                .any(|cmd| matches!(cmd, DrawCommand::StrokeVerticalGradient { .. }))
+        );
+        let liquid_pixmap = renderer
+            .render_frame(&liquid_native)
+            .expect("render liquid glass");
+        let rim_top = liquid_pixmap
+            .pixel(
+                layout.dock.center().x.round() as u32,
+                layout.dock.top().round() as u32,
+            )
+            .expect("rim top");
+        assert!(rim_top.alpha() > 40);
+
+        // Zero opacity on LiquidGlass suppresses specular overlays while keeping interactive hit zone.
+        config.appearance.opacity = 0.0;
+        let liquid_zero = renderer.prepare_frame(&DockScene {
+            config: &config,
+            metrics: &metrics,
+            geometry: &geometry,
+            layout: &layout,
+            animations: &[],
+            state: &state,
+            palette,
+            icons: &NoIcons,
+            native_glass: true,
+            tooltip_progress: 0.0,
+            hover_progress: 0.0,
+            error: None,
+            error_progress: 0.0,
+            drag: None,
+        });
+        assert!(liquid_zero.interactive_dock_backdrop.is_some());
+        assert!(!liquid_zero.commands.iter().any(|cmd| matches!(
+            cmd,
+            DrawCommand::FillVerticalGradient { .. } | DrawCommand::StrokeVerticalGradient { .. }
+        )));
     }
 }

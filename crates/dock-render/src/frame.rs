@@ -16,8 +16,9 @@ pub struct DockFrame {
     /// Interactive geometry, independent of effects and composited opacity.
     pub hit_shapes: Vec<HitShape>,
     /// Optional rounded dock background filled with alpha=1 on CPU layered
-    /// surfaces so `UpdateLayeredWindow` hit-tests native glass interiors.
-    pub native_glass_dock: Option<(Rect, f32)>,
+    /// surfaces so `UpdateLayeredWindow` keeps the capsule interactive when no
+    /// visible backdrop fill is painted (native glass, pure transparent, or 0% opacity).
+    pub interactive_dock_backdrop: Option<(Rect, f32)>,
     /// Optional bottom cutoff in window pixels used while sliding into auto-hide.
     pub clip_bottom: Option<f32>,
 }
@@ -59,6 +60,23 @@ impl HitShape {
     }
 }
 
+/// One color stop along a normalized `0.0..=1.0` vertical linear gradient.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GradientStop {
+    /// Position along the vertical axis (`0.0` = top edge, `1.0` = bottom edge).
+    pub position: f32,
+    /// Straight RGBA color at this stop.
+    pub color: Color,
+}
+
+impl GradientStop {
+    /// Creates a gradient stop at normalized offset `position` (`0.0..=1.0`).
+    #[must_use]
+    pub const fn new(position: f32, color: Color) -> Self {
+        Self { position, color }
+    }
+}
+
 /// A draw operation with straight-alpha colors and premultiplied bitmap assets.
 #[allow(missing_docs)]
 pub enum DrawCommand {
@@ -67,11 +85,22 @@ pub enum DrawCommand {
         radius: f32,
         color: Color,
     },
+    FillVerticalGradient {
+        rect: Rect,
+        radius: f32,
+        stops: [GradientStop; 4],
+    },
     Stroke {
         rect: Rect,
         radius: f32,
         width: f32,
         color: Color,
+    },
+    StrokeVerticalGradient {
+        rect: Rect,
+        radius: f32,
+        width: f32,
+        stops: [GradientStop; 4],
     },
     Line {
         from: (f32, f32),
@@ -119,7 +148,7 @@ impl DockFrame {
             height,
             commands: Vec::new(),
             hit_shapes: Vec::new(),
-            native_glass_dock: None,
+            interactive_dock_backdrop: None,
             clip_bottom: None,
         }
     }
@@ -132,12 +161,40 @@ impl DockFrame {
         });
     }
 
+    pub(crate) fn fill_rounded_vertical_gradient(
+        &mut self,
+        rect: Rect,
+        radius: f32,
+        stops: [GradientStop; 4],
+    ) {
+        self.commands.push(DrawCommand::FillVerticalGradient {
+            rect,
+            radius,
+            stops,
+        });
+    }
+
     pub(crate) fn stroke_rounded(&mut self, rect: Rect, radius: f32, width: f32, color: Color) {
         self.commands.push(DrawCommand::Stroke {
             rect,
             radius,
             width,
             color,
+        });
+    }
+
+    pub(crate) fn stroke_rounded_vertical_gradient(
+        &mut self,
+        rect: Rect,
+        radius: f32,
+        width: f32,
+        stops: [GradientStop; 4],
+    ) {
+        self.commands.push(DrawCommand::StrokeVerticalGradient {
+            rect,
+            radius,
+            width,
+            stops,
         });
     }
 

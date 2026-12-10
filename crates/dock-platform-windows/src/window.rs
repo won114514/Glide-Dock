@@ -24,9 +24,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     HDWP, HICON, HWND_MESSAGE, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, IsIconic, IsWindow,
     LoadCursorW, RegisterClassW, SMTO_ABORTIFHUNG, SMTO_BLOCK, SW_HIDE, SW_SHOWNOACTIVATE,
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageTimeoutW,
-    SetForegroundWindow, SetWindowPos, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_COPYDATA,
-    WNDCLASS_STYLES, WNDCLASSW, WNDPROC, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP,
+    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, WINDOW_EX_STYLE,
+    WINDOW_STYLE, WM_COPYDATA, WNDCLASS_STYLES, WNDCLASSW, WNDPROC, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{BOOL, PCWSTR};
 
@@ -201,6 +201,19 @@ pub fn place_above_desktop(hwnd: HWND) {
     tracing::debug!("no permitted desktop z-order anchor; keeping normal window order");
 }
 
+/// Z-order band placement for the dock window stack.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DockZPlacement {
+    /// Directly above the desktop host (`Progman` / `WorkerW`), below normal windows.
+    Desktop,
+    /// Normal non-topmost window band; pulses `HWND_TOPMOST` -> `HWND_NOTOPMOST` when
+    /// `force_z` is true to rise above other normal foreground windows, otherwise
+    /// preserves natural Z-order relative to other normal windows.
+    Normal,
+    /// Above all normal windows (`HWND_TOPMOST`).
+    Topmost,
+}
+
 /// Atomically updates Z-order (and optional initial visibility) for the dock
 /// window, optional frosted-glass backdrop, and optional open context menu.
 ///
@@ -211,7 +224,7 @@ pub fn place_dock_stack(
     dock: HWND,
     glass: Option<HWND>,
     menu: Option<HWND>,
-    topmost: bool,
+    placement: DockZPlacement,
     force_z: bool,
     show: bool,
     excluded: &[HWND],
@@ -219,13 +232,13 @@ pub fn place_dock_stack(
     let glass = glass.filter(|&g| g != dock && is_window(g));
     let menu = menu.filter(|&m| m != dock && Some(m) != glass && is_window(m));
 
-    if !show && !force_z && stack_matches(dock, glass, menu, topmost) {
+    if !show && !force_z && stack_matches(dock, glass, menu, placement) {
         return;
     }
 
     let z_flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
 
-    if topmost {
+    if placement == DockZPlacement::Topmost {
         if let Some(m) = menu {
             set_z_with_flags(m, HWND_TOPMOST, z_flags);
             set_z_with_flags(dock, m, z_flags);
@@ -243,6 +256,49 @@ pub fn place_dock_stack(
                     set_z_with_flags(m, HWND_TOPMOST, z_flags);
                 }
             }
+        }
+        if show {
+            let mut show_batch = Vec::with_capacity(3);
+            if let Some(g) = glass {
+                show_batch.push(g);
+            }
+            show_batch.push(dock);
+            if let Some(m) = menu {
+                show_batch.push(m);
+            }
+            show_batch_no_z(&show_batch);
+        }
+        return;
+    }
+
+    if placement == DockZPlacement::Normal {
+        let demoted = is_topmost(dock) || glass.is_some_and(is_topmost);
+        if force_z || demoted {
+            // In Win32, `SetWindowPos(..., HWND_TOP, ..., SWP_NOACTIVATE)` on an
+            // unactivated background window can be blocked from jumping above another
+            // process's foreground window. Pulsing `HWND_TOPMOST` -> `HWND_NOTOPMOST`
+            // places the stack at the very top of the normal band without leaving
+            // `WS_EX_TOPMOST` set or stealing keyboard focus.
+            if let Some(g) = glass {
+                set_z_with_flags(g, HWND_TOPMOST, z_flags);
+            }
+            set_z_with_flags(dock, HWND_TOPMOST, z_flags);
+            if let Some(g) = glass {
+                set_z_with_flags(g, HWND_NOTOPMOST, z_flags);
+            }
+            set_z_with_flags(dock, HWND_NOTOPMOST, z_flags);
+            if let Some(g) = glass
+                && unsafe { GetWindow(dock, GW_HWNDNEXT) }.ok() != Some(g)
+            {
+                set_z_with_flags(g, dock, z_flags);
+            }
+        } else if let Some(g) = glass
+            && unsafe { GetWindow(dock, GW_HWNDNEXT) }.ok() != Some(g)
+        {
+            set_z_with_flags(g, dock, z_flags);
+        }
+        if let Some(m) = menu {
+            set_z_with_flags(m, HWND_TOPMOST, z_flags);
         }
         if show {
             let mut show_batch = Vec::with_capacity(3);
@@ -403,7 +459,32 @@ pub fn is_window_topmost(hwnd: HWND) -> bool {
     is_topmost(hwnd)
 }
 
-fn stack_matches(dock: HWND, glass: Option<HWND>, menu: Option<HWND>, topmost: bool) -> bool {
+/// Controls whether clicking `hwnd` can activate it (by toggling `WS_EX_NOACTIVATE`).
+pub fn set_window_activatable(hwnd: HWND, activatable: bool) {
+    if !is_window(hwnd) {
+        return;
+    }
+    let style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
+    let no_activate = WS_EX_NOACTIVATE.0 as isize;
+    let next = if activatable {
+        style & !no_activate
+    } else {
+        style | no_activate
+    };
+    if next != style {
+        unsafe {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next);
+        }
+    }
+}
+
+fn stack_matches(
+    dock: HWND,
+    glass: Option<HWND>,
+    menu: Option<HWND>,
+    placement: DockZPlacement,
+) -> bool {
+    let topmost = placement == DockZPlacement::Topmost;
     if is_topmost(dock) != topmost {
         return false;
     }
@@ -937,27 +1018,139 @@ mod tests {
             create_layered_popup(instance, &class_name, "GlassTest", 40, 20).expect("glass");
         let excluded = [dock, glass];
 
-        place_dock_stack(dock, Some(glass), None, false, true, false, &excluded);
+        place_dock_stack(
+            dock,
+            Some(glass),
+            None,
+            DockZPlacement::Desktop,
+            true,
+            false,
+            &excluded,
+        );
         assert!(!is_window_topmost(dock));
         assert!(!is_window_topmost(glass));
         assert_eq!(unsafe { GetWindow(dock, GW_HWNDNEXT) }.ok(), Some(glass));
 
-        place_dock_stack(dock, Some(glass), None, true, true, false, &excluded);
+        place_dock_stack(
+            dock,
+            Some(glass),
+            None,
+            DockZPlacement::Topmost,
+            true,
+            false,
+            &excluded,
+        );
         assert!(is_window_topmost(dock));
         assert!(is_window_topmost(glass));
         assert_eq!(unsafe { GetWindow(dock, GW_HWNDNEXT) }.ok(), Some(glass));
 
         // Repeated force_z in topmost must keep glass behind dock.
-        place_dock_stack(dock, Some(glass), None, true, true, false, &excluded);
+        place_dock_stack(
+            dock,
+            Some(glass),
+            None,
+            DockZPlacement::Topmost,
+            true,
+            false,
+            &excluded,
+        );
         assert_eq!(unsafe { GetWindow(dock, GW_HWNDNEXT) }.ok(), Some(glass));
 
         // Transitioning back to non-topmost must clear WS_EX_TOPMOST and preserve order.
-        place_dock_stack(dock, Some(glass), None, false, true, false, &excluded);
+        place_dock_stack(
+            dock,
+            Some(glass),
+            None,
+            DockZPlacement::Desktop,
+            true,
+            false,
+            &excluded,
+        );
+        assert!(!is_window_topmost(dock));
+        assert!(!is_window_topmost(glass));
+        assert_eq!(unsafe { GetWindow(dock, GW_HWNDNEXT) }.ok(), Some(glass));
+
+        fn is_above(upper: HWND, lower: HWND) -> bool {
+            let mut cur = unsafe { GetWindow(upper, GW_HWNDNEXT) }.ok();
+            for _ in 0..512 {
+                let Some(hwnd) = cur else {
+                    return false;
+                };
+                if hwnd == lower {
+                    return true;
+                }
+                cur = unsafe { GetWindow(hwnd, GW_HWNDNEXT) }.ok();
+            }
+            false
+        }
+
+        // Normal band raises above sibling normal windows on force_z without WS_EX_TOPMOST,
+        // and preserves natural Z-order when a sibling moves in front while force_z is false.
+        let sibling =
+            create_layered_popup(instance, &class_name, "SiblingTest", 40, 20).expect("sibling");
+        let excluded = [dock, glass, sibling];
+        place_dock_stack(
+            dock,
+            Some(glass),
+            None,
+            DockZPlacement::Normal,
+            true,
+            false,
+            &excluded,
+        );
         assert!(!is_window_topmost(dock));
         assert!(!is_window_topmost(glass));
         assert_eq!(unsafe { GetWindow(dock, GW_HWNDNEXT) }.ok(), Some(glass));
 
         unsafe {
+            let _ = SetWindowPos(
+                sibling,
+                Some(HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+            let _ = SetWindowPos(
+                sibling,
+                Some(HWND_NOTOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+        assert!(is_above(sibling, dock));
+        place_dock_stack(
+            dock,
+            Some(glass),
+            None,
+            DockZPlacement::Normal,
+            false,
+            false,
+            &excluded,
+        );
+        assert!(!is_window_topmost(dock));
+        assert!(is_above(sibling, dock));
+        assert_eq!(unsafe { GetWindow(dock, GW_HWNDNEXT) }.ok(), Some(glass));
+
+        place_dock_stack(
+            dock,
+            Some(glass),
+            None,
+            DockZPlacement::Normal,
+            true,
+            false,
+            &excluded,
+        );
+        assert!(!is_window_topmost(dock));
+        assert!(is_above(dock, sibling));
+        assert_eq!(unsafe { GetWindow(dock, GW_HWNDNEXT) }.ok(), Some(glass));
+
+        unsafe {
+            let _ = DestroyWindow(sibling);
             let _ = DestroyWindow(glass);
             let _ = DestroyWindow(dock);
         }

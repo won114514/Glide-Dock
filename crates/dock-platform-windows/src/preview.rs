@@ -37,6 +37,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{BOOL, PCWSTR};
 
+use dock_core::models::BackgroundStyle;
+
 use crate::com::ComGuard;
 use crate::error::{PlatformError, Result};
 use crate::glass::{GlassBackdrop, GlassSpec};
@@ -84,6 +86,8 @@ pub struct StageGlassSpec {
     pub height: u32,
     /// Rounded capsule radius in physical pixels.
     pub radius: f32,
+    /// Active native backdrop material style (`Frosted`, `LiquidGlass`, or `Crystal`).
+    pub style: BackgroundStyle,
     /// Active dark/light theme flag.
     pub dark: bool,
     /// Configured dock background opacity in `0.0..=1.0`.
@@ -124,7 +128,7 @@ pub struct StageArrangeSpec<'a> {
     pub dock_width: u32,
     /// Dock window height in physical pixels.
     pub dock_height: u32,
-    /// Native DWM glass backdrop spec (`None` when `frosted_glass` is disabled).
+    /// Native DWM glass backdrop spec (`None` when native backdrop is not active).
     pub glass: Option<StageGlassSpec>,
     /// Optional floating context menu layered window.
     pub menu: Option<StageMenuOverlay<'a>>,
@@ -318,6 +322,12 @@ pub struct LivePreviewStage {
 impl LivePreviewStage {
     /// Creates the reusable live DWM stage on the current interactive desktop.
     pub fn new() -> Result<Self> {
+        if crate::system::is_low_integrity() {
+            return Err(PlatformError::Window(
+                "live preview stage cannot capture topmost DWM windows at Low integrity"
+                    .to_string(),
+            ));
+        }
         if !unsafe { DwmIsCompositionEnabled() }
             .map(BOOL::as_bool)
             .unwrap_or(false)
@@ -500,6 +510,7 @@ impl LivePreviewStage {
                 width: glass_spec.width,
                 height: glass_spec.height,
                 radius: glass_spec.radius,
+                style: glass_spec.style,
                 dark: glass_spec.dark,
                 opacity: glass_spec.opacity,
                 dpi_scale: glass_spec.scale,

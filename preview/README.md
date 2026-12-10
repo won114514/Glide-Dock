@@ -47,7 +47,7 @@ cargo run --release -p glide-dock -- --settings
 | `09-error-dark.png` | 启动失败：失效条目占位角标 + 错误气泡，完整桌面构图 |
 | `10-error-closeup.png` | 失效条目 + 错误气泡 2.0× 高清特写 |
 | `11-settings-light.png` | Slint 设置中心 · 浅色 · 常规页（主题、Dock 与设置双语字体、字体库与开机自启） |
-| `12-settings-dark.png` | Slint 设置中心 · 深色 · 外观页（强调色、毛玻璃、透明度、GPU 加速与尺寸位置） |
+| `12-settings-dark.png` | Slint 设置中心 · 深色 · 外观页（强调色、六档背景效果、0%–100% 透明度、GPU 加速与尺寸位置） |
 | `13-native-dark.png` | 实机截图：Windows.UI.Composition 实时毛玻璃（深色） |
 | `14-native-light.png` | 实机截图：Windows.UI.Composition 实时毛玻璃（浅色） |
 | `15-motion-glide-zoom.png` | 悬停预设 Glide Zoom 峰值（2.0× 聚焦画幅） |
@@ -64,7 +64,7 @@ cargo run --release -p glide-dock -- --settings
 | `26-installer-fluent-dark.png` | Fluent UI 安装器 · 深色 · 个性化设置 |
 | `27-installer-native-management.png` | 最终安装包实机管理页 · 普通权限 · Windows 缩放 125% |
 | `28-dock-bg-menu.png` | Dock 空白区右键菜单（设置、添加开始菜单、添加分隔线、添加商店应用、退出） |
-| `29-dock-fallback-dark.png` | 关闭毛玻璃（`frosted_glass = false`）时的无边框半透明玻璃对比图（同步 `13-native-dark`） |
+| `29-dock-fallback-dark.png` | 极简半透（`background_style = translucent`）时的无边框半透明玻璃对比图（同步 `13-native-dark`） |
 | `30-settings-behavior-light.png` | Slint 设置中心 · 浅色 · 行为页（悬停放大、启动动画、提示气泡与运行指示点） |
 | `31-settings-motion-dark.png` | Slint 设置中心 · 深色 · 动画页（6 套悬停预设、4 套启动预设与弹性/范围参数） |
 | `32-settings-diagnostics-dark.png` | Slint 设置中心 · 深色 · 诊断与维护页（实时进程内存、完整性、UAC/字体与路径状态） |
@@ -73,6 +73,11 @@ cargo run --release -p glide-dock -- --settings
 | `35-settings-open-source-light.png` | Slint 设置中心 · 浅色 · 开源许可与声明子页（Rust / 前端 / SIL OFL 1.1 字体分类清单） |
 | `36-update-available-light.png` | Slint 独立更新窗口 · 浅色 · 发现新版本（更新说明展示与按需下载确认） |
 | `37-update-ready-dark.png` | Slint 独立更新窗口 · 深色 · 新版本已就绪（SHA-256 校验完成并可一键安装） |
+| `38-dock-crystal-dark.png` | 晶透玻璃（`background_style = crystal`）轻模糊高通透材质展示图 |
+| `39-dock-clear-glass-dark.png` | 清透玻璃（`background_style = clear_glass`）无模糊低浓度透明玻璃展示图 |
+| `40-dock-transparent-dark.png` | 纯透明（`background_style = transparent`）无背景桌面悬浮展示图 |
+| `41-dock-liquid-glass-dark.png` | 深色液态玻璃（`background_style = liquid_glass`）轻模糊高饱和度、顶部内高光渐变与镜面折射描边展示图 |
+| `42-dock-liquid-glass-light.png` | 浅色液态玻璃（`background_style = liquid_glass`）Win11 Light Bloom 壁纸通透折射高光展示图 |
 
 评审重点：
 

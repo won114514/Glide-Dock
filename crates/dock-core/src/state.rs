@@ -3,6 +3,7 @@
 use std::collections::BTreeSet;
 
 use crate::geometry::Point;
+use crate::models::BackgroundStyle;
 
 /// The context menu target.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,6 +29,8 @@ pub enum MenuIcon {
     Power,
     /// Appearance / theme.
     Appearance,
+    /// Background material style.
+    Backdrop,
     /// Dock layer.
     Layers,
     /// Check mark for a selected option.
@@ -79,6 +82,8 @@ pub enum MenuAction {
     ThemeLight,
     /// Force the dark theme.
     ThemeDark,
+    /// Select the dock background material style.
+    Background(BackgroundStyle),
     /// Keep the dock above the desktop.
     LayerDesktop,
     /// Raise the dock while interacting.

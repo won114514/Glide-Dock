@@ -22,6 +22,8 @@ pub enum MenuGlyph {
     Power,
     /// Color palette.
     Appearance,
+    /// Background material style.
+    Backdrop,
     /// Stacked layers.
     Layers,
     /// Check mark.
@@ -218,6 +220,21 @@ pub fn menu_glyph(pixmap: &mut Pixmap, kind: MenuGlyph, box_rect: Rect, glyph_co
             filled_circle(pixmap, p(5.9, 6.6), 1.0 * scale, glyph_color);
             filled_circle(pixmap, p(9.7, 5.9), 1.0 * scale, glyph_color);
             filled_circle(pixmap, p(10.1, 9.4), 1.0 * scale, glyph_color);
+        }
+        MenuGlyph::Backdrop => {
+            if let Some(path) = rounded_rect_path(
+                Rect::new(
+                    ox + 2.4 * scale,
+                    oy + 4.0 * scale,
+                    11.2 * scale,
+                    8.0 * scale,
+                ),
+                2.2 * scale,
+            ) {
+                stroke_round_path(pixmap, &path, w, glyph_color);
+            }
+            round_polyline(pixmap, &[p(5.4, 9.8), p(7.8, 6.2)], w * 0.9, glyph_color);
+            round_polyline(pixmap, &[p(8.4, 9.8), p(10.2, 7.1)], w * 0.9, glyph_color);
         }
         MenuGlyph::Layers => {
             round_polyline(

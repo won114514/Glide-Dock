@@ -7,7 +7,7 @@
 - 五层动效引擎：`crates/dock-core/src/motion/{mod,tuning,hover,press,launch,status,compose}.rs`
 - 连续放大场：`crates/dock-core/src/magnification/{mod,anchors,controller,influence,settings,smoothing}.rs`
 - 布局与分隔线分组重排：`crates/dock-core/src/layout.rs`、`crates/dock-core/src/animation.rs`
-- 配置模型与 Schema v3：`crates/dock-core/src/models.rs`、`crates/dock-storage/src/lib.rs`
+- 配置模型与 Schema v4：`crates/dock-core/src/models.rs`、`crates/dock-storage/src/lib.rs`
 - 共享绘制命令与命中几何：`crates/dock-render/src/{frame,scene,painter,shadow,cache}.rs`
 - GPU/CPU 呈现、输入掩码与回退：`app/src/presenter/{mod,gpu,d2d,mask}.rs`
 - 帧调度与刷新率查询：`app/src/render_loop.rs`、`crates/dock-platform-windows/src/monitor.rs`
@@ -17,15 +17,16 @@
 
 ## 1. 配置模型与默认参数
 
-`config.json` 当前 Schema 版本为 `CONFIG_VERSION = 3`，与动效和渲染直接相关的配置项如下（数值经 `DockConfig::normalize()` 做 `is_finite()` + 区间截断）：
+`config.json` 当前 Schema 版本为 `CONFIG_VERSION = 4`，与动效和渲染直接相关的配置项如下（数值经 `DockConfig::normalize()` 做 `is_finite()` + 区间截断）：
 
 ```json
 {
-  "version": 3,
+  "version": 4,
   "appearance": {
     "icon_size": 48.0,
     "spacing": 18.0,
-    "frosted_glass": true,
+    "opacity": 0.78,
+    "background_style": "frosted",
     "gpu_acceleration": false
   },
   "behavior": {
@@ -54,6 +55,8 @@
 | 字段 | 默认值 | 合法范围 | 说明 |
 | --- | --- | --- | --- |
 | `appearance.gpu_acceleration` | `false` | `bool` | **默认关闭（使用 CPU `tiny-skia`）**；开启后启用 D3D11 + Direct2D + DirectComposition |
+| `appearance.background_style` | `"frosted"` | 6 档材质枚举 | `frosted`（毛玻璃）/ `liquid_glass`（液态玻璃）/ `crystal`（晶透玻璃）/ `clear_glass`（清透玻璃）/ `translucent`（极简半透）/ `transparent`（纯透明） |
+| `appearance.opacity` | `0.78` | `[0.0, 1.0]` | 背景着色浓度（`transparent` 模式忽略此值并保持隐形热区） |
 | `appearance.icon_size` | `48.0` DIP | `[24.0, 128.0]` | 基础图标边长 |
 | `appearance.spacing` | `18.0` DIP | `[0.0, 48.0]` | 图标间距（默认中心间距 `48 + 18 = 66` DIP） |
 | `motion.hover_preset` | `"glide_zoom"` | 6 套枚举 | `glide_zoom` / `bounce` / `wave` / `fluid_press` / `glow` / `perspective`；未知值回退默认 |
@@ -66,7 +69,7 @@
 | `motion.respect_reduced_motion` | `true` | `bool` | 跟随 Windows「动画效果」辅助功能设置 |
 
 - `behavior.magnification = false` 仅关闭悬停层；`behavior.launch_animation = false` 仅关闭启动时间轴。
-- **v1 → v2 → v3 迁移**：`dock-storage` 在 `serde_json::Value` 层将旧版 `behavior.{magnification_factor, magnification_range, stiffness, damping}` 转换为 `motion.{max_scale, range_slots, hover_ms, elasticity}`（保留未知字段），并在 v3 归一化阶段为 `items[]` 推断持久化 `launch_type`。
+- **v1 → v2 → v3 → v4 迁移**：`dock-storage` 在 `serde_json::Value` 层将旧版 `behavior.{magnification_factor, magnification_range, stiffness, damping}` 转换为 `motion.{max_scale, range_slots, hover_ms, elasticity}`（保留未知字段），v3 为 `items[]` 推断持久化 `launch_type`，v4 将旧版 `appearance.frosted_glass` 迁移为 `appearance.background_style`。
 
 ---
 
@@ -194,7 +197,7 @@ stateDiagram-v2
 
 ```mermaid
 flowchart TD
-    Frame["DockFrame (commands + hit_shapes + native_glass_dock)"] --> Decide{"gpu_acceleration == true\n且 !gpu_blocked\n且 GLIDE_DOCK_RENDERER != cpu ?"}
+    Frame["DockFrame (commands + hit_shapes + interactive_dock_backdrop)"] --> Decide{"gpu_acceleration == true\n且 !gpu_blocked\n且 GLIDE_DOCK_RENDERER != cpu ?"}
     Decide -->|"否 (默认 CPU)"| CpuPath["tiny-skia 渲染至复用 Pixmap\n→ LayeredSurface::present()"]
     Decide -->|"是 (可选 GPU)"| GpuInit{"GpuSurface 已初始化?"}
     GpuInit -->|"否"| CreateGpu["创建 D3D11 硬件设备 (无 WARP)\n+ DXGI Flip-Sequential 2 缓冲\n+ Direct2D Context + DirectComposition Visual"]
@@ -213,7 +216,7 @@ flowchart TD
 - **默认 CPU，按需切换 GPU**：`appearance.gpu_acceleration` 默认 `false`；在设置中心“外观”页切换时实时生效，无需重启。由 GPU 切回 CPU 时先完成一帧 CPU `UpdateLayeredWindow` 提交后再释放 `GpuSurface`，避免闪白/闪烁。
 - **D2D 懒初始化与缓存**（`app/src/presenter/d2d.rs`）：阴影离屏上下文与高斯模糊效果（`shadow_context`、`shadow`）均为延迟按需创建；位图纹理缓存使用 `Arc` 指针 + `Weak<Pixmap>` 双重校验防止地址复用误命；缩放/倾斜图标采用 `HIGH_QUALITY_CUBIC` 插值。
 - **输入掩码透明穿透**（`app/src/presenter/mask.rs`）：GPU 模式下 `InputMask` 按行合并 `hit_shapes` 扫描区间并与上一帧差分，仅对变更边界矩形调用 `UpdateLayeredWindowIndirect`，命中区写 `alpha = 1`、阴影/透明区写 `alpha = 0` 实现跨进程点击穿透；几何未变化帧完全跳过扫描。
-- **毛玻璃独立底层窗**：`GlassBackdrop` 使用独立 `WS_EX_NOREDIRECTIONBITMAP | WS_EX_TRANSPARENT` 窗口将 `HostBackdropBrush` 接入 Direct2D `GaussianBlur` + `Saturation` 效果链位于主 Dock 下方；关闭或系统不支持时自动切换为无边框、无投影的半透明玻璃。
+- **六档背景材质**：`frosted`、`liquid_glass` 与 `crystal` 通过 `GlassBackdrop`（独立 `WS_EX_NOREDIRECTIONBITMAP | WS_EX_TRANSPARENT` 窗口）将 `HostBackdropBrush` 接入 Direct2D `GaussianBlur`（`18×DPI` / `4×DPI` / `6×DPI`）+ `Saturation` 效果链位于主 Dock 下方，其中 `liquid_glass` 在前层胶囊内叠加顶亮底柔的内部曲面高光与镜面折射渐变描边，无原生毛玻璃时保留该高光/折射描边并在低浓度通透底色上绘制，`frosted` / `crystal` 分别降级为 `translucent` / `clear_glass`；`clear_glass` 与 `translucent` 直接绘制无边框无投影半透明着色；`transparent` 不绘制任何底框，并通过 `interactive_dock_backdrop`（CPU `alpha = 1`）与 `InputMask` 保留图标间隙的隐形交互热区。
 - **静止期设备丢失恢复**：收到 `WM_PAINT` 时 `recover_on_paint()` 检查 D3D 设备与 DirectComposition 状态，失效则触发单向回退并安排 CPU 重绘。
 
 ---

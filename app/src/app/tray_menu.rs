@@ -1,7 +1,7 @@
 //! Notification-area icon retry logic and multi-level tray popup menu.
 
 use dock_core::geometry::Point;
-use dock_core::models::DockLayer;
+use dock_core::models::{BackgroundStyle, DockLayer};
 use dock_core::state::{MenuAction, MenuEntry, MenuIcon};
 use dock_core::theme::ThemeMode;
 use dock_platform_windows::{
@@ -228,6 +228,7 @@ impl DockApp {
     fn tray_root_entries(&self) -> Vec<MenuEntry> {
         vec![
             MenuEntry::submenu("外观", MenuIcon::Appearance),
+            MenuEntry::submenu("背景效果", MenuIcon::Backdrop),
             MenuEntry::submenu("Dock 层级", MenuIcon::Layers),
             MenuEntry::Separator,
             MenuEntry::action("打开设置", MenuAction::OpenSettings, MenuIcon::Settings),
@@ -255,7 +256,19 @@ impl DockApp {
                     self.config.appearance.theme == ThemeMode::Dark,
                 ),
             ]),
-            1 => Some(vec![
+            1 => Some(
+                BackgroundStyle::ALL
+                    .into_iter()
+                    .map(|style| {
+                        MenuEntry::option(
+                            style.label(),
+                            MenuAction::Background(style),
+                            self.config.appearance.background_style == style,
+                        )
+                    })
+                    .collect(),
+            ),
+            2 => Some(vec![
                 MenuEntry::option(
                     "桌面同级",
                     MenuAction::LayerDesktop,

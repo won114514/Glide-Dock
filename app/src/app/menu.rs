@@ -528,6 +528,7 @@ impl DockApp {
             MenuAction::ThemeSystem => self.set_theme(ThemeMode::System),
             MenuAction::ThemeLight => self.set_theme(ThemeMode::Light),
             MenuAction::ThemeDark => self.set_theme(ThemeMode::Dark),
+            MenuAction::Background(style) => self.set_background_style(style),
             MenuAction::LayerDesktop => self.set_layer(DockLayer::Desktop),
             MenuAction::LayerDynamic => self.set_layer(DockLayer::Dynamic),
             MenuAction::LayerTopmost => self.set_layer(DockLayer::Topmost),

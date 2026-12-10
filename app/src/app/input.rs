@@ -10,32 +10,33 @@ use dock_core::models::{AutoHideMode, DockLayer, ItemKind};
 use dock_core::settings_ipc::{COPYDATA_UI_MAGIC, MAX_COPYDATA_BYTES};
 use dock_core::state::{DragSession, MenuTarget};
 use dock_platform_windows::{
-    DropPayload, GlassBackdrop, WM_APP_DISPLAY_STATE, WM_APP_FOREGROUND_CHANGED,
+    DockZPlacement, DropPayload, GlassBackdrop, WM_APP_DISPLAY_STATE, WM_APP_FOREGROUND_CHANGED,
     WM_APP_LAUNCH_RESULT, WM_APP_STORE_APPS, WM_APP_WINDOW_EVENT, WM_ICON_READY, WM_PATHS_RESOLVED,
-    animations_enabled, capture_mouse, copydata_payload, cursor_position, focus_dock_window,
-    foreground_window, has_window_overlapping_rect, is_desktop_or_taskbar_window, is_dock_occluded,
-    parse_drop, place_dock_stack, release_mouse, restore_foreground_window, screen_to_client,
+    WorkArea, animations_enabled, capture_mouse, copydata_payload, cursor_position,
+    focus_dock_window, foreground_window, has_window_overlapping_rect,
+    is_desktop_or_taskbar_window, is_dock_occluded, parse_drop, place_dock_stack, release_mouse,
+    restore_foreground_window, screen_to_client,
 };
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, PAINTSTRUCT};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_APPS, VK_END, VK_ESCAPE, VK_F10, VK_HOME,
     VK_LEFT, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    DefWindowProcW, HTCLIENT, HTTRANSPARENT, MA_NOACTIVATE, PostQuitMessage, SetTimer, WA_INACTIVE,
-    WM_ACTIVATE, WM_CAPTURECHANGED, WM_CLOSE, WM_COPYDATA, WM_DESTROY, WM_DROPFILES, WM_ERASEBKGND,
-    WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
-    WM_NCHITTEST, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER,
+    DefWindowProcW, HTCLIENT, HTTRANSPARENT, MA_ACTIVATE, MA_NOACTIVATE, PostQuitMessage, SetTimer,
+    WA_INACTIVE, WM_ACTIVATE, WM_CAPTURECHANGED, WM_CLOSE, WM_COPYDATA, WM_DESTROY, WM_DROPFILES,
+    WM_ERASEBKGND, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE,
+    WM_MOUSEMOVE, WM_NCHITTEST, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER,
 };
 
 use super::frame_stats::FrameStats;
 use super::menu::MenuView;
 use super::{
     DISPLAY_SYNC_DEBOUNCE_MS, DRAG_REMOVE_GAP_DIP, DRAG_THRESHOLD_DIP, DockApp, EDGE_DWELL_SECS,
-    EDGE_WAKE_GRACE_SECS, HOTKEY_TOGGLE_ID, TIMER_DISPLAY_SYNC, TIMER_TOOLTIP, WM_APP_ENSURE_TRAY,
-    WM_APP_FONT_MANAGE, WM_APP_OPEN_SETTINGS, WM_APP_SETTINGS_COMMAND, WM_MOUSELEAVE, key_down,
-    mouse_point, screen_point,
+    EDGE_REWAKE_COOLDOWN_SECS, EDGE_WAKE_GRACE_SECS, HOTKEY_TOGGLE_ID, TIMER_DISPLAY_SYNC,
+    TIMER_TOOLTIP, WM_APP_ENSURE_TRAY, WM_APP_FONT_MANAGE, WM_APP_OPEN_SETTINGS,
+    WM_APP_SETTINGS_COMMAND, WM_MOUSELEAVE, key_down, mouse_point, screen_point,
 };
 
 impl DockApp {
@@ -112,6 +113,7 @@ impl DockApp {
                 if self.state.drag.take().is_some() || self.state.pressed.is_some() {
                     self.cancel_pressed_interactions();
                     self.state.pressed = None;
+                    self.click_prev_foreground = None;
                 }
                 LRESULT(0)
             }
@@ -130,8 +132,26 @@ impl DockApp {
             }
             WM_ACTIVATE => {
                 let state = (wparam.0 & 0xFFFF) as u32;
-                if state == WA_INACTIVE && self.state.keyboard_focused && !self.state.menu_open {
-                    self.dismiss_keyboard_summon(false);
+                if state == WA_INACTIVE {
+                    self.click_prev_foreground = None;
+                    let activated = HWND(lparam.0 as *mut c_void);
+                    let external = activated.0.is_null() || !self.own_hwnds().contains(&activated);
+                    if self.state.keyboard_focused && !self.state.menu_open {
+                        self.dismiss_keyboard_summon(false);
+                    } else if external && self.state.drag.is_none() {
+                        if self.state.menu_open {
+                            self.close_menu();
+                        }
+                        self.prev_foreground = None;
+                        if self.summoned {
+                            self.summoned = false;
+                            self.summoned_interacted = false;
+                            self.edge_wake_grace_until = None;
+                            self.sync_auto_hide_state();
+                            self.apply_dock_layer();
+                            self.sync_edge_poll_timer();
+                        }
+                    }
                 }
                 LRESULT(0)
             }
@@ -152,7 +172,16 @@ impl DockApp {
                 LRESULT(0)
             }
             WM_NCHITTEST => LRESULT(self.hit_test(lparam) as isize),
-            WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+            WM_MOUSEACTIVATE => {
+                if self.config.appearance.layer == DockLayer::Dynamic {
+                    self.click_prev_foreground =
+                        foreground_window().filter(|hwnd| !self.own_hwnds().contains(hwnd));
+                    LRESULT(MA_ACTIVATE as isize)
+                } else {
+                    self.click_prev_foreground = None;
+                    LRESULT(MA_NOACTIVATE as isize)
+                }
+            }
             WM_SETTINGCHANGE => {
                 self.system_animations = animations_enabled();
                 self.apply_motion_config();
@@ -241,8 +270,10 @@ impl DockApp {
         self.apply_dock_layer_with_force(false);
     }
 
-    pub(super) fn desired_topmost(&self) -> bool {
-        compute_desired_topmost(
+    pub(super) fn desired_placement(&self) -> DockZPlacement {
+        let reveal_active =
+            self.reveal_spring.value() < 0.999 || self.reveal_spring.spring.target < 0.999;
+        compute_desired_placement(
             self.config.appearance.layer,
             self.config.behavior.auto_hide,
             self.config.behavior.auto_hide_mode,
@@ -254,7 +285,9 @@ impl DockApp {
             self.state.drag.is_some(),
             self.state.keyboard_focused,
             self.auto_hide_timer,
-            self.reveal_spring.value(),
+            reveal_active,
+            self.manual_hidden,
+            self.layer_placement != DockZPlacement::Desktop,
         )
     }
 
@@ -266,7 +299,7 @@ impl DockApp {
         if !self.window_visible {
             return;
         }
-        let topmost = self.desired_topmost();
+        let placement = self.desired_placement();
         let glass = self
             .glass
             .as_ref()
@@ -274,31 +307,45 @@ impl DockApp {
             .map(GlassBackdrop::hwnd);
         let menu = self.menu.as_ref().map(MenuView::hwnd);
         let excluded = self.own_hwnds();
-        place_dock_stack(self.hwnd, glass, menu, topmost, force_z, show, &excluded);
-        self.layer_topmost = topmost;
+        place_dock_stack(self.hwnd, glass, menu, placement, force_z, show, &excluded);
+        self.layer_placement = placement;
     }
 
     pub(super) fn refresh_display_mode_state(&mut self, force_shell_z: bool) {
-        let prev_topmost = self.layer_topmost;
+        let prev_placement = self.layer_placement;
         self.refresh_fullscreen_state();
-        if self.state.keyboard_focused
-            && !self.state.menu_open
+        if !self.state.menu_open
+            && self.state.drag.is_none()
             && foreground_window().is_some_and(|fg| !self.own_hwnds().contains(&fg))
         {
-            self.state.keyboard_focused = false;
-            self.state.keyboard_selected = None;
-            if self.state.cursor.is_none() {
+            if self.state.keyboard_focused {
+                self.state.keyboard_focused = false;
+                self.state.keyboard_selected = None;
+                if self.state.cursor.is_none() {
+                    self.summoned = false;
+                    self.summoned_interacted = false;
+                    self.edge_wake_grace_until = None;
+                    self.prev_foreground = None;
+                    self.state.hovered = None;
+                    self.motion.set_pointer(self.now(), None, None);
+                    self.hide_tooltip(true);
+                }
+            } else if self.summoned && self.state.cursor.is_none() {
                 self.summoned = false;
-                self.state.hovered = None;
-                self.motion.set_pointer(self.now(), None, None);
-                self.hide_tooltip(true);
+                self.summoned_interacted = false;
+                self.edge_wake_grace_until = None;
+                self.prev_foreground = None;
             }
         }
-        let next_topmost = self.desired_topmost();
-        self.apply_dock_layer_with_force(
-            force_shell_z || next_topmost != prev_topmost || next_topmost,
-        );
         self.sync_auto_hide_state();
+        let next_placement = self.desired_placement();
+        let force_z = next_placement != prev_placement
+            || match next_placement {
+                DockZPlacement::Topmost => true,
+                DockZPlacement::Desktop => force_shell_z,
+                DockZPlacement::Normal => false,
+            };
+        self.apply_dock_layer_with_force(force_z);
         self.sync_edge_poll_timer();
     }
 
@@ -340,16 +387,19 @@ impl DockApp {
         if !self.persist {
             return;
         }
-        if self.state.keyboard_focused || (self.summoned && self.window_visible) {
+        if self.state.keyboard_focused {
             self.dismiss_keyboard_summon(true);
             return;
         }
 
         let already_visible_unobstructed = self.window_visible
             && !self.dock_hidden
-            && (self.layer_topmost
+            && (self.layer_placement == DockZPlacement::Topmost
                 || !is_dock_occluded(self.dock_rest_screen_rect(), self.hwnd, &self.own_hwnds()));
         if already_visible_unobstructed {
+            self.summoned = false;
+            self.summoned_interacted = false;
+            self.edge_wake_grace_until = None;
             self.manual_hidden = true;
             self.begin_hide_animation();
             self.sync_edge_poll_timer();
@@ -359,7 +409,9 @@ impl DockApp {
         self.manual_hidden = false;
         let fg = foreground_window().filter(|hwnd| !self.own_hwnds().contains(hwnd));
         self.prev_foreground = fg;
+        self.click_prev_foreground = None;
         self.summoned = true;
+        self.summoned_interacted = false;
         self.state.keyboard_focused = true;
         self.state.keyboard_selected = None;
         self.begin_show_animation();
@@ -370,7 +422,9 @@ impl DockApp {
 
     pub(super) fn dismiss_keyboard_summon(&mut self, restore_focus: bool) {
         let prev = self.prev_foreground.take();
+        self.click_prev_foreground = None;
         self.summoned = false;
+        self.summoned_interacted = false;
         self.edge_wake_grace_until = None;
         self.state.keyboard_focused = false;
         self.state.keyboard_selected = None;
@@ -382,8 +436,8 @@ impl DockApp {
         if restore_focus && let Some(hwnd) = prev {
             restore_foreground_window(hwnd);
         }
-        self.apply_dock_layer_with_force(false);
         self.sync_auto_hide_state();
+        self.apply_dock_layer_with_force(false);
         self.sync_edge_poll_timer();
         self.animate();
     }
@@ -512,38 +566,65 @@ impl DockApp {
             self.edge_dwell_since = None;
             return;
         };
-        let in_zone = self.cursor_in_edge_trigger_zone(cursor);
+        let in_entry_zone = self.cursor_in_edge_trigger_zone(cursor);
+        let in_hold_zone = self.cursor_in_edge_hold_zone(cursor);
         if self.summoned && !self.state.keyboard_focused {
-            let grace_active = self
-                .edge_wake_grace_until
-                .is_some_and(|until| Instant::now() < until);
+            let now = Instant::now();
+            if in_hold_zone || self.state.cursor.is_some() {
+                self.edge_wake_grace_until =
+                    Some(now + std::time::Duration::from_secs_f32(EDGE_WAKE_GRACE_SECS));
+            }
+            let grace_active = self.edge_wake_grace_until.is_some_and(|until| now < until);
             if !grace_active
-                && !in_zone
+                && !in_hold_zone
                 && self.state.cursor.is_none()
                 && !self.state.menu_open
                 && self.state.drag.is_none()
             {
                 self.summoned = false;
-                self.apply_dock_layer_with_force(false);
                 self.sync_auto_hide_state();
+                if !self.summoned_interacted
+                    && !self.should_auto_hide()
+                    && let Some(prev) = self.prev_foreground.take()
+                    && foreground_window() == Some(self.hwnd)
+                {
+                    restore_foreground_window(prev);
+                } else if self.summoned_interacted {
+                    self.prev_foreground = None;
+                }
+                self.summoned_interacted = false;
+                self.apply_dock_layer_with_force(false);
                 self.sync_edge_poll_timer();
             }
             return;
         }
 
         if !self.config.behavior.edge_reveal
-            || self.fullscreen_active && self.config.behavior.yield_to_fullscreen
+            || (self.fullscreen_active && self.config.behavior.yield_to_fullscreen)
         {
             self.edge_dwell_since = None;
             return;
         }
-        if !in_zone {
+        if !in_hold_zone {
             self.edge_dwell_since = None;
+            self.last_hide_at = None;
+            return;
+        }
+        if self.edge_dwell_since.is_none() && !in_entry_zone {
             return;
         }
         let now = Instant::now();
+        if self.edge_dwell_since.is_none()
+            && self
+                .last_hide_at
+                .is_some_and(|at| now.duration_since(at).as_secs_f32() < EDGE_REWAKE_COOLDOWN_SECS)
+        {
+            return;
+        }
         let needs_wake = self.dock_hidden
-            || (!self.layer_topmost
+            || self.auto_hide_timer
+            || self.reveal_spring.spring.target <= 0.0
+            || (self.layer_placement != DockZPlacement::Topmost
                 && is_dock_occluded(self.dock_rest_screen_rect(), self.hwnd, &self.own_hwnds()));
         if !needs_wake {
             self.edge_dwell_since = None;
@@ -553,35 +634,41 @@ impl DockApp {
         if now.duration_since(since).as_secs_f32() >= EDGE_DWELL_SECS {
             self.edge_dwell_since = None;
             self.manual_hidden = false;
+            self.prev_foreground =
+                foreground_window().filter(|hwnd| !self.own_hwnds().contains(hwnd));
+            self.summoned_interacted = false;
             self.summoned = true;
             self.edge_wake_grace_until =
                 Some(now + std::time::Duration::from_secs_f32(EDGE_WAKE_GRACE_SECS));
             self.begin_show_animation();
             self.apply_dock_layer_with_force(true);
+            if self.config.appearance.layer == DockLayer::Dynamic {
+                focus_dock_window(self.hwnd);
+            }
             self.sync_edge_poll_timer();
         }
     }
 
-    fn cursor_in_edge_trigger_zone(&self, cursor: windows::Win32::Foundation::POINT) -> bool {
-        let screen = self.monitor.screen;
-        let work = self.monitor.work;
-        let scale = self.monitor.dpi_scale.clamp(0.5, 4.0);
-        let rest = self.dock_rest_screen_rect();
-        let pad_x = (24.0 * scale).round() as i32;
-        let corner_guard = (48.0 * scale).round() as i32;
-        let min_x = (rest.left - pad_x).max(screen.left + corner_guard);
-        let max_x = (rest.right + pad_x).min(screen.right - corner_guard);
-        if cursor.x < min_x || cursor.x > max_x {
-            return false;
-        }
-        let has_bottom_taskbar = work.bottom < screen.bottom;
-        let band = (5.0 * scale).round() as i32;
-        if has_bottom_taskbar {
-            (cursor.y >= work.bottom - band && cursor.y <= work.bottom + 2)
-                || cursor.y >= screen.bottom - 3 && cursor.y <= screen.bottom
-        } else {
-            cursor.y >= screen.bottom - band && cursor.y <= screen.bottom
-        }
+    pub(super) fn cursor_in_edge_trigger_zone(&self, cursor: POINT) -> bool {
+        edge_zone_contains(
+            self.monitor.screen,
+            self.monitor.work,
+            self.dock_rest_screen_rect(),
+            self.monitor.dpi_scale,
+            cursor,
+            false,
+        )
+    }
+
+    pub(super) fn cursor_in_edge_hold_zone(&self, cursor: POINT) -> bool {
+        edge_zone_contains(
+            self.monitor.screen,
+            self.monitor.work,
+            self.dock_rest_screen_rect(),
+            self.monitor.dpi_scale,
+            cursor,
+            true,
+        )
     }
 
     pub(super) fn should_auto_hide(&self) -> bool {
@@ -636,8 +723,10 @@ impl DockApp {
             return false;
         }
         self.dock_hidden
+            || self.auto_hide_timer
+            || self.reveal_spring.spring.target <= 0.0
             || (self.config.appearance.layer != DockLayer::Topmost
-                && !self.layer_topmost
+                && self.layer_placement != DockZPlacement::Topmost
                 && is_dock_occluded(self.dock_rest_screen_rect(), self.hwnd, &self.own_hwnds()))
     }
 
@@ -662,9 +751,29 @@ impl DockApp {
             return;
         }
 
+        // Ignore synthetic WM_MOUSEMOVE generated when the hiding dock slides
+        // past a stationary or slightly jittering cursor in the bottom margin.
+        let jitter_px = (6.0 * self.monitor.dpi_scale.clamp(0.5, 4.0)).round() as i32;
+        if self.state.drag.is_none()
+            && self.reveal_spring.spring.target <= 0.0
+            && let Some(hide_pos) = self.hide_cursor_pos
+            && let Some(screen_pos) = cursor_position()
+            && (screen_pos.x - hide_pos.x).abs() <= jitter_px
+            && (screen_pos.y - hide_pos.y).abs() <= jitter_px
+        {
+            return;
+        }
+        self.hide_cursor_pos = None;
+
         let entering = self.state.cursor.is_none();
         self.state.cursor = Some(point);
-        self.edge_wake_grace_until = None;
+        let revealing =
+            self.reveal_spring.spring.target >= 0.999 && self.reveal_spring.value() < 0.999;
+        let in_edge_zone =
+            cursor_position().is_some_and(|cursor| self.cursor_in_edge_hold_zone(cursor));
+        if !revealing && !in_edge_zone {
+            self.edge_wake_grace_until = None;
+        }
         if entering {
             self.begin_hover();
             self.sync_auto_hide_state();
@@ -756,10 +865,36 @@ impl DockApp {
         self.kill_timer(TIMER_TOOLTIP);
         self.tooltip_timer = false;
         if !self.state.keyboard_focused && !self.state.menu_open && self.menu.is_none() {
-            self.summoned = false;
+            let in_edge_zone = self.config.behavior.edge_reveal
+                && cursor_position().is_some_and(|cursor| self.cursor_in_edge_hold_zone(cursor));
+            let revealing =
+                self.reveal_spring.spring.target >= 0.999 && self.reveal_spring.value() < 0.999;
+            if in_edge_zone
+                && !self.dock_hidden
+                && !self.manual_hidden
+                && !(self.fullscreen_active && self.config.behavior.yield_to_fullscreen)
+            {
+                self.summoned = true;
+                self.edge_wake_grace_until =
+                    Some(Instant::now() + std::time::Duration::from_secs_f32(EDGE_WAKE_GRACE_SECS));
+            } else if !revealing && !in_edge_zone {
+                self.summoned = false;
+            }
+        }
+        self.sync_auto_hide_state();
+        if !self.summoned && !self.state.keyboard_focused {
+            if !self.summoned_interacted
+                && !self.should_auto_hide()
+                && let Some(prev) = self.prev_foreground.take()
+                && foreground_window() == Some(self.hwnd)
+            {
+                restore_foreground_window(prev);
+            } else if self.summoned_interacted {
+                self.prev_foreground = None;
+            }
+            self.summoned_interacted = false;
         }
         self.apply_dock_layer();
-        self.sync_auto_hide_state();
         self.sync_edge_poll_timer();
         self.animate();
     }
@@ -769,9 +904,15 @@ impl DockApp {
             self.close_menu();
             return;
         }
+        self.summoned_interacted = true;
+        if self.config.appearance.layer == DockLayer::Dynamic {
+            self.apply_dock_layer_with_force(true);
+        }
 
         let Some(index) = self.hit_icon(point) else {
             self.state.pressed = None;
+            self.click_prev_foreground = None;
+            self.prev_foreground = None;
             self.cancel_pressed_interactions();
             return;
         };
@@ -812,6 +953,8 @@ impl DockApp {
         release_mouse();
 
         if drag.active {
+            self.click_prev_foreground = None;
+            self.prev_foreground = None;
             self.motion
                 .set_drag(&self.config.items, &self.geometry, &self.metrics, None);
             let remove_threshold =
@@ -841,10 +984,14 @@ impl DockApp {
         } else if self.layout.hit_icon(point) == Some(drag.from) {
             self.motion.pointer_up(self.now(), drag.item_id);
             self.dispatch(DockCommand::Activate { id: drag.item_id });
+            self.click_prev_foreground = None;
+            self.prev_foreground = None;
             if self.state.keyboard_focused {
                 self.dismiss_keyboard_summon(false);
             }
         } else {
+            self.click_prev_foreground = None;
+            self.prev_foreground = None;
             self.cancel_interaction(drag.item_id);
         }
     }
@@ -876,6 +1023,11 @@ impl DockApp {
             return;
         }
         if let Some(target) = self.right_target(point) {
+            self.summoned_interacted = true;
+            self.prev_foreground = None;
+            if self.config.appearance.layer == DockLayer::Dynamic {
+                self.apply_dock_layer_with_force(true);
+            }
             self.menu_right_down = true;
             self.dispatch(DockCommand::OpenMenu { target, at: point });
         }
@@ -932,11 +1084,39 @@ impl DockApp {
     }
 }
 
+fn edge_zone_contains(
+    screen: WorkArea,
+    work: WorkArea,
+    rest: WorkArea,
+    dpi_scale: f32,
+    cursor: POINT,
+    hold: bool,
+) -> bool {
+    let scale = dpi_scale.clamp(0.5, 4.0);
+    let pad_x = (if hold { 36.0 } else { 24.0 } * scale).round() as i32;
+    let corner_guard = (if hold { 36.0 } else { 48.0 } * scale).round() as i32;
+    let min_x = (rest.left - pad_x).max(screen.left + corner_guard);
+    let max_x = (rest.right + pad_x).min(screen.right - corner_guard);
+    if cursor.x < min_x || cursor.x > max_x {
+        return false;
+    }
+    let has_bottom_taskbar = work.bottom < screen.bottom;
+    let band = (if hold { 13.0 } else { 5.0 } * scale).round() as i32;
+    if has_bottom_taskbar {
+        let bottom_slack = if hold { 6 } else { 2 };
+        let screen_band = if hold { 8 } else { 3 };
+        (cursor.y >= work.bottom - band && cursor.y <= work.bottom + bottom_slack)
+            || (cursor.y >= screen.bottom - screen_band && cursor.y <= screen.bottom)
+    } else {
+        cursor.y >= screen.bottom - band && cursor.y <= screen.bottom
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-fn compute_desired_topmost(
+fn compute_desired_placement(
     layer: DockLayer,
     auto_hide: bool,
-    auto_hide_mode: AutoHideMode,
+    _auto_hide_mode: AutoHideMode,
     yield_to_fullscreen: bool,
     fullscreen_active: bool,
     summoned: bool,
@@ -945,33 +1125,36 @@ fn compute_desired_topmost(
     dragging: bool,
     keyboard_focused: bool,
     auto_hide_timer: bool,
-    reveal_value: f32,
-) -> bool {
-    if summoned || menu_active {
-        return true;
+    reveal_active: bool,
+    manual_hidden: bool,
+    was_raised: bool,
+) -> DockZPlacement {
+    let hiding_from_raised =
+        (auto_hide || manual_hidden) && was_raised && (auto_hide_timer || reveal_active);
+    if layer == DockLayer::Dynamic {
+        if !summoned
+            && !menu_active
+            && !hiding_from_raised
+            && fullscreen_active
+            && yield_to_fullscreen
+        {
+            return DockZPlacement::Desktop;
+        }
+        return DockZPlacement::Normal;
+    }
+    if summoned || menu_active || hiding_from_raised {
+        return DockZPlacement::Topmost;
     }
     if fullscreen_active && yield_to_fullscreen {
-        return false;
+        return DockZPlacement::Desktop;
     }
-    if auto_hide {
-        match auto_hide_mode {
-            AutoHideMode::Always => return true,
-            AutoHideMode::Smart => {
-                if cursor_inside
-                    || dragging
-                    || keyboard_focused
-                    || auto_hide_timer
-                    || reveal_value < 0.999
-                {
-                    return true;
-                }
-            }
-        }
+    if auto_hide && (cursor_inside || dragging || keyboard_focused) {
+        return DockZPlacement::Topmost;
     }
     match layer {
-        DockLayer::Desktop => false,
-        DockLayer::Dynamic => cursor_inside || dragging || keyboard_focused,
-        DockLayer::Topmost => true,
+        DockLayer::Desktop => DockZPlacement::Desktop,
+        DockLayer::Dynamic => DockZPlacement::Normal,
+        DockLayer::Topmost => DockZPlacement::Topmost,
     }
 }
 
@@ -980,109 +1163,344 @@ mod tests {
     use super::*;
 
     #[test]
-    fn desired_topmost_respects_fullscreen_yield_menus_and_auto_hide_modes() {
+    fn desired_placement_respects_layers_fullscreen_yield_menus_and_auto_hide_modes() {
         // Resting states by layer
-        assert!(!compute_desired_topmost(
-            DockLayer::Desktop,
-            false,
-            AutoHideMode::Always,
-            true,
-            false,
-            false,
-            false,
-            false,
-            false,
-            false,
-            false,
-            1.0
+        assert_eq!(
+            compute_desired_placement(
+                DockLayer::Desktop,
+                false,
+                AutoHideMode::Always,
+                true,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false
+            ),
+            DockZPlacement::Desktop
+        );
+        assert_eq!(
+            compute_desired_placement(
+                DockLayer::Dynamic,
+                false,
+                AutoHideMode::Always,
+                true,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false
+            ),
+            DockZPlacement::Normal
+        );
+        assert_eq!(
+            compute_desired_placement(
+                DockLayer::Dynamic,
+                false,
+                AutoHideMode::Always,
+                true,
+                false,
+                true,
+                true,
+                true,
+                true,
+                true,
+                false,
+                false,
+                false,
+                false
+            ),
+            DockZPlacement::Normal
+        );
+        assert_eq!(
+            compute_desired_placement(
+                DockLayer::Topmost,
+                false,
+                AutoHideMode::Always,
+                true,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false
+            ),
+            DockZPlacement::Topmost
+        );
+        // Fullscreen yield overrides Topmost, Dynamic, & Always auto-hide when not hiding
+        assert_eq!(
+            compute_desired_placement(
+                DockLayer::Topmost,
+                true,
+                AutoHideMode::Always,
+                true,
+                true,
+                false,
+                false,
+                true,
+                false,
+                false,
+                false,
+                false,
+                false,
+                true
+            ),
+            DockZPlacement::Desktop
+        );
+        assert_eq!(
+            compute_desired_placement(
+                DockLayer::Dynamic,
+                false,
+                AutoHideMode::Always,
+                true,
+                true,
+                false,
+                false,
+                true,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false
+            ),
+            DockZPlacement::Desktop
+        );
+        // Fullscreen yield preserves hide animation while a raised dock is hiding
+        assert_eq!(
+            compute_desired_placement(
+                DockLayer::Topmost,
+                true,
+                AutoHideMode::Smart,
+                true,
+                true,
+                false,
+                false,
+                false,
+                false,
+                false,
+                true,
+                true,
+                false,
+                true
+            ),
+            DockZPlacement::Topmost
+        );
+        assert_eq!(
+            compute_desired_placement(
+                DockLayer::Dynamic,
+                true,
+                AutoHideMode::Smart,
+                true,
+                true,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                true,
+                false,
+                true
+            ),
+            DockZPlacement::Normal
+        );
+        // Open menu keeps dock topmost on Desktop layer
+        assert_eq!(
+            compute_desired_placement(
+                DockLayer::Desktop,
+                false,
+                AutoHideMode::Always,
+                true,
+                false,
+                false,
+                true,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false
+            ),
+            DockZPlacement::Topmost
+        );
+        // Occluded Desktop auto-hide (was_raised=false) must NOT jump to Topmost just to hide
+        assert_eq!(
+            compute_desired_placement(
+                DockLayer::Desktop,
+                true,
+                AutoHideMode::Smart,
+                true,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                true,
+                true,
+                false,
+                false
+            ),
+            DockZPlacement::Desktop
+        );
+        assert_eq!(
+            compute_desired_placement(
+                DockLayer::Desktop,
+                true,
+                AutoHideMode::Always,
+                true,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                true,
+                true,
+                false,
+                false
+            ),
+            DockZPlacement::Desktop
+        );
+        // Raised/summoned Desktop auto-hide (was_raised=true) stays topmost during delay/slide-out
+        assert_eq!(
+            compute_desired_placement(
+                DockLayer::Desktop,
+                true,
+                AutoHideMode::Always,
+                true,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                true,
+                true,
+                false,
+                true
+            ),
+            DockZPlacement::Topmost
+        );
+        assert_eq!(
+            compute_desired_placement(
+                DockLayer::Desktop,
+                true,
+                AutoHideMode::Smart,
+                true,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                true
+            ),
+            DockZPlacement::Desktop
+        );
+        assert_eq!(
+            compute_desired_placement(
+                DockLayer::Desktop,
+                true,
+                AutoHideMode::Smart,
+                true,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                true,
+                false,
+                true
+            ),
+            DockZPlacement::Topmost
+        );
+    }
+
+    #[test]
+    fn edge_zone_hysteresis_holds_small_cursor_jitter() {
+        let screen = WorkArea {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        let work = WorkArea {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1032,
+        };
+        let rest = WorkArea {
+            left: 600,
+            top: 950,
+            right: 1320,
+            bottom: 1020,
+        };
+
+        // Entry requires tight 5px band above work.bottom
+        assert!(edge_zone_contains(
+            screen,
+            work,
+            rest,
+            1.0,
+            POINT { x: 960, y: 1030 },
+            false
         ));
-        assert!(compute_desired_topmost(
-            DockLayer::Topmost,
-            false,
-            AutoHideMode::Always,
-            true,
-            false,
-            false,
-            false,
-            false,
-            false,
-            false,
-            false,
-            1.0
+        assert!(!edge_zone_contains(
+            screen,
+            work,
+            rest,
+            1.0,
+            POINT { x: 960, y: 1024 },
+            false
         ));
-        // Fullscreen yield overrides Topmost & Always auto-hide
-        assert!(!compute_desired_topmost(
-            DockLayer::Topmost,
-            true,
-            AutoHideMode::Always,
-            true,
-            true,
-            false,
-            false,
-            true,
-            false,
-            false,
-            false,
-            1.0
+        // Hold zone absorbs minor vertical/horizontal jitter once dwelling/summoned
+        assert!(edge_zone_contains(
+            screen,
+            work,
+            rest,
+            1.0,
+            POINT { x: 960, y: 1024 },
+            true
         ));
-        // Open menu keeps dock topmost even on Desktop layer
-        assert!(compute_desired_topmost(
-            DockLayer::Desktop,
-            false,
-            AutoHideMode::Always,
-            true,
-            false,
-            false,
-            true,
-            false,
-            false,
-            false,
-            false,
-            1.0
+        assert!(edge_zone_contains(
+            screen,
+            work,
+            rest,
+            1.0,
+            POINT { x: 570, y: 1030 },
+            true
         ));
-        // Always auto-hide stays topmost while delay/slide runs
-        assert!(compute_desired_topmost(
-            DockLayer::Desktop,
-            true,
-            AutoHideMode::Always,
-            true,
-            false,
-            false,
-            false,
-            false,
-            false,
-            false,
-            true,
-            0.5
-        ));
-        // Smart auto-hide rests on Desktop layer when idle/unhidden, stays topmost during slide
-        assert!(!compute_desired_topmost(
-            DockLayer::Desktop,
-            true,
-            AutoHideMode::Smart,
-            true,
-            false,
-            false,
-            false,
-            false,
-            false,
-            false,
-            false,
-            1.0
-        ));
-        assert!(compute_desired_topmost(
-            DockLayer::Desktop,
-            true,
-            AutoHideMode::Smart,
-            true,
-            false,
-            false,
-            false,
-            false,
-            false,
-            false,
-            false,
-            0.8
+        // Farther away still exits hold zone cleanly
+        assert!(!edge_zone_contains(
+            screen,
+            work,
+            rest,
+            1.0,
+            POINT { x: 960, y: 1010 },
+            true
         ));
     }
 }

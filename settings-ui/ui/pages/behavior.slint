@@ -27,7 +27,6 @@ export component BehaviorPage inherits VerticalLayout {
     callback hotkey-recording-changed(bool);
     callback hotkey-preset-applied(string);
 
-    private property <bool> show-edge-reveal: root.auto-hide || root.layer != "topmost";
     private property <bool> show-fullscreen-yield: root.layer != "desktop" || root.auto-hide || root.edge-reveal;
 
     spacing: 10px;
@@ -38,7 +37,7 @@ export component BehaviorPage inherits VerticalLayout {
             divider: true;
             DockSelect {
                 width: SettingsStyle.control-width;
-                model: ["桌面同级", "交互时置顶", "始终置顶"];
+                model: ["桌面同级", "动态层级", "始终置顶"];
                 current-index: root.layer == "desktop" ? 0 : root.layer == "dynamic" ? 1 : 2;
                 selected(idx) => {
                     root.layer = ["desktop", "dynamic", "topmost"][idx];
@@ -48,7 +47,7 @@ export component BehaviorPage inherits VerticalLayout {
         }
         SettingRow {
             title: "自动隐藏 Dock";
-            divider: root.auto-hide || root.show-edge-reveal || root.show-fullscreen-yield;
+            divider: true;
             AccentSwitch {
                 accessible-label: "自动隐藏 Dock";
                 checked <=> root.auto-hide;
@@ -75,13 +74,13 @@ export component BehaviorPage inherits VerticalLayout {
             step: 50;
             value: root.auto-hide-delay-ms;
             value-label: root.auto-hide-delay-ms + " ms";
-            divider: root.show-edge-reveal || root.show-fullscreen-yield;
+            divider: true;
             edited => {
                 root.auto-hide-delay-ms = round(self.value);
                 root.settings-changed();
             }
         }
-        if root.show-edge-reveal: SettingRow {
+        SettingRow {
             title: "底边悬停唤出";
             divider: root.show-fullscreen-yield;
             AccentSwitch {
