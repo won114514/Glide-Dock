@@ -58,13 +58,25 @@ pub(crate) struct UpdateSnapshot {
     pub notify_popup: bool,
     #[serde(default)]
     pub route_mode: ReleaseRouteMode,
+    #[serde(default)]
+    pub installer_size: u64,
+    #[serde(default)]
+    pub has_partial: bool,
+    #[serde(default)]
+    pub error: String,
     pub(super) last_checked: u64,
     pub(super) release_tag: String,
     pub(super) sha256: String,
     #[serde(default)]
     pub(super) notified_version: String,
     #[serde(skip)]
+    pub can_cancel: bool,
+    #[serde(skip)]
     pub(super) popup_pending: bool,
+    #[serde(skip)]
+    pub(super) manual_popup_pending: bool,
+    #[serde(skip)]
+    pub(super) open_after_inflight_check: bool,
 }
 
 impl Default for UpdateSnapshot {
@@ -88,11 +100,17 @@ impl Default for UpdateSnapshot {
             check_interval_hours: DEFAULT_CHECK_INTERVAL_HOURS,
             notify_popup: true,
             route_mode: ReleaseRouteMode::default(),
+            installer_size: 0,
+            has_partial: false,
+            error: String::new(),
             last_checked: 0,
             release_tag: String::new(),
             sha256: String::new(),
             notified_version: String::new(),
+            can_cancel: false,
             popup_pending: false,
+            manual_popup_pending: false,
+            open_after_inflight_check: false,
         }
     }
 }
@@ -111,6 +129,10 @@ pub(super) fn reconcile_loaded_snapshot(
         initial.check_interval_hours = norm_hours;
         dirty = true;
     }
+
+    initial.can_cancel = false;
+    initial.manual_popup_pending = false;
+    initial.open_after_inflight_check = false;
 
     if initial.checking || initial.downloading || initial.launching {
         initial.checking = false;
@@ -135,6 +157,9 @@ pub(super) fn reconcile_loaded_snapshot(
         initial.sha256.clear();
         initial.release_notes.clear();
         initial.source.clear();
+        initial.installer_size = 0;
+        initial.has_partial = false;
+        initial.error.clear();
         initial.notified_version.clear();
         initial.popup_pending = false;
         if initial.last_checked > 0 {
@@ -150,11 +175,14 @@ pub(super) fn reconcile_loaded_snapshot(
         initial.checking = false;
         initial.downloading = false;
         initial.launching = false;
+        initial.has_partial = false;
+        initial.error.clear();
         initial.status = "便携运行模式不会覆盖更新；请从 GitHub 或 CNB 发布页下载新版。".into();
     } else if initial.ready && verified_cached_setup(initial).is_err() {
         initial.ready = false;
         initial.progress = 0;
-        initial.status = "已缓存的更新文件不可用，正在准备重新检查更新…".into();
+        initial.has_partial = has_partial_download(&initial.release_tag);
+        initial.status = "已缓存的更新文件不可用，可在更新窗口重新下载或检查更新。".into();
         dirty = true;
     } else if initial.ready
         && initial.notify_popup
@@ -162,6 +190,30 @@ pub(super) fn reconcile_loaded_snapshot(
         && initial.notified_version != initial.latest_version
     {
         initial.popup_pending = true;
+    } else if !initial.ready && !initial.latest_version.is_empty() {
+        let partial_now = has_partial_download(&initial.release_tag);
+        if initial.has_partial != partial_now {
+            initial.has_partial = partial_now;
+            dirty = true;
+        }
+        if initial.status.is_empty()
+            || initial.status.contains("正在从")
+            || initial.status.contains("正在同时检查")
+            || initial.status.contains("下载并验证安装包")
+        {
+            initial.status = if partial_now {
+                format!(
+                    "发现新版本 v{}（已保留断点，可在更新窗口继续下载）。",
+                    initial.latest_version
+                )
+            } else {
+                format!(
+                    "发现新版本 v{}，可在更新窗口中下载安装。",
+                    initial.latest_version
+                )
+            };
+            dirty = true;
+        }
     } else if initial.last_checked == 0 {
         initial.status = "正在自动检查 CNB 与 GitHub 更新…".into();
     } else if !initial.ready
@@ -174,7 +226,18 @@ pub(super) fn reconcile_loaded_snapshot(
     dirty
 }
 
-fn cleanup_cached_installer(tag: &str) {
+pub(super) fn has_partial_download(tag: &str) -> bool {
+    if tag.is_empty() {
+        return false;
+    }
+    let Some(dir) = updates_directory() else {
+        return false;
+    };
+    let partial = dir.join(format!("Glide-Dock-{tag}-Setup.exe.download"));
+    fs::metadata(partial).is_ok_and(|meta| meta.is_file() && meta.len() > 0)
+}
+
+pub(super) fn cleanup_cached_installer(tag: &str) {
     if tag.is_empty() {
         return;
     }

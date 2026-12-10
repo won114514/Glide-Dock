@@ -50,17 +50,17 @@ flowchart LR
 ## 3. 发布新版本操作步骤
 
 1. **同步版本号**：
-   - 更新工作区根目录 `Cargo.toml` 中 `[workspace.package].version`（当前 `0.5.2`）；
+   - 更新工作区根目录 `Cargo.toml` 中 `[workspace.package].version`（当前 `0.5.3`）；
    - 同步更新 `installer/ui/package.json` 与 `installer/ui/package-lock.json` 中的项目版本；
    - 确认 `Cargo.lock` 与工作区版本一致。
 2. **编写发布说明**：
-   - 新增 `docs/releases/v<version>.md`（例如 `docs/releases/v0.5.2.md`），作为 GitHub Release 与 CNB Release 的正式发布正文。
+   - 新增 `docs/releases/v<version>.md`（例如 `docs/releases/v0.5.3.md`），作为 GitHub Release 与 CNB Release 的正式发布正文。
 3. **本地提测检查**：执行 [代码开发规范 §8.2](CODING_STANDARDS.md#82-提交与合并前必过清单) 的全部检查命令。
 4. **提交并原子推送分支与附注标签**：
 
    ```powershell
-   git tag -a v0.5.2 -m "Release v0.5.2"
-   git push --atomic origin main v0.5.2
+   git tag -a v0.5.3 -m "Release v0.5.3"
+   git push --atomic origin main v0.5.3
    ```
 
 5. **核对 CI 流水线结果**：
@@ -104,7 +104,7 @@ flowchart LR
 
 ```powershell
 $env:CNB_REPOSITORY = 'won114514/Glide-Dock'
-node scripts/publish-cnb.mjs --tag v0.5.2 --assets dist/installer --publication release
+node scripts/publish-cnb.mjs --tag v0.5.3 --assets dist/installer --publication release
 ```
 
 ### 5.2 从 GitHub 已发布版本恢复 CNB 镜像
@@ -118,7 +118,7 @@ node scripts/publish-cnb.mjs --tag v0.5.2 --assets dist/installer --publication 
 
 ```powershell
 $env:CNB_REPOSITORY = 'won114514/Glide-Dock'
-node scripts/mirror-github-release.mjs --tag v0.5.2
+node scripts/mirror-github-release.mjs --tag v0.5.3
 ```
 
 ### 5.3 发布脚本离线测试

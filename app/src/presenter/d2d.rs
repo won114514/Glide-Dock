@@ -458,13 +458,19 @@ impl D2dPainter {
                 D2D1_PROPERTY_TYPE_FLOAT,
                 &sigma.to_ne_bytes(),
             )?;
+            let pad = (sigma * 3.0).ceil();
+            let image_rect = D2D_RECT_F {
+                left: local.left() - pad,
+                top: local.top() - pad,
+                right: local.right() + pad,
+                bottom: local.bottom() + pad,
+            };
             let output = shadow_effect.GetOutput()?;
-            let bounds = self.context.GetImageLocalBounds(&output)?;
-            let origin = Vector2::new(absolute.X + bounds.left, absolute.Y + bounds.top);
+            let origin = Vector2::new(absolute.X + image_rect.left, absolute.Y + image_rect.top);
             self.context.DrawImage(
                 &output,
                 Some(&origin),
-                None,
+                Some(&image_rect),
                 D2D1_INTERPOLATION_MODE_LINEAR,
                 D2D1_COMPOSITE_MODE_SOURCE_OVER,
             );
@@ -610,5 +616,130 @@ fn round_rect(rect: Rect, radius: f32) -> D2D1_ROUNDED_RECT {
         rect: d2d_rect(rect),
         radiusX: radius,
         radiusY: radius,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use windows::Win32::Foundation::HMODULE;
+    use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_WARP;
+    use windows::Win32::Graphics::Direct3D11::{
+        D3D11_BIND_RENDER_TARGET, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+        D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC,
+        D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING, D3D11CreateDevice, ID3D11Texture2D,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+    use windows::Win32::Graphics::Dxgi::{IDXGIAdapter, IDXGIDevice, IDXGISurface};
+    use windows::core::Interface;
+
+    use super::*;
+
+    #[test]
+    fn d2d_shadow_centers_at_target_rect_plus_offset() {
+        let width = 200u32;
+        let height = 160u32;
+        let mut device = None;
+        let mut immediate = None;
+        unsafe {
+            D3D11CreateDevice(
+                None::<&IDXGIAdapter>,
+                D3D_DRIVER_TYPE_WARP,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                Some(&mut immediate),
+            )
+            .expect("WARP D3D11 device");
+        }
+        let device = device.expect("device");
+        let immediate = immediate.expect("immediate context");
+        let dxgi: IDXGIDevice = device.cast().expect("dxgi");
+        let mut painter = D2dPainter::new(&dxgi).expect("painter");
+
+        let tex_desc = D3D11_TEXTURE2D_DESC {
+            Width: width,
+            Height: height,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let mut rt: Option<ID3D11Texture2D> = None;
+        unsafe { device.CreateTexture2D(&tex_desc, None, Some(&mut rt)) }.expect("render target");
+        let rt = rt.expect("rt");
+        let surface: IDXGISurface = rt.cast().expect("surface");
+        painter.bind(&surface).expect("bind");
+
+        let target_rect = Rect::new(60.0, 50.0, 80.0, 40.0);
+        let offset_y = 6.0;
+        let mut frame = DockFrame::new(width, height);
+        frame.commands.push(DrawCommand::Shadow {
+            rect: target_rect,
+            radius: 10.0,
+            blur: 14.0,
+            offset: offset_y,
+            color: Color::rgba(0, 0, 0, 220),
+        });
+        painter.draw(&frame).expect("draw shadow");
+        painter.unbind();
+
+        let staging_desc = D3D11_TEXTURE2D_DESC {
+            Usage: D3D11_USAGE_STAGING,
+            BindFlags: 0,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+            ..tex_desc
+        };
+        let mut staging: Option<ID3D11Texture2D> = None;
+        unsafe { device.CreateTexture2D(&staging_desc, None, Some(&mut staging)) }
+            .expect("staging");
+        let staging = staging.expect("staging");
+        unsafe {
+            immediate.CopyResource(&staging, &rt);
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            immediate
+                .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                .expect("map staging");
+            let pitch = mapped.RowPitch as usize;
+            let bytes =
+                std::slice::from_raw_parts(mapped.pData.cast::<u8>(), pitch * height as usize);
+            let mut sum_a = 0.0f64;
+            let mut sum_x = 0.0f64;
+            let mut sum_y = 0.0f64;
+            for y in 0..height as usize {
+                let row = &bytes[y * pitch..y * pitch + width as usize * 4];
+                for x in 0..width as usize {
+                    let a = f64::from(row[x * 4 + 3]);
+                    if a > 0.0 {
+                        sum_a += a;
+                        sum_x += (x as f64 + 0.5) * a;
+                        sum_y += (y as f64 + 0.5) * a;
+                    }
+                }
+            }
+            immediate.Unmap(&staging, 0);
+            assert!(sum_a > 100.0, "shadow should produce non-zero alpha");
+            let cx = sum_x / sum_a;
+            let cy = sum_y / sum_a;
+            let expected_x = f64::from(target_rect.center().x);
+            let expected_y = f64::from(target_rect.center().y + offset_y);
+            assert!(
+                (cx - expected_x).abs() < 1.5,
+                "shadow X centroid {cx} diverged from expected {expected_x}"
+            );
+            assert!(
+                (cy - expected_y).abs() < 1.5,
+                "shadow Y centroid {cy} diverged from expected {expected_y}"
+            );
+        }
     }
 }

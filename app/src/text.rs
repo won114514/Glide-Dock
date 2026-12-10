@@ -249,6 +249,7 @@ mod tests {
             sha256: String::new(),
             total_bytes: 0,
             installed: true,
+            local: false,
         }];
 
         let system = NativeText::system();

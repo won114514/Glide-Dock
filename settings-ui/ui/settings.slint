@@ -1,15 +1,18 @@
 import { Palette, ScrollView } from "std-widgets.slint";
-import { BodyText, FontCatalogItem, PageTitle, SidebarNavItem } from "components.slint";
+import { ErrorToast, FontCatalogItem, PageTitle, SidebarNavItem } from "components.slint";
 import { AboutPage } from "pages/about.slint";
 import { AppearancePage } from "pages/appearance.slint";
 import { BehaviorPage } from "pages/behavior.slint";
 import { DiagnosticsPage } from "pages/diagnostics.slint";
 import { GeneralPage } from "pages/general.slint";
 import { MotionPage } from "pages/motion.slint";
+import { OpenSourceNoticesPage } from "pages/open-source.slint";
 import { SettingsStyle } from "styles.slint";
 import { WindowControls } from "window-controls.slint";
 export { FontCatalogItem } from "components.slint";
+export { FontManagerWindow } from "font-manager.slint";
 export { NoticeDialog } from "notice-dialog.slint";
+export { UpdateWindow } from "update-window.slint";
 
 export component SettingsWindow inherits Window {
     title: "Glide-Dock 设置";
@@ -38,7 +41,6 @@ export component SettingsWindow inherits Window {
     in property <string> update-cnb-status: "尚未检查";
     in property <string> update-github-status: "尚未检查";
     in property <string> update-last-check: "尚未检查";
-    in property <string> update-notes: "";
     in-out property <bool> update-check-on-startup: true;
     in-out property <int> update-check-interval-hours: 6;
     in-out property <bool> update-notify-popup: true;
@@ -54,40 +56,26 @@ export component SettingsWindow inherits Window {
     property <length> nav-item-height: root.short-window ? 34px : 40px;
     property <length> nav-spacing: root.short-window ? 4px : 6px;
     property <bool> page-entered: true;
-    property <string> page-title: ["常规", "外观", "行为", "动画", "诊断与维护", "关于 Glide-Dock"][root.page];
-    property <string> page-description: ["管理主题、字体、启动方式与配置偏好。", "调整 Dock 的尺寸、材质与屏幕位置。", "选择适合你的悬停与交互反馈。", "微调悬停与启动动效，改动实时同步至 Dock。", "查看运行指标，排查启动、拖放与权限问题。", "一个轻量、贴近 Windows 的桌面 Dock。"][root.page];
+    property <int> prev-page: 0;
+    property <int> nav-dir-x: 0;
+    property <int> nav-dir-y: 1;
+    property <string> page-title: ["常规", "外观", "行为", "动画", "诊断与维护", "关于"][root.page];
+    property <string> subpage-title: root.subpage == "open-source" ? "开源鸣谢" : "";
+    property <string> parent-crumb: root.subpage == "open-source" ? "关于" : "";
 
     in-out property <int> page: 0;
+    in-out property <string> subpage: "";
+    in-out property <string> installed-fonts-summary: "";
     in-out property <string> theme: "system";
     in-out property <string> accent: "blue";
     in-out property <string> layer: "desktop";
     in-out property <string> dock-font: "system";
     in-out property <string> dock-font-en: "system";
-    in-out property <[string]> dock-zh-labels: ["系统默认（Segoe UI / 微软雅黑）"];
-    in-out property <int> dock-zh-index: 0;
-    in-out property <[string]> dock-en-labels: ["系统默认（Segoe UI）"];
-    in-out property <int> dock-en-index: 0;
-    in-out property <string> font-id: "noto-sans-sc";
-    in-out property <string> font-en-id: "system";
+    in-out property <[string]> font-zh-labels: ["系统默认（Segoe UI / 微软雅黑）"];
+    in-out property <int> font-zh-index: 0;
+    in-out property <[string]> font-en-labels: ["系统默认（Segoe UI）"];
+    in-out property <int> font-en-index: 0;
     in-out property <string> font-family: "Segoe UI";
-    in-out property <[string]> settings-zh-labels: ["Windows 系统字体"];
-    in-out property <int> settings-zh-index: 0;
-    in-out property <[string]> settings-en-labels: ["Windows 系统字体"];
-    in-out property <int> settings-en-index: 0;
-    in-out property <[FontCatalogItem]> font-library-items: [];
-    in-out property <bool> font-manage-busy: false;
-    in-out property <string> font-manage-active-id: "";
-    in-out property <float> font-manage-progress: 0;
-    in-out property <string> font-manage-status: "";
-    in-out property <bool> font-manage-requires-uac: false;
-    in-out property <bool> font-manage-can-cancel: false;
-    in-out property <bool> font-catalog-loading: false;
-    in-out property <string> font-catalog-tag: "";
-    in-out property <string> font-catalog-source: "";
-    in-out property <string> font-catalog-error: "";
-    in-out property <int> font-selected-install-count: 0;
-    in-out property <int> font-selected-remove-count: 0;
-    in-out property <string> font-selected-install-size: "";
     in-out property <float> icon-size: 48;
     in-out property <float> spacing: 18;
     in-out property <float> dock-padding: 14;
@@ -110,14 +98,10 @@ export component SettingsWindow inherits Window {
     in-out property <bool> locked: false;
     in-out property <bool> toggle-hotkey-enabled: true;
     in-out property <string> toggle-hotkey-label: "Ctrl + Alt + D";
+    in-out property <string> toggle-hotkey-preview: "";
     in-out property <string> toggle-hotkey-status: "";
     in-out property <bool> toggle-hotkey-active: false;
     in-out property <bool> toggle-hotkey-recording: false;
-    in-out property <bool> pin-hotkey-enabled: false;
-    in-out property <string> pin-hotkey-label: "Ctrl + Alt + T";
-    in-out property <string> pin-hotkey-status: "";
-    in-out property <bool> pin-hotkey-active: false;
-    in-out property <bool> pin-hotkey-recording: false;
     in-out property <bool> motion-enabled: true;
     in-out property <bool> respect-reduced-motion: true;
     in-out property <string> hover-preset: "glide_zoom";
@@ -128,7 +112,7 @@ export component SettingsWindow inherits Window {
     in-out property <float> elasticity: 75;
     in-out property <bool> startup-enabled: false;
     in-out property <string> startup-mode: "task";
-    in-out property <string> status-message: "设置已连接到 Glide-Dock 主程序。";
+    in-out property <string> error-toast: "";
     in-out property <string> diag-version: "";
     in-out property <string> diag-pid: "";
     in-out property <string> diag-memory: "";
@@ -147,23 +131,14 @@ export component SettingsWindow inherits Window {
 
     callback settings-changed();
     callback action(string);
-    callback dock-zh-selected(int);
-    callback dock-en-selected(int);
-    callback settings-zh-selected(int);
-    callback settings-en-selected(int);
-    callback font-download(string);
-    callback font-remove(string);
-    callback font-refresh();
-    callback font-toggle-select(string);
-    callback font-batch-download();
-    callback font-batch-remove();
-    callback font-clear-selection();
-    callback font-cancel();
+    callback font-zh-selected(int);
+    callback font-en-selected(int);
+    callback open-font-manager();
+    callback open-update-window();
     callback update-config-changed();
     callback page-changed(int);
-    callback hotkey-recording-changed(string, bool);
-    callback hotkey-key-captured(string, string, bool, bool, bool, bool);
-    callback hotkey-preset-applied(string, string);
+    callback hotkey-recording-changed(bool);
+    callback hotkey-preset-applied(string);
 
     page-enter-timer := Timer {
         interval: 16ms;
@@ -174,12 +149,18 @@ export component SettingsWindow inherits Window {
         }
     }
 
-    init => { root.sync-palette(); }
-    changed dark-mode => { root.sync-palette(); }
-    changed accent => { root.sync-palette(); }
-    changed effective-animations => { root.sync-palette(); }
-    changed page => {
-        settings-scroll.content-y = 0px;
+    error-toast-timer := Timer {
+        interval: 4500ms;
+        running: false;
+        triggered => {
+            self.running = false;
+            root.error-toast = "";
+        }
+    }
+
+    function trigger-page-transition(dx: int, dy: int) {
+        root.nav-dir-x = dx;
+        root.nav-dir-y = dy;
         if (SettingsStyle.animations-enabled) {
             root.page-entered = false;
             page-enter-timer.running = true;
@@ -187,6 +168,34 @@ export component SettingsWindow inherits Window {
         } else {
             root.page-entered = true;
         }
+    }
+
+    init => {
+        root.sync-palette();
+        SettingsStyle.window-height = root.height;
+    }
+    changed height => { SettingsStyle.window-height = root.height; }
+    changed dark-mode => { root.sync-palette(); }
+    changed accent => { root.sync-palette(); }
+    changed effective-animations => { root.sync-palette(); }
+    changed error-toast => {
+        if (root.error-toast != "") {
+            error-toast-timer.running = true;
+            error-toast-timer.restart();
+        } else {
+            error-toast-timer.running = false;
+        }
+    }
+    changed subpage => {
+        settings-scroll.content-y = 0px;
+        root.trigger-page-transition(root.subpage != "" ? 1 : -1, 0);
+        root.page-changed(root.page);
+    }
+    changed page => {
+        let dir = root.page >= root.prev-page ? 1 : -1;
+        root.prev-page = root.page;
+        settings-scroll.content-y = 0px;
+        root.trigger-page-transition(0, dir);
         if (root.page == 4) {
             root.action("refresh-diagnostics");
         }
@@ -305,7 +314,10 @@ export component SettingsWindow inherits Window {
                                     label: nav.label;
                                     icon-id: nav.icon;
                                     active: root.page == index;
-                                    clicked => { root.page = index; }
+                                    clicked => {
+                                        root.subpage = "";
+                                        root.page = index;
+                                    }
                                 }
                             }
 
@@ -326,12 +338,6 @@ export component SettingsWindow inherits Window {
                             padding-left: 8px;
                             padding-right: 6px;
                             spacing: 3px;
-                            if !root.short-window: Text {
-                                text: "改动自动保存并应用";
-                                color: SettingsStyle.muted;
-                                font-size: 11px;
-                                wrap: word-wrap;
-                            }
                             Text {
                                 text: "v" + root.app-version;
                                 color: SettingsStyle.muted;
@@ -357,15 +363,86 @@ export component SettingsWindow inherits Window {
                                 width: root.column-width;
                                 height: header-box.preferred-height;
                                 background: transparent;
+                                clip: true;
                                 header-box := VerticalLayout {
                                     x: 0px;
+                                    y: 0px;
                                     width: parent.width;
-                                    y: root.page-entered ? 0px : 6px;
-                                    opacity: root.page-entered ? 1.0 : 0.25;
-                                    spacing: 5px;
-                                    animate y, opacity { duration: SettingsStyle.nav-duration; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
-                                    PageTitle { text: root.page-title; }
-                                    BodyText { text: root.page-description; }
+                                    opacity: 1.0;
+                                    spacing: 6px;
+                                    states [
+                                        entering when !root.page-entered : {
+                                            x: root.nav-dir-x * 16px;
+                                            y: root.nav-dir-y * 10px;
+                                            opacity: 0.0;
+                                            out {
+                                                animate x, y { duration: SettingsStyle.nav-duration; easing: cubic-bezier(0.16, 1.0, 0.3, 1.0); }
+                                                animate opacity { duration: SettingsStyle.color-duration; easing: ease-out; }
+                                            }
+                                        }
+                                    ]
+
+                                    if root.subpage != "": HorizontalLayout {
+                                        spacing: 8px;
+                                        alignment: start;
+                                        Rectangle {
+                                            width: 28px;
+                                            height: 28px;
+                                            border-radius: SettingsStyle.pill-radius;
+                                            background: back-touch.pressed ? SettingsStyle.nav-pressed : back-touch.has-hover ? SettingsStyle.nav-hover : transparent;
+                                            Path {
+                                                width: 14px;
+                                                height: 14px;
+                                                x: 7px;
+                                                y: 7px;
+                                                viewbox-width: 14;
+                                                viewbox-height: 14;
+                                                fill: transparent;
+                                                stroke: SettingsStyle.text;
+                                                stroke-width: 1.6px;
+                                                commands: "M 9 2.5 L 4.5 7 L 9 11.5";
+                                            }
+                                            back-touch := TouchArea {
+                                                mouse-cursor: pointer;
+                                                clicked => { root.subpage = ""; }
+                                            }
+                                        }
+                                        Rectangle {
+                                            height: 28px;
+                                            width: crumb-parent.preferred-width + 8px;
+                                            border-radius: SettingsStyle.pill-radius;
+                                            background: crumb-touch.has-hover ? SettingsStyle.nav-hover : transparent;
+                                            crumb-parent := Text {
+                                                text: root.parent-crumb;
+                                                color: SettingsStyle.muted;
+                                                font-size: 13px;
+                                                font-weight: 500;
+                                                horizontal-alignment: center;
+                                                vertical-alignment: center;
+                                            }
+                                            crumb-touch := TouchArea {
+                                                mouse-cursor: pointer;
+                                                clicked => { root.subpage = ""; }
+                                            }
+                                        }
+                                        Text {
+                                            text: "/";
+                                            color: SettingsStyle.muted;
+                                            font-size: 13px;
+                                            vertical-alignment: center;
+                                        }
+                                        Text {
+                                            text: root.subpage-title;
+                                            color: SettingsStyle.text;
+                                            font-size: 13px;
+                                            font-weight: 600;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+
+                                    PageTitle {
+                                        text: root.subpage != "" ? root.subpage-title : root.page-title;
+                                    }
                                 }
                             }
                             Rectangle { horizontal-stretch: 1; min-width: root.outer-pad; background: transparent; }
@@ -373,195 +450,166 @@ export component SettingsWindow inherits Window {
 
                         Rectangle { height: 14px; background: transparent; }
 
-                        settings-scroll := ScrollView {
+                        Rectangle {
                             vertical-stretch: 1;
-                            horizontal-scrollbar-policy: always-off;
-                            content-width: self.width;
-                            VerticalLayout {
-                                padding-top: root.page-entered ? 0px : 10px;
-                                padding-bottom: 20px;
-                                animate padding-top { duration: SettingsStyle.nav-duration; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
+                            background: transparent;
+                            clip: true;
 
-                                HorizontalLayout {
-                                    Rectangle { horizontal-stretch: 1; min-width: root.outer-pad; background: transparent; }
-                                    VerticalLayout {
-                                        width: min(max(0px, settings-scroll.visible-width - root.outer-pad * 2), root.column-width);
-                                        spacing: 10px;
-
-                                        if root.page == 0: GeneralPage {
-                                            theme <=> root.theme;
-                                            dock-zh-labels <=> root.dock-zh-labels;
-                                            dock-zh-index <=> root.dock-zh-index;
-                                            dock-en-labels <=> root.dock-en-labels;
-                                            dock-en-index <=> root.dock-en-index;
-                                            settings-zh-labels <=> root.settings-zh-labels;
-                                            settings-zh-index <=> root.settings-zh-index;
-                                            settings-en-labels <=> root.settings-en-labels;
-                                            settings-en-index <=> root.settings-en-index;
-                                            font-library-items: root.font-library-items;
-                                            font-manage-busy: root.font-manage-busy;
-                                            font-manage-active-id: root.font-manage-active-id;
-                                            font-manage-progress: root.font-manage-progress;
-                                            font-manage-status: root.font-manage-status;
-                                            font-manage-requires-uac: root.font-manage-requires-uac;
-                                            font-manage-can-cancel: root.font-manage-can-cancel;
-                                            font-catalog-loading: root.font-catalog-loading;
-                                            font-catalog-tag: root.font-catalog-tag;
-                                            font-catalog-source: root.font-catalog-source;
-                                            font-catalog-error: root.font-catalog-error;
-                                            font-selected-install-count: root.font-selected-install-count;
-                                            font-selected-remove-count: root.font-selected-remove-count;
-                                            font-selected-install-size: root.font-selected-install-size;
-                                            startup-enabled <=> root.startup-enabled;
-                                            startup-mode <=> root.startup-mode;
-                                            layer <=> root.layer;
-                                            settings-changed => { root.settings-changed(); }
-                                            action(cmd) => { root.action(cmd); }
-                                            dock-zh-selected(idx) => { root.dock-zh-selected(idx); }
-                                            dock-en-selected(idx) => { root.dock-en-selected(idx); }
-                                            settings-zh-selected(idx) => { root.settings-zh-selected(idx); }
-                                            settings-en-selected(idx) => { root.settings-en-selected(idx); }
-                                            font-download(id) => { root.font-download(id); }
-                                            font-remove(id) => { root.font-remove(id); }
-                                            font-refresh => { root.font-refresh(); }
-                                            font-toggle-select(id) => { root.font-toggle-select(id); }
-                                            font-batch-download => { root.font-batch-download(); }
-                                            font-batch-remove => { root.font-batch-remove(); }
-                                            font-clear-selection => { root.font-clear-selection(); }
-                                            font-cancel => { root.font-cancel(); }
-                                        }
-                                        if root.page == 1: AppearancePage {
-                                            accent <=> root.accent;
-                                            frosted-glass <=> root.frosted-glass;
-                                            dock-opacity <=> root.dock-opacity;
-                                            gpu-acceleration <=> root.gpu-acceleration;
-                                            icon-size <=> root.icon-size;
-                                            spacing-val <=> root.spacing;
-                                            dock-padding <=> root.dock-padding;
-                                            corner-radius <=> root.corner-radius;
-                                            edge-margin <=> root.edge-margin;
-                                            monitor-offset <=> root.monitor-offset;
-                                            settings-changed => { root.settings-changed(); }
-                                        }
-                                        if root.page == 2: BehaviorPage {
-                                            magnification <=> root.magnification;
-                                            focus-running-window <=> root.focus-running-window;
-                                            launch-animation <=> root.launch-animation;
-                                            show-tooltips <=> root.show-tooltips;
-                                            show-running-indicator <=> root.show-running-indicator;
-                                            auto-hide <=> root.auto-hide;
-                                            auto-hide-mode <=> root.auto-hide-mode;
-                                            auto-hide-delay-ms <=> root.auto-hide-delay-ms;
-                                            edge-reveal <=> root.edge-reveal;
-                                            yield-to-fullscreen <=> root.yield-to-fullscreen;
-                                            locked <=> root.locked;
-                                            toggle-hotkey-enabled <=> root.toggle-hotkey-enabled;
-                                            toggle-hotkey-label <=> root.toggle-hotkey-label;
-                                            toggle-hotkey-status: root.toggle-hotkey-status;
-                                            toggle-hotkey-active: root.toggle-hotkey-active;
-                                            toggle-hotkey-recording <=> root.toggle-hotkey-recording;
-                                            pin-hotkey-enabled <=> root.pin-hotkey-enabled;
-                                            pin-hotkey-label <=> root.pin-hotkey-label;
-                                            pin-hotkey-status: root.pin-hotkey-status;
-                                            pin-hotkey-active: root.pin-hotkey-active;
-                                            pin-hotkey-recording <=> root.pin-hotkey-recording;
-                                            settings-changed => { root.settings-changed(); }
-                                            hotkey-recording-changed(kind, active) => { root.hotkey-recording-changed(kind, active); }
-                                            hotkey-key-captured(kind, text, ctrl, alt, shift, win) => { root.hotkey-key-captured(kind, text, ctrl, alt, shift, win); }
-                                            hotkey-preset-applied(kind, preset) => { root.hotkey-preset-applied(kind, preset); }
-                                        }
-                                        if root.page == 3: MotionPage {
-                                            motion-enabled <=> root.motion-enabled;
-                                            respect-reduced-motion <=> root.respect-reduced-motion;
-                                            hover-preset <=> root.hover-preset;
-                                            launch-preset <=> root.launch-preset;
-                                            max-scale <=> root.max-scale;
-                                            hover-ms <=> root.hover-ms;
-                                            elasticity <=> root.elasticity;
-                                            range-slots <=> root.range-slots;
-                                            magnification: root.magnification;
-                                            launch-animation: root.launch-animation;
-                                            settings-changed => { root.settings-changed(); }
-                                            action(cmd) => { root.action(cmd); }
-                                        }
-                                        if root.page == 4: DiagnosticsPage {
-                                            app-version: root.app-version;
-                                            diag-version: root.diag-version;
-                                            diag-pid: root.diag-pid;
-                                            diag-memory: root.diag-memory;
-                                            diag-privilege: root.diag-privilege;
-                                            diag-uac: root.diag-uac;
-                                            diag-guard: root.diag-guard;
-                                            diag-explorer-pid: root.diag-explorer-pid;
-                                            diag-startup: root.diag-startup;
-                                            diag-compatibility: root.diag-compatibility;
-                                            diag-dock-zh-font: root.diag-dock-zh-font;
-                                            diag-dock-en-font: root.diag-dock-en-font;
-                                            diag-exe-path: root.diag-exe-path;
-                                            diag-config-path: root.diag-config-path;
-                                            diag-log-dir: root.diag-log-dir;
-                                            diag-shortcut: root.diag-shortcut;
-                                            action(cmd) => { root.action(cmd); }
-                                        }
-                                        if root.page == 5: AboutPage {
-                                            app-version: root.app-version;
-                                            update-managed: root.update-managed;
-                                            update-checking: root.update-checking;
-                                            update-downloading: root.update-downloading;
-                                            update-ready: root.update-ready;
-                                            update-launching: root.update-launching;
-                                            update-progress: root.update-progress;
-                                            update-message: root.update-message;
-                                            update-version: root.update-version;
-                                            update-source: root.update-source;
-                                            update-cnb-status: root.update-cnb-status;
-                                            update-github-status: root.update-github-status;
-                                            update-last-check: root.update-last-check;
-                                            update-notes: root.update-notes;
-                                            update-check-on-startup <=> root.update-check-on-startup;
-                                            update-check-interval-hours <=> root.update-check-interval-hours;
-                                            update-notify-popup <=> root.update-notify-popup;
-                                            update-route-mode <=> root.update-route-mode;
-                                            action(cmd) => { root.action(cmd); }
-                                            update-config-changed => { root.update-config-changed(); }
-                                        }
-                                    }
-                                    Rectangle { horizontal-stretch: 1; min-width: root.outer-pad; background: transparent; }
-                                }
-                            }
-                        }
-                    }
-                    Rectangle { height: 1px; background: SettingsStyle.line; animate background { duration: SettingsStyle.color-duration; easing: ease-out; } }
-                    Rectangle {
-                        height: 36px;
-                        background: SettingsStyle.canvas;
-                        animate background { duration: SettingsStyle.color-duration; easing: ease-out; }
-                        HorizontalLayout {
-                            Rectangle { horizontal-stretch: 1; min-width: root.outer-pad; background: transparent; }
-                            HorizontalLayout {
-                                width: root.column-width;
-                                spacing: 8px;
+                            settings-scroll := ScrollView {
+                                width: 100%;
+                                height: 100%;
+                                horizontal-scrollbar-policy: always-off;
+                                content-width: self.width;
                                 VerticalLayout {
-                                    alignment: center;
-                                    horizontal-stretch: 0;
-                                    Rectangle {
-                                        width: 7px;
-                                        height: 7px;
-                                        border-radius: 3.5px;
-                                        background: SettingsStyle.success-fg;
+                                    padding-bottom: 24px;
+
+                                    HorizontalLayout {
+                                        Rectangle { horizontal-stretch: 1; min-width: root.outer-pad; background: transparent; }
+                                        Rectangle {
+                                            width: min(max(0px, settings-scroll.visible-width - root.outer-pad * 2), root.column-width);
+                                            height: page-content.preferred-height;
+                                            background: transparent;
+
+                                            page-content := VerticalLayout {
+                                                x: 0px;
+                                                y: 0px;
+                                                width: parent.width;
+                                                opacity: 1.0;
+                                                spacing: 10px;
+                                                states [
+                                                    entering when !root.page-entered : {
+                                                        x: root.nav-dir-x * 24px;
+                                                        y: root.nav-dir-y * 16px;
+                                                        opacity: 0.0;
+                                                        out {
+                                                            animate x, y { duration: SettingsStyle.nav-duration; easing: cubic-bezier(0.16, 1.0, 0.3, 1.0); }
+                                                            animate opacity { duration: SettingsStyle.color-duration; easing: ease-out; }
+                                                        }
+                                                    }
+                                                ]
+
+                                                if root.page == 0: GeneralPage {
+                                                    theme <=> root.theme;
+                                                    font-zh-labels <=> root.font-zh-labels;
+                                                    font-zh-index: root.font-zh-index;
+                                                    font-en-labels <=> root.font-en-labels;
+                                                    font-en-index: root.font-en-index;
+                                                    installed-fonts-summary: root.installed-fonts-summary;
+                                                    startup-enabled <=> root.startup-enabled;
+                                                    startup-mode <=> root.startup-mode;
+                                                    settings-changed => { root.settings-changed(); }
+                                                    action(cmd) => { root.action(cmd); }
+                                                    font-zh-selected(idx) => { root.font-zh-selected(idx); }
+                                                    font-en-selected(idx) => { root.font-en-selected(idx); }
+                                                    open-font-manager => { root.open-font-manager(); }
+                                                }
+                                                if root.page == 1: AppearancePage {
+                                                    accent <=> root.accent;
+                                                    frosted-glass <=> root.frosted-glass;
+                                                    dock-opacity <=> root.dock-opacity;
+                                                    gpu-acceleration <=> root.gpu-acceleration;
+                                                    icon-size <=> root.icon-size;
+                                                    spacing-val <=> root.spacing;
+                                                    dock-padding <=> root.dock-padding;
+                                                    corner-radius <=> root.corner-radius;
+                                                    edge-margin <=> root.edge-margin;
+                                                    monitor-offset <=> root.monitor-offset;
+                                                    settings-changed => { root.settings-changed(); }
+                                                }
+                                                if root.page == 2: BehaviorPage {
+                                                    layer <=> root.layer;
+                                                    magnification <=> root.magnification;
+                                                    focus-running-window <=> root.focus-running-window;
+                                                    launch-animation <=> root.launch-animation;
+                                                    show-tooltips <=> root.show-tooltips;
+                                                    show-running-indicator <=> root.show-running-indicator;
+                                                    auto-hide <=> root.auto-hide;
+                                                    auto-hide-mode <=> root.auto-hide-mode;
+                                                    auto-hide-delay-ms <=> root.auto-hide-delay-ms;
+                                                    edge-reveal <=> root.edge-reveal;
+                                                    yield-to-fullscreen <=> root.yield-to-fullscreen;
+                                                    locked <=> root.locked;
+                                                    toggle-hotkey-enabled <=> root.toggle-hotkey-enabled;
+                                                    toggle-hotkey-label <=> root.toggle-hotkey-label;
+                                                    toggle-hotkey-preview: root.toggle-hotkey-preview;
+                                                    toggle-hotkey-status: root.toggle-hotkey-status;
+                                                    toggle-hotkey-active: root.toggle-hotkey-active;
+                                                    toggle-hotkey-recording <=> root.toggle-hotkey-recording;
+                                                    settings-changed => { root.settings-changed(); }
+                                                    hotkey-recording-changed(active) => { root.hotkey-recording-changed(active); }
+                                                    hotkey-preset-applied(preset) => { root.hotkey-preset-applied(preset); }
+                                                }
+                                                if root.page == 3: MotionPage {
+                                                    motion-enabled <=> root.motion-enabled;
+                                                    respect-reduced-motion <=> root.respect-reduced-motion;
+                                                    hover-preset <=> root.hover-preset;
+                                                    launch-preset <=> root.launch-preset;
+                                                    max-scale <=> root.max-scale;
+                                                    hover-ms <=> root.hover-ms;
+                                                    elasticity <=> root.elasticity;
+                                                    range-slots <=> root.range-slots;
+                                                    magnification: root.magnification;
+                                                    launch-animation: root.launch-animation;
+                                                    settings-changed => { root.settings-changed(); }
+                                                    action(cmd) => { root.action(cmd); }
+                                                }
+                                                if root.page == 4: DiagnosticsPage {
+                                                    app-version: root.app-version;
+                                                    diag-version: root.diag-version;
+                                                    diag-pid: root.diag-pid;
+                                                    diag-memory: root.diag-memory;
+                                                    diag-privilege: root.diag-privilege;
+                                                    diag-uac: root.diag-uac;
+                                                    diag-guard: root.diag-guard;
+                                                    diag-explorer-pid: root.diag-explorer-pid;
+                                                    diag-startup: root.diag-startup;
+                                                    diag-compatibility: root.diag-compatibility;
+                                                    diag-dock-zh-font: root.diag-dock-zh-font;
+                                                    diag-dock-en-font: root.diag-dock-en-font;
+                                                    diag-exe-path: root.diag-exe-path;
+                                                    diag-config-path: root.diag-config-path;
+                                                    diag-log-dir: root.diag-log-dir;
+                                                    diag-shortcut: root.diag-shortcut;
+                                                    action(cmd) => { root.action(cmd); }
+                                                }
+                                                if root.page == 5 && root.subpage == "": AboutPage {
+                                                    app-version: root.app-version;
+                                                    update-managed: root.update-managed;
+                                                    update-checking: root.update-checking;
+                                                    update-downloading: root.update-downloading;
+                                                    update-ready: root.update-ready;
+                                                    update-launching: root.update-launching;
+                                                    update-progress: root.update-progress;
+                                                    update-message: root.update-message;
+                                                    update-version: root.update-version;
+                                                    update-source: root.update-source;
+                                                    update-cnb-status: root.update-cnb-status;
+                                                    update-github-status: root.update-github-status;
+                                                    update-last-check: root.update-last-check;
+                                                    update-check-on-startup <=> root.update-check-on-startup;
+                                                    update-check-interval-hours <=> root.update-check-interval-hours;
+                                                    update-notify-popup <=> root.update-notify-popup;
+                                                    update-route-mode <=> root.update-route-mode;
+                                                    action(cmd) => { root.action(cmd); }
+                                                    update-config-changed => { root.update-config-changed(); }
+                                                    open-subpage(name) => { root.subpage = name; }
+                                                    open-update-window => { root.open-update-window(); }
+                                                }
+                                                if root.page == 5 && root.subpage == "open-source": OpenSourceNoticesPage { }
+                                            }
+                                        }
+                                        Rectangle { horizontal-stretch: 1; min-width: root.outer-pad; background: transparent; }
                                     }
                                 }
-                                Text {
-                                    horizontal-stretch: 1;
-                                    min-width: 0px;
-                                    text: root.status-message;
-                                    color: SettingsStyle.muted;
-                                    font-size: 12px;
-                                    vertical-alignment: center;
-                                    overflow: elide;
-                                }
                             }
-                            Rectangle { horizontal-stretch: 1; min-width: root.outer-pad; background: transparent; }
+
+                            if root.error-toast != "" : ErrorToast {
+                                x: (parent.width - self.width) / 2;
+                                y: parent.height - self.height - 16px;
+                                width: min(520px, root.column-width);
+                                message: root.error-toast;
+                                dismissed => { root.error-toast = ""; }
+                            }
                         }
                     }
                 }

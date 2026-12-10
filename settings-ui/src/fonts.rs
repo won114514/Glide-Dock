@@ -2,7 +2,6 @@
 
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
-use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 
 use dock_core::LockRecover;
@@ -10,11 +9,11 @@ use dock_core::fonts::{
     FOLLOW_ZH_FONT_ID, FontCatalogEntry, SYSTEM_FONT_ID, format_byte_size, normalize_en_font_id,
     normalize_font_id,
 };
-use dock_core::settings_ipc::{SettingsCommand, SettingsFontManageView};
+use dock_core::settings_ipc::SettingsFontManageView;
 use dock_platform_windows::fonts::{find_font_by_id, resolve_font_files};
 use slint::ComponentHandle;
 
-use crate::{FontCatalogItem, NoticeDialog, SettingsWindow};
+use crate::{FontCatalogItem, FontManagerWindow, NoticeDialog, SettingsWindow};
 
 pub(crate) struct FontCatalogLists {
     zh_ids: Vec<String>,
@@ -89,6 +88,15 @@ impl FontCatalogLists {
             .get(index.max(0) as usize)
             .map(String::as_str)
             .unwrap_or(FOLLOW_ZH_FONT_ID)
+    }
+}
+
+pub(crate) fn installed_fonts_summary(catalog: &[FontCatalogEntry]) -> String {
+    let installed_count = catalog.iter().filter(|entry| entry.installed).count();
+    if installed_count == 0 {
+        "未安装扩展字体".to_string()
+    } else {
+        format!("已安装 {installed_count} 套")
     }
 }
 
@@ -245,24 +253,23 @@ impl FontManager {
     }
 }
 
-pub(crate) fn apply_font_catalog_to_window(
+pub(crate) fn apply_font_pickers_to_settings_window(
     window: &SettingsWindow,
     catalog: &[FontCatalogEntry],
     lists: &FontCatalogLists,
 ) {
-    apply_font_catalog_to_window_with_selection(window, catalog, lists, &HashSet::new());
+    window.set_font_zh_labels(lists.zh_model());
+    window.set_font_en_labels(lists.en_model());
+    window.set_font_zh_index(lists.zh_index(window.get_dock_font().as_str()));
+    window.set_font_en_index(lists.en_index(window.get_dock_font_en().as_str()));
+    window.set_installed_fonts_summary(installed_fonts_summary(catalog).into());
 }
 
-pub(crate) fn apply_font_catalog_to_window_with_selection(
-    window: &SettingsWindow,
+pub(crate) fn apply_font_catalog_to_font_manager(
+    window: &FontManagerWindow,
     catalog: &[FontCatalogEntry],
-    lists: &FontCatalogLists,
     selected_ids: &HashSet<String>,
 ) {
-    window.set_dock_zh_labels(lists.zh_model());
-    window.set_dock_en_labels(lists.en_model());
-    window.set_settings_zh_labels(lists.zh_model());
-    window.set_settings_en_labels(lists.en_model());
     let mut selected_install_count = 0i32;
     let mut selected_remove_count = 0i32;
     let mut selected_install_bytes = 0u64;
@@ -284,51 +291,71 @@ pub(crate) fn apply_font_catalog_to_window_with_selection(
             } else {
                 entry.archive_bytes
             };
+            let detail = if entry.local {
+                let files_text = if entry.files.len() <= 2 {
+                    entry.files.join(", ")
+                } else {
+                    format!("{} 个字体文件", entry.files.len())
+                };
+                if files_text.is_empty() {
+                    "本地字体文件".to_string()
+                } else {
+                    format!("本地 · {files_text}")
+                }
+            } else if entry.installed {
+                format!("云端字体包 · {} 个文件", entry.files.len().max(1))
+            } else if entry.license.is_empty() {
+                "云端可下载".to_string()
+            } else {
+                entry.license.clone()
+            };
             FontCatalogItem {
                 id: entry.id.clone().into(),
                 name: entry.name.clone().into(),
                 badge: entry.language.badge().into(),
                 size_text: format_byte_size(size_bytes).into(),
                 installed: entry.installed,
+                local: entry.local,
+                detail: detail.into(),
                 selected,
             }
         })
         .collect();
-    window.set_font_library_items(Rc::new(slint::VecModel::from(rows)).into());
-    window.set_font_selected_install_count(selected_install_count);
-    window.set_font_selected_remove_count(selected_remove_count);
-    window.set_font_selected_install_size(format_byte_size(selected_install_bytes).into());
-    window.set_dock_zh_index(lists.zh_index(window.get_dock_font().as_str()));
-    window.set_dock_en_index(lists.en_index(window.get_dock_font_en().as_str()));
-    window.set_settings_zh_index(lists.zh_index(window.get_font_id().as_str()));
-    window.set_settings_en_index(lists.en_index(window.get_font_en_id().as_str()));
+    window.set_items(Rc::new(slint::VecModel::from(rows)).into());
+    window.set_selected_install_count(selected_install_count);
+    window.set_selected_remove_count(selected_remove_count);
+    window.set_selected_install_size(format_byte_size(selected_install_bytes).into());
 }
 
-pub(crate) fn apply_font_manage_view(window: &SettingsWindow, view: &SettingsFontManageView) {
-    window.set_font_manage_busy(view.busy);
-    window.set_font_manage_active_id(view.active_id.clone().into());
-    window.set_font_manage_progress(view.progress as f32 / 100.0);
-    window.set_font_manage_status(view.status.clone().into());
-    window.set_font_manage_requires_uac(view.requires_uac);
-    window.set_font_manage_can_cancel(view.can_cancel);
-    window.set_font_catalog_loading(view.catalog_loading);
-    window.set_font_catalog_tag(view.catalog_tag.clone().into());
-    window.set_font_catalog_source(view.catalog_source.clone().into());
-    window.set_font_catalog_error(view.catalog_error.clone().into());
+pub(crate) fn apply_font_manage_view_to_font_manager(
+    window: &FontManagerWindow,
+    view: &SettingsFontManageView,
+    surface_errors: bool,
+) {
+    window.set_busy(view.busy);
+    window.set_active_id(view.active_id.clone().into());
+    window.set_progress(view.progress as f32 / 100.0);
+    window.set_status(view.status.clone().into());
+    window.set_requires_uac(view.requires_uac);
+    window.set_can_cancel(view.can_cancel);
+    window.set_catalog_loading(view.catalog_loading);
+    window.set_catalog_tag(view.catalog_tag.clone().into());
+    window.set_catalog_source(view.catalog_source.clone().into());
+    window.set_catalog_error(view.catalog_error.clone().into());
+    if surface_errors {
+        if !view.error.is_empty() {
+            window.set_error_toast(view.error.clone().into());
+        } else if !view.catalog_error.is_empty() && !view.catalog_loading {
+            window.set_error_toast(format!("获取云端目录失败：{}", view.catalog_error).into());
+        }
+    }
 }
 
-pub(crate) fn apply_settings_ui_font_props(
+pub(crate) fn apply_settings_font_family(
     window: &SettingsWindow,
-    font_id: &str,
-    font_en_id: &str,
     font_family: &str,
-    lists: &FontCatalogLists,
     nudge_relayout: bool,
 ) {
-    window.set_font_id(font_id.into());
-    window.set_font_en_id(font_en_id.into());
-    window.set_settings_zh_index(lists.zh_index(font_id));
-    window.set_settings_en_index(lists.en_index(font_en_id));
     if nudge_relayout {
         window.set_font_family("".into());
         let weak = window.as_weak();
@@ -360,31 +387,4 @@ pub(crate) fn apply_notice_font_family(
     } else {
         dialog.set_font_family(font_family.into());
     }
-}
-
-pub(crate) fn apply_settings_font_selection(
-    window: &SettingsWindow,
-    req_zh: &str,
-    req_en: &str,
-    lists: &FontCatalogLists,
-    manager: &FontManager,
-    commands: &Sender<SettingsCommand>,
-) {
-    let prev_family = window.get_font_family().to_string();
-    let resolved = manager.apply_pair(req_zh, req_en);
-    let nudge = resolved.fallback_changed && resolved.primary_family == prev_family;
-    apply_settings_ui_font_props(
-        window,
-        &resolved.zh_id,
-        &resolved.en_id,
-        &resolved.primary_family,
-        lists,
-        nudge,
-    );
-    crate::apply_ui_font_state(&resolved, nudge);
-    window.set_status_message("已保存设置窗口字体设置。".into());
-    let _ = commands.send(SettingsCommand::SetFonts {
-        zh_id: resolved.zh_id,
-        en_id: resolved.en_id,
-    });
 }

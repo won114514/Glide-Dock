@@ -3,7 +3,7 @@
 除 `13`/`14`/`25`/`26`/`27` 实机/浏览器截图外：
 
 - Dock 与动效预览图由 `glide-dock --render-preview` 驱动与实时 Dock 相同的 `DockGeometry::with_items`、`MotionEngine`、`DockScene`、`Renderer`、`DockPresenter`、`GlassBackdrop`（`Windows.UI.Composition` `HostBackdropBrush`）与 Windows DirectWrite 字体后端以 **2.0× HiDPI** 生成（在活动桌面会话中直接经实机 DWM 窗口栈捕获；无可用交互桌面截屏权限时自动退化为与 `glass.rs` 同参数的无边框、无阴影、无高光离屏毛玻璃合成），并叠加 Windows 11 Bloom 实景暗/亮双色壁纸。
-- 设置中心预览图（`11`/`12`/`30`–`33`）由 `glide-settings --render-preview` 通过 Slint 内置 `MinimalSoftwareWindow` 以 **1.5× HiDPI（`1470×1080`）** 实时渲染当前全部 6 个设置页面。
+- 设置中心预览图（`11`/`12`/`30`–`37`）由 `glide-settings --render-preview` 通过 Slint 内置 `MinimalSoftwareWindow` 以 **1.5× HiDPI** 实时渲染当前全部 6 个设置页面、开源许可子页、字体资源管理器及独立更新窗口。
 
 - **桌面主展示图尺寸**：`1600×720`（2.0× HiDPI，启用毛玻璃时锁定固定尺寸 `dock_base`，仅放大图标自然探出顶边，无外扩方形 hover 框）
 - **动效画廊尺寸**：`1600×460`（2.0× HiDPI，左上角附带极简毛玻璃预设徽章）
@@ -22,7 +22,7 @@ cargo run --locked -p glide-dock -- --render-preview preview --preview-icons sho
 cargo run --locked -p glide-dock -- --render-preview preview --preview-icons system
 ```
 
-重新生成设置中心全部 6 个页面预览图：
+重新生成设置中心、字体资源管理器与更新窗口预览图：
 
 ```powershell
 cargo run --locked -p glide-settings -- --render-preview preview
@@ -69,6 +69,10 @@ cargo run --release -p glide-dock -- --settings
 | `31-settings-motion-dark.png` | Slint 设置中心 · 深色 · 动画页（6 套悬停预设、4 套启动预设与弹性/范围参数） |
 | `32-settings-diagnostics-dark.png` | Slint 设置中心 · 深色 · 诊断与维护页（实时进程内存、完整性、UAC/字体与路径状态） |
 | `33-settings-about-light.png` | Slint 设置中心 · 浅色 · 关于页（CNB/GitHub 双源更新智能路由与检查偏好） |
+| `34-font-manager-light.png` | Slint 字体资源管理器 · 浅色（云端目录筛选、批量管理与本地字体导入） |
+| `35-settings-open-source-light.png` | Slint 设置中心 · 浅色 · 开源许可与声明子页（Rust / 前端 / SIL OFL 1.1 字体分类清单） |
+| `36-update-available-light.png` | Slint 独立更新窗口 · 浅色 · 发现新版本（更新说明展示与按需下载确认） |
+| `37-update-ready-dark.png` | Slint 独立更新窗口 · 深色 · 新版本已就绪（SHA-256 校验完成并可一键安装） |
 
 评审重点：
 

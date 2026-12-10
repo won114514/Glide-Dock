@@ -4,6 +4,8 @@
 //! `MinimalSoftwareWindow` so documentation and `README.md` screenshots always
 //! match the current UI layout, tokens, and version.
 
+use std::cell::RefCell;
+use std::collections::HashSet;
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -20,25 +22,32 @@ use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferTyp
 use slint::platform::{Platform, WindowAdapter, WindowEvent};
 use slint::{ComponentHandle, PhysicalSize, Rgb8Pixel, SharedPixelBuffer};
 
-use crate::SettingsWindow;
 use crate::fonts::{
-    FontCatalogLists, FontManager, apply_font_catalog_to_window, apply_font_manage_view,
-    apply_settings_ui_font_props,
+    FontCatalogLists, FontManager, apply_font_catalog_to_font_manager,
+    apply_font_manage_view_to_font_manager, apply_font_pickers_to_settings_window,
+    apply_settings_font_family,
 };
 use crate::settings_window::{apply_diagnostics_view, apply_update_view, populate_values};
+use crate::update_window::apply_update_window_view;
+use crate::{FontManagerWindow, SettingsWindow, UpdateWindow};
 
 const PREVIEW_SCALE_FACTOR: f32 = 1.5;
 const PREVIEW_LOGICAL_W: f32 = 980.0;
 const PREVIEW_LOGICAL_H: f32 = 720.0;
 
+thread_local! {
+    static LAST_PREVIEW_ADAPTER: RefCell<Option<Rc<MinimalSoftwareWindow>>> = const { RefCell::new(None) };
+}
+
 struct PreviewPlatform {
-    window: Rc<MinimalSoftwareWindow>,
     elapsed_ms: Arc<AtomicU64>,
 }
 
 impl Platform for PreviewPlatform {
     fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, slint::PlatformError> {
-        Ok(self.window.clone())
+        let msw = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+        LAST_PREVIEW_ADAPTER.with(|slot| *slot.borrow_mut() = Some(msw.clone()));
+        Ok(msw)
     }
 
     fn duration_since_start(&self) -> Duration {
@@ -49,23 +58,31 @@ impl Platform for PreviewPlatform {
 struct PreviewShotSpec<'a> {
     filename: &'a str,
     page: i32,
+    subpage: &'a str,
     theme: &'a str,
     system_dark: bool,
     accent: &'a str,
 }
 
-/// Renders all `SettingsWindow` page screenshots into `directory`.
+/// Renders all `SettingsWindow` page screenshots and the `FontManagerWindow` popup into `directory`.
 pub(crate) fn render_settings_previews(directory: &Path) -> Result<(), Box<dyn std::error::Error>> {
     std::fs::create_dir_all(directory)?;
 
-    let msw = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
     let elapsed_ms = Arc::new(AtomicU64::new(0));
     slint::platform::set_platform(Box::new(PreviewPlatform {
-        window: msw.clone(),
         elapsed_ms: Arc::clone(&elapsed_ms),
     }))
     .map_err(|error| format!("failed to install Slint software platform: {error}"))?;
 
+    let font_catalog = preview_font_catalog();
+    let font_lists = FontCatalogLists::from_catalog(&font_catalog);
+    let font_manager = FontManager::new(font_catalog.clone());
+    let resolved_fonts = font_manager.apply_pair("system", "follow_zh");
+
+    let window = SettingsWindow::new()?;
+    let msw = LAST_PREVIEW_ADAPTER
+        .with(|slot| slot.borrow().clone())
+        .ok_or("missing SettingsWindow software adapter")?;
     let phys_w = (PREVIEW_LOGICAL_W * PREVIEW_SCALE_FACTOR).round() as u32;
     let phys_h = (PREVIEW_LOGICAL_H * PREVIEW_SCALE_FACTOR).round() as u32;
     msw.window()
@@ -74,31 +91,17 @@ pub(crate) fn render_settings_previews(directory: &Path) -> Result<(), Box<dyn s
         });
     msw.set_size(PhysicalSize::new(phys_w, phys_h));
 
-    let font_catalog = preview_font_catalog();
-    let font_lists = FontCatalogLists::from_catalog(&font_catalog);
-    let font_manager = FontManager::new(font_catalog.clone());
-    let resolved_fonts = font_manager.apply_pair("system", "follow_zh");
-
-    let window = SettingsWindow::new()?;
     let values = SettingsValues::default();
     window.set_available_width(1920.0);
     window.set_available_height(1080.0);
     window.set_app_version(env!("CARGO_PKG_VERSION").into());
-    apply_font_catalog_to_window(&window, &font_catalog, &font_lists);
-    apply_font_manage_view(&window, &preview_font_manage_view());
+    apply_font_pickers_to_settings_window(&window, &font_catalog, &font_lists);
     populate_values(&window, &values, &font_lists);
     window.set_gpu_acceleration(true);
     window.set_startup_enabled(true);
     window.set_startup_mode(StartupChoice::Task.as_id().into());
-    apply_settings_ui_font_props(
-        &window,
-        &resolved_fonts.zh_id,
-        &resolved_fonts.en_id,
-        &resolved_fonts.primary_family,
-        &font_lists,
-        false,
-    );
-    window.set_status_message("设置已连接到 Glide-Dock 主程序。".into());
+    apply_settings_font_family(&window, &resolved_fonts.primary_family, false);
+    window.set_error_toast("".into());
     apply_diagnostics_view(&window, &preview_diagnostics_view());
     apply_update_view(&window, &preview_update_view());
 
@@ -108,6 +111,7 @@ pub(crate) fn render_settings_previews(directory: &Path) -> Result<(), Box<dyn s
         PreviewShotSpec {
             filename: "11-settings-light.png",
             page: 0,
+            subpage: "",
             theme: "light",
             system_dark: false,
             accent: "blue",
@@ -115,6 +119,7 @@ pub(crate) fn render_settings_previews(directory: &Path) -> Result<(), Box<dyn s
         PreviewShotSpec {
             filename: "12-settings-dark.png",
             page: 1,
+            subpage: "",
             theme: "dark",
             system_dark: true,
             accent: "blue",
@@ -122,6 +127,7 @@ pub(crate) fn render_settings_previews(directory: &Path) -> Result<(), Box<dyn s
         PreviewShotSpec {
             filename: "30-settings-behavior-light.png",
             page: 2,
+            subpage: "",
             theme: "light",
             system_dark: false,
             accent: "blue",
@@ -129,6 +135,7 @@ pub(crate) fn render_settings_previews(directory: &Path) -> Result<(), Box<dyn s
         PreviewShotSpec {
             filename: "31-settings-motion-dark.png",
             page: 3,
+            subpage: "",
             theme: "dark",
             system_dark: true,
             accent: "blue",
@@ -136,6 +143,7 @@ pub(crate) fn render_settings_previews(directory: &Path) -> Result<(), Box<dyn s
         PreviewShotSpec {
             filename: "32-settings-diagnostics-dark.png",
             page: 4,
+            subpage: "",
             theme: "dark",
             system_dark: true,
             accent: "blue",
@@ -143,6 +151,15 @@ pub(crate) fn render_settings_previews(directory: &Path) -> Result<(), Box<dyn s
         PreviewShotSpec {
             filename: "33-settings-about-light.png",
             page: 5,
+            subpage: "",
+            theme: "light",
+            system_dark: false,
+            accent: "blue",
+        },
+        PreviewShotSpec {
+            filename: "35-settings-open-source-light.png",
+            page: 5,
+            subpage: "open-source",
             theme: "light",
             system_dark: false,
             accent: "blue",
@@ -155,6 +172,7 @@ pub(crate) fn render_settings_previews(directory: &Path) -> Result<(), Box<dyn s
         window.set_system_dark(shot.system_dark);
         window.set_accent(shot.accent.into());
         window.set_page(shot.page);
+        window.set_subpage(shot.subpage.into());
 
         // Advance Slint timers & animations so page transitions, accent pill
         // glides, and Light/Dark theme crossfades settle to 100%.
@@ -174,6 +192,107 @@ pub(crate) fn render_settings_previews(directory: &Path) -> Result<(), Box<dyn s
         std::fs::write(directory.join(shot.filename), png)?;
     }
 
+    // Render standalone FontManagerWindow preview (`34-font-manager-light.png`).
+    window.set_theme("light".into());
+    window.set_system_dark(false);
+    let fm_window = FontManagerWindow::new()?;
+    let fm_msw = LAST_PREVIEW_ADAPTER
+        .with(|slot| slot.borrow().clone())
+        .ok_or("missing FontManagerWindow software adapter")?;
+    let fm_w = (740.0 * PREVIEW_SCALE_FACTOR).round() as u32;
+    let fm_h = (600.0 * PREVIEW_SCALE_FACTOR).round() as u32;
+    fm_msw
+        .window()
+        .dispatch_event(WindowEvent::ScaleFactorChanged {
+            scale_factor: PREVIEW_SCALE_FACTOR,
+        });
+    fm_msw.set_size(PhysicalSize::new(fm_w, fm_h));
+    fm_window.set_theme("light".into());
+    fm_window.set_system_dark(false);
+    fm_window.set_font_family(resolved_fonts.primary_family.clone().into());
+    apply_font_catalog_to_font_manager(&fm_window, &font_catalog, &HashSet::new());
+    apply_font_manage_view_to_font_manager(&fm_window, &preview_font_manage_view(), false);
+    fm_window.show()?;
+    for _ in 0..4 {
+        elapsed_ms.fetch_add(120, Ordering::Relaxed);
+        slint::platform::update_timers_and_animations();
+    }
+    fm_msw.window().request_redraw();
+    let mut fm_buffer = SharedPixelBuffer::<Rgb8Pixel>::new(fm_w, fm_h);
+    let fm_redrawn = fm_msw.draw_if_needed(|renderer| {
+        let stride = fm_buffer.width() as usize;
+        renderer.render(fm_buffer.make_mut_slice(), stride);
+    });
+    if !fm_redrawn {
+        return Err("Slint did not render 34-font-manager-light.png".into());
+    }
+    let fm_png = encode_png_rgb(fm_w, fm_h, fm_buffer.as_bytes());
+    std::fs::write(directory.join("34-font-manager-light.png"), fm_png)?;
+
+    // Render standalone UpdateWindow previews (`36-update-available-light.png` & `37-update-ready-dark.png`).
+    render_update_preview(
+        directory,
+        "36-update-available-light.png",
+        &elapsed_ms,
+        &resolved_fonts.primary_family,
+        "light",
+        false,
+        &preview_available_update_view(),
+    )?;
+    render_update_preview(
+        directory,
+        "37-update-ready-dark.png",
+        &elapsed_ms,
+        &resolved_fonts.primary_family,
+        "dark",
+        true,
+        &preview_ready_update_view(),
+    )?;
+
+    Ok(())
+}
+
+fn render_update_preview(
+    directory: &Path,
+    filename: &str,
+    elapsed_ms: &Arc<AtomicU64>,
+    font_family: &str,
+    theme: &str,
+    system_dark: bool,
+    view: &SettingsUpdateView,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let uw = UpdateWindow::new()?;
+    let msw = LAST_PREVIEW_ADAPTER
+        .with(|slot| slot.borrow().clone())
+        .ok_or("missing UpdateWindow software adapter")?;
+    let w = (580.0 * PREVIEW_SCALE_FACTOR).round() as u32;
+    let h = (460.0 * PREVIEW_SCALE_FACTOR).round() as u32;
+    msw.window()
+        .dispatch_event(WindowEvent::ScaleFactorChanged {
+            scale_factor: PREVIEW_SCALE_FACTOR,
+        });
+    msw.set_size(PhysicalSize::new(w, h));
+    uw.set_theme(theme.into());
+    uw.set_accent("blue".into());
+    uw.set_system_dark(system_dark);
+    uw.set_font_family(font_family.into());
+    apply_update_window_view(&uw, view);
+    uw.show()?;
+    for _ in 0..4 {
+        elapsed_ms.fetch_add(120, Ordering::Relaxed);
+        slint::platform::update_timers_and_animations();
+    }
+    msw.window().request_redraw();
+    let mut buffer = SharedPixelBuffer::<Rgb8Pixel>::new(w, h);
+    let redrawn = msw.draw_if_needed(|renderer| {
+        let stride = buffer.width() as usize;
+        renderer.render(buffer.make_mut_slice(), stride);
+    });
+    if !redrawn {
+        return Err(format!("Slint did not render {filename}").into());
+    }
+    let png = encode_png_rgb(w, h, buffer.as_bytes());
+    std::fs::write(directory.join(filename), png)?;
     Ok(())
 }
 
@@ -195,6 +314,7 @@ fn preview_font_catalog() -> Vec<FontCatalogEntry> {
                 sha256: String::new(),
                 total_bytes: 16_800_000,
                 installed: true,
+                local: false,
             },
             FontCatalogEntry {
                 id: "smiley-sans".into(),
@@ -210,6 +330,7 @@ fn preview_font_catalog() -> Vec<FontCatalogEntry> {
                 sha256: String::new(),
                 total_bytes: 0,
                 installed: false,
+                local: false,
             },
             FontCatalogEntry {
                 id: "open-runde".into(),
@@ -225,6 +346,7 @@ fn preview_font_catalog() -> Vec<FontCatalogEntry> {
                 sha256: String::new(),
                 total_bytes: 0,
                 installed: false,
+                local: false,
             },
         ];
     } else {
@@ -249,6 +371,7 @@ fn preview_font_manage_view() -> SettingsFontManageView {
         catalog_tag: "v1.0.0".into(),
         catalog_source: "CNB（28 ms）".into(),
         catalog_error: String::new(),
+        error: String::new(),
     }
 }
 
@@ -295,6 +418,40 @@ fn preview_update_view() -> SettingsUpdateView {
         check_interval_hours: 6,
         notify_popup: true,
         route_mode: ReleaseRouteMode::Smart,
+        installer_size: 0,
+        can_cancel: false,
+        has_partial: false,
+        error: String::new(),
+    }
+}
+
+fn preview_available_update_view() -> SettingsUpdateView {
+    let version = env!("CARGO_PKG_VERSION").to_string();
+    SettingsUpdateView {
+        managed: true,
+        current_version: version,
+        latest_version: "0.6.0".into(),
+        source: "CNB（36 ms）".into(),
+        installer_size: 24_800_000,
+        release_notes: "【新特性】\n• 全局字体配置统一同步至所有设置与弹窗界面\n• 独立软件更新窗口，支持手动检查后按需下载与断点续传\n\n【修复与优化】\n• 精简关于页结构，减少常驻布局开销".into(),
+        status: "发现新版本 v0.6.0，可在更新窗口中下载安装。".into(),
+        ..Default::default()
+    }
+}
+
+fn preview_ready_update_view() -> SettingsUpdateView {
+    let version = env!("CARGO_PKG_VERSION").to_string();
+    SettingsUpdateView {
+        managed: true,
+        ready: true,
+        progress: 100,
+        current_version: version,
+        latest_version: "0.6.0".into(),
+        source: "CNB（36 ms）".into(),
+        installer_size: 24_800_000,
+        release_notes: "【新特性】\n• 全局字体配置统一同步至所有设置与弹窗界面\n• 独立软件更新窗口，支持后台静默下载后直接一键安装".into(),
+        status: "v0.6.0 已下载并校验完成，确认后即可安装。".into(),
+        ..Default::default()
     }
 }
 

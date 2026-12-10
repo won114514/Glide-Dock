@@ -8,21 +8,19 @@ use dock_core::layout::{DockGeometry, FrameLayout, Metrics, drag_preview_slot_ce
 use dock_core::models::{DockItem, ItemKind, LaunchType};
 use dock_core::theme::ResolvedTheme;
 use dock_platform_windows::{
-    GlassBackdrop, GlassSpec, MonitorMetrics, metrics_for_window, paths_match, place_dock,
-    release_mouse, set_bounds, set_window_visible, show_no_activate, trim_working_set,
+    GlassBackdrop, GlassSpec, MonitorMetrics, metrics_for_window, move_dock_and_glass, paths_match,
+    place_dock, release_mouse, set_bounds, set_window_visible, trim_working_set,
     visible_window_paths,
 };
 use dock_render::{DockFrame, DockScene, DragVisual};
 use windows::Win32::Foundation::HANDLE;
-use windows::Win32::UI::WindowsAndMessaging::{
-    KillTimer, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetTimer, SetWindowPos,
-};
+use windows::Win32::UI::WindowsAndMessaging::{KillTimer, SetTimer};
 
 use super::{
     CACHE_TRIM_DELAY_MS, DockApp, EDGE_POLL_MS, ERROR_LIFETIME_MS, IDLE_TRIM_DELAY_MS,
-    TIMER_AUTO_HIDE, TIMER_CACHE_TRIM, TIMER_EDGE_POLL, TIMER_ERROR, TIMER_IDLE_TRIM, TIMER_MENU,
-    TIMER_RUNNING, TIMER_SAVE, TIMER_TOOLTIP, TIMER_TRAY_RETRY, TOOLTIP_DELAY_MS, icon_to_pixmap,
-    palette_for, resolve_theme,
+    TIMER_AUTO_HIDE, TIMER_CACHE_TRIM, TIMER_DISPLAY_SYNC, TIMER_EDGE_POLL, TIMER_ERROR,
+    TIMER_IDLE_TRIM, TIMER_MENU, TIMER_RUNNING, TIMER_SAVE, TIMER_TOOLTIP, TIMER_TRAY_RETRY,
+    TOOLTIP_DELAY_MS, icon_to_pixmap, palette_for, resolve_theme,
 };
 use crate::presenter::Submission;
 use crate::render_loop::TIMER_FRAME;
@@ -151,21 +149,27 @@ impl DockApp {
 
     pub(super) fn apply_window_slide_position(&mut self) {
         let slide_y = self.current_slide_offset_px();
-        unsafe {
-            let _ = SetWindowPos(
-                self.hwnd,
-                None,
-                self.window_origin.0,
-                self.window_origin.1 + slide_y,
-                0,
-                0,
-                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-            );
+        let spec = self.glass_spec();
+        let glass_bounds = if self.native_glass {
+            self.glass
+                .as_ref()
+                .map(|glass| (glass.hwnd(), spec.x, spec.y, spec.width, spec.height))
+        } else {
+            None
+        };
+        move_dock_and_glass(
+            self.hwnd,
+            (self.window_origin.0, self.window_origin.1 + slide_y),
+            glass_bounds,
+        );
+        if self.native_glass
+            && let Some(glass) = &mut self.glass
+        {
+            glass.update_visuals_only(spec);
         }
-        self.update_native_glass();
     }
 
-    fn glass_spec(&self) -> GlassSpec {
+    pub(super) fn glass_spec(&self) -> GlassSpec {
         let base = self.geometry.dock_base;
         let slide_y = self.current_slide_offset_px();
         let x = self.window_origin.0 + base.x.round() as i32;
@@ -198,19 +202,22 @@ impl DockApp {
         if self.native_glass || self.glass_failed || !self.config.appearance.frosted_glass {
             return;
         }
-        if let Some(glass) = &self.glass {
-            glass.set_visible(true);
-            glass.place_below(self.hwnd);
+        if self.glass.is_some() {
             self.native_glass = true;
             self.update_native_glass();
+            if self.window_visible {
+                self.apply_dock_stack(true, true);
+            }
             return;
         }
         let spec = self.glass_spec();
-        match GlassBackdrop::create(spec) {
+        match GlassBackdrop::create_hidden(spec) {
             Some(glass) => {
                 self.glass = Some(glass);
                 self.native_glass = true;
-                self.place_glass_below_dock();
+                if self.window_visible {
+                    self.apply_dock_stack(true, true);
+                }
                 tracing::info!(
                     width = spec.width,
                     height = spec.height,
@@ -231,7 +238,6 @@ impl DockApp {
         let spec = self.glass_spec();
         if let Some(glass) = &mut self.glass {
             glass.update(spec);
-            glass.place_below(self.hwnd);
         }
     }
 
@@ -376,7 +382,12 @@ impl DockApp {
             self.menu.as_ref().is_some_and(|menu| menu.closing) && self.menu_spring.value() <= 0.01;
         if menu_finished {
             self.park_menu_window();
+            if self.summoned && !self.state.keyboard_focused && self.state.cursor.is_none() {
+                self.summoned = false;
+            }
             self.apply_dock_layer();
+            self.sync_auto_hide_state();
+            self.sync_edge_poll_timer();
         }
 
         let dock_changed = std::mem::take(&mut self.dock_dirty)
@@ -476,6 +487,7 @@ impl DockApp {
             TIMER_IDLE_TRIM,
             TIMER_AUTO_HIDE,
             TIMER_EDGE_POLL,
+            TIMER_DISPLAY_SYNC,
         ] {
             self.kill_timer(id);
         }
@@ -488,6 +500,7 @@ impl DockApp {
         self.idle_trim_timer = false;
         self.auto_hide_timer = false;
         self.edge_poll_timer = false;
+        self.display_sync_timer = false;
         self.edge_dwell_since = None;
         self.tray_retry_index = 0;
     }
@@ -504,13 +517,28 @@ impl DockApp {
             self.reveal_spring.settle();
         }
         if was_hidden && !self.window_visible {
-            self.apply_window_slide_position();
-            show_no_activate(self.hwnd);
             self.window_visible = true;
-            self.ensure_native_glass();
-            self.apply_dock_layer_with_force(true);
+            if self.config.appearance.frosted_glass && !self.glass_failed {
+                if self.glass.is_none() {
+                    let spec = self.glass_spec();
+                    if let Some(glass) = GlassBackdrop::create_hidden(spec) {
+                        self.glass = Some(glass);
+                        self.native_glass = true;
+                    } else {
+                        self.glass_failed = true;
+                    }
+                } else {
+                    self.native_glass = true;
+                }
+            }
+            self.apply_window_slide_position();
+            self.dock_dirty = true;
+            self.on_frame();
+            self.apply_dock_stack(true, true);
+        } else {
+            self.apply_window_slide_position();
+            self.apply_dock_layer();
         }
-        self.apply_window_slide_position();
         self.animate();
     }
 
@@ -619,6 +647,12 @@ impl DockApp {
                 self.kill_timer(TIMER_RUNNING);
                 self.running_timer = false;
                 self.refresh_running();
+                self.refresh_display_mode_state(false);
+            }
+            TIMER_DISPLAY_SYNC => {
+                self.kill_timer(TIMER_DISPLAY_SYNC);
+                self.display_sync_timer = false;
+                self.refresh_display_mode_state(false);
             }
             TIMER_TRAY_RETRY => self.on_tray_retry(),
             TIMER_CACHE_TRIM => {
@@ -835,6 +869,7 @@ impl DockApp {
             && !self.tray_retry_timer
             && !self.auto_hide_timer
             && !self.edge_poll_timer
+            && !self.display_sync_timer
             && !self.state.menu_open;
         let gpu_requested = self.config.appearance.gpu_acceleration;
         let mut submitted = self

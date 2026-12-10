@@ -207,18 +207,8 @@ impl DockApp {
                 }
             }
             MenuTarget::Background => {
-                let is_topmost = self.config.appearance.layer == DockLayer::Topmost;
-                let auto_hide = self.config.behavior.auto_hide;
                 vec![
                     MenuEntry::action("设置...", MenuAction::OpenSettings, MenuIcon::Settings),
-                    MenuEntry::Separator,
-                    MenuEntry::option(
-                        "显示在最前一层（始终置顶）",
-                        MenuAction::ToggleTopmost,
-                        is_topmost,
-                    ),
-                    MenuEntry::option("自动隐藏 Dock", MenuAction::ToggleAutoHide, auto_hide),
-                    MenuEntry::option("锁定 Dock 图标位置", MenuAction::ToggleLock, locked),
                     MenuEntry::Separator,
                     MenuEntry::action("添加开始菜单", MenuAction::AddStartWidget, MenuIcon::Start),
                     MenuEntry::action("添加分隔线", MenuAction::AddSeparator, MenuIcon::Separator),
@@ -541,9 +531,6 @@ impl DockApp {
             MenuAction::LayerDesktop => self.set_layer(DockLayer::Desktop),
             MenuAction::LayerDynamic => self.set_layer(DockLayer::Dynamic),
             MenuAction::LayerTopmost => self.set_layer(DockLayer::Topmost),
-            MenuAction::ToggleTopmost => self.toggle_topmost(),
-            MenuAction::ToggleAutoHide => self.toggle_auto_hide(),
-            MenuAction::ToggleLock => self.toggle_locked(),
             MenuAction::Quit => self.quit(),
             MenuAction::Noop => {}
         }

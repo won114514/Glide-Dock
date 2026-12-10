@@ -305,7 +305,7 @@ impl DockApp {
         };
         let log_dir_str = log_directory.display().to_string();
         let report = format!(
-            "版本：{}\n进程 ID：{}\n内存占用：{}\nDock 中文字体：{}\nDock 英文字体：{}\n运行权限：{}\nExplorer 进程 ID：{}\n守护进程：{}\nUAC：{}\n开机启动：{}\n呼出快捷键：{}\n置顶快捷键：{}\n开始菜单快捷方式：{}\n兼容性标记：{}\n程序路径：{}\n配置文件：{}\n日志目录：{}\n",
+            "版本：{}\n进程 ID：{}\n内存占用：{}\n中文字体：{}\n英文字体：{}\n运行权限：{}\nExplorer 进程 ID：{}\n守护进程：{}\nUAC：{}\n开机启动：{}\n呼出快捷键：{}\n开始菜单快捷方式：{}\n兼容性标记：{}\n程序路径：{}\n配置文件：{}\n日志目录：{}\n",
             version,
             pid,
             memory,
@@ -317,7 +317,6 @@ impl DockApp {
             uac,
             startup,
             self.toggle_hotkey_status.status,
-            self.pin_hotkey_status.status,
             shortcut,
             compatibility,
             executable,

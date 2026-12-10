@@ -1,0 +1,474 @@
+import { ScrollView } from "std-widgets.slint";
+import {
+    AccentProgressBar, DockButton, ErrorToast, FontCatalogItem, StatusBadge,
+} from "components.slint";
+import { SettingsStyle } from "styles.slint";
+import { CaptionButton } from "window-controls.slint";
+
+export component FontManagerWindow inherits Window {
+    title: "字体资源管理器";
+    no-frame: true;
+    in property <length> available-width: 1920px;
+    in property <length> available-height: 1080px;
+    min-width: min(560px, root.available-width);
+    min-height: min(440px, root.available-height);
+    preferred-width: min(740px, root.available-width);
+    preferred-height: min(600px, root.available-height);
+    background: SettingsStyle.canvas;
+    default-font-family: root.font-family;
+    default-font-size: 13px;
+
+    in property <string> theme: "system";
+    in property <bool> system-dark: false;
+    in property <bool> system-animations: true;
+    in property <bool> motion-enabled: true;
+    in property <bool> respect-reduced-motion: true;
+    in property <string> font-family: "Segoe UI";
+    in property <[FontCatalogItem]> items: [];
+    in property <bool> busy: false;
+    in property <string> active-id: "";
+    in property <float> progress: 0;
+    in property <string> status: "";
+    in property <bool> requires-uac: false;
+    in property <bool> can-cancel: false;
+    in property <bool> catalog-loading: false;
+    in property <string> catalog-tag: "";
+    in property <string> catalog-source: "";
+    in property <string> catalog-error: "";
+    in property <int> selected-install-count: 0;
+    in property <int> selected-remove-count: 0;
+    in property <string> selected-install-size: "";
+    in-out property <string> error-toast: "";
+    in-out property <int> selected-filter: 0; // 0 = 全部, 1 = 已安装, 2 = 云端可下载
+
+    callback close-requested();
+    callback import-local-fonts();
+    callback open-fonts-dir();
+    callback refresh-catalog();
+    callback download-font(string);
+    callback remove-font(string);
+    callback toggle-select(string);
+    callback batch-download();
+    callback batch-remove();
+    callback clear-selection();
+    callback cancel-manage();
+
+    toast-timer := Timer {
+        interval: 4500ms;
+        running: false;
+        triggered => {
+            self.running = false;
+            root.error-toast = "";
+        }
+    }
+
+    changed error-toast => {
+        if (root.error-toast != "") {
+            toast-timer.running = true;
+            toast-timer.restart();
+        } else {
+            toast-timer.running = false;
+        }
+    }
+
+    Rectangle {
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        height: root.height;
+        background: SettingsStyle.canvas;
+        border-radius: 8px;
+        border-width: 1px;
+        border-color: SettingsStyle.line;
+        clip: true;
+        animate background, border-color { duration: SettingsStyle.color-duration; easing: ease-out; }
+
+        VerticalLayout {
+            spacing: 0px;
+
+            // Custom frameless title bar
+            Rectangle {
+                height: 44px;
+                background: SettingsStyle.sidebar;
+                animate background { duration: SettingsStyle.color-duration; easing: ease-out; }
+                HorizontalLayout {
+                    spacing: 0px;
+                    WindowMoveArea {
+                        horizontal-stretch: 1;
+                        HorizontalLayout {
+                            padding-left: 16px;
+                            spacing: 9px;
+                            VerticalLayout {
+                                alignment: center;
+                                Image {
+                                    source: @image-url("../../assets/brand/01-Logo/Glide-Dock-Logo-Symbol.svg");
+                                    width: 17px;
+                                    height: 17px;
+                                }
+                            }
+                            Text {
+                                text: "字体资源管理器";
+                                color: SettingsStyle.text;
+                                font-size: 12px;
+                                font-weight: 600;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+                    HorizontalLayout {
+                        padding: 6px;
+                        CaptionButton {
+                            icon: "close";
+                            label: "关闭";
+                            foreground: SettingsStyle.text;
+                            destructive: true;
+                            clicked => { root.close-requested(); }
+                        }
+                    }
+                }
+            }
+
+            Rectangle { height: 1px; background: SettingsStyle.line; }
+
+            // Toolbar + batch status header
+            VerticalLayout {
+                padding-left: 20px;
+                padding-right: 20px;
+                padding-top: 16px;
+                padding-bottom: 12px;
+                spacing: 10px;
+                vertical-stretch: 0;
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: space-between;
+                    HorizontalLayout {
+                        spacing: 6px;
+                        DockButton {
+                            text: "全部";
+                            height: 30px;
+                            horizontal-padding: 12px;
+                            primary: root.selected-filter == 0;
+                            clicked => { root.selected-filter = 0; }
+                        }
+                        DockButton {
+                            text: "已安装";
+                            height: 30px;
+                            horizontal-padding: 12px;
+                            primary: root.selected-filter == 1;
+                            clicked => { root.selected-filter = 1; }
+                        }
+                        DockButton {
+                            text: "云端可下载";
+                            height: 30px;
+                            horizontal-padding: 12px;
+                            primary: root.selected-filter == 2;
+                            clicked => { root.selected-filter = 2; }
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: 6px;
+                        DockButton {
+                            text: "导入本地字体";
+                            height: 30px;
+                            horizontal-padding: 12px;
+                            primary: true;
+                            enabled: !root.busy;
+                            clicked => { root.import-local-fonts(); }
+                        }
+                        DockButton {
+                            text: "打开目录";
+                            height: 30px;
+                            horizontal-padding: 12px;
+                            clicked => { root.open-fonts-dir(); }
+                        }
+                        DockButton {
+                            text: root.catalog-loading ? "刷新中…" : "刷新";
+                            height: 30px;
+                            horizontal-padding: 12px;
+                            enabled: !root.busy && !root.catalog-loading;
+                            clicked => { root.refresh-catalog(); }
+                        }
+                    }
+                }
+
+                if root.catalog-source != "" || root.catalog-tag != "" || root.requires-uac || root.selected-install-count + root.selected-remove-count > 0 : HorizontalLayout {
+                    spacing: 8px;
+                    alignment: space-between;
+                    HorizontalLayout {
+                        spacing: 8px;
+                        if root.catalog-tag != "" : VerticalLayout {
+                            alignment: center;
+                            StatusBadge {
+                                text: root.catalog-loading ? "同步中" : root.catalog-tag;
+                                tone: root.catalog-loading ? "neutral" : root.catalog-error != "" ? "warn" : "good";
+                            }
+                        }
+                        if root.catalog-source != "" || root.catalog-loading : Text {
+                            text: root.catalog-loading ? "正在获取云端字体目录…" : root.catalog-source;
+                            color: SettingsStyle.muted;
+                            font-size: 12px;
+                            vertical-alignment: center;
+                        }
+                        if root.requires-uac : Text {
+                            text: "· 写入需管理员授权";
+                            color: SettingsStyle.muted;
+                            font-size: 12px;
+                            vertical-alignment: center;
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: 6px;
+                        if root.selected-install-count > 0 : DockButton {
+                            text: root.selected-install-size != ""
+                                ? ("批量下载 (" + root.selected-install-count + " · " + root.selected-install-size + ")")
+                                : ("批量下载 (" + root.selected-install-count + ")");
+                            height: 28px;
+                            horizontal-padding: 10px;
+                            primary: true;
+                            enabled: !root.busy;
+                            clicked => { root.batch-download(); }
+                        }
+                        if root.selected-remove-count > 0 : DockButton {
+                            text: "批量移除 (" + root.selected-remove-count + ")";
+                            height: 28px;
+                            horizontal-padding: 10px;
+                            enabled: !root.busy;
+                            clicked => { root.batch-remove(); }
+                        }
+                        if root.selected-install-count + root.selected-remove-count > 0 : DockButton {
+                            text: "清空";
+                            height: 28px;
+                            horizontal-padding: 10px;
+                            enabled: !root.busy;
+                            clicked => { root.clear-selection(); }
+                        }
+                        if root.busy && root.can-cancel : DockButton {
+                            text: "取消";
+                            height: 28px;
+                            horizontal-padding: 10px;
+                            clicked => { root.cancel-manage(); }
+                        }
+                    }
+                }
+
+                if root.busy : VerticalLayout {
+                    spacing: 6px;
+                    AccentProgressBar {
+                        progress: root.progress;
+                        indeterminate: root.progress <= 0;
+                        show-percent: true;
+                    }
+                    if root.status != "" : Text {
+                        text: root.status;
+                        color: SettingsStyle.muted;
+                        font-size: 12px;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+
+            Rectangle { height: 1px; background: SettingsStyle.line-subtle; }
+
+            // Font resource list
+            Rectangle {
+                vertical-stretch: 1;
+                background: transparent;
+                clip: true;
+
+                ScrollView {
+                    width: 100%;
+                    height: 100%;
+                    horizontal-scrollbar-policy: always-off;
+                    content-width: self.width;
+
+                    VerticalLayout {
+                        padding-left: 20px;
+                        padding-right: 20px;
+                        padding-top: 14px;
+                        padding-bottom: 12px;
+                        spacing: 0px;
+
+                        if root.items.length == 0 : Rectangle {
+                            min-height: 120px;
+                            border-radius: SettingsStyle.control-radius;
+                            border-width: 1px;
+                            border-color: SettingsStyle.line-subtle;
+                            background: SettingsStyle.surface;
+                            Text {
+                                text: root.catalog-loading ? "正在加载字体目录…" : "暂无字体文件，可点击「导入本地字体」加载 .ttf / .otf";
+                                color: SettingsStyle.muted;
+                                font-size: 12.5px;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                                wrap: word-wrap;
+                            }
+                        }
+
+                        for item in root.items : VerticalLayout {
+                            private property <bool> matches-filter: root.selected-filter == 0
+                                || (root.selected-filter == 1 && item.installed)
+                                || (root.selected-filter == 2 && !item.installed);
+                            padding-bottom: self.matches-filter ? 8px : 0px;
+                            vertical-stretch: 0;
+
+                            if self.matches-filter : Rectangle {
+                            min-height: 50px;
+                            border-radius: SettingsStyle.control-radius;
+                            border-width: 1px;
+                            border-color: item.selected ? SettingsStyle.accent : SettingsStyle.line;
+                            background: item.selected ? SettingsStyle.accent-soft : SettingsStyle.surface;
+                            animate background, border-color { duration: SettingsStyle.color-duration; easing: ease-out; }
+
+                            HorizontalLayout {
+                                padding-left: 12px;
+                                padding-right: 12px;
+                                padding-top: 9px;
+                                padding-bottom: 9px;
+                                spacing: 10px;
+
+                                VerticalLayout {
+                                    alignment: center;
+                                    horizontal-stretch: 0;
+                                    Rectangle {
+                                        width: 18px;
+                                        height: 18px;
+                                        border-radius: 5px;
+                                        border-width: item.selected ? 0px : 1.5px;
+                                        border-color: SettingsStyle.line-hover;
+                                        background: item.selected ? SettingsStyle.accent : SettingsStyle.surface-subtle;
+                                        opacity: root.busy ? 0.5 : 1.0;
+                                        if item.selected : Path {
+                                            width: 12px;
+                                            height: 12px;
+                                            x: 3px;
+                                            y: 3px;
+                                            viewbox-width: 12;
+                                            viewbox-height: 12;
+                                            fill: transparent;
+                                            stroke: SettingsStyle.accent-fg;
+                                            stroke-width: 1.8px;
+                                            commands: "M 2.2 6.2 L 4.9 9 L 9.8 3.2";
+                                        }
+                                        TouchArea {
+                                            enabled: !root.busy;
+                                            mouse-cursor: root.busy ? default : pointer;
+                                            clicked => { root.toggle-select(item.id); }
+                                        }
+                                    }
+                                }
+
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    min-width: 0px;
+                                    alignment: center;
+                                    spacing: 2px;
+                                    Text {
+                                        text: item.name;
+                                        color: SettingsStyle.text;
+                                        font-size: 13px;
+                                        font-weight: 600;
+                                        overflow: elide;
+                                    }
+                                    if item.detail != "" : Text {
+                                        text: item.detail;
+                                        color: SettingsStyle.muted;
+                                        font-size: 11.5px;
+                                        overflow: elide;
+                                    }
+                                }
+
+                                HorizontalLayout {
+                                    horizontal-stretch: 0;
+                                    spacing: 6px;
+                                    VerticalLayout {
+                                        alignment: center;
+                                        Rectangle {
+                                            width: lang-badge.preferred-width + 14px;
+                                            height: 22px;
+                                            border-radius: SettingsStyle.pill-radius;
+                                            background: SettingsStyle.dark ? #26303d : #e6edf5;
+                                            lang-badge := Text {
+                                                text: item.badge;
+                                                color: SettingsStyle.muted;
+                                                font-size: 11px;
+                                                font-weight: 600;
+                                                horizontal-alignment: center;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+                                    }
+                                    if item.size-text != "" : VerticalLayout {
+                                        alignment: center;
+                                        Rectangle {
+                                            width: size-badge.preferred-width + 12px;
+                                            height: 22px;
+                                            border-radius: SettingsStyle.pill-radius;
+                                            background: SettingsStyle.dark ? #222934 : #eef2f6;
+                                            size-badge := Text {
+                                                text: item.size-text;
+                                                color: SettingsStyle.muted;
+                                                font-size: 11px;
+                                                font-weight: 500;
+                                                horizontal-alignment: center;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+                                    }
+                                    if item.installed : VerticalLayout {
+                                        alignment: center;
+                                        Rectangle {
+                                            width: inst-badge.preferred-width + 14px;
+                                            height: 22px;
+                                            border-radius: SettingsStyle.pill-radius;
+                                            background: item.local ? SettingsStyle.accent-soft : SettingsStyle.success-bg;
+                                            inst-badge := Text {
+                                                text: item.local ? "本地" : "已安装";
+                                                color: item.local ? SettingsStyle.accent : SettingsStyle.success-fg;
+                                                font-size: 11px;
+                                                font-weight: 600;
+                                                horizontal-alignment: center;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+                                    }
+                                }
+
+                                VerticalLayout {
+                                    alignment: center;
+                                    horizontal-stretch: 0;
+                                    if item.installed : DockButton {
+                                        text: root.busy && (root.active-id == item.id || root.active-id == "batch") ? "处理中…" : "移除";
+                                        height: 28px;
+                                        min-width: 78px;
+                                        horizontal-padding: 12px;
+                                        enabled: !root.busy;
+                                        clicked => { root.remove-font(item.id); }
+                                    }
+                                    if !item.installed : DockButton {
+                                        text: root.busy && (root.active-id == item.id || root.active-id == "batch") ? "下载中…" : "下载安装";
+                                        height: 28px;
+                                        min-width: 78px;
+                                        horizontal-padding: 12px;
+                                        primary: true;
+                                        enabled: !root.busy;
+                                        clicked => { root.download-font(item.id); }
+                                    }
+                                }
+                            }
+                        }
+                        }
+                    }
+                }
+
+                if root.error-toast != "" : ErrorToast {
+                    x: (parent.width - self.width) / 2;
+                    y: parent.height - self.height - 16px;
+                    width: min(480px, parent.width - 32px);
+                    message: root.error-toast;
+                    dismissed => { root.error-toast = ""; }
+                }
+            }
+        }
+    }
+}

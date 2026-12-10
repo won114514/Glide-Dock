@@ -8,8 +8,17 @@ use dock_core::{
     CloudFontCatalog, FontCatalogEntry, FontLanguage, InstalledFontSidecar, normalize_font_id,
 };
 use serde::{Deserialize, Serialize};
+use windows::Win32::Foundation::HWND;
+use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
+use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
+use windows::Win32::UI::Shell::{
+    FOS_ALLOWMULTISELECT, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR, FileOpenDialog,
+    IFileOpenDialog, SIGDN_FILESYSPATH,
+};
+use windows::core::{PCWSTR, w};
 
 use crate::release::ReleaseSource;
+use crate::window::wide;
 
 /// Persistent cache of the latest fetched cloud `catalog.json` stored under `%LOCALAPPDATA%\Glide-Dock`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -150,6 +159,65 @@ pub fn fonts_dir_writable(root: &Path) -> bool {
     }
 }
 
+/// Opens a native Windows multi-select dialog to pick local `.ttf` / `.otf` font files.
+pub fn pick_local_font_files(owner: HWND) -> Result<Vec<PathBuf>, String> {
+    const ERROR_CANCELLED_HRESULT: i32 = 0x8007_04C7u32 as i32;
+    let dialog: IFileOpenDialog =
+        unsafe { CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER) }
+            .map_err(|error| format!("无法打开系统文件选择对话框：{error}"))?;
+    let title = wide("选择本地字体文件");
+    unsafe { dialog.SetTitle(PCWSTR(title.as_ptr())) }
+        .map_err(|error| format!("设置文件对话框标题失败：{error}"))?;
+
+    let filters = [COMDLG_FILTERSPEC {
+        pszName: w!("字体文件 (*.ttf; *.otf)"),
+        pszSpec: w!("*.ttf;*.otf"),
+    }];
+    unsafe { dialog.SetFileTypes(&filters) }
+        .map_err(|error| format!("设置文件筛选器失败：{error}"))?;
+
+    let options = unsafe { dialog.GetOptions() }
+        .map_err(|error| format!("读取文件对话框选项失败：{error}"))?;
+    unsafe {
+        dialog.SetOptions(
+            options
+                | FOS_ALLOWMULTISELECT
+                | FOS_FILEMUSTEXIST
+                | FOS_FORCEFILESYSTEM
+                | FOS_NOCHANGEDIR,
+        )
+    }
+    .map_err(|error| format!("配置文件对话框选项失败：{error}"))?;
+
+    let show_owner = (!owner.0.is_null()).then_some(owner);
+    if let Err(error) = unsafe { dialog.Show(show_owner) } {
+        if error.code().0 == ERROR_CANCELLED_HRESULT {
+            return Ok(Vec::new());
+        }
+        return Err(format!("文件选择失败：{error}"));
+    }
+
+    let results =
+        unsafe { dialog.GetResults() }.map_err(|error| format!("读取选中文件列表失败：{error}"))?;
+    let count =
+        unsafe { results.GetCount() }.map_err(|error| format!("读取选中文件数量失败：{error}"))?;
+    let mut picked = Vec::with_capacity(count as usize);
+    for idx in 0..count {
+        let item = unsafe { results.GetItemAt(idx) }
+            .map_err(|error| format!("读取选中字体路径失败：{error}"))?;
+        let raw_ptr = unsafe { item.GetDisplayName(SIGDN_FILESYSPATH) }
+            .map_err(|error| format!("解析字体文件路径失败：{error}"))?;
+        let path_string = unsafe { raw_ptr.to_string() }.unwrap_or_default();
+        unsafe {
+            CoTaskMemFree(Some(raw_ptr.0.cast()));
+        }
+        if !path_string.is_empty() {
+            picked.push(PathBuf::from(path_string));
+        }
+    }
+    Ok(picked)
+}
+
 /// Loads local installed fonts merged with cached cloud metadata without blocking on network.
 #[must_use]
 pub fn load_font_catalog() -> Vec<FontCatalogEntry> {
@@ -283,13 +351,14 @@ fn synthesize_dir_entry(dir_path: &Path, dir_name: &str) -> FontCatalogEntry {
         language: FontLanguage::Both,
         dir: dir_name.to_string(),
         files,
-        license: "SIL OFL 1.1".to_string(),
+        license: "本地字体".to_string(),
         bundled: false,
         archive: String::new(),
         archive_bytes: 0,
         sha256: String::new(),
         total_bytes: 0,
         installed: false,
+        local: true,
     }
 }
 
@@ -398,6 +467,7 @@ mod tests {
             sha256: "a".repeat(64),
             total_bytes: 0,
             installed: false,
+            local: false,
         }
     }
 

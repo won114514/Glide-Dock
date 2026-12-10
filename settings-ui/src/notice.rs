@@ -42,13 +42,6 @@ pub(crate) fn create_notice_dialog(
         "copy-command" => {
             let _ = actions.send(SettingsCommand::CopyNoticeCommand);
         }
-        "install-update" => {
-            let _ = actions.send(SettingsCommand::InstallUpdate);
-            if let Some(dialog) = weak.upgrade() {
-                let _ = dialog.hide();
-            }
-            crate::on_notice_closed();
-        }
         "quit-dock" => {
             let _ = actions.send(SettingsCommand::QuitDock);
             let _ = slint::quit_event_loop();
@@ -68,16 +61,6 @@ pub(crate) fn apply_notice_update(dialog: &NoticeDialog, dock_hwnd: isize, updat
     if let Some(feedback) = update.feedback {
         dialog.set_feedback_message(feedback.into());
     }
-    if let Some((current, latest)) = update.update_versions {
-        dialog.set_update_current_version(current.into());
-        dialog.set_update_latest_version(latest.into());
-    }
-    if let Some(source) = update.update_source {
-        dialog.set_update_source(source.into());
-    }
-    if let Some(notes) = update.update_notes {
-        dialog.set_update_notes(notes.into());
-    }
     if let Some(kind) = update.kind {
         dialog.set_kind(kind.id().into());
     }
@@ -92,7 +75,6 @@ pub(crate) fn apply_notice_update(dialog: &NoticeDialog, dock_hwnd: isize, updat
         let (target_w, target_h) = match kind {
             NoticeKind::BuiltinAdminApproval => (620.0_f32, 540.0_f32),
             NoticeKind::ElevatedWarning => (520.0_f32, 292.0_f32),
-            NoticeKind::UpdateReady => (560.0_f32, 380.0_f32),
         };
         let size = slint::LogicalSize::new(
             target_w.min(available_width),

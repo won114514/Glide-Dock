@@ -40,12 +40,8 @@ pub enum MenuIcon {
     Separator,
     /// Packaged / Store application grid.
     StoreApp,
-    /// Pin / always-on-top indicator.
-    Pin,
     /// Padlock / lock layout indicator.
     Lock,
-    /// Auto-hide indicator.
-    AutoHide,
     /// UAC elevation shield.
     Shield,
     /// Launch a fresh window instance.
@@ -89,12 +85,6 @@ pub enum MenuAction {
     LayerDynamic,
     /// Keep the dock above normal windows.
     LayerTopmost,
-    /// Toggle between `Topmost` and the previous non-topmost layer.
-    ToggleTopmost,
-    /// Toggle `behavior.auto_hide`.
-    ToggleAutoHide,
-    /// Toggle `behavior.locked`.
-    ToggleLock,
 }
 
 /// One context menu entry.

@@ -70,7 +70,7 @@ flowchart TD
 | `crates/dock-render` | library | 0 `unsafe` | `scene`、`frame`（`DockFrame`/`DrawCommand`/`HitShape`）、`painter`、`cache`、`icons`、`menu`、`shadow`、`text`、`text_backend`、`glyphs`、`preview` |
 | `crates/dock-platform-windows` | library | Win32/COM/WUC/WinHTTP 封装层 | `window`、`surface`、`glass`、`monitor`、`text`、`icons`、`icon_cache`、`resolver`、`shell`、`store`、`tracker`、`tray`、`dragdrop`、`startup`、`http`、`release`、`font_release`、`fonts`、`registry`、`process`、`system`、`com`、`error` |
 | `app` | `glide-dock.exe` | 系统胶水 + D3D11/D2D/DComp 边界 | `main`、`wndproc`、`render_loop`、`guard`、`launcher`、`font_manager`、`text`、`preview`、`presenter/{mod,gpu,d2d,mask}`、`update/{mod,provider,storage}`、`app/{mod,input,items,menu,tray_menu,render,settings,diagnostics,frame_stats}` |
-| `settings-ui` | `glide-settings.exe` | 仅 `main.rs`（DPI）与 `ipc.rs`（Win32 消息窗） | `main`、`ipc`、`settings_window`、`notice`、`fonts` 与 `ui/*.slint`（6 页设置 + `NoticeDialog`） |
+| `settings-ui` | `glide-settings.exe` | 仅 `main.rs`（DPI）与 `ipc.rs`（Win32 消息窗） | `main`、`ipc`、`settings_window`、`font_manager_window`、`update_window`、`notice`、`fonts`、`preview` 与 `ui/*.slint`（6 页设置 + `FontManagerWindow` + `UpdateWindow` + `NoticeDialog`） |
 | `installer` | `glide-setup` (`Setup.exe`) | 仅 `main.rs`、`engine/{mod,shortcuts,validation}.rs` | `main`、`elevation`、`version`、`flow_tests`、`engine/{mod,apps,install,uninstall,registry,shortcuts,validation}` + `installer/ui/` |
 | `uninstaller` | `glide-uninstall` | 与 `installer` 共享源码，裁剪安装逻辑 | `uninstaller/Cargo.toml` 指向 `../installer/src/main.rs`，仅暴露 4 个卸载 Tauri 命令 |
 
@@ -108,12 +108,12 @@ sequenceDiagram
     Dock->>Dock: SettingsHost 校验发送方 PID == 子进程 PID 且载荷 <= 1 MiB
     loop 实时双向同步
         Settings->>Settings: 发送线程合并连续 SettingsCommand::Apply
-        Settings->>Dock: WM_COPYDATA: SettingsCommand (Apply / RefreshDiagnostics / CheckForUpdates / ...)
+        Settings->>Dock: WM_COPYDATA: SettingsCommand (Apply / RefreshDiagnostics / CheckForUpdates / DownloadUpdate / ...)
         Dock->>Dock: DockConfig::normalize() + 重排重绘 + 300ms 防抖写入 config.json
-        Dock->>Settings: WM_COPYDATA: DockToUiEvent::UpdateSettings / UpdateNotice
+        Dock->>Settings: WM_COPYDATA: DockToUiEvent::UpdateSettings / UpdateWindow / UpdateNotice
     end
-    Note over Settings: 仅在「诊断与维护」(页 4) 或「关于」(页 5) 打开时启用 2s 轮询定时器
-    alt 用户关闭所有设置与通知窗口，或 Dock 退出被 500ms 看门狗发现
+    Note over Settings: 仅在「诊断与维护」(页 4) 打开时启用 2s 轮询定时器；切换至「关于」(页 5) 触发单次静默检查
+    alt 用户关闭所有设置、更新、字体管理与通知窗口，或 Dock 退出被 500ms 看门狗发现
         Settings->>Settings: 关闭 IPC 窗口并退出事件循环，彻底释放界面与字体资源
     end
 ```
@@ -308,7 +308,9 @@ sequenceDiagram
     Note over Dock: 更新检测：CNB 享 350ms 延迟偏好；字体目录：CNB 享 400ms 优先宽限期
     Dock->>Local: HTTP Range 分段断点续传 + 流式哈希（跨源自动切换 + 全量 SHA-256 校验）
     Dock->>Dock: 更新包校验 .sha256；字体压缩包校验云端 catalog.json (v2) sha256 与字节数
-    alt 更新安装 (仅 managed 安装版可用)
+    alt 后台自动更新校验就绪 / 关于页手动检查
+        Dock->>Local: 后台自动路径静默下载校验后直接弹出独立 UpdateWindow（已就绪态可直接安装）；<br/>关于页手动检查仅拉取元数据并弹出 UpdateWindow，由用户点击后再下载
+    else 安装更新 (仅 managed 安装版可用)
         Dock->>Local: 启动 Setup.exe --auto-update → 静默升级并拉起新版后自动关闭向导
     else 字体包批量管理
         Dock->>Local: 2 路并发解压至 %TEMP% 并写出 <Dir>/font.json 独立元数据

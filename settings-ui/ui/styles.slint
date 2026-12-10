@@ -2,6 +2,7 @@ export global SettingsStyle {
     in-out property <bool> dark: false;
     in-out property <string> accent-id: "blue";
     in-out property <bool> animations-enabled: true;
+    in-out property <length> window-height: 720px;
 
     out property <duration> color-duration: animations-enabled ? 180ms : 0ms;
     out property <duration> fast-duration: animations-enabled ? 130ms : 0ms;
@@ -29,6 +30,9 @@ export global SettingsStyle {
     out property <color> success-fg: dark ? #6ee7b7 : #15803d;
     out property <color> warn-bg: dark ? #3b2a14 : #fef3c7;
     out property <color> warn-fg: dark ? #fcd34d : #b45309;
+    out property <color> error-bg: dark ? #3b1d24 : #fef2f2;
+    out property <color> error-fg: dark ? #fda4af : #b91c1c;
+    out property <color> error-border: dark ? #7f1d1d : #fecaca;
 
     // Accent palette
     out property <color> accent:
@@ -43,6 +47,7 @@ export global SettingsStyle {
     out property <color> accent-fg: dark ? #0e141b : #ffffff;
     out property <color> nav-hover: dark ? #ffffff.with-alpha(0.05) : #000000.with-alpha(0.04);
     out property <color> nav-pressed: dark ? #ffffff.with-alpha(0.08) : #000000.with-alpha(0.07);
+    out property <color> shadow: dark ? #000000.with-alpha(0.45) : #0f172a.with-alpha(0.14);
 
     // Unified layout and control rhythm tokens
     out property <length> card-radius: 12px;

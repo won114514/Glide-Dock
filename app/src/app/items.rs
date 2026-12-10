@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use dock_core::DockState;
 use dock_core::events::DockCommand;
-use dock_core::models::{DockItem, DockLayer, ItemKind, LaunchType};
+use dock_core::models::{DockItem, ItemKind, LaunchType};
 use dock_platform_windows::{
     ResolvedEntry, RunningWindowAction, WindowTracker, cursor_position,
     focus_or_toggle_running_app, load_font_catalog, open_path, open_start_menu, pick_store_app,
@@ -446,9 +446,6 @@ impl DockApp {
                 self.sync_dock_font();
                 self.theme = resolve_theme(self.config.appearance.theme);
                 self.palette = palette_for(&self.config, self.theme);
-                if self.config.appearance.layer != DockLayer::Topmost {
-                    self.last_non_topmost_layer = self.config.appearance.layer;
-                }
                 self.manual_hidden = false;
                 self.hotkeys_suspended = false;
                 self.refresh_glass_state();

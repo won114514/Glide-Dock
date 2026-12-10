@@ -16,7 +16,7 @@ use dock_platform_windows::{
     PlatformError, ResolveService, StoreAppService, TrayIcon, WindowTracker, WorkArea,
     accept_files, animations_enabled, is_foreground_fullscreen_on, is_low_integrity,
     load_font_catalog, metrics_for_window, prefers_light_theme, release_mouse, set_window_visible,
-    show_no_activate, windows_build,
+    windows_build,
 };
 use dock_render::icons::IconMap;
 use dock_render::{HitShape, Renderer, StartMenuStyle};
@@ -57,13 +57,14 @@ const TIMER_IDLE_TRIM: usize = 9;
 const TIMER_CACHE_TRIM: usize = 10;
 const TIMER_AUTO_HIDE: usize = 11;
 const TIMER_EDGE_POLL: usize = 12;
+const TIMER_DISPLAY_SYNC: usize = 13;
 const CACHE_TRIM_DELAY_MS: u32 = 5_000;
 const IDLE_TRIM_DELAY_MS: u32 = 15_000;
 const EDGE_POLL_MS: u32 = 100;
+const DISPLAY_SYNC_DEBOUNCE_MS: u32 = 100;
 const EDGE_DWELL_SECS: f32 = 0.10;
 const EDGE_WAKE_GRACE_SECS: f32 = 0.45;
 const HOTKEY_TOGGLE_ID: i32 = 1;
-const HOTKEY_PIN_ID: i32 = 2;
 
 const MENU_POLL_MS: u32 = 60;
 /// Coalesces the burst of WinEvent notifications produced while an
@@ -131,6 +132,7 @@ pub struct DockApp {
     idle_trim_timer: bool,
     auto_hide_timer: bool,
     edge_poll_timer: bool,
+    display_sync_timer: bool,
     dock_dirty: bool,
     tray_retry_index: usize,
     error_message: Option<String>,
@@ -142,7 +144,6 @@ pub struct DockApp {
     menu_foreground: Option<HWND>,
     window_visible: bool,
     layer_topmost: bool,
-    last_non_topmost_layer: DockLayer,
     dock_hidden: bool,
     manual_hidden: bool,
     summoned: bool,
@@ -152,11 +153,8 @@ pub struct DockApp {
     edge_wake_grace_until: Option<Instant>,
     hotkeys_suspended: bool,
     toggle_hotkey_reg: Option<HotkeyRegistration>,
-    pin_hotkey_reg: Option<HotkeyRegistration>,
     registered_toggle_hotkey: Option<HotkeyBinding>,
-    registered_pin_hotkey: Option<HotkeyBinding>,
     toggle_hotkey_status: HotkeyStatusView,
-    pin_hotkey_status: HotkeyStatusView,
     window_origin: (i32, i32),
     mouse_tracked: bool,
     glass: Option<GlassBackdrop>,
@@ -240,11 +238,6 @@ impl DockApp {
             StartMenuStyle::Windows10
         });
 
-        let initial_non_topmost = if config.appearance.layer == DockLayer::Topmost {
-            DockLayer::Desktop
-        } else {
-            config.appearance.layer
-        };
         let mut app = Self {
             hwnd,
             presenter,
@@ -286,6 +279,7 @@ impl DockApp {
             idle_trim_timer: false,
             auto_hide_timer: false,
             edge_poll_timer: false,
+            display_sync_timer: false,
             dock_dirty: true,
             tray_retry_index: 0,
             error_message: None,
@@ -297,7 +291,6 @@ impl DockApp {
             menu_foreground: None,
             window_visible: false,
             layer_topmost: false,
-            last_non_topmost_layer: initial_non_topmost,
             dock_hidden: false,
             manual_hidden: false,
             summoned: false,
@@ -307,11 +300,8 @@ impl DockApp {
             edge_wake_grace_until: None,
             hotkeys_suspended: false,
             toggle_hotkey_reg: None,
-            pin_hotkey_reg: None,
             registered_toggle_hotkey: None,
-            registered_pin_hotkey: None,
             toggle_hotkey_status: HotkeyStatusView::default(),
-            pin_hotkey_status: HotkeyStatusView::default(),
             window_origin: (0, 0),
             mouse_tracked: false,
             glass: None,
@@ -349,31 +339,56 @@ impl DockApp {
             }
         }
         if show {
-            show_no_activate(hwnd);
-            app.window_visible = true;
-            app.ensure_native_glass();
             app.refresh_fullscreen_state();
-            app.apply_dock_layer_with_force(true);
             app.sync_hotkeys(false);
-            app.on_frame();
-            app.sync_auto_hide_state();
-            app.sync_edge_poll_timer();
         }
         accept_files(hwnd);
-        if show {
-            let tray = TrayIcon::install(hwnd);
-            let installed = tray.is_installed();
-            app.tray = Some(tray);
-            if !installed {
-                app.schedule_tray_retry();
-            }
-            app.check_startup_privilege_notice();
-        }
 
         if outcome.migrated && !outcome.read_only {
             app.save_now();
         }
         Ok(app)
+    }
+
+    /// Renders Frame 1 offscreen (plus optional frosted glass backdrop),
+    /// flushes DWM, and atomically positions and reveals the Dock stack so the
+    /// first painted frame never flashes at startup.
+    pub fn present_and_show_initial(&mut self) {
+        if self.window_visible || !self.persist {
+            return;
+        }
+        if self.config.appearance.frosted_glass && !self.glass_failed && self.glass.is_none() {
+            let spec = self.glass_spec();
+            if let Some(glass) = GlassBackdrop::create_hidden(spec) {
+                self.glass = Some(glass);
+                self.native_glass = true;
+                tracing::info!(
+                    width = spec.width,
+                    height = spec.height,
+                    dpi = spec.dpi_scale,
+                    "Windows.UI.Composition frosted glass enabled"
+                );
+            } else {
+                self.glass_failed = true;
+            }
+        }
+        self.window_visible = true;
+        self.dock_dirty = true;
+        self.on_frame();
+        if let Some(glass) = &self.glass {
+            glass.flush();
+        }
+        self.apply_dock_stack(true, true);
+        self.sync_auto_hide_state();
+        self.sync_edge_poll_timer();
+
+        let tray = TrayIcon::install(self.hwnd);
+        let installed = tray.is_installed();
+        self.tray = Some(tray);
+        if !installed {
+            self.schedule_tray_retry();
+        }
+        self.check_startup_privilege_notice();
     }
 
     fn now(&self) -> f32 {
@@ -408,50 +423,14 @@ impl DockApp {
     }
 
     fn set_layer(&mut self, layer: DockLayer) {
-        if layer != DockLayer::Topmost {
-            self.last_non_topmost_layer = layer;
-        }
         if self.config.appearance.layer == layer {
             return;
         }
         self.config.appearance.layer = layer;
-        self.apply_dock_layer_with_force(true);
-        self.sync_edge_poll_timer();
-        self.save_now();
-        self.sync_settings_values();
-        self.animate();
-    }
-
-    pub(super) fn toggle_topmost(&mut self) {
-        let next = if self.config.appearance.layer == DockLayer::Topmost {
-            self.last_non_topmost_layer
-        } else {
-            DockLayer::Topmost
-        };
-        self.set_layer(next);
-    }
-
-    pub(super) fn toggle_auto_hide(&mut self) {
-        self.config.behavior.auto_hide = !self.config.behavior.auto_hide;
         self.manual_hidden = false;
+        self.apply_dock_layer_with_force(true);
         self.sync_auto_hide_state();
         self.sync_edge_poll_timer();
-        self.save_now();
-        self.sync_settings_values();
-    }
-
-    pub(super) fn toggle_locked(&mut self) {
-        self.config.behavior.locked = !self.config.behavior.locked;
-        if self.config.behavior.locked
-            && let Some(drag) = self.state.drag.take()
-        {
-            release_mouse();
-            if drag.active {
-                self.motion
-                    .set_drag(&self.config.items, &self.geometry, &self.metrics, None);
-            }
-            self.state.pressed = None;
-        }
         self.save_now();
         self.sync_settings_values();
         self.animate();
@@ -495,15 +474,9 @@ impl DockApp {
     pub(super) fn sync_hotkeys(&mut self, notify_settings: bool) {
         if !self.persist || self.hotkeys_suspended {
             self.toggle_hotkey_reg = None;
-            self.pin_hotkey_reg = None;
             self.registered_toggle_hotkey = None;
-            self.registered_pin_hotkey = None;
             if self.hotkeys_suspended {
                 self.toggle_hotkey_status = HotkeyStatusView {
-                    active: false,
-                    status: "录制快捷键中，全局热键已暂停".to_string(),
-                };
-                self.pin_hotkey_status = HotkeyStatusView {
                     active: false,
                     status: "录制快捷键中，全局热键已暂停".to_string(),
                 };
@@ -545,45 +518,6 @@ impl DockApp {
             };
         }
 
-        let pin_cfg = self.config.behavior.pin_hotkey.clone();
-        if self.registered_pin_hotkey.as_ref() != Some(&pin_cfg)
-            || (pin_cfg.enabled && self.pin_hotkey_reg.is_none())
-        {
-            self.pin_hotkey_reg = None;
-            self.registered_pin_hotkey = Some(pin_cfg.clone());
-            self.pin_hotkey_status = if !pin_cfg.enabled {
-                HotkeyStatusView {
-                    active: false,
-                    status: "已停用".to_string(),
-                }
-            } else if toggle_cfg.enabled
-                && pin_cfg.modifiers == toggle_cfg.modifiers
-                && pin_cfg.key == toggle_cfg.key
-            {
-                HotkeyStatusView {
-                    active: false,
-                    status: "注册失败：与呼出/隐藏快捷键冲突".to_string(),
-                }
-            } else {
-                match HotkeyRegistration::register(self.hwnd, HOTKEY_PIN_ID, &pin_cfg) {
-                    Ok(reg) => {
-                        self.pin_hotkey_reg = Some(reg);
-                        HotkeyStatusView {
-                            active: true,
-                            status: format!("已生效：{}", pin_cfg.format_label()),
-                        }
-                    }
-                    Err(error) => {
-                        tracing::warn!(%error, hotkey = %pin_cfg.format_label(), "pin hotkey registration failed");
-                        HotkeyStatusView {
-                            active: false,
-                            status: format!("注册失败：{error}"),
-                        }
-                    }
-                }
-            };
-        }
-
         if notify_settings {
             self.sync_hotkey_statuses();
         }
@@ -610,7 +544,6 @@ impl DockApp {
         self.shutdown_done = true;
         self.kill_all_timers();
         self.toggle_hotkey_reg = None;
-        self.pin_hotkey_reg = None;
         self.presenter.detach();
         release_mouse();
         self.settings.shutdown();

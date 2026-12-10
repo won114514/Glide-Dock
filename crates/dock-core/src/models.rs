@@ -366,10 +366,10 @@ pub struct Appearance {
     pub frosted_glass: bool,
     /// Prefer hardware rendering for the main Dock window.
     pub gpu_acceleration: bool,
-    /// Chinese/CJK font used for labels and context menus rendered inside the Dock.
+    /// Chinese/CJK font used globally across the Dock, settings, update, and notice windows.
     #[serde(default)]
     pub dock_font: DockFont,
-    /// Independent Latin/English font used inside the Dock (`"system"`, `"follow-zh"`, or catalog ID).
+    /// Independent Latin/English font used globally (`"system"`, `"follow-zh"`, or catalog ID).
     #[serde(default)]
     pub dock_font_en: DockFont,
 }
@@ -678,21 +678,6 @@ impl HotkeyBinding {
         }
     }
 
-    /// Default disabled shortcut (`Ctrl + Alt + T`) to toggle always-on-top.
-    #[must_use]
-    pub const fn default_pin() -> Self {
-        Self {
-            enabled: false,
-            modifiers: HotkeyModifiers {
-                ctrl: true,
-                alt: true,
-                shift: false,
-                win: false,
-            },
-            key: 0x54, // 'T'
-        }
-    }
-
     /// Returns `true` when `key` is a supported non-modifier Windows virtual key.
     #[must_use]
     pub const fn is_valid_key(key: u32) -> bool {
@@ -819,9 +804,6 @@ pub struct Behavior {
     /// Global shortcut to summon/hide the dock to the frontmost layer.
     #[serde(default = "HotkeyBinding::default_toggle")]
     pub toggle_hotkey: HotkeyBinding,
-    /// Optional global shortcut to toggle always-on-top (`Topmost`).
-    #[serde(default = "HotkeyBinding::default_pin")]
-    pub pin_hotkey: HotkeyBinding,
 }
 
 impl Default for Behavior {
@@ -839,7 +821,6 @@ impl Default for Behavior {
             show_tooltips: true,
             show_running_indicator: true,
             toggle_hotkey: HotkeyBinding::default_toggle(),
-            pin_hotkey: HotkeyBinding::default_pin(),
         }
     }
 }
@@ -850,7 +831,6 @@ impl Behavior {
         self.auto_hide_delay_ms = self.auto_hide_delay_ms.clamp(100, 10_000);
         self.toggle_hotkey
             .normalize_with(HotkeyBinding::default_toggle());
-        self.pin_hotkey.normalize_with(HotkeyBinding::default_pin());
     }
 }
 
@@ -1402,9 +1382,16 @@ mod tests {
     }
 
     #[test]
-    fn legacy_behavior_defaults_new_practical_fields() {
+    fn legacy_behavior_defaults_new_practical_fields_and_ignores_pin_hotkey() {
         let mut config: DockConfig = serde_json::from_str(
-            r#"{ "version": 3, "behavior": { "auto_hide": true, "auto_hide_delay_ms": 0 } }"#,
+            r#"{
+                "version": 3,
+                "behavior": {
+                    "auto_hide": true,
+                    "auto_hide_delay_ms": 0,
+                    "pin_hotkey": { "enabled": true, "modifiers": { "ctrl": true, "alt": true }, "key": 84 }
+                }
+            }"#,
         )
         .expect("legacy behavior");
         config.normalize();
@@ -1419,6 +1406,5 @@ mod tests {
             config.behavior.toggle_hotkey,
             HotkeyBinding::default_toggle()
         );
-        assert!(!config.behavior.pin_hotkey.enabled);
     }
 }

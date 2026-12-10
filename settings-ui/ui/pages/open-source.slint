@@ -1,0 +1,450 @@
+import { AboutSlint } from "std-widgets.slint";
+import { ContentCard, DockButton } from "../components.slint";
+import { SettingsStyle } from "../styles.slint";
+
+struct OpenSourceNoticeItem {
+    name: string,
+    version: string,
+    license: string,
+    description: string,
+    source: string,
+}
+
+component NoticeGroupSection inherits VerticalLayout {
+    in property <string> heading;
+    in property <[OpenSourceNoticeItem]> items;
+
+    spacing: 6px;
+    min-width: 0px;
+    vertical-stretch: 0;
+
+    Text {
+        text: root.heading;
+        color: SettingsStyle.muted;
+        font-size: 12px;
+        font-weight: 600;
+        wrap: word-wrap;
+        animate color { duration: SettingsStyle.color-duration; easing: ease-out; }
+    }
+
+    for item in root.items : Rectangle {
+        min-width: 0px;
+        preferred-height: item-content.preferred-height;
+        height: self.preferred-height;
+        border-radius: SettingsStyle.control-radius;
+        border-width: 1px;
+        border-color: SettingsStyle.line;
+        background: SettingsStyle.surface;
+        animate background, border-color { duration: SettingsStyle.color-duration; easing: ease-out; }
+
+        item-content := VerticalLayout {
+            padding-left: 14px;
+            padding-right: 14px;
+            padding-top: 10px;
+            padding-bottom: 10px;
+            spacing: 4px;
+            min-width: 0px;
+
+            HorizontalLayout {
+                spacing: 8px;
+                min-width: 0px;
+                Text {
+                    horizontal-stretch: 1;
+                    min-width: 0px;
+                    text: item.version != "" ? (item.name + "  (" + item.version + ")") : item.name;
+                    color: SettingsStyle.text;
+                    font-size: 12.5px;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                    wrap: word-wrap;
+                    animate color { duration: SettingsStyle.color-duration; easing: ease-out; }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 0;
+                    Rectangle {
+                        width: lic-label.preferred-width + 14px;
+                        height: 22px;
+                        border-radius: SettingsStyle.pill-radius;
+                        background: SettingsStyle.dark ? #26303d : #e6edf5;
+                        animate background { duration: SettingsStyle.color-duration; easing: ease-out; }
+                        lic-label := Text {
+                            text: item.license;
+                            color: SettingsStyle.text-secondary;
+                            font-size: 11px;
+                            font-weight: 600;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                            animate color { duration: SettingsStyle.color-duration; easing: ease-out; }
+                        }
+                    }
+                }
+            }
+
+            Text {
+                min-width: 0px;
+                text: item.description;
+                color: SettingsStyle.text-secondary;
+                font-size: 12px;
+                wrap: word-wrap;
+                animate color { duration: SettingsStyle.color-duration; easing: ease-out; }
+            }
+
+            if item.source != "" : Text {
+                min-width: 0px;
+                text: item.source;
+                color: SettingsStyle.muted;
+                font-size: 11px;
+                wrap: word-wrap;
+                animate color { duration: SettingsStyle.color-duration; easing: ease-out; }
+            }
+        }
+    }
+}
+
+export component OpenSourceNoticesPage inherits VerticalLayout {
+    in-out property <int> selected-category: 0;
+
+    private property <[OpenSourceNoticeItem]> rust-items: [
+        {
+            name: "Slint (slint / slint-build)",
+            version: "v1.19.0",
+            license: "GPL-3.0 / Slint",
+            description: "设置中心与独立提示窗 UI 框架（启用 Winit、Software 渲染与无障碍支持）；许可为 GPL-3.0-only OR LicenseRef-Slint-Royalty-free-2.0 OR LicenseRef-Slint-Software-3.0。",
+            source: "github.com/slint-ui/slint",
+        },
+        {
+            name: "Tauri (tauri / tauri-build)",
+            version: "v2.12.7 / v2.7.6",
+            license: "Apache-2.0 OR MIT",
+            description: "安装、修复、迁移向导及独立卸载程序桌面外壳框架（底层包含 tao v0.37.3、wry v0.57.3，以及传递依赖 cssparser v0.37.0 / selectors v0.38.0 / option-ext v0.2.0 MPL-2.0）。",
+            source: "github.com/tauri-apps/tauri",
+        },
+        {
+            name: "windows-rs (windows / windows-core / windows-numerics)",
+            version: "v0.62.2 / v0.3.1",
+            license: "MIT OR Apache-2.0",
+            description: "Win32、Direct2D、D3D11、DirectComposition、DirectWrite、WinHTTP、任务计划与注册表系统边界绑定。",
+            source: "github.com/microsoft/windows-rs",
+        },
+        {
+            name: "webview2-com",
+            version: "v0.39.1",
+            license: "MIT",
+            description: "安装及卸载向导调用系统 Microsoft Edge WebView2 运行时的 COM 接口绑定。",
+            source: "github.com/wravery/webview2-rs",
+        },
+        {
+            name: "tiny-skia / tiny-skia-path",
+            version: "v0.12.0",
+            license: "BSD-3-Clause",
+            description: "Dock 主窗口及弹出菜单的 CPU 2D 矢量绘图与抗锯齿光栅化渲染引擎。",
+            source: "github.com/linebender/tiny-skia",
+        },
+        {
+            name: "resvg / usvg",
+            version: "v0.49.0",
+            license: "Apache-2.0 OR MIT",
+            description: "Slint 界面 SVG 矢量图标解析与渲染引擎（底层包含 roxmltree v0.21.2 与 simplecss v0.2.2，MIT / Apache-2.0）。",
+            source: "github.com/linebender/resvg",
+        },
+        {
+            name: "Parley / Fontique",
+            version: "v0.12.0",
+            license: "Apache-2.0 OR MIT",
+            description: "文本排版与字体发现引擎（配合 harfrust v0.12.0 MIT、swash v0.2.10 与 kurbo v0.13.1 Apache-2.0 OR MIT）。",
+            source: "github.com/linebender/parley",
+        },
+        {
+            name: "Winit / AccessKit",
+            version: "v0.30.13 / v0.25.2",
+            license: "Apache-2.0 / MIT",
+            description: "设置窗口原生事件循环（winit Apache-2.0）与屏幕阅读器无障碍树支持（accesskit MIT OR Apache-2.0）。",
+            source: "github.com/rust-windowing/winit · github.com/AccessKit/accesskit",
+        },
+        {
+            name: "Serde / serde_json",
+            version: "v1.0.229 / v1.0.154",
+            license: "MIT OR Apache-2.0",
+            description: "config.json 配置持久化、Schema 迁移与主程序/设置窗口 IPC 消息序列化。",
+            source: "github.com/serde-rs/serde · github.com/serde-rs/json",
+        },
+        {
+            name: "sha2 (RustCrypto Hashes)",
+            version: "v0.11.1",
+            license: "MIT OR Apache-2.0",
+            description: "安装包载荷、云端字体包 SHA-256 完整性校验及图标缓存路径哈希计算。",
+            source: "github.com/RustCrypto/hashes",
+        },
+        {
+            name: "zip / flate2 / miniz_oxide",
+            version: "v2.4.2 / v1.1.11 / v0.9.1",
+            license: "MIT / Apache-2.0",
+            description: "安装载荷与云端字体包 ZIP 解压、Deflate 压缩流处理（含 brotli v9.1.3 BSD-3-Clause AND MIT）。",
+            source: "github.com/zip-rs/zip2 · github.com/rust-lang/flate2-rs",
+        },
+        {
+            name: "tracing / tracing-subscriber",
+            version: "v0.1.44 / v0.3.23",
+            license: "MIT",
+            description: "主程序、安装器与设置中心的本地诊断日志与滚动文件追踪记录。",
+            source: "github.com/tokio-rs/tracing",
+        },
+        {
+            name: "semver / thiserror",
+            version: "v1.0.28 / v2.0.21",
+            license: "MIT OR Apache-2.0",
+            description: "语义化版本升级比对与工作区结构化错误类型定义。",
+            source: "github.com/dtolnay/semver · github.com/dtolnay/thiserror",
+        },
+        {
+            name: "winres",
+            version: "v0.1.12",
+            license: "MIT",
+            description: "Windows 可执行文件构建期图标资源嵌入（Windows 目标构建树另含 icu_properties v2.4.0 Unicode-3.0、png v0.18.1 等共 455 个外部 crate）。",
+            source: "github.com/mxre/winres",
+        },
+    ];
+
+    private property <[OpenSourceNoticeItem]> frontend-items: [
+        {
+            name: "React / React DOM",
+            version: "v19.3.1",
+            license: "MIT",
+            description: "安装、修复、配置迁移向导及独立卸载程序声明式界面框架。",
+            source: "github.com/facebook/react",
+        },
+        {
+            name: "Fluent UI React Components",
+            version: "v9.75.2",
+            license: "MIT",
+            description: "安装与卸载向导桌面风格组件库（配合 @griffel/react v1.7.8、@floating-ui/dom v1.8.0、tabster v8.8.1 与 keyborg v3.498.0）。",
+            source: "github.com/microsoft/fluentui",
+        },
+        {
+            name: "Fluent UI System Icons",
+            version: "v2.0.347",
+            license: "MIT",
+            description: "安装及卸载向导界面矢量图标资源库。",
+            source: "github.com/microsoft/fluentui-system-icons",
+        },
+        {
+            name: "Stylis / tslib",
+            version: "v4.4.0 / v2.9.1",
+            license: "MIT · 0BSD",
+            description: "前端 CSS 前缀处理与 TypeScript 运行时辅助库（安装向导 UI 共使用 91 个运行时 npm 包）。",
+            source: "github.com/thysultan/stylis · github.com/microsoft/tslib",
+        },
+        {
+            name: "Vite / TypeScript / Playwright",
+            version: "v8.3.8 / v5.9.3 / v1.65.1",
+            license: "MIT · Apache-2.0",
+            description: "前端打包构建工具（Vite MIT）、类型检查器（TypeScript Apache-2.0）与界面自动化测试（Playwright Apache-2.0）。",
+            source: "github.com/vitejs/vite · github.com/microsoft/TypeScript · github.com/microsoft/playwright",
+        },
+    ];
+
+    private property <[OpenSourceNoticeItem]> font-items: [
+        {
+            name: "思源黑体 (Noto Sans SC)",
+            version: "中文字体",
+            license: "SIL OFL 1.1",
+            description: "Google 与 Adobe 联合发布的多字重泛中日韩无衬线开源字体。",
+            source: "github.com/notofonts/noto-cjk",
+        },
+        {
+            name: "得意黑 (Smiley Sans)",
+            version: "中文字体",
+            license: "SIL OFL 1.1",
+            description: "Atelier Anchor 推出的兼顾人文手写感与现代视觉张力的美术黑体。",
+            source: "github.com/atelier-anchor/smiley-sans",
+        },
+        {
+            name: "朱雀仿宋 (Zhuque Fangsong)",
+            version: "中文字体",
+            license: "SIL OFL 1.1",
+            description: "TrionesType 打造的现代感开源中文仿宋字体。",
+            source: "github.com/TrionesType/zhuque",
+        },
+        {
+            name: "更纱黑体 (Sarasa Gothic SC)",
+            version: "中文字体",
+            license: "SIL OFL 1.1",
+            description: "基于 Iosevka 与思源黑体合制的中英文等比例和谐开源黑体。",
+            source: "github.com/be5invis/Sarasa-Gothic",
+        },
+        {
+            name: "霞鹜文楷 (LXGW WenKai)",
+            version: "中文字体",
+            license: "SIL OFL 1.1",
+            description: "衍生自 FONTWORKS Klee One 的清秀优雅开源中文字体。",
+            source: "github.com/lxgw/LxgwWenKai",
+        },
+        {
+            name: "文源圆体 (WenYuan Rounded SC)",
+            version: "中文字体",
+            license: "SIL OFL 1.1",
+            description: "清晰柔和的开源中文圆角无衬线字体。",
+            source: "github.com/takushun-wu/WenYuanFonts",
+        },
+        {
+            name: "Maple Mono CN",
+            version: "中文字体",
+            license: "SIL OFL 1.1",
+            description: "圆角几何感设计、面向界面与代码显示优化的中英文等宽字体。",
+            source: "github.com/subframe7536/maple-font",
+        },
+        {
+            name: "鸿森流方润 (HowsenLiu Fangrun)",
+            version: "中文字体",
+            license: "SIL OFL 1.1",
+            description: "方中带润、线条简明的开源中文方润黑体。",
+            source: "github.com/HowsenLiu/HowsenLiuFangrun",
+        },
+        {
+            name: "溪墨黑 (Xi Mo Hei SC)",
+            version: "中文字体",
+            license: "SIL OFL 1.1",
+            description: "简洁现代的开源中文黑体。",
+            source: "github.com/okko10086/ximohei",
+        },
+        {
+            name: "溪墨墨黑 (Xi Mo Hei Ink SC)",
+            version: "中文字体",
+            license: "SIL OFL 1.1",
+            description: "笔画更厚重饱满的溪墨黑系列开源中文黑体。",
+            source: "github.com/okko10086/ximohei",
+        },
+        {
+            name: "Open Runde",
+            version: "英文字体",
+            license: "SIL OFL 1.1",
+            description: "圆润几何风格的开源无衬线英文字体。",
+            source: "github.com/lauridskern/open-runde",
+        },
+        {
+            name: "Plus Jakarta Sans",
+            version: "英文字体",
+            license: "SIL OFL 1.1",
+            description: "Tokotype 设计的现代几何无衬线 UI 英文字体。",
+            source: "github.com/tokotype/PlusJakartaSans",
+        },
+        {
+            name: "DM Sans",
+            version: "英文字体",
+            license: "SIL OFL 1.1",
+            description: "低对比度、小字号清晰可读的几何无衬线英文字体。",
+            source: "github.com/googlefonts/dm-fonts",
+        },
+        {
+            name: "Onest",
+            version: "英文字体",
+            license: "SIL OFL 1.1",
+            description: "兼顾几何理性与人文化可读性的现代 UI 无衬线字体。",
+            source: "github.com/simpals/onest",
+        },
+        {
+            name: "Space Grotesk",
+            version: "英文字体",
+            license: "SIL OFL 1.1",
+            description: "衍生自 Space Mono 的比例无衬线展示字体。",
+            source: "github.com/floriankarsten/space-grotesk",
+        },
+        {
+            name: "JetBrains Mono",
+            version: "英文字体",
+            license: "SIL OFL 1.1",
+            description: "JetBrains 出品的高识别度开源等宽字体。",
+            source: "github.com/JetBrains/JetBrainsMono",
+        },
+        {
+            name: "Encode Sans",
+            version: "英文字体",
+            license: "SIL OFL 1.1",
+            description: "适配多场景与宽字重范围的人文无衬线字体。",
+            source: "github.com/impallari/Encode-Sans",
+        },
+        {
+            name: "Leon Sans",
+            version: "英文字体",
+            license: "SIL OFL 1.1",
+            description: "简洁几何构造的现代开源无衬线英文字体。",
+            source: "github.com/cmiscm/leonsansfont",
+        },
+        {
+            name: "PT Sans",
+            version: "英文字体",
+            license: "SIL OFL 1.1",
+            description: "ParaType 发布的经典公共领域开源无衬线字体。",
+            source: "github.com/google/fonts",
+        },
+    ];
+
+    spacing: 12px;
+
+    ContentCard {
+        HorizontalLayout {
+            spacing: 12px;
+            Text {
+                text: "界面框架致谢";
+                color: SettingsStyle.muted;
+                font-size: 12px;
+                font-weight: 600;
+                vertical-alignment: center;
+                horizontal-stretch: 1;
+            }
+            AboutSlint {
+                preferred-height: 52px;
+                horizontal-stretch: 0;
+            }
+        }
+    }
+
+    HorizontalLayout {
+        spacing: 6px;
+        alignment: start;
+        DockButton {
+            text: "全部 (" + (root.rust-items.length + root.frontend-items.length + root.font-items.length) + ")";
+            height: 28px;
+            horizontal-padding: 10px;
+            primary: root.selected-category == 0;
+            clicked => { root.selected-category = 0; }
+        }
+        DockButton {
+            text: "Rust 核心 (" + root.rust-items.length + ")";
+            height: 28px;
+            horizontal-padding: 10px;
+            primary: root.selected-category == 1;
+            clicked => { root.selected-category = 1; }
+        }
+        DockButton {
+            text: "安装向导 (" + root.frontend-items.length + ")";
+            height: 28px;
+            horizontal-padding: 10px;
+            primary: root.selected-category == 2;
+            clicked => { root.selected-category = 2; }
+        }
+        DockButton {
+            text: "开源字体 (" + root.font-items.length + ")";
+            height: 28px;
+            horizontal-padding: 10px;
+            primary: root.selected-category == 3;
+            clicked => { root.selected-category = 3; }
+        }
+    }
+
+    if root.selected-category == 0 || root.selected-category == 1 : NoticeGroupSection {
+        heading: "Rust 核心与系统绑定（" + root.rust-items.length + " 项）";
+        items: root.rust-items;
+    }
+
+    if root.selected-category == 0 || root.selected-category == 2 : NoticeGroupSection {
+        heading: "安装与卸载向导前端（" + root.frontend-items.length + " 项）";
+        items: root.frontend-items;
+    }
+
+    if root.selected-category == 0 || root.selected-category == 3 : NoticeGroupSection {
+        heading: "云端开源字体库 · SIL OFL 1.1（" + root.font-items.length + " 项）";
+        items: root.font-items;
+    }
+}

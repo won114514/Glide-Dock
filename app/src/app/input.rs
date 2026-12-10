@@ -10,11 +10,11 @@ use dock_core::models::{AutoHideMode, DockLayer, ItemKind};
 use dock_core::settings_ipc::{COPYDATA_UI_MAGIC, MAX_COPYDATA_BYTES};
 use dock_core::state::{DragSession, MenuTarget};
 use dock_platform_windows::{
-    DropPayload, WM_APP_FOREGROUND_CHANGED, WM_APP_LAUNCH_RESULT, WM_APP_STORE_APPS,
-    WM_APP_WINDOW_EVENT, WM_ICON_READY, WM_PATHS_RESOLVED, animations_enabled, capture_mouse,
-    copydata_payload, cursor_position, focus_dock_window, foreground_window,
-    has_window_overlapping_rect, is_desktop_or_taskbar_window, is_dock_occluded, parse_drop,
-    place_above_desktop, raise_topmost, release_mouse, restore_foreground_window, screen_to_client,
+    DropPayload, GlassBackdrop, WM_APP_DISPLAY_STATE, WM_APP_FOREGROUND_CHANGED,
+    WM_APP_LAUNCH_RESULT, WM_APP_STORE_APPS, WM_APP_WINDOW_EVENT, WM_ICON_READY, WM_PATHS_RESOLVED,
+    animations_enabled, capture_mouse, copydata_payload, cursor_position, focus_dock_window,
+    foreground_window, has_window_overlapping_rect, is_desktop_or_taskbar_window, is_dock_occluded,
+    parse_drop, place_dock_stack, release_mouse, restore_foreground_window, screen_to_client,
 };
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, PAINTSTRUCT};
@@ -23,18 +23,19 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_LEFT, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    DefWindowProcW, HTCLIENT, HTTRANSPARENT, MA_NOACTIVATE, PostQuitMessage, WA_INACTIVE,
+    DefWindowProcW, HTCLIENT, HTTRANSPARENT, MA_NOACTIVATE, PostQuitMessage, SetTimer, WA_INACTIVE,
     WM_ACTIVATE, WM_CAPTURECHANGED, WM_CLOSE, WM_COPYDATA, WM_DESTROY, WM_DROPFILES, WM_ERASEBKGND,
     WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
     WM_NCHITTEST, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER,
 };
 
 use super::frame_stats::FrameStats;
+use super::menu::MenuView;
 use super::{
-    DRAG_REMOVE_GAP_DIP, DRAG_THRESHOLD_DIP, DockApp, EDGE_DWELL_SECS, EDGE_WAKE_GRACE_SECS,
-    HOTKEY_PIN_ID, HOTKEY_TOGGLE_ID, TIMER_TOOLTIP, WM_APP_ENSURE_TRAY, WM_APP_FONT_MANAGE,
-    WM_APP_OPEN_SETTINGS, WM_APP_SETTINGS_COMMAND, WM_MOUSELEAVE, key_down, mouse_point,
-    screen_point,
+    DISPLAY_SYNC_DEBOUNCE_MS, DRAG_REMOVE_GAP_DIP, DRAG_THRESHOLD_DIP, DockApp, EDGE_DWELL_SECS,
+    EDGE_WAKE_GRACE_SECS, HOTKEY_TOGGLE_ID, TIMER_DISPLAY_SYNC, TIMER_TOOLTIP, WM_APP_ENSURE_TRAY,
+    WM_APP_FONT_MANAGE, WM_APP_OPEN_SETTINGS, WM_APP_SETTINGS_COMMAND, WM_MOUSELEAVE, key_down,
+    mouse_point, screen_point,
 };
 
 impl DockApp {
@@ -213,6 +214,10 @@ impl DockApp {
                 self.on_foreground_changed(HWND(lparam.0 as *mut c_void));
                 LRESULT(0)
             }
+            WM_APP_DISPLAY_STATE => {
+                self.on_display_state_event();
+                LRESULT(0)
+            }
             WM_APP_LAUNCH_RESULT => {
                 self.on_launch_results();
                 LRESULT(0)
@@ -237,53 +242,82 @@ impl DockApp {
     }
 
     pub(super) fn desired_topmost(&self) -> bool {
-        if self.summoned {
-            return true;
-        }
-        if self.fullscreen_active && self.config.behavior.yield_to_fullscreen {
-            return false;
-        }
-        match self.config.appearance.layer {
-            DockLayer::Desktop => false,
-            DockLayer::Dynamic => {
-                self.state.cursor.is_some()
-                    || self.menu.is_some()
-                    || self.state.drag.is_some()
-                    || self.state.keyboard_focused
-            }
-            DockLayer::Topmost => true,
-        }
+        compute_desired_topmost(
+            self.config.appearance.layer,
+            self.config.behavior.auto_hide,
+            self.config.behavior.auto_hide_mode,
+            self.config.behavior.yield_to_fullscreen,
+            self.fullscreen_active,
+            self.summoned,
+            self.state.menu_open || self.menu.is_some(),
+            self.state.cursor.is_some(),
+            self.state.drag.is_some(),
+            self.state.keyboard_focused,
+            self.auto_hide_timer,
+            self.reveal_spring.value(),
+        )
     }
 
     pub(super) fn apply_dock_layer_with_force(&mut self, force_z: bool) {
+        self.apply_dock_stack(force_z, false);
+    }
+
+    pub(super) fn apply_dock_stack(&mut self, force_z: bool, show: bool) {
         if !self.window_visible {
             return;
         }
         let topmost = self.desired_topmost();
-        if topmost {
-            if force_z || !self.layer_topmost {
-                raise_topmost(self.hwnd, true);
-                self.layer_topmost = true;
-                self.place_glass_below_dock();
-                if let Some(menu) = &self.menu {
-                    raise_topmost(menu.hwnd(), true);
-                }
-            }
-        } else if self.layer_topmost || force_z {
-            place_above_desktop(self.hwnd);
-            self.layer_topmost = false;
-            self.place_glass_below_dock();
-        }
+        let glass = self
+            .glass
+            .as_ref()
+            .filter(|_| self.native_glass)
+            .map(GlassBackdrop::hwnd);
+        let menu = self.menu.as_ref().map(MenuView::hwnd);
+        let excluded = self.own_hwnds();
+        place_dock_stack(self.hwnd, glass, menu, topmost, force_z, show, &excluded);
+        self.layer_topmost = topmost;
     }
 
-    pub(super) fn place_glass_below_dock(&self) {
-        if let Some(glass) = &self.glass {
-            if self.layer_topmost {
-                raise_topmost(glass.hwnd(), false);
-            } else {
-                place_above_desktop(glass.hwnd());
+    pub(super) fn refresh_display_mode_state(&mut self, force_shell_z: bool) {
+        let prev_topmost = self.layer_topmost;
+        self.refresh_fullscreen_state();
+        if self.state.keyboard_focused
+            && !self.state.menu_open
+            && foreground_window().is_some_and(|fg| !self.own_hwnds().contains(&fg))
+        {
+            self.state.keyboard_focused = false;
+            self.state.keyboard_selected = None;
+            if self.state.cursor.is_none() {
+                self.summoned = false;
+                self.state.hovered = None;
+                self.motion.set_pointer(self.now(), None, None);
+                self.hide_tooltip(true);
             }
-            glass.place_below(self.hwnd);
+        }
+        let next_topmost = self.desired_topmost();
+        self.apply_dock_layer_with_force(
+            force_shell_z || next_topmost != prev_topmost || next_topmost,
+        );
+        self.sync_auto_hide_state();
+        self.sync_edge_poll_timer();
+    }
+
+    pub(super) fn on_display_state_event(&mut self) {
+        if self.display_sync_timer {
+            return;
+        }
+        let timer = unsafe {
+            SetTimer(
+                Some(self.hwnd),
+                TIMER_DISPLAY_SYNC,
+                DISPLAY_SYNC_DEBOUNCE_MS,
+                None,
+            )
+        };
+        if timer == 0 {
+            self.refresh_display_mode_state(false);
+        } else {
+            self.display_sync_timer = true;
         }
     }
 
@@ -292,24 +326,13 @@ impl DockApp {
         if !foreground.0.is_null() && own.contains(&foreground) {
             return;
         }
-        self.refresh_fullscreen_state();
-        if self.desired_topmost()
-            || (!foreground.0.is_null() && is_desktop_or_taskbar_window(foreground))
-        {
-            self.apply_dock_layer_with_force(true);
-        }
-        self.sync_auto_hide_state();
-        self.sync_edge_poll_timer();
+        let shell_active = !foreground.0.is_null() && is_desktop_or_taskbar_window(foreground);
+        self.refresh_display_mode_state(shell_active);
     }
 
     fn on_hotkey(&mut self, id: i32) {
-        match id {
-            HOTKEY_TOGGLE_ID => self.toggle_summon_by_hotkey(),
-            HOTKEY_PIN_ID => {
-                self.toggle_topmost();
-                self.sync_edge_poll_timer();
-            }
-            _ => {}
+        if id == HOTKEY_TOGGLE_ID {
+            self.toggle_summon_by_hotkey();
         }
     }
 
@@ -317,29 +340,32 @@ impl DockApp {
         if !self.persist {
             return;
         }
-        let is_summoned_now = self.state.keyboard_focused || (self.summoned && self.window_visible);
-        if self.dock_hidden || !self.window_visible || !is_summoned_now {
-            self.manual_hidden = false;
-            let fg = foreground_window().filter(|hwnd| !self.own_hwnds().contains(hwnd));
-            self.prev_foreground = fg;
-            self.summoned = true;
-            self.state.keyboard_focused = true;
-            if self.state.keyboard_selected.is_none() {
-                self.state.keyboard_selected = self.first_launchable_index();
-            }
-            self.begin_show_animation();
-            self.apply_dock_layer_with_force(true);
-            focus_dock_window(self.hwnd);
-            self.sync_keyboard_hover_feedback();
-            self.animate();
+        if self.state.keyboard_focused || (self.summoned && self.window_visible) {
+            self.dismiss_keyboard_summon(true);
             return;
         }
 
-        // Already summoned: dismiss back to resting state (or hide if Topmost + no auto-hide).
-        if !self.config.behavior.auto_hide && self.config.appearance.layer == DockLayer::Topmost {
+        let already_visible_unobstructed = self.window_visible
+            && !self.dock_hidden
+            && (self.layer_topmost
+                || !is_dock_occluded(self.dock_rest_screen_rect(), self.hwnd, &self.own_hwnds()));
+        if already_visible_unobstructed {
             self.manual_hidden = true;
+            self.begin_hide_animation();
+            self.sync_edge_poll_timer();
+            return;
         }
-        self.dismiss_keyboard_summon(true);
+
+        self.manual_hidden = false;
+        let fg = foreground_window().filter(|hwnd| !self.own_hwnds().contains(hwnd));
+        self.prev_foreground = fg;
+        self.summoned = true;
+        self.state.keyboard_focused = true;
+        self.state.keyboard_selected = None;
+        self.begin_show_animation();
+        self.apply_dock_layer_with_force(true);
+        focus_dock_window(self.hwnd);
+        self.animate();
     }
 
     pub(super) fn dismiss_keyboard_summon(&mut self, restore_focus: bool) {
@@ -516,6 +542,13 @@ impl DockApp {
             return;
         }
         let now = Instant::now();
+        let needs_wake = self.dock_hidden
+            || (!self.layer_topmost
+                && is_dock_occluded(self.dock_rest_screen_rect(), self.hwnd, &self.own_hwnds()));
+        if !needs_wake {
+            self.edge_dwell_since = None;
+            return;
+        }
         let since = *self.edge_dwell_since.get_or_insert(now);
         if now.duration_since(since).as_secs_f32() >= EDGE_DWELL_SECS {
             self.edge_dwell_since = None;
@@ -603,7 +636,7 @@ impl DockApp {
             return false;
         }
         self.dock_hidden
-            || (self.config.appearance.layer == DockLayer::Dynamic
+            || (self.config.appearance.layer != DockLayer::Topmost
                 && !self.layer_topmost
                 && is_dock_occluded(self.dock_rest_screen_rect(), self.hwnd, &self.own_hwnds()))
     }
@@ -668,11 +701,11 @@ impl DockApp {
         }
 
         let hovered = self.hit_icon(point);
+        if self.state.keyboard_selected.is_some() {
+            self.state.keyboard_selected = None;
+        }
         if hovered != self.state.hovered {
             self.state.hovered = hovered;
-            if self.state.keyboard_focused {
-                self.state.keyboard_selected = hovered;
-            }
             self.reset_tooltip();
             self.animate();
         }
@@ -722,7 +755,7 @@ impl DockApp {
         self.tooltip_spring.set_target(0.0);
         self.kill_timer(TIMER_TOOLTIP);
         self.tooltip_timer = false;
-        if !self.state.keyboard_focused {
+        if !self.state.keyboard_focused && !self.state.menu_open && self.menu.is_none() {
             self.summoned = false;
         }
         self.apply_dock_layer();
@@ -867,7 +900,7 @@ impl DockApp {
             return;
         }
         if self.config.behavior.locked {
-            self.set_error("Dock 已锁定，请在右键菜单或设置中解锁后再拖入".to_string());
+            self.set_error("Dock 已锁定，请在设置中解锁后再拖入".to_string());
             return;
         }
         let at = payload
@@ -896,5 +929,160 @@ impl DockApp {
             return HTCLIENT as i32;
         }
         HTTRANSPARENT
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_desired_topmost(
+    layer: DockLayer,
+    auto_hide: bool,
+    auto_hide_mode: AutoHideMode,
+    yield_to_fullscreen: bool,
+    fullscreen_active: bool,
+    summoned: bool,
+    menu_active: bool,
+    cursor_inside: bool,
+    dragging: bool,
+    keyboard_focused: bool,
+    auto_hide_timer: bool,
+    reveal_value: f32,
+) -> bool {
+    if summoned || menu_active {
+        return true;
+    }
+    if fullscreen_active && yield_to_fullscreen {
+        return false;
+    }
+    if auto_hide {
+        match auto_hide_mode {
+            AutoHideMode::Always => return true,
+            AutoHideMode::Smart => {
+                if cursor_inside
+                    || dragging
+                    || keyboard_focused
+                    || auto_hide_timer
+                    || reveal_value < 0.999
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    match layer {
+        DockLayer::Desktop => false,
+        DockLayer::Dynamic => cursor_inside || dragging || keyboard_focused,
+        DockLayer::Topmost => true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn desired_topmost_respects_fullscreen_yield_menus_and_auto_hide_modes() {
+        // Resting states by layer
+        assert!(!compute_desired_topmost(
+            DockLayer::Desktop,
+            false,
+            AutoHideMode::Always,
+            true,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            1.0
+        ));
+        assert!(compute_desired_topmost(
+            DockLayer::Topmost,
+            false,
+            AutoHideMode::Always,
+            true,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            1.0
+        ));
+        // Fullscreen yield overrides Topmost & Always auto-hide
+        assert!(!compute_desired_topmost(
+            DockLayer::Topmost,
+            true,
+            AutoHideMode::Always,
+            true,
+            true,
+            false,
+            false,
+            true,
+            false,
+            false,
+            false,
+            1.0
+        ));
+        // Open menu keeps dock topmost even on Desktop layer
+        assert!(compute_desired_topmost(
+            DockLayer::Desktop,
+            false,
+            AutoHideMode::Always,
+            true,
+            false,
+            false,
+            true,
+            false,
+            false,
+            false,
+            false,
+            1.0
+        ));
+        // Always auto-hide stays topmost while delay/slide runs
+        assert!(compute_desired_topmost(
+            DockLayer::Desktop,
+            true,
+            AutoHideMode::Always,
+            true,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            true,
+            0.5
+        ));
+        // Smart auto-hide rests on Desktop layer when idle/unhidden, stays topmost during slide
+        assert!(!compute_desired_topmost(
+            DockLayer::Desktop,
+            true,
+            AutoHideMode::Smart,
+            true,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            1.0
+        ));
+        assert!(compute_desired_topmost(
+            DockLayer::Desktop,
+            true,
+            AutoHideMode::Smart,
+            true,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            0.8
+        ));
     }
 }

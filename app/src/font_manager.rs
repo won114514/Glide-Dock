@@ -12,7 +12,7 @@ use dock_core::settings_ipc::SettingsFontManageView;
 use dock_core::{FontCatalogEntry, LockRecover, ReleaseRouteMode, format_byte_size};
 use dock_platform_windows::font_release::{
     FontWorkerBatch, FontWorkerOp, RemoteFontCatalog, apply_batch_with_optional_elevation,
-    download_and_stage_font, fetch_cloud_font_catalog,
+    download_and_stage_font, fetch_cloud_font_catalog, stage_local_font_files,
 };
 use dock_platform_windows::http::DownloadError;
 use dock_platform_windows::{
@@ -30,6 +30,7 @@ enum FontTask {
     RefreshCatalog,
     BatchDownload(Vec<FontCatalogEntry>),
     BatchRemove(Vec<FontCatalogEntry>),
+    ImportLocal(Vec<PathBuf>),
 }
 
 struct FontManageInner {
@@ -86,6 +87,7 @@ impl FontManageService {
                 catalog_tag,
                 catalog_source,
                 catalog_error: String::new(),
+                error: String::new(),
             },
             remote_catalog: cached.map(|c| RemoteFontCatalog {
                 source: c.source,
@@ -152,6 +154,7 @@ impl FontManageService {
             } else {
                 guard.view.catalog_loading = true;
                 guard.view.catalog_error.clear();
+                guard.view.error.clear();
                 true
             }
         };
@@ -173,6 +176,7 @@ impl FontManageService {
             self.cancel_flag.store(false, Ordering::Relaxed);
             guard.view.busy = true;
             guard.view.can_cancel = true;
+            guard.view.error.clear();
             guard.view.active_id = if entries.len() == 1 {
                 entries[0].id.clone()
             } else {
@@ -200,6 +204,7 @@ impl FontManageService {
             }
             guard.view.busy = true;
             guard.view.can_cancel = false;
+            guard.view.error.clear();
             guard.view.active_id = if entries.len() == 1 {
                 entries[0].id.clone()
             } else {
@@ -214,6 +219,30 @@ impl FontManageService {
         }
         notify_owner(self.owner);
         let _ = self.tx.send(FontTask::BatchRemove(entries));
+    }
+
+    pub(super) fn start_local_import(&self, paths: Vec<PathBuf>) {
+        if paths.is_empty() {
+            return;
+        }
+        {
+            let mut guard = self.inner.lock_recover();
+            if guard.view.busy {
+                return;
+            }
+            guard.view.busy = true;
+            guard.view.can_cancel = false;
+            guard.view.error.clear();
+            guard.view.active_id = "local-import".into();
+            guard.view.progress = 15;
+            guard.view.status = if paths.len() == 1 {
+                "正在检验并导入本地字体…".into()
+            } else {
+                format!("正在检验并导入 {} 个本地字体文件…", paths.len())
+            };
+        }
+        notify_owner(self.owner);
+        let _ = self.tx.send(FontTask::ImportLocal(paths));
     }
 
     pub(super) fn cancel(&self) {
@@ -260,6 +289,7 @@ fn run_worker(
                 handle_batch_download(entries, &inner, &cancel_flag, owner);
             }
             FontTask::BatchRemove(entries) => handle_batch_remove(entries, &inner, owner),
+            FontTask::ImportLocal(paths) => handle_local_import(paths, &inner, owner),
         }
     }
 }
@@ -352,11 +382,13 @@ fn handle_batch_download(
                 fresh
             }
             Err(error) => {
+                let err_msg = format!("无法获取云端字体目录：{error}");
                 finish_task(
                     inner,
                     owner,
                     0,
-                    format!("无法获取云端字体目录：{error}"),
+                    err_msg.clone(),
+                    Some(err_msg),
                     false,
                     Vec::new(),
                 );
@@ -377,6 +409,7 @@ fn handle_batch_download(
             owner,
             0,
             "已取消字体下载（已保留断点，下次可继续）。".into(),
+            None,
             false,
             Vec::new(),
         );
@@ -544,6 +577,7 @@ fn handle_batch_download(
             owner,
             0,
             "已取消字体下载（已保留断点，下次可继续）。".into(),
+            None,
             false,
             Vec::new(),
         );
@@ -573,6 +607,7 @@ fn handle_batch_download(
                     owner,
                     0,
                     "已取消字体下载（已保留断点，下次可继续）。".into(),
+                    None,
                     false,
                     Vec::new(),
                 );
@@ -586,11 +621,13 @@ fn handle_batch_download(
 
     if ops.is_empty() {
         let _ = fs::remove_dir_all(&staging_root);
+        let err_msg = format!("下载字体失败：{}", failures.join("；"));
         finish_task(
             inner,
             owner,
             0,
-            format!("下载字体失败：{}", failures.join("；")),
+            err_msg.clone(),
+            Some(err_msg),
             false,
             Vec::new(),
         );
@@ -646,9 +683,100 @@ fn handle_batch_download(
                     failures.join("；")
                 )
             };
-            finish_task(inner, owner, 100, status, true, Vec::new());
+            let partial_err = (!failures.is_empty()).then(|| status.clone());
+            finish_task(inner, owner, 100, status, partial_err, true, Vec::new());
         }
-        Err(error) => finish_task(inner, owner, 0, error, false, Vec::new()),
+        Err(error) => finish_task(
+            inner,
+            owner,
+            0,
+            error.clone(),
+            Some(error),
+            false,
+            Vec::new(),
+        ),
+    }
+}
+
+fn handle_local_import(paths: Vec<PathBuf>, inner: &Arc<Mutex<FontManageInner>>, owner: isize) {
+    let staging_root = std::env::temp_dir().join(format!(
+        "glide-dock-local-font-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+
+    let staged = match stage_local_font_files(&paths, &staging_root) {
+        Ok(items) => items,
+        Err(error) => {
+            let _ = fs::remove_dir_all(&staging_root);
+            finish_task(
+                inner,
+                owner,
+                0,
+                error.clone(),
+                Some(error),
+                false,
+                Vec::new(),
+            );
+            return;
+        }
+    };
+
+    let target_root = target_fonts_root();
+    let needs_uac = !is_elevated() && !fonts_dir_writable(&target_root);
+    let count = staged.len();
+    let names: Vec<String> = staged.iter().map(|(e, _)| e.name.clone()).collect();
+    update_progress(
+        inner,
+        owner,
+        75,
+        if needs_uac {
+            format!("正在请求管理员权限以导入 {count} 套本地字体…")
+        } else {
+            format!("正在导入 {count} 套本地字体…")
+        },
+    );
+
+    let operations = staged
+        .into_iter()
+        .map(|(entry, staged_dir)| FontWorkerOp::Install {
+            dir: entry.dir,
+            staged_dir,
+        })
+        .collect();
+
+    let install_res = apply_batch_with_optional_elevation(FontWorkerBatch {
+        target_root,
+        operations,
+    });
+    let _ = fs::remove_dir_all(&staging_root);
+
+    match install_res {
+        Ok(()) => finish_task(
+            inner,
+            owner,
+            100,
+            if count == 1 {
+                format!("已导入本地字体：{}。", names[0])
+            } else {
+                format!("已导入 {count} 套本地字体。")
+            },
+            None,
+            true,
+            Vec::new(),
+        ),
+        Err(error) => finish_task(
+            inner,
+            owner,
+            0,
+            error.clone(),
+            Some(error),
+            false,
+            Vec::new(),
+        ),
     }
 }
 
@@ -698,10 +826,19 @@ fn handle_batch_remove(
             } else {
                 format!("已批量移除 {count} 套字体包。")
             },
+            None,
             true,
             removed_ids,
         ),
-        Err(error) => finish_task(inner, owner, 0, error, false, Vec::new()),
+        Err(error) => finish_task(
+            inner,
+            owner,
+            0,
+            error.clone(),
+            Some(error),
+            false,
+            Vec::new(),
+        ),
     }
 }
 
@@ -724,6 +861,7 @@ fn finish_task(
     owner: isize,
     progress: i32,
     status: String,
+    error: Option<String>,
     catalog_dirty: bool,
     removed_ids: Vec<String>,
 ) {
@@ -734,6 +872,7 @@ fn finish_task(
         guard.view.active_id.clear();
         guard.view.progress = progress;
         guard.view.status = status;
+        guard.view.error = error.unwrap_or_default();
         guard.view.requires_uac = FontManageService::check_requires_uac();
         if catalog_dirty {
             guard.catalog_dirty = true;

@@ -297,6 +297,9 @@ fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
             std::ptr::from_ref(window.as_ref()) as isize,
         );
     }
+    if !selftest {
+        window.app.borrow_mut().present_and_show_initial();
+    }
 
     let result = finish_dock_run(&window, &guard_config, &options);
     unsafe {

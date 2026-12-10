@@ -111,7 +111,9 @@ pub enum DrawCommand {
 }
 
 impl DockFrame {
-    pub(crate) fn new(width: u32, height: u32) -> Self {
+    /// Creates an empty frame with the given physical pixel dimensions.
+    #[must_use]
+    pub fn new(width: u32, height: u32) -> Self {
         Self {
             width,
             height,

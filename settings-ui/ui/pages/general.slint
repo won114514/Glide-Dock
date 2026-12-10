@@ -1,156 +1,87 @@
-import { ComboBox } from "std-widgets.slint";
 import {
-    AccentSwitch, ActionBar, CardHeader, ContentCard, DockButton, FontCatalogItem, FontLibraryCard,
-    FontPairCard, SectionLabel, SettingRow, SettingsGroup,
+    AccentSwitch, ActionBar, ContentCard, DockButton, DockSelect, FontPairCard, NavLinkRow,
+    SectionLabel, SettingRow, SettingsGroup,
 } from "../components.slint";
 import { SettingsStyle } from "../styles.slint";
 
 export component GeneralPage inherits VerticalLayout {
     in-out property <string> theme;
-    in-out property <[string]> dock-zh-labels;
-    in-out property <int> dock-zh-index;
-    in-out property <[string]> dock-en-labels;
-    in-out property <int> dock-en-index;
-    in-out property <[string]> settings-zh-labels;
-    in-out property <int> settings-zh-index;
-    in-out property <[string]> settings-en-labels;
-    in-out property <int> settings-en-index;
-    in property <[FontCatalogItem]> font-library-items;
-    in property <bool> font-manage-busy;
-    in property <string> font-manage-active-id;
-    in property <float> font-manage-progress;
-    in property <string> font-manage-status;
-    in property <bool> font-manage-requires-uac;
-    in property <bool> font-manage-can-cancel;
-    in property <bool> font-catalog-loading;
-    in property <string> font-catalog-tag;
-    in property <string> font-catalog-source;
-    in property <string> font-catalog-error;
-    in property <int> font-selected-install-count;
-    in property <int> font-selected-remove-count;
-    in property <string> font-selected-install-size;
+    in-out property <[string]> font-zh-labels;
+    in property <int> font-zh-index;
+    in-out property <[string]> font-en-labels;
+    in property <int> font-en-index;
+    in property <string> installed-fonts-summary;
     in-out property <bool> startup-enabled;
     in-out property <string> startup-mode;
-    in-out property <string> layer;
 
     callback settings-changed();
     callback action(string);
-    callback dock-zh-selected(int);
-    callback dock-en-selected(int);
-    callback settings-zh-selected(int);
-    callback settings-en-selected(int);
-    callback font-download(string);
-    callback font-remove(string);
-    callback font-refresh();
-    callback font-toggle-select(string);
-    callback font-batch-download();
-    callback font-batch-remove();
-    callback font-clear-selection();
-    callback font-cancel();
+    callback font-zh-selected(int);
+    callback font-en-selected(int);
+    callback open-font-manager();
 
     spacing: 10px;
-    SectionLabel { text: "个性化"; first: true; }
+    SectionLabel { text: "外观"; first: true; }
     SettingsGroup {
         SettingRow {
             title: "颜色主题";
-            description: "跟随 Windows，或固定使用浅色、深色。";
-            ComboBox {
+            DockSelect {
                 width: SettingsStyle.control-width;
-                height: SettingsStyle.control-height;
                 model: ["跟随系统", "浅色", "深色"];
                 current-index: root.theme == "system" ? 0 : root.theme == "light" ? 1 : 2;
-                selected => { root.theme = ["system", "light", "dark"][self.current-index]; root.settings-changed(); }
+                selected(idx) => {
+                    root.theme = ["system", "light", "dark"][idx];
+                    root.settings-changed();
+                }
             }
         }
     }
+    SectionLabel { text: "字体"; }
     FontPairCard {
-        title: "Dock 字体（中英独立搭配）";
-        description: "分别控制 Dock 悬停提示、右键菜单与托盘菜单中的中文及英文/数字字体，与下方设置窗口字体相互独立。";
-        zh-labels: root.dock-zh-labels;
-        zh-index: root.dock-zh-index;
-        en-labels: root.dock-en-labels;
-        en-index: root.dock-en-index;
-        zh-selected(idx) => { root.dock-zh-selected(idx); }
-        en-selected(idx) => { root.dock-en-selected(idx); }
+        title: "界面字体";
+        description: "";
+        zh-labels: root.font-zh-labels;
+        zh-index: root.font-zh-index;
+        en-labels: root.font-en-labels;
+        en-index: root.font-en-index;
+        zh-selected(idx) => { root.font-zh-selected(idx); }
+        en-selected(idx) => { root.font-en-selected(idx); }
     }
-    FontPairCard {
-        title: "设置窗口字体（中英独立搭配）";
-        description: "分别控制设置中心与提示弹窗中的中文及英文/数字字体，实时生效。";
-        zh-labels: root.settings-zh-labels;
-        zh-index: root.settings-zh-index;
-        en-labels: root.settings-en-labels;
-        en-index: root.settings-en-index;
-        zh-selected(idx) => { root.settings-zh-selected(idx); }
-        en-selected(idx) => { root.settings-en-selected(idx); }
+    SettingsGroup {
+        NavLinkRow {
+            title: "字体资源管理器";
+            value: root.installed-fonts-summary;
+            clicked => { root.open-font-manager(); }
+        }
     }
-    FontLibraryCard {
-        items: root.font-library-items;
-        busy: root.font-manage-busy;
-        active-id: root.font-manage-active-id;
-        progress: root.font-manage-progress;
-        status: root.font-manage-status;
-        requires-uac: root.font-manage-requires-uac;
-        can-cancel: root.font-manage-can-cancel;
-        catalog-loading: root.font-catalog-loading;
-        catalog-tag: root.font-catalog-tag;
-        catalog-source: root.font-catalog-source;
-        catalog-error: root.font-catalog-error;
-        selected-install-count: root.font-selected-install-count;
-        selected-remove-count: root.font-selected-remove-count;
-        selected-install-size: root.font-selected-install-size;
-        download-font(id) => { root.font-download(id); }
-        remove-font(id) => { root.font-remove(id); }
-        refresh-catalog => { root.font-refresh(); }
-        toggle-select(id) => { root.font-toggle-select(id); }
-        batch-download => { root.font-batch-download(); }
-        batch-remove => { root.font-batch-remove(); }
-        clear-selection => { root.font-clear-selection(); }
-        cancel-manage => { root.font-cancel(); }
-    }
-    SectionLabel { text: "启动与窗口"; }
+    SectionLabel { text: "启动"; }
     SettingsGroup {
         SettingRow {
             title: "开机自启动";
-            description: "登录 Windows 后自动打开 Dock。";
-            divider: true;
+            divider: root.startup-enabled;
             AccentSwitch {
                 accessible-label: "开机自启动";
                 checked <=> root.startup-enabled;
                 toggled => { root.action(self.checked ? "startup-enable" : "startup-disable"); }
             }
         }
-        SettingRow {
+        if root.startup-enabled: SettingRow {
             title: "启动方式";
-            description: "计划任务启动更快；未授权时自动改用兼容方式。";
-            divider: true;
-            ComboBox {
+            DockSelect {
                 width: SettingsStyle.control-width;
-                height: SettingsStyle.control-height;
-                model: ["计划任务（推荐）", "兼容方式（注册表）"];
+                model: ["计划任务（推荐）", "注册表兼容"];
                 current-index: root.startup-mode == "task" ? 0 : 1;
-                selected => { root.startup-mode = self.current-index == 0 ? "task" : "run"; root.action(root.startup-enabled ? "startup-update" : "startup-mode"); }
-            }
-        }
-        SettingRow {
-            title: "Dock 层级";
-            description: "控制 Dock 与其他窗口的前后顺序；选为「始终置顶」会主动保持在最前一层。";
-            ComboBox {
-                width: SettingsStyle.control-width;
-                height: SettingsStyle.control-height;
-                model: ["桌面同级", "交互时置顶", "始终置顶"];
-                current-index: root.layer == "desktop" ? 0 : root.layer == "dynamic" ? 1 : 2;
-                selected => { root.layer = ["desktop", "dynamic", "topmost"][self.current-index]; root.settings-changed(); }
+                selected(idx) => {
+                    root.startup-mode = idx == 0 ? "task" : "run";
+                    root.action(root.startup-enabled ? "startup-update" : "startup-mode");
+                }
             }
         }
     }
-    SectionLabel { text: "配置管理"; }
+    SectionLabel { text: "配置"; }
     ContentCard {
-        CardHeader {
-            title: "配置文件维护";
-            description: "配置由 Dock 统一保存。恢复默认会重置外观、行为和动画，保留 Dock 条目。";
-        }
         ActionBar {
-            DockButton { text: "打开配置文件夹"; clicked => { root.action("open-config"); } }
+            DockButton { text: "打开配置目录"; clicked => { root.action("open-config"); } }
             DockButton { text: "重新加载"; clicked => { root.action("reload"); } }
             DockButton { text: "恢复默认"; clicked => { root.action("reset"); } }
         }

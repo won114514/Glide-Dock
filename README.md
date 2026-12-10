@@ -26,7 +26,7 @@ Windows 11 桌面 Dock 工具，主体由 Rust 编写，设置界面采用独立
 ### 应用管理与启动
 
 - **空 Dock 起步与按需添加**：`glide-dock.exe` 主程序默认不扫盘也不自动导入桌面快捷方式；支持从资源管理器拖入 `.exe`、`.lnk`、`.url`、文件夹或普通文件，拖拽排序时周边图标通过弹簧物理实时挤位让出空隙（向上拖出触发移除提示角标），也可在设置或右键菜单开启**锁定布局**防止误修改。
-- **按需菜单与管理员/新窗口启动**：右键 Dock 空白区可切换 `显示在最前一层（始终置顶）`、`自动隐藏 Dock`、`锁定 Dock 图标位置`，或打开 `设置...`、`添加开始菜单`、`添加分隔线`、`添加商店应用...`、`退出 Glide-Dock`；右键应用图标支持 `切换到窗口`、`打开新窗口`（运行中）、`以管理员身份运行`、`打开文件位置` 与 `从 Dock 移除`。
+- **按需菜单与管理员/新窗口启动**：右键 Dock 空白区可打开 `设置...`、`添加开始菜单`、`添加分隔线`、`添加商店应用...`、`退出 Glide-Dock`；右键应用图标支持 `切换到窗口`、`打开新窗口`（运行中）、`以管理员身份运行`、`打开文件位置` 与 `从 Dock 移除`。
 - **首次安装可选预填**：仅在运行首次安装向导（`setup.exe`）时，“常用应用”步骤会可选列出从开始菜单/桌面读取到的常见快捷方式供勾选，也可直接跳过保持空栏。
 - **后台队列启动与运行状态跟踪**：左键点击通过独立工作线程队列（`LauncherService`，2 线程、上限 16 项）异步启动目标应用，避免阻塞主窗口消息循环；结合 WinEvent 钩子（含 UWP `ApplicationFrameWindow` 与 Cloak 过滤）显示运行指示圆点，并支持点击已运行应用时聚焦、多窗切换或最小化。
 
@@ -36,16 +36,16 @@ Windows 11 桌面 Dock 工具，主体由 Rust 编写，设置界面采用独立
 - **毛玻璃与主题跟随**：支持浅色 / 深色 / 跟随 Windows 系统主题及多种强调色；开启毛玻璃时使用 Windows Composition `HostBackdropBrush` 结合 Direct2D 高斯模糊与饱和度效果链；关闭或系统不支持时切换为无边框半透明玻璃。
 - **屏幕位置、增强置顶与全屏让步**：响应 DPI 与显示器变化事件并重新布局；支持桌面同级（默认）、交互时置顶、始终置顶三种层级，在前景窗口切换及展示桌面后主动恢复目标 Z 序，支持“全屏应用让步”与屏幕底边悬停唤醒（约 100 ms）。
 - **自动隐藏（始终 / 智能）**：支持在设置中心“行为”页启用自动隐藏，提供“始终自动隐藏”与“智能隐藏（仅当窗口遮挡 Dock 区域时）”两种策略及延迟调节；隐藏时配合工作区底边区域裁剪平滑滑出并在完全收起后停止帧循环，鼠标贴近底边即可唤出到最前一层。
-- **全局快捷键与键盘导航**：默认注册 `Ctrl + Alt + D`（可在“行为”页录制自定义快捷键，或选用 `Alt + Space` / `` Alt + ` `` 等预设及额外启用置顶快捷键）快速呼出/隐藏 Dock；呼出后支持 `←/→`、`Home/End`、`Enter/Space`、数字键 `1–9`、`Shift+F10` 与 `Esc` 全键盘导航，失焦自动收起。
+- **全局快捷键与键盘导航**：默认注册 `Ctrl + Alt + D`（可在“行为”页录制自定义快捷键，或选用 `Alt + Space` / `` Alt + ` `` 等预设）快速呼出/隐藏 Dock；呼出后支持 `←/→`、`Home/End`、`Enter/Space`、数字键 `1–9`、`Shift+F10` 与 `Esc` 全键盘导航，失焦自动收起。
 - **动画与空闲省电**：内置 6 套悬停动画预设（默认 `GlideZoom`）与 4 套启动动画预设（默认 `GlideLaunch`），可调节放大倍率、时长、弹性与影响范围，并支持跟随系统“减少动态效果”。空闲期间不运行常驻动画循环，连续空闲 5 秒先清理辅助与 GPU 临时缓存，满 15 秒释放主画布并整理进程工作集。
 - **独立弹窗菜单**：图标右键菜单与托盘右键菜单使用独立的分层弹出窗口（`MenuWindowPool` / `TrayMenuView`），支持多选分隔、子菜单与 DPI 缩放，不与主 Dock 共用窗口表面。
 
 ### 设置中心、托盘、自动更新与守护
 
 - **按需启动的独立设置进程**：设置界面（`glide-settings.exe`，Rust + Slint）不会常驻后台；点击托盘图标、Dock 右键菜单或执行 `--settings` 时才启动，关闭设置窗口即退出并释放界面与字体选择资源。
-- **双向实时同步**：主进程通过 `stdin` 初始化并将实时配置通过 `WM_COPYDATA`（含 PID 校验及 1 MiB 上限检查）推送给设置窗口；所有修改均由 `glide-dock.exe` 作为唯一写者以原子写入方式（300 ms 防抖）保存到 `config.json`。设置窗口包含 **常规、外观、行为、动画、诊断与维护、关于** 6 个页面，并支持通过 `NoticeDialog` 弹出提示。
-- **云端字体库按需批量下载**：主 Dock 使用 Windows DirectWrite，默认调用系统字体（中文默认微软雅黑、英文默认 Segoe UI），几乎不额外占用堆内存；字体资源已拆分至独立双平台仓库 [`won114514/fonts`](https://github.com/won114514/fonts)（[CNB 镜像](https://cnb.cool/won114514/fonts)），可在设置中心“常规”页或安装器中实时拉取云端 `catalog.json`、查看压缩包体积、多选批量安装/卸载字体包（按需合并为单次 UAC 确认），并写入 `%LOCALAPPDATA%\Glide-Dock\fonts-catalog-cache.json` 与独立 `font.json` 元数据。
-- **双源自动更新与断点续传、崩溃守护**：正式安装版可在“关于”页检查更新，支持 CNB OpenAPI（`api.cnb.cool`，只读公共令牌）与 GitHub Releases 双源（智能路由下优先最快源并支持跨源断点续传、HTTP Range 续传、指数退避重试与全量 SHA-256 校验）；下载后自动启动 `Setup.exe --auto-update` 静默升级并在完成后自动关闭窗口拉起新版；支持 `--guard` 异常退出自动拉起（指数退避 `1s / 2s / 4s / 8s / 15s`，60 秒内最多重启 5 次，稳定运行 10 分钟重置计数），配合 `Local\Glide-Dock.Guard.Stop` 事件支持更新前零竞态优雅停机。
+- **双向实时同步**：主进程通过 `stdin` 初始化并将实时配置通过 `WM_COPYDATA`（含 PID 校验及 1 MiB 上限检查）推送给设置窗口；所有修改均由 `glide-dock.exe` 作为唯一写者以原子写入方式（300 ms 防抖）保存到 `config.json`。设置窗口包含 **常规、外观、行为、动画、诊断与维护、关于** 6 个主页面及「开源许可与声明」子页，并配合独立的 **字体资源管理器（`FontManagerWindow`）**、**软件更新窗口（`UpdateWindow`）** 与 **提示弹窗（`NoticeDialog`）**。
+- **全局统一字体与本地/云端字体管理**：Dock 主栏、设置中心、字体资源管理器、更新窗与通知弹窗统一使用一套全局中/英文字体配置（默认调用系统字体：中文微软雅黑、英文 Segoe UI）；字体资源已拆分至独立双平台仓库 [`won114514/fonts`](https://github.com/won114514/fonts)（[CNB 镜像](https://cnb.cool/won114514/fonts)），可在设置中心“常规”页打开独立「字体资源管理器」或通过安装器实时拉取云端 `catalog.json`、查看压缩包体积、多选批量安装/卸载字体包（按需合并为单次 UAC 确认），并支持导入本地 `.ttf`/`.otf` 字体文件，同时写入 `%LOCALAPPDATA%\Glide-Dock\fonts-catalog-cache.json` 与独立 `font.json` 元数据。
+- **双源自动更新与按需下载、断点续传、崩溃守护**：正式安装版可在“关于”页检查更新，支持 CNB OpenAPI（`api.cnb.cool`，只读公共令牌）与 GitHub Releases 双源（智能路由下优先最快源并支持跨源断点续传、HTTP Range 续传、指数退避重试与全量 SHA-256 校验）；在“关于”页手动检查后弹出独立 `UpdateWindow` 由用户按需下载与随时取消，后台自动检查则静默下载校验完成后直接弹出就绪更新窗；确认安装后启动 `Setup.exe --auto-update` 静默升级并在完成后自动关闭窗口拉起新版；支持 `--guard` 异常退出自动拉起（指数退避 `1s / 2s / 4s / 8s / 15s`，60 秒内最多重启 5 次，稳定运行 10 分钟重置计数），配合 `Local\Glide-Dock.Guard.Stop` 事件支持更新前零竞态优雅停机。
 
 ### 安装器与独立卸载程序
 
@@ -67,7 +67,7 @@ Windows 11 桌面 Dock 工具，主体由 Rust 编写，设置界面采用独立
   <img src="preview/19-motion-glow.png" alt="Glow 悬浮光晕预设" width="400" />
 </p>
 
-#### 设置中心（Slint UI · 全部 6 个页面）
+#### 设置中心、字体管理与更新窗口（Slint UI）
 
 <p align="center">
   <img src="preview/11-settings-light.png" alt="设置中心 · 常规（浅色）" width="400" />
@@ -78,6 +78,12 @@ Windows 11 桌面 Dock 工具，主体由 Rust 编写，设置界面采用独立
   <br />
   <img src="preview/32-settings-diagnostics-dark.png" alt="设置中心 · 诊断与维护（深色）" width="400" />
   <img src="preview/33-settings-about-light.png" alt="设置中心 · 关于与更新（浅色）" width="400" />
+  <br />
+  <img src="preview/34-font-manager-light.png" alt="字体资源管理器（浅色）" width="400" />
+  <img src="preview/35-settings-open-source-light.png" alt="设置中心 · 开源许可与声明（浅色）" width="400" />
+  <br />
+  <img src="preview/36-update-available-light.png" alt="软件更新窗口 · 发现新版本（浅色）" width="400" />
+  <img src="preview/37-update-ready-dark.png" alt="软件更新窗口 · 已就绪可安装（深色）" width="400" />
 </p>
 
 #### 安装与维护向导（Tauri 2 + Fluent UI v9）
@@ -106,7 +112,7 @@ Windows 11 桌面 Dock 工具，主体由 Rust 编写，设置界面采用独立
 | 场景绘制 | `crates/dock-render` | 与窗口解耦的命令构建、`tiny-skia` 软渲染与有界缓存（排版/光栅/菜单背景） |
 | 系统边界 | `crates/dock-platform-windows` | Win32 窗口、DWM/HostBackdrop、WinEvent、Shell/COM STA、DirectWrite、WinHTTP 白名单与 SHA-256 校验 |
 | Dock 主进程 | `app` (`glide-dock.exe`) | 纯消息驱动循环、可选 GPU 呈现与 CPU 回退、托盘与独立菜单弹窗、配置唯一写者 |
-| 设置中心 | `settings-ui` (`glide-settings.exe`) | 按需拉起的 Slint 界面进程，负责设置编辑与通知弹窗 |
+| 设置中心 | `settings-ui` (`glide-settings.exe`) | 按需拉起的 Slint 界面进程，负责设置中心、字体资源管理器、独立更新窗与通知弹窗 |
 | 安装 / 卸载程序 | `installer` (`setup.exe`) / `uninstaller` (`Glide-Dock 卸载程序.exe`) | Tauri 2 + Fluent UI v9 安装升级管理、安全路径校验与快照回滚 |
 
 ---
@@ -142,6 +148,8 @@ Glide-Dock/
 - [GitHub 与 CNB 双平台发布](docs/RELEASING.md) — CI 流水线、Medium 完整性校验及双平台发布恢复机制
 - [预览图生成说明](preview/README.md) — 离线场景与实机截图的生成与验收方式
 - [安装器开发说明](installer/README.md) — Tauri 安装向导前后端架构与测试桩说明
+- [隐私政策](docs/PRIVACY_POLICY.md) — 零遥测承诺、本地数据处理范围、HTTPS 请求白名单与清理规则
+- [用户协议](docs/USER_AGREEMENT.md) — 最终用户许可及使用协议、开源许可边界与免责条款
 
 ---
 
@@ -195,7 +203,7 @@ powershell -ExecutionPolicy Bypass -File scripts\build-installer.ps1
 | `--autostart` | 开机自启模式 |
 | `--guard` / `--guard-pid <pid>` | 以守护进程模式运行，监控主进程异常退出并按指数退避策略重启 |
 | `--selftest` | 无头/离屏快速自检渲染与核心逻辑后退出（`glide-dock` / `glide-settings` 均支持） |
-| `--render-preview [dir]` | 生成预览图：`glide-dock` 优先调用实机 DWM `GlassBackdrop`（不可用时自动退化为无边离屏合成，可选 `--preview-icons auto\|showcase\|system`）；`glide-settings` 经 Slint 软件渲染器生成全部 6 个设置页面预览图 |
+| `--render-preview [dir]` | 生成预览图：`glide-dock` 优先调用实机 DWM `GlassBackdrop`（不可用时自动退化为无边离屏合成，可选 `--preview-icons auto\|showcase\|system`）；`glide-settings` 经 Slint 软件渲染器生成全部 6 个设置页面、开源许可子页、字体资源管理器与更新窗口预览图 |
 
 ---
 

@@ -4,7 +4,7 @@ import { SettingsStyle } from "styles.slint";
 import { CaptionButton } from "window-controls.slint";
 
 export component NoticeDialog inherits Window {
-    in property <string> kind: "elevated"; // "builtin-admin" | "elevated" | "update-ready"
+    in property <string> kind: "elevated"; // "builtin-admin" | "elevated"
     in property <string> theme: "system";
     in property <bool> system-dark: false;
     in property <bool> system-animations: true;
@@ -12,18 +12,13 @@ export component NoticeDialog inherits Window {
     in property <length> available-width: 1920px;
     in property <length> available-height: 1080px;
     in-out property <string> feedback-message: "";
-    in property <string> update-current-version: "";
-    in property <string> update-latest-version: "";
-    in property <string> update-source: "";
-    in property <string> update-notes: "";
 
     property <bool> is-builtin: root.kind == "builtin-admin";
-    property <bool> is-update: root.kind == "update-ready";
     out property <bool> builtin-mode: root.is-builtin;
-    out property <string> dialog-title: root.is-update ? "发现新版本" : root.is-builtin ? "建议开启内置管理员审批模式" : "检测到管理员权限";
+    out property <string> dialog-title: root.is-builtin ? "建议开启内置管理员审批模式" : "检测到管理员权限";
     property <bool> dark-mode: root.theme == "dark" || (root.theme == "system" && root.system-dark);
-    property <length> target-width: root.is-update ? 560px : root.is-builtin ? 620px : 520px;
-    property <length> target-height: root.is-update ? 380px : root.is-builtin ? 540px : 292px;
+    property <length> target-width: root.is-builtin ? 620px : 520px;
+    property <length> target-height: root.is-builtin ? 540px : 292px;
 
     title: root.dialog-title;
     no-frame: true;
@@ -122,65 +117,7 @@ export component NoticeDialog inherits Window {
                     wrap: word-wrap;
                 }
 
-                if root.is-update: VerticalLayout {
-                    vertical-stretch: 1;
-                    spacing: 12px;
-
-                    Text {
-                        text: "当前 v" + root.update-current-version + "  →  新版 v" + root.update-latest-version;
-                        color: SettingsStyle.text;
-                        font-size: 16px;
-                        font-weight: 600;
-                        wrap: word-wrap;
-                    }
-                    Text {
-                        text: root.update-source != "" ? root.update-source : "安装包已完成下载与 SHA-256 校验。";
-                        color: SettingsStyle.muted;
-                        font-size: 12.5px;
-                        wrap: word-wrap;
-                    }
-                    Rectangle {
-                        vertical-stretch: 1;
-                        min-height: 80px;
-                        background: SettingsStyle.surface;
-                        border-color: SettingsStyle.line;
-                        border-width: 1px;
-                        border-radius: SettingsStyle.card-radius;
-                        animate background, border-color { duration: SettingsStyle.color-duration; easing: ease-out; }
-                        ScrollView {
-                            width: 100%;
-                            height: 100%;
-                            content-width: self.width;
-                            VerticalLayout {
-                                padding: 14px;
-                                Text {
-                                    text: root.update-notes != "" ? root.update-notes : "更新内容请查看发布页。";
-                                    color: SettingsStyle.muted;
-                                    font-size: 12px;
-                                    wrap: word-wrap;
-                                }
-                            }
-                        }
-                    }
-                    HorizontalLayout {
-                        alignment: end;
-                        spacing: 8px;
-                        DockButton {
-                            text: "知道了";
-                            height: 36px;
-                            clicked => { root.action("close"); }
-                        }
-                        DockButton {
-                            text: "确认并开始更新";
-                            primary: true;
-                            height: 36px;
-                            min-width: 148px;
-                            clicked => { root.action("install-update"); }
-                        }
-                    }
-                }
-
-                if !root.is-builtin && !root.is-update: VerticalLayout {
+                if !root.is-builtin: VerticalLayout {
                     vertical-stretch: 1;
                     spacing: 12px;
 

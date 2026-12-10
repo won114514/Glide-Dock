@@ -360,13 +360,13 @@ pub struct GlassBackdrop {
     _tint_visual: SpriteVisual,
     compositor: Compositor,
     _dispatcher: IUnknown,
+    last_spec: Option<GlassSpec>,
 }
 
 impl GlassBackdrop {
-    /// Creates the glass window. Returns `None` when composition, host
-    /// backdrop brushes, or Direct2D Gaussian blur compilation are unavailable;
-    /// the caller renders borderless clear glass instead.
-    pub fn create(spec: GlassSpec) -> Option<Self> {
+    /// Creates the glass window and builds its composition tree while keeping
+    /// the HWND hidden so callers can commit Dock content and atomically show both.
+    pub fn create_hidden(spec: GlassSpec) -> Option<Self> {
         unsafe {
             let _ = RoInitialize(RO_INIT_SINGLETHREADED);
         }
@@ -379,8 +379,8 @@ impl GlassBackdrop {
                 PCWSTR::from_raw(class.as_ptr()),
                 PCWSTR::from_raw(title.as_ptr()),
                 WS_POPUP,
-                0,
-                0,
+                spec.x,
+                spec.y,
                 spec.width.max(1) as i32,
                 spec.height.max(1) as i32,
                 None,
@@ -408,11 +408,6 @@ impl GlassBackdrop {
         let dispatcher = unsafe { IUnknown::from_raw(controller) };
 
         let glass = Self::build(hwnd, dispatcher, spec);
-        if let Some(glass) = &glass {
-            unsafe {
-                let _ = ShowWindow(glass.hwnd(), SW_SHOWNOACTIVATE);
-            }
-        }
         if glass.is_none() {
             tracing::info!("Windows.UI.Composition Gaussian frosted backdrop unavailable");
             unsafe {
@@ -420,6 +415,15 @@ impl GlassBackdrop {
             }
         }
         glass
+    }
+
+    /// Creates the glass window. Returns `None` when composition, host
+    /// backdrop brushes, or Direct2D Gaussian blur compilation are unavailable;
+    /// the caller renders borderless clear glass instead.
+    pub fn create(spec: GlassSpec) -> Option<Self> {
+        let glass = Self::create_hidden(spec)?;
+        glass.set_visible(true);
+        Some(glass)
     }
 
     fn build(hwnd: HWND, dispatcher: IUnknown, spec: GlassSpec) -> Option<Self> {
@@ -538,8 +542,9 @@ impl GlassBackdrop {
             _tint_visual: tint_visual,
             compositor,
             _dispatcher: dispatcher,
+            last_spec: None,
         };
-        glass.update(spec);
+        glass.update_visuals_only(spec);
         Some(glass)
     }
 
@@ -556,21 +561,41 @@ impl GlassBackdrop {
         }
     }
 
-    /// Updates bounds, radius, tint, and DPI-scaled blur sigma.
+    /// Updates bounds, radius, tint, and DPI-scaled blur sigma when `spec`
+    /// changed since the previous commit.
     pub fn update(&mut self, spec: GlassSpec) {
+        if self.last_spec == Some(spec) {
+            return;
+        }
+        let bounds_changed = self.last_spec.is_none_or(|prev| {
+            prev.x != spec.x
+                || prev.y != spec.y
+                || prev.width != spec.width
+                || prev.height != spec.height
+        });
+        if bounds_changed {
+            let width = spec.width.max(1);
+            let height = spec.height.max(1);
+            unsafe {
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    None,
+                    spec.x,
+                    spec.y,
+                    width as i32,
+                    height as i32,
+                    SWP_NOACTIVATE | SWP_NOZORDER,
+                );
+            }
+        }
+        self.update_visuals_only(spec);
+    }
+
+    /// Updates clip geometry, tint, input region, and DPI blur sigma without
+    /// calling `SetWindowPos` (used after [`crate::move_dock_and_glass`]).
+    pub fn update_visuals_only(&mut self, spec: GlassSpec) {
         let width = spec.width.max(1);
         let height = spec.height.max(1);
-        unsafe {
-            let _ = SetWindowPos(
-                self.hwnd,
-                None,
-                spec.x,
-                spec.y,
-                width as i32,
-                height as i32,
-                SWP_NOACTIVATE | SWP_NOZORDER,
-            );
-        }
         let visible_h = spec
             .clip_bottom_px
             .map(|clip| clip.min(height))
@@ -598,6 +623,7 @@ impl GlassBackdrop {
             let _ = self.backdrop.SetBrush(&brush);
             self.blur_sigma = next_sigma;
         }
+        self.last_spec = Some(spec);
     }
 
     // Win32 can hit-test the glass HWND outside its rounded visual capsule.
@@ -638,7 +664,7 @@ impl GlassBackdrop {
                         let _ = DeleteObject(HGDIOBJ(clip.0));
                     }
                 }
-                if SetWindowRgn(self.hwnd, Some(region), true) == 0 {
+                if SetWindowRgn(self.hwnd, Some(region), false) == 0 {
                     let _ = DeleteObject(HGDIOBJ(region.0));
                 } else {
                     self.input_bounds = key;

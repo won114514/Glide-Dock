@@ -1,6 +1,7 @@
 //! Cloud font catalog discovery (`won114514/fonts`), resumable verified zip staging,
 //! and single-UAC batch installation/removal worker.
 
+use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{self, BufReader, Write};
@@ -12,9 +13,11 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use dock_core::{
-    CloudFontCatalog, FontCatalogEntry, InstalledFontSidecar, ReleaseRouteMode, normalize_font_id,
+    CloudFontCatalog, FontCatalogEntry, FontLanguage, InstalledFontSidecar, ReleaseRouteMode,
+    normalize_font_id,
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 use zip::ZipArchive;
 
@@ -29,6 +32,7 @@ use crate::http::{
 use crate::process::{elevation_canceled, quote_argument, run_elevated};
 use crate::release::{FONTS_RELEASE_REPO, ReleaseSource, fetch_release_list_for};
 use crate::system::is_elevated;
+use crate::text::inspect_font_file;
 
 /// Command-line flag invoking `glide-dock.exe` as an elevated batch font worker.
 pub const FONT_WORKER_FLAG: &str = "--glide-font-worker";
@@ -345,6 +349,132 @@ fn extract_verified_font_zip_reader<R: io::Read + io::Seek>(
     fs::write(destination_dir.join("font.json"), sidecar_bytes)
         .map_err(|error| format!("写入 font.json 失败：{error}"))?;
     Ok(())
+}
+
+/// Validates and stages user-selected local `.ttf` / `.otf` files grouped by font family,
+/// returning `(catalog_entry, staged_dir)` pairs ready for installation.
+pub fn stage_local_font_files(
+    paths: &[PathBuf],
+    staging_fonts_root: &Path,
+) -> Result<Vec<(FontCatalogEntry, PathBuf)>, String> {
+    if paths.is_empty() {
+        return Err("未选择任何字体文件".into());
+    }
+
+    struct FamilyGroup {
+        family: String,
+        display_name: String,
+        language: FontLanguage,
+        files: Vec<PathBuf>,
+    }
+
+    let mut groups: BTreeMap<String, FamilyGroup> = BTreeMap::new();
+    for path in paths {
+        let meta = inspect_font_file(path).map_err(|err| {
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("选中文件");
+            format!("{name}：{err}")
+        })?;
+        let key = meta.family.to_ascii_lowercase();
+        let entry = groups.entry(key).or_insert_with(|| FamilyGroup {
+            family: meta.family.clone(),
+            display_name: meta.display_name.clone(),
+            language: meta.language,
+            files: Vec::new(),
+        });
+        entry.language = match (entry.language, meta.language) {
+            (a, b) if a == b => a,
+            _ => FontLanguage::Both,
+        };
+        if !entry.files.iter().any(|existing| existing == path) {
+            entry.files.push(path.clone());
+        }
+    }
+
+    let mut staged = Vec::with_capacity(groups.len());
+    for group in groups.into_values() {
+        let slug = local_family_slug(&group.family);
+        let dir = format!("Local_{}", slug.replace('-', "_"));
+        let id = format!("local-{slug}");
+        let dest_dir = staging_fonts_root.join(&dir);
+        if dest_dir.exists() {
+            let _ = fs::remove_dir_all(&dest_dir);
+        }
+        fs::create_dir_all(&dest_dir)
+            .map_err(|error| format!("创建临时本地字体目录失败：{error}"))?;
+
+        let mut filenames = Vec::with_capacity(group.files.len());
+        let mut total_bytes = 0u64;
+        for (idx, src) in group.files.iter().enumerate() {
+            let raw_name = src
+                .file_name()
+                .and_then(|n| n.to_str())
+                .filter(|n| is_font_binary_filename(n))
+                .ok_or_else(|| format!("字体文件名不支持：{}", src.display()))?;
+            let filename = if filenames
+                .iter()
+                .any(|n: &String| n.eq_ignore_ascii_case(raw_name))
+            {
+                format!("{idx}-{raw_name}")
+            } else {
+                raw_name.to_string()
+            };
+            let dest_file = dest_dir.join(&filename);
+            let bytes = fs::copy(src, &dest_file)
+                .map_err(|error| format!("复制字体文件 {raw_name} 失败：{error}"))?;
+            total_bytes = total_bytes.saturating_add(bytes);
+            filenames.push(filename);
+        }
+
+        let entry = FontCatalogEntry {
+            id,
+            name: group.display_name,
+            family: group.family,
+            language: group.language,
+            dir: dir.clone(),
+            files: filenames,
+            license: "本地导入".into(),
+            bundled: false,
+            archive: String::new(),
+            archive_bytes: 0,
+            sha256: String::new(),
+            total_bytes,
+            installed: true,
+            local: true,
+        };
+        let sidecar = InstalledFontSidecar::from_entry(&entry, "local");
+        let sidecar_bytes = serde_json::to_vec_pretty(&sidecar)
+            .map_err(|error| format!("序列化本地字体元数据失败：{error}"))?;
+        fs::write(dest_dir.join("font.json"), sidecar_bytes)
+            .map_err(|error| format!("写入 font.json 失败：{error}"))?;
+        staged.push((entry, dest_dir));
+    }
+
+    Ok(staged)
+}
+
+fn local_family_slug(family: &str) -> String {
+    let mut slug = String::new();
+    let mut prev_dash = false;
+    for ch in family.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash && !slug.is_empty() {
+            slug.push('-');
+            prev_dash = true;
+        }
+    }
+    let trimmed = slug.trim_matches('-');
+    if !trimmed.is_empty() {
+        return trimmed.chars().take(40).collect();
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(family.as_bytes());
+    let digest = hasher.finalize();
+    hex_encode(&digest[..6])
 }
 
 /// Atomically replaces `target_fonts_root/<dir>` with validated staged files (including `font.json`).
@@ -713,6 +843,7 @@ mod tests {
             sha256: "a".repeat(64),
             total_bytes: 0,
             installed: false,
+            local: false,
         }
     }
 
@@ -826,6 +957,44 @@ mod tests {
         );
         assert!(install_root.join("SmileySans/font.json").is_file());
         assert!(!install_root.join("catalog.json").exists());
+
+        let _ = fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn rejects_invalid_local_font_and_stages_valid_windows_font() {
+        let temp = crate::test_data_dir().join(format!("glide-local-font-test-{}", unique_token()));
+        let _ = fs::remove_dir_all(&temp);
+        fs::create_dir_all(&temp).unwrap();
+
+        let bad_font = temp.join("broken.ttf");
+        fs::write(&bad_font, b"not-a-real-font").unwrap();
+        let err = stage_local_font_files(&[bad_font], &temp.join("stage"))
+            .expect_err("bogus font bytes should be rejected");
+        assert!(err.contains("broken.ttf"));
+
+        let segoe =
+            PathBuf::from(std::env::var_os("WINDIR").unwrap_or_else(|| "C:\\Windows".into()))
+                .join("Fonts")
+                .join("segoeui.ttf");
+        if segoe.is_file() {
+            let staged_root = temp.join("stage");
+            let staged = stage_local_font_files(&[segoe], &staged_root)
+                .expect("Segoe UI system font should stage cleanly");
+            assert_eq!(staged.len(), 1);
+            let (entry, staged_dir) = &staged[0];
+            assert!(entry.local);
+            assert!(entry.family.eq_ignore_ascii_case("Segoe UI"));
+            assert!(staged_dir.join("font.json").is_file());
+
+            let install_root = temp.join("installed");
+            install_staged_font_dir(&install_root, &entry.dir, staged_dir).unwrap();
+            let merged = crate::fonts::merge_catalog_with_installed(&install_root, &[]);
+            assert_eq!(merged.len(), 1);
+            assert!(merged[0].local);
+            assert!(merged[0].installed);
+            assert_eq!(merged[0].id, entry.id);
+        }
 
         let _ = fs::remove_dir_all(&temp);
     }

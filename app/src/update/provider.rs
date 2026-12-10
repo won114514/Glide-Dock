@@ -1,13 +1,14 @@
 //! Release candidate discovery, route ranking, and resumable verified installer downloads.
 
 use std::fs;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use dock_core::{LockRecover, ReleaseRouteMode, format_byte_size};
 use dock_platform_windows::http::{
-    ResumableDownloadRequest, http_download_resumable, http_get, sha256_matches,
+    DownloadError, ResumableDownloadRequest, http_download_resumable, http_get, sha256_matches,
 };
 #[cfg(test)]
 use dock_platform_windows::release::parse_releases;
@@ -88,6 +89,41 @@ pub(super) fn add_origin_fallback(
             installer_sha256: preferred.installer_sha256,
         });
     }
+}
+
+pub(super) enum UpdateDownloadError {
+    Cancelled,
+    Failed(Vec<String>),
+}
+
+pub(super) fn candidates_from_snapshot_metadata(
+    version: Version,
+    tag: &str,
+    installer_size: u64,
+    route_mode: ReleaseRouteMode,
+) -> Vec<ReleaseCandidate> {
+    let mut candidates = vec![
+        ReleaseCandidate {
+            source: ReleaseSource::Cnb,
+            version: version.clone(),
+            tag: tag.to_owned(),
+            notes: String::new(),
+            elapsed: Duration::MAX,
+            installer_size,
+            installer_sha256: None,
+        },
+        ReleaseCandidate {
+            source: ReleaseSource::Github,
+            version,
+            tag: tag.to_owned(),
+            notes: String::new(),
+            elapsed: Duration::MAX,
+            installer_size,
+            installer_sha256: None,
+        },
+    ];
+    order_candidates_by_route(&mut candidates, route_mode);
+    candidates
 }
 
 pub(super) fn order_candidates_by_route(
@@ -237,20 +273,34 @@ pub(super) fn stable_release_version(tag: &str) -> Option<Version> {
     Some(version)
 }
 
+fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
+    cancel.is_some_and(|flag| flag.load(Ordering::Relaxed))
+}
+
 pub(super) fn download_verified_resumable<'a>(
     candidates: &'a [ReleaseCandidate],
     snapshot: &Arc<Mutex<UpdateSnapshot>>,
     owner: isize,
-) -> Result<(&'a ReleaseCandidate, String), Vec<String>> {
+    cancel: Option<&AtomicBool>,
+) -> Result<(&'a ReleaseCandidate, String), UpdateDownloadError> {
+    if is_cancelled(cancel) {
+        return Err(UpdateDownloadError::Cancelled);
+    }
     let Some(primary) = candidates.first() else {
-        return Err(vec!["没有可用的发布源".into()]);
+        return Err(UpdateDownloadError::Failed(vec!["没有可用的发布源".into()]));
     };
     let directory = match updates_directory() {
         Some(dir) => dir,
-        None => return Err(vec!["无法确定本机更新缓存目录".into()]),
+        None => {
+            return Err(UpdateDownloadError::Failed(vec![
+                "无法确定本机更新缓存目录".into(),
+            ]));
+        }
     };
     if let Err(error) = fs::create_dir_all(&directory) {
-        return Err(vec![format!("无法创建更新缓存目录：{error}")]);
+        return Err(UpdateDownloadError::Failed(vec![format!(
+            "无法创建更新缓存目录：{error}"
+        )]));
     }
 
     let installer_name = format!("Glide-Dock-{}-Setup.exe", primary.tag);
@@ -262,6 +312,9 @@ pub(super) fn download_verified_resumable<'a>(
     let mut checksum_failures = Vec::new();
     let mut fetched_checksum: Option<(Vec<u8>, String)> = None;
     for candidate in candidates {
+        if is_cancelled(cancel) {
+            return Err(UpdateDownloadError::Cancelled);
+        }
         match http_get(
             &candidate.source.asset_url(&candidate.tag, &checksum_name),
             MAX_CHECKSUM_BYTES,
@@ -290,7 +343,7 @@ pub(super) fn download_verified_resumable<'a>(
     }
 
     let Some((checksum_bytes, expected_sha256)) = fetched_checksum else {
-        return Err(checksum_failures);
+        return Err(UpdateDownloadError::Failed(checksum_failures));
     };
 
     let expected_bytes = candidates
@@ -317,7 +370,7 @@ pub(super) fn download_verified_resumable<'a>(
             maximum_bytes: MAX_INSTALLER_BYTES,
             expected_bytes,
             expected_sha256: &expected_sha256,
-            cancel: None,
+            cancel,
         },
         |progress| {
             let total = if progress.total > 0 {
@@ -361,16 +414,27 @@ pub(super) fn download_verified_resumable<'a>(
             }
         },
     )
-    .map_err(|error| vec![error.into_message()])?;
+    .map_err(|error| match error {
+        DownloadError::Cancelled => UpdateDownloadError::Cancelled,
+        DownloadError::Failed(message) => UpdateDownloadError::Failed(vec![message]),
+    })?;
+
+    if is_cancelled(cancel) {
+        return Err(UpdateDownloadError::Cancelled);
+    }
 
     if let Err(error) = fs::rename(&partial_path, &installer_path).or_else(|_| {
         let _ = fs::remove_file(&installer_path);
         fs::rename(&partial_path, &installer_path)
     }) {
-        return Err(vec![format!("无法完成更新文件保存：{error}")]);
+        return Err(UpdateDownloadError::Failed(vec![format!(
+            "无法完成更新文件保存：{error}"
+        )]));
     }
     if let Err(error) = fs::write(&checksum_path, checksum_bytes) {
-        return Err(vec![format!("无法保存校验记录：{error}")]);
+        return Err(UpdateDownloadError::Failed(vec![format!(
+            "无法保存校验记录：{error}"
+        )]));
     }
 
     let winner = candidates

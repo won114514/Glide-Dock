@@ -5,12 +5,9 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    Appearance, Behavior, DockConfig, FontCatalogEntry, MonitorConfig, MotionConfig, ThemeMode,
+    AccentColor, Appearance, Behavior, DockConfig, FontCatalogEntry, MonitorConfig, MotionConfig,
+    ThemeMode,
 };
-
-fn default_system_id() -> String {
-    crate::SYSTEM_FONT_ID.to_string()
-}
 
 /// Magic `COPYDATASTRUCT.dwData` tag identifying Glide-Dock UI JSON frames.
 pub const COPYDATA_UI_MAGIC: usize = 0x4744_5549;
@@ -113,7 +110,7 @@ impl StartupChoice {
     }
 }
 
-/// Startup privilege/configuration notice variant.
+/// Startup privilege warning notice variant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum NoticeKind {
@@ -121,8 +118,6 @@ pub enum NoticeKind {
     BuiltinAdminApproval,
     /// Non-built-in process running elevated.
     ElevatedWarning,
-    /// A verified new version has been downloaded and is ready to install.
-    UpdateReady,
 }
 
 impl NoticeKind {
@@ -132,7 +127,6 @@ impl NoticeKind {
         match self {
             Self::BuiltinAdminApproval => "builtin-admin",
             Self::ElevatedWarning => "elevated",
-            Self::UpdateReady => "update-ready",
         }
     }
 
@@ -142,7 +136,6 @@ impl NoticeKind {
         match value.trim() {
             "builtin-admin" => Some(Self::BuiltinAdminApproval),
             "elevated" => Some(Self::ElevatedWarning),
-            "update-ready" => Some(Self::UpdateReady),
             _ => None,
         }
     }
@@ -154,6 +147,8 @@ impl NoticeKind {
 pub enum UiLaunchMode {
     /// Open the main settings window.
     Settings,
+    /// Open the standalone software update window.
+    Update,
     /// Open a startup privilege notice dialog.
     Notice(NoticeKind),
 }
@@ -235,6 +230,18 @@ pub struct SettingsUpdateView {
     /// Route selection policy (`Smart`, `Cnb`, `Github`).
     #[serde(default)]
     pub route_mode: ReleaseRouteMode,
+    /// Declared installer archive byte size (`0` if unknown).
+    #[serde(default)]
+    pub installer_size: u64,
+    /// Whether the active download can currently be canceled.
+    #[serde(default)]
+    pub can_cancel: bool,
+    /// Whether a resumable `.download` partial file exists for the discovered release.
+    #[serde(default)]
+    pub has_partial: bool,
+    /// Non-empty when the last download, verification, or launch attempt failed.
+    #[serde(default)]
+    pub error: String,
 }
 
 /// Structured runtime diagnostics snapshot for the Diagnostics & Maintenance page.
@@ -302,6 +309,9 @@ pub struct SettingsFontManageView {
     /// Non-empty when the last cloud catalog fetch failed.
     #[serde(default)]
     pub catalog_error: String,
+    /// Non-empty when the last font download, local import, or removal failed.
+    #[serde(default)]
+    pub error: String,
 }
 
 /// Live registration state of a global hotkey shown in the Settings UI.
@@ -316,8 +326,9 @@ pub struct HotkeyStatusView {
 /// Incremental update pushed from `glide-dock.exe` to the open settings window.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SettingsUpdate {
-    /// Optional status banner text.
-    pub status: Option<String>,
+    /// Optional error/warning message surfaced as a transient toast in the settings UI.
+    #[serde(default)]
+    pub error: Option<String>,
     /// Optional structured diagnostics view.
     #[serde(default)]
     pub diagnostics_view: Option<SettingsDiagnosticsView>,
@@ -325,11 +336,6 @@ pub struct SettingsUpdate {
     pub values: Option<SettingsValues>,
     /// Startup toggle + mode.
     pub startup: Option<(bool, StartupChoice)>,
-    /// Active settings UI Chinese font id.
-    pub font_id: Option<String>,
-    /// Active settings UI English font id.
-    #[serde(default)]
-    pub font_en_id: Option<String>,
     /// Refreshed catalog entries after installing or removing a font package.
     #[serde(default)]
     pub available_fonts: Option<Vec<FontCatalogEntry>>,
@@ -343,10 +349,22 @@ pub struct SettingsUpdate {
     /// Updated global summon hotkey status.
     #[serde(default)]
     pub toggle_hotkey_status: Option<HotkeyStatusView>,
-    /// Updated global pin hotkey status.
-    #[serde(default)]
-    pub pin_hotkey_status: Option<HotkeyStatusView>,
     /// Whether the settings window should be shown/focused.
+    pub show: bool,
+}
+
+/// Incremental update pushed from `glide-dock.exe` to the standalone update window.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateWindowUpdate {
+    /// Latest updater snapshot to display.
+    pub view: Option<SettingsUpdateView>,
+    /// Active theme mode preference.
+    pub theme: Option<ThemeMode>,
+    /// Active accent color preference.
+    pub accent: Option<AccentColor>,
+    /// Whether Windows apps/system theme is dark.
+    pub system_dark: Option<bool>,
+    /// Whether the update window should be shown/focused.
     pub show: bool,
 }
 
@@ -361,15 +379,6 @@ pub struct NoticeUpdate {
     pub system_dark: Option<bool>,
     /// Status feedback text (e.g. copy confirmation).
     pub feedback: Option<String>,
-    /// Optional current and target update version (`(current, latest)`).
-    #[serde(default)]
-    pub update_versions: Option<(String, String)>,
-    /// Optional update source and latency description.
-    #[serde(default)]
-    pub update_source: Option<String>,
-    /// Optional cleaned release notes for the update notification dialog.
-    #[serde(default)]
-    pub update_notes: Option<String>,
     /// Whether the notice dialog should be shown/focused.
     pub show: bool,
 }
@@ -383,11 +392,6 @@ pub struct UiBootstrap {
     pub dock_hwnd: isize,
     /// Application semantic version shown in Settings -> About.
     pub app_version: String,
-    /// Current settings Chinese font id (`"noto-sans-sc"`, `"system"`, or catalog id).
-    pub font_id: String,
-    /// Current settings English font id (`"system"`, `"follow-zh"`, or catalog id).
-    #[serde(default = "default_system_id")]
-    pub font_en_id: String,
     /// Discovered fonts available under `assets/fonts/`.
     #[serde(default)]
     pub available_fonts: Vec<FontCatalogEntry>,
@@ -410,9 +414,6 @@ pub struct UiBootstrap {
     /// Initial status of the global summon hotkey registration.
     #[serde(default)]
     pub toggle_hotkey_status: HotkeyStatusView,
-    /// Initial status of the global pin hotkey registration.
-    #[serde(default)]
-    pub pin_hotkey_status: HotkeyStatusView,
 }
 
 /// Messages sent from `glide-settings.exe` -> `glide-dock.exe` via `WM_COPYDATA`.
@@ -439,13 +440,6 @@ pub enum SettingsCommand {
     },
     /// Changes logon autostart mode without altering enablement.
     SetStartupMode(StartupChoice),
-    /// Persists settings UI Chinese and English font preferences.
-    SetFonts {
-        /// Selected Chinese font ID (`"system"` or catalog ID).
-        zh_id: String,
-        /// Selected English font ID (`"system"`, `"follow-zh"`, or catalog ID).
-        en_id: String,
-    },
     /// Downloads and installs a font package by catalog ID (using UAC if needed).
     DownloadFont(String),
     /// Removes a downloaded font package directory by catalog ID (using UAC if needed).
@@ -458,6 +452,10 @@ pub enum SettingsCommand {
     RemoveFonts(Vec<String>),
     /// Cancels an active font download while preserving resumable `.download` checkpoints.
     CancelFontManage,
+    /// Imports one or more local `.ttf` / `.otf` font files into `assets/fonts/`.
+    ImportLocalFonts(Vec<String>),
+    /// Opens `<exe_dir>/assets/fonts` in Windows Explorer.
+    OpenFontsDirectory,
     /// Requests a fresh runtime diagnostics report.
     RefreshDiagnostics,
     /// Copies runtime diagnostics to the clipboard.
@@ -468,6 +466,10 @@ pub enum SettingsCommand {
     CheckForUpdates,
     /// Triggers an automatic update check if not recently checked or if a prior check failed.
     CheckForUpdatesIfNeeded,
+    /// Starts or resumes downloading the discovered update installer.
+    DownloadUpdate,
+    /// Cancels the active update download while preserving resumable checkpoints.
+    CancelUpdateDownload,
     /// Updates automatic update detection, popup notification, and smart route settings.
     SetUpdateConfig {
         /// Check for updates every time Glide-Dock launches.
@@ -501,8 +503,97 @@ pub enum SettingsCommand {
 pub enum DockToUiEvent {
     /// Updates settings window state (and optionally shows/focuses it).
     UpdateSettings(Box<SettingsUpdate>),
+    /// Updates standalone update window state (and optionally shows/focuses it).
+    UpdateWindow(Box<UpdateWindowUpdate>),
     /// Updates notice dialog state (and optionally shows/focuses it).
     UpdateNotice(NoticeUpdate),
     /// Requests `glide-settings.exe` to close cleanly.
     CloseUi,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn notice_kind_excludes_legacy_update_ready() {
+        assert_eq!(
+            NoticeKind::parse("builtin-admin"),
+            Some(NoticeKind::BuiltinAdminApproval)
+        );
+        assert_eq!(
+            NoticeKind::parse("elevated"),
+            Some(NoticeKind::ElevatedWarning)
+        );
+        assert_eq!(NoticeKind::parse("update-ready"), None);
+    }
+
+    #[test]
+    fn roundtrips_update_window_ipc_messages() {
+        let mode: UiLaunchMode =
+            serde_json::from_str(&serde_json::to_string(&UiLaunchMode::Update).unwrap()).unwrap();
+        assert_eq!(mode, UiLaunchMode::Update);
+
+        let cmd_dl: SettingsCommand =
+            serde_json::from_str(&serde_json::to_string(&SettingsCommand::DownloadUpdate).unwrap())
+                .unwrap();
+        assert!(matches!(cmd_dl, SettingsCommand::DownloadUpdate));
+
+        let cmd_cancel: SettingsCommand = serde_json::from_str(
+            &serde_json::to_string(&SettingsCommand::CancelUpdateDownload).unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(cmd_cancel, SettingsCommand::CancelUpdateDownload));
+
+        let legacy_json = serde_json::json!({
+            "managed": true,
+            "checking": false,
+            "downloading": false,
+            "ready": false,
+            "launching": false,
+            "progress": 0,
+            "status": "",
+            "current_version": "0.5.2",
+            "latest_version": "0.5.3",
+            "release_notes": "",
+            "source": "CNB",
+            "cnb_status": "",
+            "github_status": "",
+            "last_check_text": ""
+        });
+        let view: SettingsUpdateView = serde_json::from_value(legacy_json).unwrap();
+        assert_eq!(view.installer_size, 0);
+        assert!(!view.can_cancel);
+        assert!(!view.has_partial);
+        assert!(view.error.is_empty());
+
+        let event = DockToUiEvent::UpdateWindow(Box::new(UpdateWindowUpdate {
+            view: Some(SettingsUpdateView {
+                latest_version: "0.5.3".into(),
+                installer_size: 12_345_678,
+                can_cancel: true,
+                has_partial: true,
+                error: String::new(),
+                ..Default::default()
+            }),
+            theme: Some(ThemeMode::Dark),
+            accent: Some(AccentColor::Teal),
+            system_dark: Some(true),
+            show: true,
+        }));
+        let decoded: DockToUiEvent =
+            serde_json::from_slice(&serde_json::to_vec(&event).unwrap()).unwrap();
+        match decoded {
+            DockToUiEvent::UpdateWindow(update) => {
+                assert!(update.show);
+                assert_eq!(update.theme, Some(ThemeMode::Dark));
+                assert_eq!(update.accent, Some(AccentColor::Teal));
+                let v = update.view.expect("view");
+                assert_eq!(v.installer_size, 12_345_678);
+                assert!(v.can_cancel);
+                assert!(v.has_partial);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
 }

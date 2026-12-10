@@ -34,12 +34,8 @@ pub enum MenuGlyph {
     Separator,
     /// Packaged / Store app grid.
     StoreApp,
-    /// Pin / always-on-top indicator.
-    Pin,
     /// Padlock / lock layout indicator.
     Lock,
-    /// Auto-hide indicator.
-    AutoHide,
     /// UAC elevation shield.
     Shield,
     /// New window / multi-window launch.
@@ -285,23 +281,6 @@ pub fn menu_glyph(pixmap: &mut Pixmap, kind: MenuGlyph, box_rect: Rect, glyph_co
             round_polyline(pixmap, &[p(11.0, 8.8), p(11.0, 13.2)], w, glyph_color);
             round_polyline(pixmap, &[p(8.8, 11.0), p(13.2, 11.0)], w, glyph_color);
         }
-        MenuGlyph::Pin => {
-            round_polyline(
-                pixmap,
-                &[
-                    p(5.2, 3.0),
-                    p(10.8, 3.0),
-                    p(9.8, 7.6),
-                    p(12.2, 9.4),
-                    p(3.8, 9.4),
-                    p(6.2, 7.6),
-                    p(5.2, 3.0),
-                ],
-                w,
-                glyph_color,
-            );
-            round_polyline(pixmap, &[p(8.0, 9.4), p(8.0, 13.6)], w, glyph_color);
-        }
         MenuGlyph::Lock => {
             round_arc(
                 pixmap,
@@ -321,16 +300,6 @@ pub fn menu_glyph(pixmap: &mut Pixmap, kind: MenuGlyph, box_rect: Rect, glyph_co
                 stroke_round_path(pixmap, &path, w, glyph_color);
             }
             filled_circle(pixmap, p(8.0, 10.2), 1.0 * scale, glyph_color);
-        }
-        MenuGlyph::AutoHide => {
-            round_polyline(pixmap, &[p(3.2, 12.6), p(12.8, 12.6)], w, glyph_color);
-            round_polyline(pixmap, &[p(8.0, 3.0), p(8.0, 9.6)], w, glyph_color);
-            round_polyline(
-                pixmap,
-                &[p(5.2, 7.0), p(8.0, 9.8), p(10.8, 7.0)],
-                w,
-                glyph_color,
-            );
         }
         MenuGlyph::Shield => {
             round_polyline(

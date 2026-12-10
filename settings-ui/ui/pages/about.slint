@@ -1,7 +1,6 @@
-import { AboutSlint, ComboBox } from "std-widgets.slint";
 import {
-    AccentProgressBar, AccentSwitch, ActionBar, BodyText, CardHeader, ContentCard, DiagRow,
-    DockButton, SectionLabel, SettingRow, SettingsGroup, StatusBadge,
+    AccentSwitch, ActionBar, BodyText, CardHeader, ContentCard, DiagRow, DockButton, DockSelect,
+    NavLinkRow, SectionLabel, SettingRow, SettingsGroup, StatusBadge,
 } from "../components.slint";
 import { SettingsStyle } from "../styles.slint";
 
@@ -19,7 +18,6 @@ export component AboutPage inherits VerticalLayout {
     in property <string> update-cnb-status;
     in property <string> update-github-status;
     in property <string> update-last-check;
-    in property <string> update-notes;
     in-out property <bool> update-check-on-startup;
     in-out property <int> update-check-interval-hours;
     in-out property <bool> update-notify-popup;
@@ -27,6 +25,8 @@ export component AboutPage inherits VerticalLayout {
 
     callback action(string);
     callback update-config-changed();
+    callback open-subpage(string);
+    callback open-update-window();
 
     spacing: 10px;
     SectionLabel { text: "软件更新"; first: true; }
@@ -38,7 +38,9 @@ export component AboutPage inherits VerticalLayout {
                     ? ("正在下载更新 v" + root.update-version)
                     : root.update-checking
                         ? "正在检查更新"
-                        : "版本与更新状态";
+                        : root.update-version != ""
+                            ? ("发现新版本 v" + root.update-version)
+                            : "版本与更新";
             description: root.update-message;
             badge-text: !root.update-managed
                 ? "便携模式"
@@ -49,8 +51,8 @@ export component AboutPage inherits VerticalLayout {
                         : root.update-checking
                             ? "检查中"
                             : root.update-version != ""
-                                ? ("发现 v" + root.update-version)
-                                : ("v" + root.app-version + " 最新");
+                                ? ("v" + root.update-version)
+                                : ("v" + root.app-version);
             badge-tone: root.update-ready
                 ? "good"
                 : (root.update-downloading || root.update-checking)
@@ -58,11 +60,6 @@ export component AboutPage inherits VerticalLayout {
                     : !root.update-managed
                         ? "warn"
                         : "good";
-        }
-        if root.update-managed && root.update-downloading: AccentProgressBar {
-            progress: root.update-progress;
-            indeterminate: root.update-progress <= 0;
-            show-percent: true;
         }
         if root.update-managed: VerticalLayout {
             spacing: 10px;
@@ -76,10 +73,10 @@ export component AboutPage inherits VerticalLayout {
                     spacing: 0px;
                     DiagRow {
                         horizontal-padding: 14px;
-                        label: "版本信息";
+                        label: "版本";
                         value: root.update-version != ""
-                            ? ("当前 v" + root.app-version + "  →  新版 v" + root.update-version + (root.update-source != "" ? ("（来源：" + root.update-source + "）") : ""))
-                            : ("当前运行 v" + root.app-version);
+                            ? ("v" + root.app-version + "  →  v" + root.update-version + (root.update-source != "" ? ("（" + root.update-source + "）") : ""))
+                            : ("v" + root.app-version);
                     }
                     DiagRow {
                         horizontal-padding: 14px;
@@ -99,39 +96,19 @@ export component AboutPage inherits VerticalLayout {
                     }
                 }
             }
-            if root.update-notes != "": Rectangle {
-                background: SettingsStyle.surface-subtle;
-                border-color: SettingsStyle.line-subtle;
-                border-width: 1px;
-                border-radius: SettingsStyle.control-radius;
-                VerticalLayout {
-                    padding: 14px;
-                    spacing: 6px;
-                    Text {
-                        text: "版本更新说明";
-                        color: SettingsStyle.text;
-                        font-size: 12.5px;
-                        font-weight: 600;
-                    }
-                    Text {
-                        text: root.update-notes;
-                        color: SettingsStyle.muted;
-                        font-size: 12px;
-                        wrap: word-wrap;
-                        max-height: 180px;
-                        overflow: elide;
-                    }
-                }
-            }
             ActionBar {
-                if root.update-ready: DockButton {
-                    text: root.update-launching ? "正在启动…" : "确认并开始更新";
+                if root.update-version != "": DockButton {
+                    text: root.update-ready
+                        ? "查看并安装"
+                        : root.update-downloading
+                            ? "查看下载进度"
+                            : "查看更新";
                     primary: true;
-                    enabled: !root.update-launching;
-                    clicked => { root.action("install-update"); }
+                    clicked => { root.open-update-window(); }
                 }
                 DockButton {
-                    text: root.update-checking ? "正在检查…" : (root.update-downloading ? "正在下载…" : "重新检查");
+                    text: root.update-checking ? "正在检查…" : "检查更新";
+                    primary: root.update-version == "";
                     enabled: !root.update-checking && !root.update-downloading && !root.update-launching;
                     clicked => { root.action("check-updates"); }
                 }
@@ -140,40 +117,36 @@ export component AboutPage inherits VerticalLayout {
             }
         }
         if !root.update-managed: ActionBar {
-            DockButton { text: "CNB 国内发布页"; primary: true; clicked => { root.action("open-cnb-releases"); } }
+            DockButton { text: "CNB 发布页"; primary: true; clicked => { root.action("open-cnb-releases"); } }
             DockButton { text: "GitHub Releases"; clicked => { root.action("open-github-releases"); } }
         }
     }
     SectionLabel { text: "更新偏好"; }
     SettingsGroup {
         SettingRow {
-            title: "每次启动时检查";
-            description: "打开 Glide-Dock 时在后台检测新版本。";
+            title: "启动时自动检查";
             divider: true;
             AccentSwitch {
-                accessible-label: "每次启动时检查";
+                accessible-label: "启动时自动检查";
                 checked <=> root.update-check-on-startup;
                 toggled => { root.update-config-changed(); }
             }
         }
         SettingRow {
-            title: "固定时间检查";
-            description: "后台运行期间自动轮询检查更新的频率。";
+            title: "定时检查频率";
             divider: true;
-            ComboBox {
+            DockSelect {
                 width: SettingsStyle.control-width;
-                height: SettingsStyle.control-height;
                 model: ["关闭", "每 1 小时", "每 6 小时", "每 12 小时", "每 24 小时"];
                 current-index: root.update-check-interval-hours == 0 ? 0 : root.update-check-interval-hours == 1 ? 1 : root.update-check-interval-hours == 12 ? 3 : root.update-check-interval-hours == 24 ? 4 : 2;
-                selected => {
-                    root.update-check-interval-hours = [0, 1, 6, 12, 24][self.current-index];
+                selected(idx) => {
+                    root.update-check-interval-hours = [0, 1, 6, 12, 24][idx];
                     root.update-config-changed();
                 }
             }
         }
         SettingRow {
             title: "更新就绪弹窗通知";
-            description: "安装包下载并校验完成后弹出提示窗。";
             divider: true;
             AccentSwitch {
                 accessible-label: "更新就绪弹窗通知";
@@ -183,14 +156,12 @@ export component AboutPage inherits VerticalLayout {
         }
         SettingRow {
             title: "下载线路";
-            description: "选择 Release 元数据与安装包优先使用的镜像线路。";
-            ComboBox {
+            DockSelect {
                 width: SettingsStyle.control-width;
-                height: SettingsStyle.control-height;
                 model: ["智能优选", "CNB 国内源", "GitHub 国际源"];
                 current-index: root.update-route-mode == "cnb" ? 1 : root.update-route-mode == "github" ? 2 : 0;
-                selected => {
-                    root.update-route-mode = ["smart", "cnb", "github"][self.current-index];
+                selected(idx) => {
+                    root.update-route-mode = ["smart", "cnb", "github"][idx];
                     root.update-config-changed();
                 }
             }
@@ -202,19 +173,19 @@ export component AboutPage inherits VerticalLayout {
             spacing: 16px;
             alignment: start;
             VerticalLayout {
-                alignment: start;
+                alignment: center;
                 horizontal-stretch: 0;
                 Rectangle {
-                    width: 60px;
-                    height: 60px;
+                    width: 56px;
+                    height: 56px;
                     border-radius: 14px;
                     background: SettingsStyle.surface-subtle;
                     border-width: 1px;
                     border-color: SettingsStyle.line;
                     Image {
                         source: @image-url("../../../assets/brand/01-Logo/Glide-Dock-Logo-Symbol.svg");
-                        width: 40px;
-                        height: 40px;
+                        width: 36px;
+                        height: 36px;
                         x: (parent.width - self.width) / 2;
                         y: (parent.height - self.height) / 2;
                     }
@@ -223,14 +194,15 @@ export component AboutPage inherits VerticalLayout {
             VerticalLayout {
                 horizontal-stretch: 1;
                 min-width: 0px;
-                spacing: 6px;
+                spacing: 5px;
+                alignment: center;
                 HorizontalLayout {
                     spacing: 10px;
                     alignment: start;
                     Text {
                         text: "Glide-Dock";
                         color: SettingsStyle.text;
-                        font-size: 20px;
+                        font-size: 19px;
                         font-weight: 700;
                         vertical-alignment: center;
                     }
@@ -239,30 +211,18 @@ export component AboutPage inherits VerticalLayout {
                         StatusBadge { text: "v" + root.app-version; tone: "neutral"; }
                     }
                 }
-                BodyText { text: "你拖进去什么，它就有什么。拖入应用、文件或文件夹，建立适合自己的桌面启动栏。"; }
-                BodyText { text: "设置自动保存，由 Dock 主程序统一管理。关闭设置窗口不会退出 Dock。"; }
-                BodyText { text: "开源许可：MIT OR Apache-2.0"; }
+                BodyText { text: "轻量、原生视觉的 Windows 桌面 Dock · MIT OR Apache-2.0"; }
             }
         }
         ActionBar {
-            DockButton { text: "打开配置文件夹"; clicked => { root.action("open-config"); } }
+            DockButton { text: "打开配置目录"; clicked => { root.action("open-config"); } }
         }
     }
-    ContentCard {
-        HorizontalLayout {
-            spacing: 12px;
-            Text {
-                text: "界面框架致谢";
-                color: SettingsStyle.muted;
-                font-size: 12px;
-                font-weight: 600;
-                vertical-alignment: center;
-                horizontal-stretch: 1;
-            }
-            AboutSlint {
-                preferred-height: 52px;
-                horizontal-stretch: 0;
-            }
+    SettingsGroup {
+        NavLinkRow {
+            title: "开源鸣谢";
+            value: "38 项第三方组件";
+            clicked => { root.open-subpage("open-source"); }
         }
     }
 }

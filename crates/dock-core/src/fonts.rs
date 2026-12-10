@@ -84,6 +84,9 @@ pub struct FontCatalogEntry {
     /// Whether the font files are currently present on disk under `assets/fonts/`.
     #[serde(default)]
     pub installed: bool,
+    /// Whether this font package was imported locally rather than fetched from the cloud catalog.
+    #[serde(default)]
+    pub local: bool,
 }
 
 /// Cloud font catalog published in `won114514/fonts` Releases (`catalog.json`).
@@ -132,6 +135,9 @@ pub struct InstalledFontSidecar {
     /// Release tag from which this font package was installed.
     #[serde(default)]
     pub installed_tag: String,
+    /// Whether this sidecar describes a locally imported font package.
+    #[serde(default)]
+    pub local: bool,
 }
 
 impl InstalledFontSidecar {
@@ -150,6 +156,7 @@ impl InstalledFontSidecar {
             bundled: entry.bundled,
             archive_bytes: entry.archive_bytes,
             installed_tag: installed_tag.to_string(),
+            local: entry.local,
         }
     }
 
@@ -170,6 +177,7 @@ impl InstalledFontSidecar {
             sha256: String::new(),
             total_bytes: 0,
             installed: false,
+            local: self.local,
         }
     }
 }
@@ -186,6 +194,7 @@ impl CloudFontCatalog {
         for entry in &mut self.fonts {
             entry.id = normalize_font_id(&entry.id);
             entry.installed = false;
+            entry.local = false;
             entry.total_bytes = 0;
             if entry.archive.is_empty() {
                 entry.archive = format!("Glide-Dock-font-{}.zip", entry.id);
@@ -265,6 +274,7 @@ mod tests {
                 sha256: "a".repeat(64),
                 total_bytes: 99,
                 installed: true,
+                local: false,
             }],
         };
         cat.normalize().unwrap();

@@ -37,8 +37,8 @@ pub use error::{PlatformError, Result};
 pub use fonts::{
     CachedCloudFontCatalog, find_catalog_entry, find_font_by_id, font_catalog_cache_path,
     font_download_cache_dir, fonts_dir_writable, fonts_root, load_cached_cloud_catalog,
-    load_font_catalog, merge_catalog_with_installed, parse_cloud_font_catalog, resolve_font_files,
-    resolve_font_files_from, save_cached_cloud_catalog,
+    load_font_catalog, merge_catalog_with_installed, parse_cloud_font_catalog,
+    pick_local_font_files, resolve_font_files, resolve_font_files_from, save_cached_cloud_catalog,
 };
 pub use glass::{GlassBackdrop, GlassSpec};
 pub use icon_cache::IconCache;
@@ -68,18 +68,22 @@ pub use system::{
     is_low_integrity, paths_match, prefers_light_theme, show_message, trim_working_set,
     visible_window_paths, wait_for_desktop, windows_build,
 };
-pub use text::{TextBitmap, TextRenderer, TextWeight, centered_baseline};
+pub use text::{
+    LocalFontMetadata, TextBitmap, TextRenderer, TextWeight, centered_baseline, inspect_font_file,
+};
 pub use tracker::{
-    WM_APP_FOREGROUND_CHANGED, WM_APP_LAUNCH_RESULT, WM_APP_WINDOW_EVENT, WindowTracker,
+    WM_APP_DISPLAY_STATE, WM_APP_FOREGROUND_CHANGED, WM_APP_LAUNCH_RESULT, WM_APP_WINDOW_EVENT,
+    WindowTracker,
 };
 pub use tray::{TrayEvent, TrayIcon, WM_APP_TRAY};
 pub use window::{
-    HotkeyRegistration, apply_dwm_window_chrome, capture_mouse, copydata_payload,
-    create_layered_popup, create_message_window, cursor_position, focus_dock_window,
-    foreground_window, is_desktop_or_taskbar_window, is_window, last_error, parse_ascii_hotkey_vk,
-    place_above_desktop, probe_active_hotkey_from_state, raise_topmost, register_class,
-    release_mouse, restore_foreground_window, screen_to_client, send_copydata_from, set_bounds,
-    set_topmost, set_window_visible, show_no_activate, wide, window_class_name, window_process_id,
+    HotkeyKeyboardSample, HotkeyRegistration, apply_dwm_window_chrome, capture_mouse,
+    copydata_payload, create_layered_popup, create_message_window, cursor_position,
+    focus_dock_window, foreground_window, is_desktop_or_taskbar_window, is_window,
+    is_window_topmost, last_error, move_dock_and_glass, place_above_desktop, place_dock_stack,
+    raise_topmost, register_class, release_mouse, restore_foreground_window,
+    sample_hotkey_keyboard, screen_to_client, send_copydata_from, set_bounds, set_topmost,
+    set_window_visible, show_no_activate, wide, window_class_name, window_process_id,
 };
 
 /// Window class name for the dock window.

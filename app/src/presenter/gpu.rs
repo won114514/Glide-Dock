@@ -146,6 +146,7 @@ impl GpuSurface {
     /// Returns `false` on submission backpressure. The caller retains the
     /// latest scene and retries on its next scheduled frame.
     pub(super) fn present(&mut self, frame: &DockFrame) -> Result<bool> {
+        let mut resized = false;
         if self.size != (frame.width, frame.height) {
             self.check_device()?;
             self.painter.unbind();
@@ -161,6 +162,7 @@ impl GpuSurface {
                     .bind(&self.swap_chain.GetBuffer::<IDXGISurface>(0)?)?;
             }
             self.size = (frame.width, frame.height);
+            resized = true;
         }
         self.painter.draw(frame)?;
         #[cfg(debug_assertions)]
@@ -183,6 +185,11 @@ impl GpuSurface {
             return Ok(false);
         }
         status.ok()?;
+        if resized && self.attached {
+            unsafe {
+                self.composition.Commit()?;
+            }
+        }
         #[cfg(debug_assertions)]
         {
             self.submitted = true;

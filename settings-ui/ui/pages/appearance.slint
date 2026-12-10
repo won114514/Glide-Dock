@@ -23,7 +23,6 @@ export component AppearancePage inherits VerticalLayout {
     ContentCard {
         CardHeader {
             title: "强调色";
-            description: "用于运行状态、拖动提示、滑块和设置窗口高亮态。";
         }
         HorizontalLayout {
             spacing: 8px;
@@ -37,13 +36,11 @@ export component AppearancePage inherits VerticalLayout {
     SettingsGroup {
         SettingRow {
             title: "毛玻璃背景";
-            description: "开启后使用 Windows 实时高斯模糊；关闭或不可用时显示无边框半透明玻璃。";
             divider: true;
             AccentSwitch { accessible-label: "毛玻璃背景"; checked <=> root.frosted-glass; toggled => { root.settings-changed(); } }
         }
         SliderRow {
             title: "背景透明度";
-            description: "数值越大，Dock 背景越不透明。";
             minimum: 20;
             maximum: 100;
             value <=> root.dock-opacity;
@@ -53,7 +50,6 @@ export component AppearancePage inherits VerticalLayout {
         }
         SettingRow {
             title: "GPU 加速";
-            description: "开启后优先使用显卡绘制 Dock，不可用时自动使用 CPU。切换立即生效。";
             AccentSwitch {
                 accessible-label: "GPU 加速";
                 checked <=> root.gpu-acceleration;
@@ -63,14 +59,14 @@ export component AppearancePage inherits VerticalLayout {
     }
     SectionLabel { text: "尺寸与间距"; }
     SettingsGroup {
-        SliderRow { title: "图标大小"; description: "设置 Dock 中图标的基础尺寸。"; minimum: 24; maximum: 128; value <=> root.icon-size; value-label: round(root.icon-size) + " DIP"; divider: true; edited => { root.settings-changed(); } }
-        SliderRow { title: "图标间距"; description: "调整相邻图标之间的距离。"; minimum: 0; maximum: 48; value <=> root.spacing-val; value-label: round(root.spacing-val) + " DIP"; divider: true; edited => { root.settings-changed(); } }
-        SliderRow { title: "背景内边距"; description: "调整图标与 Dock 背景边缘的距离。"; minimum: 4; maximum: 48; value <=> root.dock-padding; value-label: round(root.dock-padding) + " DIP"; divider: true; edited => { root.settings-changed(); } }
-        SliderRow { title: "背景圆角"; description: "数值越大，背景边角越圆润。"; minimum: 0; maximum: 64; value <=> root.corner-radius; value-label: round(root.corner-radius) + " DIP"; edited => { root.settings-changed(); } }
+        SliderRow { title: "图标大小"; minimum: 24; maximum: 128; value <=> root.icon-size; value-label: round(root.icon-size) + " DIP"; divider: true; edited => { root.settings-changed(); } }
+        SliderRow { title: "图标间距"; minimum: 0; maximum: 48; value <=> root.spacing-val; value-label: round(root.spacing-val) + " DIP"; divider: true; edited => { root.settings-changed(); } }
+        SliderRow { title: "背景内边距"; minimum: 4; maximum: 48; value <=> root.dock-padding; value-label: round(root.dock-padding) + " DIP"; divider: true; edited => { root.settings-changed(); } }
+        SliderRow { title: "背景圆角"; minimum: 0; maximum: 64; value <=> root.corner-radius; value-label: round(root.corner-radius) + " DIP"; edited => { root.settings-changed(); } }
     }
     SectionLabel { text: "屏幕位置"; }
     SettingsGroup {
-        SliderRow { title: "屏幕边缘距离"; description: "调整 Dock 与屏幕底部工作区边缘的距离。"; minimum: 0; maximum: 200; value <=> root.edge-margin; value-label: round(root.edge-margin) + " DIP"; divider: true; edited => { root.settings-changed(); } }
-        SliderRow { title: "水平位置微调"; description: "负值向左，正值向右，0 为居中。"; minimum: -500; maximum: 500; value <=> root.monitor-offset; value-label: round(root.monitor-offset) + " DIP"; edited => { root.settings-changed(); } }
+        SliderRow { title: "屏幕边缘距离"; minimum: 0; maximum: 200; value <=> root.edge-margin; value-label: round(root.edge-margin) + " DIP"; divider: true; edited => { root.settings-changed(); } }
+        SliderRow { title: "水平位置微调"; minimum: -500; maximum: 500; value <=> root.monitor-offset; value-label: round(root.monitor-offset) + " DIP"; edited => { root.settings-changed(); } }
     }
 }

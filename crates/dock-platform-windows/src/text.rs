@@ -4,13 +4,11 @@
 
 use std::cell::RefCell;
 use std::ffi::c_void;
-#[cfg(test)]
-use std::path::Path;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Mutex, OnceLock};
 
-use dock_core::LockRecover;
+use dock_core::{FontLanguage, LockRecover};
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
     DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_GLYPH_RUN,
@@ -18,8 +16,9 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC, DWRITE_STRIKETHROUGH, DWRITE_TEXT_METRICS,
     DWRITE_TEXT_RANGE, DWRITE_TEXTURE_CLEARTYPE_3x1, DWRITE_UNDERLINE,
     DWRITE_WORD_WRAPPING_NO_WRAP, DWriteCreateFactory, IDWriteFactory, IDWriteFactory3,
-    IDWriteFactory5, IDWriteFontCollection, IDWriteInlineObject, IDWritePixelSnapping_Impl,
-    IDWriteTextFormat, IDWriteTextLayout, IDWriteTextRenderer, IDWriteTextRenderer_Impl,
+    IDWriteFactory5, IDWriteFont, IDWriteFontCollection, IDWriteInlineObject,
+    IDWriteLocalizedStrings, IDWritePixelSnapping_Impl, IDWriteTextFormat, IDWriteTextLayout,
+    IDWriteTextRenderer, IDWriteTextRenderer_Impl,
 };
 use windows::core::{BOOL, HSTRING, IUnknown, Interface, PCWSTR, Ref, implement, w};
 
@@ -245,6 +244,134 @@ impl TextRenderer {
             baseline_y: baseline.round() as i32 - min_y,
             alpha,
         })
+    }
+}
+
+/// Metadata inspected from a local `.ttf` / `.otf` font file via DirectWrite.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalFontMetadata {
+    /// Exact OpenType/DirectWrite typographic family name used for font lookup.
+    pub family: String,
+    /// Preferred human-readable display name (localized Chinese name when present).
+    pub display_name: String,
+    /// Detected script coverage (`Zh`, `En`, or `Both`).
+    pub language: FontLanguage,
+}
+
+/// Inspects a local `.ttf` or `.otf` file with DirectWrite and extracts family metadata.
+pub fn inspect_font_file(path: &Path) -> Result<LocalFontMetadata, String> {
+    const MAX_LOCAL_FONT_BYTES: u64 = 80 * 1024 * 1024;
+    let ext_ok = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("ttf") || ext.eq_ignore_ascii_case("otf"));
+    if !ext_ok {
+        return Err(format!(
+            "不支持的字体文件格式：{}",
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("未知文件")
+        ));
+    }
+    let meta = std::fs::metadata(path).map_err(|error| format!("无法读取字体文件：{error}"))?;
+    if !meta.is_file() || meta.len() == 0 {
+        return Err("字体文件不存在或为空".into());
+    }
+    if meta.len() > MAX_LOCAL_FONT_BYTES {
+        return Err("单个字体文件体积超过 80 MB 上限".into());
+    }
+
+    let factory = dwrite_factory().ok_or_else(|| "无法初始化 DirectWrite 字体引擎".to_string())?;
+    let factory5: IDWriteFactory5 = factory
+        .cast()
+        .map_err(|_| "当前系统 DirectWrite 版本不支持加载本地字体集".to_string())?;
+    let factory3: IDWriteFactory3 = factory
+        .cast()
+        .map_err(|_| "当前系统 DirectWrite 版本不支持构建私有字体集".to_string())?;
+    let builder = unsafe { factory5.CreateFontSetBuilder() }
+        .map_err(|error| format!("创建字体集构造器失败：{error}"))?;
+    let path_h = HSTRING::from(path.as_os_str());
+    let font_file = unsafe { factory.CreateFontFileReference(&path_h, None) }
+        .map_err(|_| "无法识别为有效的 TrueType / OpenType 字体文件".to_string())?;
+    unsafe { builder.AddFontFile(&font_file) }
+        .map_err(|_| "字体文件损坏或不受 DirectWrite 支持".to_string())?;
+    let font_set = unsafe { builder.CreateFontSet() }
+        .map_err(|_| "解析字体文件失败，请确认文件未损坏".to_string())?;
+    let collection1 = unsafe { factory3.CreateFontCollectionFromFontSet(&font_set) }
+        .map_err(|_| "加载字体家族集合失败".to_string())?;
+    let collection: IDWriteFontCollection = collection1
+        .cast()
+        .map_err(|_| "读取字体家族集合失败".to_string())?;
+
+    if unsafe { collection.GetFontFamilyCount() } == 0 {
+        return Err("不是有效的 TrueType / OpenType 字体文件".into());
+    }
+    let font_family =
+        unsafe { collection.GetFontFamily(0) }.map_err(|_| "无法读取字体家族名称".to_string())?;
+    let names =
+        unsafe { font_family.GetFamilyNames() }.map_err(|_| "字体缺少家族名称表".to_string())?;
+
+    let family = read_localized_name(&names, "en-us")
+        .or_else(|| read_localized_name_at(&names, 0))
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| "字体缺少有效的家族名称".to_string())?;
+    let display_name = read_localized_name(&names, "zh-cn")
+        .or_else(|| read_localized_name(&names, "zh-hans"))
+        .or_else(|| read_localized_name(&names, "zh-tw"))
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| family.clone());
+
+    let language = detect_font_language(&font_family);
+    Ok(LocalFontMetadata {
+        family,
+        display_name,
+        language,
+    })
+}
+
+fn read_localized_name(names: &IDWriteLocalizedStrings, locale: &str) -> Option<String> {
+    let locale_utf16: Vec<u16> = locale.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut index = 0u32;
+    let mut exists = BOOL(0);
+    if unsafe { names.FindLocaleName(PCWSTR(locale_utf16.as_ptr()), &mut index, &mut exists) }
+        .is_ok()
+        && exists.as_bool()
+    {
+        return read_localized_name_at(names, index);
+    }
+    None
+}
+
+fn read_localized_name_at(names: &IDWriteLocalizedStrings, index: u32) -> Option<String> {
+    let len = unsafe { names.GetStringLength(index) }.ok()?;
+    let mut buffer = vec![0u16; (len as usize) + 1];
+    unsafe { names.GetString(index, &mut buffer) }.ok()?;
+    let end = buffer.iter().position(|&c| c == 0).unwrap_or(buffer.len());
+    Some(String::from_utf16_lossy(&buffer[..end]))
+}
+
+fn detect_font_language(
+    font_family: &windows::Win32::Graphics::DirectWrite::IDWriteFontFamily,
+) -> FontLanguage {
+    let Ok(font): Result<IDWriteFont, _> = (unsafe { font_family.GetFont(0) }) else {
+        return FontLanguage::Both;
+    };
+    let has_char = |ch: char| -> bool {
+        unsafe { font.HasCharacter(ch as u32) }
+            .map(|b| b.as_bool())
+            .unwrap_or(false)
+    };
+    let zh_hits = ['中', '文', '的', '一']
+        .into_iter()
+        .filter(|&c| has_char(c))
+        .count();
+    let has_zh = zh_hits >= 2;
+    let has_en = ['A', 'a', '0'].into_iter().all(has_char);
+    match (has_zh, has_en) {
+        (true, true) => FontLanguage::Both,
+        (true, false) => FontLanguage::Zh,
+        (false, true) => FontLanguage::En,
+        (false, false) => FontLanguage::Both,
     }
 }
 

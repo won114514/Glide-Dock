@@ -1,6 +1,6 @@
 # Glide-Dock 代码开发规范
 
-本规范依据当前工作区（`v0.5.2`，Rust Edition `2024`，`rust-version = "1.95"`）的实际架构与源码约束制定，用于指导功能开发、模块重构、代码评审与提测验收。
+本规范依据当前工作区（`v0.5.3`，Rust Edition `2024`，`rust-version = "1.95"`）的实际架构与源码约束制定，用于指导功能开发、模块重构、代码评审与提测验收。
 
 ---
 
@@ -67,7 +67,7 @@ flowchart TD
    - `app/src/update/` 拆分为 `mod`、`provider`、`storage`。
    - `crates/dock-core/src/motion/` 拆分为 `mod`、`tuning`、`hover`、`press`、`launch`、`status`、`compose`；`magnification/` 拆分为 `mod`、`anchors`、`controller`、`influence`、`settings`、`smoothing`。
    - `crates/dock-render/src/` 拆分为 `lib`、`scene`、`frame`、`painter`、`cache`、`icons`、`menu`、`shadow`、`text`、`text_backend`、`glyphs`、`preview/{mod,wallpaper,glass,icons}`。
-   - `settings-ui/src/` 拆分为 `main`、`ipc`、`settings_window`、`notice`、`fonts`；`ui/` 拆分为 `styles`、`components`、`window-controls`、`notice-dialog`、`settings` 与 `pages/*.slint`。
+   - `settings-ui/src/` 拆分为 `main`、`ipc`、`settings_window`、`font_manager_window`、`update_window`、`notice`、`fonts`、`preview`；`ui/` 拆分为 `styles`、`components`、`window-controls`、`font-manager`、`update-window`、`notice-dialog`、`settings` 与 `pages/*.slint`。
    - `installer/src/engine/` 拆分为 `mod`、`apps`、`install`、`uninstall`、`registry`、`shortcuts`、`validation`。
 2. **公共 API 文档完整**：所有 `crates/*` 均启用 `#![warn(missing_docs)]` 且 CI 强制 `clippy ... -- -D warnings`。新增 `pub` 模块、结构体、枚举、变体与方法必须配有准确的 rustdoc，说明职责、单位（DIP vs 物理像素）与前置约束，不要机械复述字段名。
 3. **注释解释“为什么”而非“做什么”**：关键防重入顺序（例如延迟处理 `WM_DPICHANGED`）、降级条件、Win32/DWM 兼容 quirk、延迟初始化动机（例如为什么懒初始化 STA COM 与 D2D 阴影效果）必须写明原因。
@@ -86,7 +86,7 @@ flowchart TD
   - `crates/dock-core`（编译期 `#![forbid(unsafe_code)]` 强制）
   - `crates/dock-storage`、`crates/dock-render`
   - `app/src/` 中的纯业务逻辑文件：`preview.rs`、`text.rs`、`app/settings.rs`、`presenter/mod.rs`、`presenter/mask.rs`、`update/provider.rs`、`update/storage.rs`
-  - `settings-ui/src/` 中的窗口与字体逻辑：`settings_window.rs`、`notice.rs`、`fonts.rs`
+  - `settings-ui/src/` 中的窗口与字体逻辑：`settings_window.rs`、`font_manager_window.rs`、`update_window.rs`、`notice.rs`、`fonts.rs`、`preview.rs`
   - `installer/src/` 中的策略与事务编排：`elevation.rs`、`version.rs`、`flow_tests.rs`、`engine/{apps,install,registry,uninstall}.rs`
 - **受控 `unsafe` 区域**：仅限系统边界模块（`crates/dock-platform-windows`、D3D11/D2D/DComp 呈现 `app/src/presenter/{gpu,d2d}.rs`、消息循环与窗口过程 `app/src/{main,wndproc,render_loop}.rs`、`settings-ui/src/{main,ipc}.rs`、`installer/src/{main,engine/mod,engine/shortcuts,engine/validation}.rs` 以及 `app/` 中少量窄作用域 Win32 定时器/`PostMessageW`/剪贴板/进程查询调用）。
 - **新增原则**：凡可沉淀到 `dock-platform-windows` 形成安全 RAII API 的 Win32/COM 调用，禁止在 `app/`、`settings-ui/` 或 `installer/` 中重复编写裸句柄操作。
@@ -172,10 +172,10 @@ flowchart TD
 
 ### 7.1 `settings-ui/`（Rust + Slint 1.19）
 
-- 颜色、圆角、字号与动画时长令牌统一收口于 `ui/styles.slint`（`global SettingsStyle`）；复用控件统一放于 `ui/components.slint` 与 `ui/window-controls.slint`；各设置分区独立拆分在 `ui/pages/{general,appearance,behavior,motion,diagnostics,about}.slint`。
+- 颜色、圆角、字号与动画时长令牌统一收口于 `ui/styles.slint`（`global SettingsStyle`）；复用控件统一放于 `ui/components.slint` 与 `ui/window-controls.slint`；各设置分区独立拆分在 `ui/pages/{general,appearance,behavior,motion,diagnostics,about,open-source}.slint`。
 - 新增或修改 `.slint` 文件时，同步更新 `settings-ui/build.rs` 中的 `cargo:rerun-if-changed` 清单。
-- **按需轮询**：禁止常驻全局定时器。`UiAppState::sync_live_timer` 仅在设置窗口打开且位于第 4 页（诊断与维护）或第 5 页（关于）时启用 2 秒定时刷新，切页或关窗即停。
-- 窗口关闭检查设置页与通知窗双状态，全部关闭或 500 ms 宿主看门狗检测到 Dock 退出后立即结束进程。
+- **按需轮询**：禁止常驻全局定时器。`UiAppState::sync_live_timer` 仅在设置窗口打开且位于第 4 页（诊断与维护）时启用 2 秒定时刷新，切页或关窗即停；切换至第 5 页（关于）时仅触发一次静默检查。
+- 窗口关闭检查设置页、字体管理窗、更新窗与通知窗四态，全部关闭或 500 ms 宿主看门狗检测到 Dock 退出后立即结束进程。
 
 ### 7.2 `installer/ui/`（Tauri 2 + React 19 + Fluent UI v9）
 

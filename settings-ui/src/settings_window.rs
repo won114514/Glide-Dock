@@ -7,24 +7,22 @@ use dock_core::models::{
     AutoHideMode, DockFont, DockLayer, HotkeyBinding, HotkeyModifiers, HoverPreset, LaunchPreset,
 };
 use dock_core::settings_ipc::{
-    HotkeyStatusView, ReleaseRouteMode, SettingsCommand, SettingsDiagnosticsView,
-    SettingsFontManageView, SettingsUpdate, SettingsUpdateView, SettingsValues, StartupChoice,
+    HotkeyStatusView, ReleaseRouteMode, SettingsCommand, SettingsDiagnosticsView, SettingsUpdate,
+    SettingsUpdateView, SettingsValues, StartupChoice,
 };
 use dock_core::theme::{AccentColor, ThemeMode};
 use dock_core::{FontCatalogEntry, LockRecover};
 use dock_platform_windows::{
-    animations_enabled, apply_dwm_window_chrome, metrics_for_window, parse_ascii_hotkey_vk,
-    prefers_light_theme, probe_active_hotkey_from_state,
+    HotkeyKeyboardSample, animations_enabled, apply_dwm_window_chrome, metrics_for_window,
+    prefers_light_theme,
 };
 use slint::ComponentHandle;
-use slint::platform::Key;
 use slint::winit_030::WinitWindowAccessor;
 use windows::Win32::Foundation::HWND;
 
 use crate::SettingsWindow;
 use crate::fonts::{
-    FontCatalogLists, FontManager, apply_font_catalog_to_window, apply_font_manage_view,
-    apply_settings_font_selection, apply_settings_ui_font_props,
+    FontCatalogLists, apply_font_pickers_to_settings_window, apply_settings_font_family,
 };
 
 pub(crate) struct SettingsWindowInit<'a> {
@@ -35,18 +33,13 @@ pub(crate) struct SettingsWindowInit<'a> {
     pub(crate) app_version: &'a str,
     pub(crate) startup_enabled: bool,
     pub(crate) startup_mode: StartupChoice,
-    pub(crate) font_id: &'a str,
-    pub(crate) font_en_id: &'a str,
     pub(crate) font_family: &'a str,
     pub(crate) font_catalog: &'a [FontCatalogEntry],
     pub(crate) font_lists: &'a Arc<FontCatalogLists>,
-    pub(crate) font_manager: &'a Arc<FontManager>,
-    pub(crate) font_manage: &'a SettingsFontManageView,
     pub(crate) system_dark: bool,
     pub(crate) update_view: &'a SettingsUpdateView,
     pub(crate) diagnostics_view: &'a SettingsDiagnosticsView,
     pub(crate) toggle_hotkey_status: &'a HotkeyStatusView,
-    pub(crate) pin_hotkey_status: &'a HotkeyStatusView,
 }
 
 pub(crate) fn create_settings_window(
@@ -59,27 +52,15 @@ pub(crate) fn create_settings_window(
     window.set_app_version(init.app_version.into());
     window.set_system_dark(init.system_dark);
     window.set_system_animations(animations_enabled());
-    apply_font_catalog_to_window(&window, init.font_catalog, init.font_lists);
-    apply_font_manage_view(&window, init.font_manage);
+    apply_font_pickers_to_settings_window(&window, init.font_catalog, init.font_lists);
     populate_values(&window, init.initial, init.font_lists);
     window.set_startup_enabled(init.startup_enabled);
     window.set_startup_mode(init.startup_mode.as_id().into());
-    apply_settings_ui_font_props(
-        &window,
-        init.font_id,
-        init.font_en_id,
-        init.font_family,
-        init.font_lists,
-        false,
-    );
-    window.set_status_message("设置已连接到 Glide-Dock 主程序。".into());
+    apply_settings_font_family(&window, init.font_family, false);
+    window.set_error_toast("".into());
     apply_diagnostics_view(&window, init.diagnostics_view);
     apply_update_view(&window, init.update_view);
-    apply_hotkey_statuses(
-        &window,
-        Some(init.toggle_hotkey_status),
-        Some(init.pin_hotkey_status),
-    );
+    apply_hotkey_statuses(&window, Some(init.toggle_hotkey_status));
 
     window.window().on_close_requested(|| {
         crate::on_settings_closed();
@@ -88,6 +69,14 @@ pub(crate) fn create_settings_window(
 
     window.on_page_changed(|_| {
         crate::on_settings_page_changed();
+    });
+
+    window.on_open_font_manager(|| {
+        crate::open_font_manager();
+    });
+
+    window.on_open_update_window(|| {
+        crate::open_update_window();
     });
 
     let weak = window.as_weak();
@@ -105,76 +94,20 @@ pub(crate) fn create_settings_window(
         };
         let dark = is_dark_mode(next.appearance.theme, window.get_system_dark());
         sync_slint_window_chrome(window.window(), dark);
-        window.set_status_message("已保存设置，Dock 已同步更新。".into());
+        crate::sync_open_font_manager_appearance(&next, dark);
+        crate::sync_open_update_window_appearance(&next, dark);
         let _ = changes.send(SettingsCommand::Apply(Box::new(next)));
     });
 
-    let weak = window.as_weak();
-    let actions = init.commands.clone();
-    window.on_hotkey_recording_changed(move |kind, active| {
-        if let Some(window) = weak.upgrade() {
-            if active {
-                if kind.as_str() == "toggle" {
-                    window.set_pin_hotkey_recording(false);
-                } else {
-                    window.set_toggle_hotkey_recording(false);
-                }
-            }
-            let suspended =
-                window.get_toggle_hotkey_recording() || window.get_pin_hotkey_recording();
-            let _ = actions.send(SettingsCommand::SuspendHotkeys(suspended));
-        } else {
-            let _ = actions.send(SettingsCommand::SuspendHotkeys(false));
-        }
+    window.on_hotkey_recording_changed(|active| {
+        crate::on_hotkey_recording_changed(active);
     });
 
     let weak = window.as_weak();
     let changes = init.commands.clone();
     let live = Arc::clone(init.latest_values);
-    window.on_hotkey_key_captured(move |kind, text, ctrl, alt, shift, win| {
-        let Some(window) = weak.upgrade() else {
-            return;
-        };
-        let Some(binding) =
-            build_hotkey_binding_from_event(text.as_str(), ctrl, alt, shift, win, true)
-        else {
-            if !text.is_empty() && parse_slint_hotkey_vk(text.as_str()).is_some() {
-                window.set_status_message(
-                    "请同时按下 Ctrl / Alt / Shift / Win 修饰键，或直接使用 F1–F12 功能键。".into(),
-                );
-            }
-            return;
-        };
-
-        let mut next = {
-            let mut guard = live.lock_recover();
-            let current = values_from_window(&window, &guard);
-            *guard = current.clone();
-            current
-        };
-        let label = binding.format_label();
-        if kind.as_str() == "pin" {
-            let enabled = next.behavior.pin_hotkey.enabled;
-            next.behavior.pin_hotkey = HotkeyBinding { enabled, ..binding };
-            window.set_pin_hotkey_label(label.into());
-            window.set_pin_hotkey_recording(false);
-        } else {
-            let enabled = next.behavior.toggle_hotkey.enabled;
-            next.behavior.toggle_hotkey = HotkeyBinding { enabled, ..binding };
-            window.set_toggle_hotkey_label(label.into());
-            window.set_toggle_hotkey_recording(false);
-        }
-        next.normalize();
-        *live.lock_recover() = next.clone();
-        window.set_status_message("已保存快捷键设置，Dock 已同步更新。".into());
-        let _ = changes.send(SettingsCommand::SuspendHotkeys(false));
-        let _ = changes.send(SettingsCommand::Apply(Box::new(next)));
-    });
-
-    let weak = window.as_weak();
-    let changes = init.commands.clone();
-    let live = Arc::clone(init.latest_values);
-    window.on_hotkey_preset_applied(move |kind, preset| {
+    window.on_hotkey_preset_applied(move |preset| {
+        crate::stop_hotkey_recording();
         let Some(window) = weak.upgrade() else {
             return;
         };
@@ -185,43 +118,36 @@ pub(crate) fn create_settings_window(
             current
         };
         window.set_toggle_hotkey_recording(false);
-        window.set_pin_hotkey_recording(false);
+        window.set_toggle_hotkey_preview("".into());
 
-        if kind.as_str() == "pin" {
-            next.behavior.pin_hotkey = HotkeyBinding::default_pin();
-            window.set_pin_hotkey_enabled(next.behavior.pin_hotkey.enabled);
-            window.set_pin_hotkey_label(next.behavior.pin_hotkey.format_label().into());
-        } else {
-            let enabled = next.behavior.toggle_hotkey.enabled;
-            next.behavior.toggle_hotkey = match preset.as_str() {
-                "alt-space" => HotkeyBinding {
-                    enabled,
-                    modifiers: HotkeyModifiers {
-                        alt: true,
-                        ..Default::default()
-                    },
-                    key: 0x20,
+        let enabled = next.behavior.toggle_hotkey.enabled;
+        next.behavior.toggle_hotkey = match preset.as_str() {
+            "alt-space" => HotkeyBinding {
+                enabled,
+                modifiers: HotkeyModifiers {
+                    alt: true,
+                    ..Default::default()
                 },
-                "alt-grave" => HotkeyBinding {
-                    enabled,
-                    modifiers: HotkeyModifiers {
-                        alt: true,
-                        ..Default::default()
-                    },
-                    key: 0xC0,
+                key: 0x20,
+            },
+            "alt-grave" => HotkeyBinding {
+                enabled,
+                modifiers: HotkeyModifiers {
+                    alt: true,
+                    ..Default::default()
                 },
-                "ctrl-alt-d" => HotkeyBinding {
-                    enabled,
-                    ..HotkeyBinding::default_toggle()
-                },
-                _ => HotkeyBinding::default_toggle(),
-            };
-            window.set_toggle_hotkey_enabled(next.behavior.toggle_hotkey.enabled);
-            window.set_toggle_hotkey_label(next.behavior.toggle_hotkey.format_label().into());
-        }
+                key: 0xC0,
+            },
+            "ctrl-alt-d" => HotkeyBinding {
+                enabled,
+                ..HotkeyBinding::default_toggle()
+            },
+            _ => HotkeyBinding::default_toggle(),
+        };
+        window.set_toggle_hotkey_enabled(next.behavior.toggle_hotkey.enabled);
+        window.set_toggle_hotkey_label(next.behavior.toggle_hotkey.format_label().into());
         next.normalize();
         *live.lock_recover() = next.clone();
-        window.set_status_message("已应用快捷键预设，Dock 已同步更新。".into());
         let _ = changes.send(SettingsCommand::SuspendHotkeys(false));
         let _ = changes.send(SettingsCommand::Apply(Box::new(next)));
     });
@@ -229,12 +155,12 @@ pub(crate) fn create_settings_window(
     let weak = window.as_weak();
     let changes = init.commands.clone();
     let live = Arc::clone(init.latest_values);
-    let lists_for_dock_zh = Arc::clone(init.font_lists);
-    window.on_dock_zh_selected(move |index| {
+    let lists_for_zh = Arc::clone(init.font_lists);
+    window.on_font_zh_selected(move |index| {
         let Some(window) = weak.upgrade() else {
             return;
         };
-        let lists = crate::current_font_lists(&lists_for_dock_zh);
+        let lists = crate::current_font_lists(&lists_for_zh);
         let zh_id = lists.zh_id_at(index).to_string();
         let mut next = {
             let mut guard = live.lock_recover();
@@ -245,19 +171,22 @@ pub(crate) fn create_settings_window(
         populate_dock_font_fields(&window, &next, &lists);
         next = values_from_window(&window, &next);
         *live.lock_recover() = next.clone();
-        window.set_status_message("已保存 Dock 字体设置，Dock 已同步更新。".into());
+        crate::sync_ui_fonts_from_ids(
+            next.appearance.dock_font.as_id(),
+            next.appearance.dock_font_en.as_id(),
+        );
         let _ = changes.send(SettingsCommand::Apply(Box::new(next)));
     });
 
     let weak = window.as_weak();
     let changes = init.commands.clone();
     let live = Arc::clone(init.latest_values);
-    let lists_for_dock_en = Arc::clone(init.font_lists);
-    window.on_dock_en_selected(move |index| {
+    let lists_for_en = Arc::clone(init.font_lists);
+    window.on_font_en_selected(move |index| {
         let Some(window) = weak.upgrade() else {
             return;
         };
-        let lists = crate::current_font_lists(&lists_for_dock_en);
+        let lists = crate::current_font_lists(&lists_for_en);
         let en_id = lists.en_id_at(index).to_string();
         let mut next = {
             let mut guard = live.lock_recover();
@@ -268,86 +197,11 @@ pub(crate) fn create_settings_window(
         populate_dock_font_fields(&window, &next, &lists);
         next = values_from_window(&window, &next);
         *live.lock_recover() = next.clone();
-        window.set_status_message("已保存 Dock 字体设置，Dock 已同步更新。".into());
+        crate::sync_ui_fonts_from_ids(
+            next.appearance.dock_font.as_id(),
+            next.appearance.dock_font_en.as_id(),
+        );
         let _ = changes.send(SettingsCommand::Apply(Box::new(next)));
-    });
-
-    let weak = window.as_weak();
-    let actions = init.commands.clone();
-    let lists_for_ui_zh = Arc::clone(init.font_lists);
-    let manager_for_ui_zh = Arc::clone(init.font_manager);
-    window.on_settings_zh_selected(move |index| {
-        let Some(window) = weak.upgrade() else {
-            return;
-        };
-        let lists = crate::current_font_lists(&lists_for_ui_zh);
-        let req_zh = lists.zh_id_at(index).to_string();
-        let req_en = window.get_font_en_id().to_string();
-        apply_settings_font_selection(
-            &window,
-            &req_zh,
-            &req_en,
-            &lists,
-            &manager_for_ui_zh,
-            &actions,
-        );
-    });
-
-    let weak = window.as_weak();
-    let actions = init.commands.clone();
-    let lists_for_ui_en = Arc::clone(init.font_lists);
-    let manager_for_ui_en = Arc::clone(init.font_manager);
-    window.on_settings_en_selected(move |index| {
-        let Some(window) = weak.upgrade() else {
-            return;
-        };
-        let lists = crate::current_font_lists(&lists_for_ui_en);
-        let req_zh = window.get_font_id().to_string();
-        let req_en = lists.en_id_at(index).to_string();
-        apply_settings_font_selection(
-            &window,
-            &req_zh,
-            &req_en,
-            &lists,
-            &manager_for_ui_en,
-            &actions,
-        );
-    });
-
-    let actions = init.commands.clone();
-    window.on_font_download(move |id| {
-        let _ = actions.send(SettingsCommand::DownloadFont(id.to_string()));
-    });
-
-    let actions = init.commands.clone();
-    window.on_font_remove(move |id| {
-        let _ = actions.send(SettingsCommand::RemoveFont(id.to_string()));
-    });
-
-    let actions = init.commands.clone();
-    window.on_font_refresh(move || {
-        let _ = actions.send(SettingsCommand::RefreshFontCatalog);
-    });
-
-    window.on_font_toggle_select(move |id| {
-        crate::on_font_toggle_select(id.as_str());
-    });
-
-    window.on_font_batch_download(move || {
-        crate::on_font_batch_download();
-    });
-
-    window.on_font_batch_remove(move || {
-        crate::on_font_batch_remove();
-    });
-
-    window.on_font_clear_selection(move || {
-        crate::on_font_clear_selection();
-    });
-
-    let actions = init.commands.clone();
-    window.on_font_cancel(move || {
-        let _ = actions.send(SettingsCommand::CancelFontManage);
     });
 
     let weak = window.as_weak();
@@ -378,7 +232,6 @@ pub(crate) fn create_settings_window(
         if action == "window-close" {
             if let Some(window) = weak.upgrade() {
                 window.set_toggle_hotkey_recording(false);
-                window.set_pin_hotkey_recording(false);
                 let _ = window.hide();
             }
             crate::on_settings_closed();
@@ -474,14 +327,15 @@ pub(crate) fn show_settings_window(window: &SettingsWindow) -> bool {
 pub(crate) fn apply_settings_update(
     window: &SettingsWindow,
     update: SettingsUpdate,
-    font_family: &str,
     font_lists: &FontCatalogLists,
 ) -> bool {
     if let Some(dark) = update.system_dark {
         window.set_system_dark(dark);
     }
-    if let Some(status) = update.status {
-        window.set_status_message(status.into());
+    if let Some(err) = update.error
+        && !err.is_empty()
+    {
+        window.set_error_toast(err.into());
     }
     if let Some(diagnostics_view) = update.diagnostics_view {
         apply_diagnostics_view(window, &diagnostics_view);
@@ -490,34 +344,10 @@ pub(crate) fn apply_settings_update(
         window.set_startup_enabled(enabled);
         window.set_startup_mode(mode.as_id().into());
     }
-    if update.font_id.is_some() || update.font_en_id.is_some() {
-        let next_zh = update
-            .font_id
-            .unwrap_or_else(|| window.get_font_id().to_string());
-        let next_en = update
-            .font_en_id
-            .unwrap_or_else(|| window.get_font_en_id().to_string());
-        let same_family = window.get_font_family().as_str() == font_family;
-        apply_settings_ui_font_props(
-            window,
-            &next_zh,
-            &next_en,
-            font_family,
-            font_lists,
-            same_family,
-        );
-    }
     if let Some(update_view) = update.update_view {
         apply_update_view(window, &update_view);
     }
-    if let Some(font_manage) = update.font_manage {
-        apply_font_manage_view(window, &font_manage);
-    }
-    apply_hotkey_statuses(
-        window,
-        update.toggle_hotkey_status.as_ref(),
-        update.pin_hotkey_status.as_ref(),
-    );
+    apply_hotkey_statuses(window, update.toggle_hotkey_status.as_ref());
     if let Some(values) = update.values {
         populate_values(window, &values, font_lists);
     }
@@ -547,7 +377,6 @@ pub(crate) fn apply_update_view(window: &SettingsWindow, update: &SettingsUpdate
     window.set_update_cnb_status(update.cnb_status.clone().into());
     window.set_update_github_status(update.github_status.clone().into());
     window.set_update_last_check(update.last_check_text.clone().into());
-    window.set_update_notes(update.release_notes.clone().into());
     window.set_update_check_on_startup(update.check_on_startup);
     window.set_update_check_interval_hours(update.check_interval_hours as i32);
     window.set_update_notify_popup(update.notify_popup);
@@ -587,8 +416,8 @@ fn populate_dock_font_fields(
     let en = &values.appearance.dock_font_en;
     window.set_dock_font(zh.as_id().into());
     window.set_dock_font_en(en.as_id().into());
-    window.set_dock_zh_index(lists.zh_index(zh.as_id()));
-    window.set_dock_en_index(lists.en_index(en.as_id()));
+    window.set_font_zh_index(lists.zh_index(zh.as_id()));
+    window.set_font_en_index(lists.en_index(en.as_id()));
 }
 
 pub(crate) fn populate_values(
@@ -633,8 +462,6 @@ pub(crate) fn populate_values(
     window.set_locked(behavior.locked);
     window.set_toggle_hotkey_enabled(behavior.toggle_hotkey.enabled);
     window.set_toggle_hotkey_label(behavior.toggle_hotkey.format_label().into());
-    window.set_pin_hotkey_enabled(behavior.pin_hotkey.enabled);
-    window.set_pin_hotkey_label(behavior.pin_hotkey.format_label().into());
     window.set_motion_enabled(motion.enabled);
     window.set_respect_reduced_motion(motion.respect_reduced_motion);
     window.set_hover_preset(motion.hover_preset.id().into());
@@ -693,7 +520,6 @@ pub(crate) fn values_from_window(
     values.behavior.yield_to_fullscreen = window.get_yield_to_fullscreen();
     values.behavior.locked = window.get_locked();
     values.behavior.toggle_hotkey.enabled = window.get_toggle_hotkey_enabled();
-    values.behavior.pin_hotkey.enabled = window.get_pin_hotkey_enabled();
     values.motion.enabled = window.get_motion_enabled();
     values.motion.respect_reduced_motion = window.get_respect_reduced_motion();
     values.motion.hover_preset =
@@ -725,83 +551,128 @@ fn layer_id(layer: DockLayer) -> &'static str {
     }
 }
 
-pub(crate) fn apply_hotkey_statuses(
-    window: &SettingsWindow,
-    toggle: Option<&HotkeyStatusView>,
-    pin: Option<&HotkeyStatusView>,
-) {
+pub(crate) fn apply_hotkey_statuses(window: &SettingsWindow, toggle: Option<&HotkeyStatusView>) {
     if let Some(status) = toggle {
         window.set_toggle_hotkey_status(status.status.clone().into());
         window.set_toggle_hotkey_active(status.active);
     }
-    if let Some(status) = pin {
-        window.set_pin_hotkey_status(status.status.clone().into());
-        window.set_pin_hotkey_active(status.active);
+}
+
+pub(crate) fn commit_toggle_hotkey(
+    window: &SettingsWindow,
+    live: &Arc<Mutex<SettingsValues>>,
+    commands: &Sender<SettingsCommand>,
+    binding: HotkeyBinding,
+) {
+    let mut next = {
+        let mut guard = live.lock_recover();
+        let current = values_from_window(window, &guard);
+        *guard = current.clone();
+        current
+    };
+    let enabled = next.behavior.toggle_hotkey.enabled;
+    next.behavior.toggle_hotkey = HotkeyBinding { enabled, ..binding };
+    next.normalize();
+    window.set_toggle_hotkey_label(next.behavior.toggle_hotkey.format_label().into());
+    *live.lock_recover() = next.clone();
+    let _ = commands.send(SettingsCommand::SuspendHotkeys(false));
+    let _ = commands.send(SettingsCommand::Apply(Box::new(next)));
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum HotkeyPollOutcome {
+    Idle,
+    Preview(String),
+    Committed(HotkeyBinding),
+    Rejected(&'static str),
+    Cancelled,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct HotkeyRecorder {
+    active: bool,
+    baseline_key: Option<u32>,
+    last_preview: String,
+}
+
+impl HotkeyRecorder {
+    pub(crate) fn start(&mut self, initial: HotkeyKeyboardSample) {
+        self.active = true;
+        self.baseline_key = initial.key;
+        self.last_preview.clear();
+    }
+
+    pub(crate) fn stop(&mut self) {
+        self.active = false;
+        self.baseline_key = None;
+        self.last_preview.clear();
+    }
+
+    pub(crate) fn is_active(&self) -> bool {
+        self.active
+    }
+
+    pub(crate) fn poll(&mut self, sample: HotkeyKeyboardSample) -> HotkeyPollOutcome {
+        if !self.active {
+            return HotkeyPollOutcome::Idle;
+        }
+        if sample.escape {
+            self.stop();
+            return HotkeyPollOutcome::Cancelled;
+        }
+
+        let Some(vk) = sample.key else {
+            self.baseline_key = None;
+            let preview = format_modifier_preview(sample);
+            if preview != self.last_preview {
+                self.last_preview = preview.clone();
+                return HotkeyPollOutcome::Preview(preview);
+            }
+            return HotkeyPollOutcome::Idle;
+        };
+
+        if self.baseline_key == Some(vk) {
+            return HotkeyPollOutcome::Idle;
+        }
+
+        let candidate = HotkeyBinding {
+            enabled: true,
+            modifiers: HotkeyModifiers {
+                ctrl: sample.ctrl,
+                alt: sample.alt,
+                shift: sample.shift,
+                win: sample.win,
+            },
+            key: vk,
+        };
+        if candidate.is_valid() {
+            self.stop();
+            HotkeyPollOutcome::Committed(candidate)
+        } else {
+            self.baseline_key = Some(vk);
+            HotkeyPollOutcome::Rejected("需配合 Ctrl / Alt / Shift / Win 修饰键，或使用 F1–F12")
+        }
     }
 }
 
-const SLINT_SPECIAL_KEYS: &[(Key, u32)] = &[
-    (Key::Space, 0x20),
-    (Key::PageUp, 0x21),
-    (Key::PageDown, 0x22),
-    (Key::End, 0x23),
-    (Key::Home, 0x24),
-    (Key::LeftArrow, 0x25),
-    (Key::UpArrow, 0x26),
-    (Key::RightArrow, 0x27),
-    (Key::DownArrow, 0x28),
-    (Key::Insert, 0x2D),
-    (Key::Delete, 0x2E),
-    (Key::F1, 0x70),
-    (Key::F2, 0x71),
-    (Key::F3, 0x72),
-    (Key::F4, 0x73),
-    (Key::F5, 0x74),
-    (Key::F6, 0x75),
-    (Key::F7, 0x76),
-    (Key::F8, 0x77),
-    (Key::F9, 0x78),
-    (Key::F10, 0x79),
-    (Key::F11, 0x7A),
-    (Key::F12, 0x7B),
-];
-
-pub(crate) fn parse_slint_hotkey_vk(text: &str) -> Option<u32> {
-    let ch = text.chars().next()?;
-    if let Some(vk) = parse_ascii_hotkey_vk(ch) {
-        return Some(vk);
+fn format_modifier_preview(sample: HotkeyKeyboardSample) -> String {
+    let mut parts = Vec::with_capacity(5);
+    if sample.ctrl {
+        parts.push("Ctrl");
     }
-    SLINT_SPECIAL_KEYS
-        .iter()
-        .find_map(|&(key, vk)| (char::from(key) == ch).then_some(vk))
-        .filter(|&vk| HotkeyBinding::is_valid_key(vk))
-}
-
-pub(crate) fn build_hotkey_binding_from_event(
-    text: &str,
-    ctrl: bool,
-    alt: bool,
-    shift: bool,
-    win: bool,
-    probe_hardware: bool,
-) -> Option<HotkeyBinding> {
-    let resolved = if let Some(vk) = parse_slint_hotkey_vk(text) {
-        Some((vk, ctrl, alt, shift, win))
-    } else if probe_hardware {
-        probe_active_hotkey_from_state(text.chars().next(), ctrl, alt, shift, win)
+    if sample.alt {
+        parts.push("Alt");
+    }
+    if sample.shift {
+        parts.push("Shift");
+    }
+    if sample.win {
+        parts.push("Win");
+    }
+    if parts.is_empty() {
+        String::new()
     } else {
-        None
-    };
-    let (key, ctrl, alt, shift, win) = resolved?;
-    let candidate = HotkeyBinding {
-        enabled: true,
-        modifiers: HotkeyModifiers {
-            ctrl,
-            alt,
-            shift,
-            win,
-        },
-        key,
-    };
-    candidate.is_valid().then_some(candidate)
+        parts.push("…");
+        parts.join(" + ")
+    }
 }

@@ -1,4 +1,4 @@
-import { ActionBar, CardHeader, ContentCard, DiagRow, DockButton, SectionLabel, SettingsGroup } from "../components.slint";
+import { ActionBar, DiagRow, DockButton, SectionLabel, SettingsGroup } from "../components.slint";
 
 export component DiagnosticsPage inherits VerticalLayout {
     in property <string> app-version;
@@ -21,21 +21,12 @@ export component DiagnosticsPage inherits VerticalLayout {
     callback action(string);
 
     spacing: 10px;
-    SectionLabel { text: "维护工具"; first: true; }
-    ContentCard {
-        CardHeader {
-            title: "运行诊断与目录维护";
-            description: "进入本页后各项运行指标会自动实时更新。关闭设置窗口后即自动释放界面内存与字体资源，Dock 主程序会继续在后台轻量运行。";
-            badge-text: "实时自动同步";
-            badge-tone: "good";
-        }
-        ActionBar {
-            DockButton { text: "打开配置目录"; clicked => { root.action("open-config"); } }
-            DockButton { text: "打开日志目录"; clicked => { root.action("open-logs"); } }
-            DockButton { text: "复制诊断报告"; primary: true; clicked => { root.action("copy-diagnostics"); } }
-        }
+    ActionBar {
+        DockButton { text: "打开配置目录"; clicked => { root.action("open-config"); } }
+        DockButton { text: "打开日志目录"; clicked => { root.action("open-logs"); } }
+        DockButton { text: "复制诊断报告"; primary: true; clicked => { root.action("copy-diagnostics"); } }
     }
-    SectionLabel { text: "运行状态"; }
+    SectionLabel { text: "运行状态"; first: true; }
     SettingsGroup {
         DiagRow { label: "当前版本"; value: "v" + (root.diag-version != "" ? root.diag-version : root.app-version); }
         DiagRow { label: "主进程 / 内存"; value: "PID " + root.diag-pid + "  ·  " + root.diag-memory; }
@@ -47,8 +38,8 @@ export component DiagnosticsPage inherits VerticalLayout {
         DiagRow { label: "UAC 状态"; value: root.diag-uac; }
         DiagRow { label: "开机自启"; value: root.diag-startup; }
         DiagRow { label: "兼容性标记"; value: root.diag-compatibility; }
-        DiagRow { label: "Dock 中文字体"; value: root.diag-dock-zh-font; }
-        DiagRow { label: "Dock 英文字体"; value: root.diag-dock-en-font; divider: false; }
+        DiagRow { label: "中文字体"; value: root.diag-dock-zh-font; }
+        DiagRow { label: "英文字体"; value: root.diag-dock-en-font; divider: false; }
     }
     SectionLabel { text: "路径与快捷方式"; }
     SettingsGroup {

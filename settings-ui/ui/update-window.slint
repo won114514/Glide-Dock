@@ -1,0 +1,338 @@
+import { Palette, ScrollView } from "std-widgets.slint";
+import { AccentProgressBar, DockButton, StatusBadge } from "components.slint";
+import { SettingsStyle } from "styles.slint";
+import { CaptionButton } from "window-controls.slint";
+
+export component UpdateWindow inherits Window {
+    in property <length> available-width: 1920px;
+    in property <length> available-height: 1080px;
+    in property <string> theme: "system";
+    in property <string> accent: "blue";
+    in property <bool> system-dark: false;
+    in property <bool> system-animations: true;
+    in property <bool> motion-enabled: true;
+    in property <bool> respect-reduced-motion: true;
+    in property <string> font-family: "Segoe UI";
+
+    in property <string> current-version: "";
+    in property <string> latest-version: "";
+    in property <string> source: "";
+    in property <string> installer-size-text: "";
+    in property <string> status: "";
+    in property <string> error: "";
+    in property <string> release-notes: "";
+    in property <bool> downloading: false;
+    in property <bool> ready: false;
+    in property <bool> launching: false;
+    in property <bool> can-cancel: false;
+    in property <bool> has-partial: false;
+    in property <float> progress: 0;
+
+    property <bool> dark-mode: root.theme == "dark" || (root.theme == "system" && root.system-dark);
+    property <bool> effective-animations: root.motion-enabled && (!root.respect-reduced-motion || root.system-animations);
+    property <string> header-title: root.launching
+        ? "正在启动安装程序"
+        : root.ready
+            ? "新版本已就绪"
+            : root.downloading
+                ? "正在下载更新"
+                : root.error != ""
+                    ? "下载未完成"
+                    : "发现新版本";
+    property <string> badge-text: root.launching
+        ? "启动中"
+        : root.ready
+            ? "已下载 · 已校验"
+            : root.downloading
+                ? (round(root.progress * 100) + "%")
+                : root.error != ""
+                    ? "下载失败"
+                    : root.has-partial
+                        ? "已暂停"
+                        : "可更新";
+    property <string> badge-tone: root.ready
+        ? "good"
+        : root.error != ""
+            ? "warn"
+            : (root.downloading || root.launching || root.has-partial)
+                ? "neutral"
+                : "good";
+    property <string> metadata-line: root.ready
+        ? ((root.source != "" ? ("线路 " + root.source + " · ") : "")
+            + (root.installer-size-text != "" ? (root.installer-size-text + " · ") : "")
+            + "已完成 SHA-256 校验，可直接安装")
+        : root.downloading
+            ? root.status
+            : ((root.source != "" ? ("优选线路：" + root.source) : "准备下载更新包")
+                + (root.installer-size-text != "" ? (" · 安装包约 " + root.installer-size-text) : ""));
+
+    title: root.header-title;
+    no-frame: true;
+    min-width: min(480px, root.available-width);
+    min-height: min(360px, root.available-height);
+    preferred-width: min(580px, root.available-width);
+    preferred-height: min(460px, root.available-height);
+    background: SettingsStyle.canvas;
+    default-font-family: root.font-family;
+    default-font-size: 13px;
+
+    callback action(string);
+
+    init => { root.sync-palette(); }
+    changed dark-mode => { root.sync-palette(); }
+    changed accent => { root.sync-palette(); }
+    changed effective-animations => { root.sync-palette(); }
+    function sync-palette() {
+        SettingsStyle.dark = root.dark-mode;
+        SettingsStyle.accent-id = root.accent;
+        SettingsStyle.animations-enabled = root.effective-animations;
+        Palette.color-scheme = root.dark-mode ? ColorScheme.dark : ColorScheme.light;
+    }
+
+    Rectangle {
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        height: root.height;
+        background: SettingsStyle.canvas;
+        border-color: SettingsStyle.line;
+        border-width: 1px;
+        border-radius: 8px;
+        clip: true;
+        animate background, border-color { duration: SettingsStyle.color-duration; easing: ease-out; }
+
+        VerticalLayout {
+            spacing: 0px;
+
+            // Custom frameless title bar
+            Rectangle {
+                height: 44px;
+                background: SettingsStyle.sidebar;
+                animate background { duration: SettingsStyle.color-duration; easing: ease-out; }
+                HorizontalLayout {
+                    spacing: 0px;
+                    WindowMoveArea {
+                        horizontal-stretch: 1;
+                        HorizontalLayout {
+                            padding-left: 16px;
+                            spacing: 9px;
+                            VerticalLayout {
+                                alignment: center;
+                                Image {
+                                    source: @image-url("../../assets/brand/01-Logo/Glide-Dock-Logo-Symbol.svg");
+                                    width: 17px;
+                                    height: 17px;
+                                }
+                            }
+                            Text {
+                                text: "软件更新";
+                                color: SettingsStyle.text;
+                                font-size: 12px;
+                                font-weight: 600;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+                    HorizontalLayout {
+                        padding: 6px;
+                        CaptionButton {
+                            icon: "close";
+                            label: "关闭";
+                            foreground: SettingsStyle.text;
+                            destructive: true;
+                            clicked => { root.action("close"); }
+                        }
+                    }
+                }
+            }
+
+            Rectangle { height: 1px; background: SettingsStyle.line; }
+
+            // Window body
+            VerticalLayout {
+                vertical-stretch: 1;
+                padding-left: 24px;
+                padding-right: 24px;
+                padding-top: 20px;
+                padding-bottom: 20px;
+                spacing: 12px;
+
+                HorizontalLayout {
+                    spacing: 12px;
+                    alignment: space-between;
+                    Text {
+                        horizontal-stretch: 1;
+                        min-width: 0px;
+                        text: root.header-title;
+                        color: SettingsStyle.text;
+                        font-size: 20px;
+                        font-weight: 700;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        horizontal-stretch: 0;
+                        StatusBadge {
+                            text: root.badge-text;
+                            tone: root.badge-tone;
+                        }
+                    }
+                }
+
+                Text {
+                    text: root.latest-version != ""
+                        ? ("当前 v" + root.current-version + "  →  新版 v" + root.latest-version)
+                        : ("当前版本 v" + root.current-version);
+                    color: SettingsStyle.text;
+                    font-size: 15.5px;
+                    font-weight: 600;
+                    wrap: word-wrap;
+                }
+
+                Text {
+                    text: root.metadata-line;
+                    color: SettingsStyle.muted;
+                    font-size: 12.5px;
+                    wrap: word-wrap;
+                }
+
+                if root.downloading: AccentProgressBar {
+                    progress: root.progress;
+                    indeterminate: root.progress <= 0;
+                    show-percent: true;
+                }
+
+                if !root.downloading && !root.ready && root.error != "": Rectangle {
+                    background: SettingsStyle.error-bg;
+                    border-color: SettingsStyle.error-border;
+                    border-width: 1px;
+                    border-radius: SettingsStyle.control-radius;
+                    VerticalLayout {
+                        padding: 10px;
+                        Text {
+                            text: root.error;
+                            color: SettingsStyle.error-fg;
+                            font-size: 12px;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+
+                if !root.downloading && !root.ready && root.error == "" && root.has-partial: Text {
+                    text: root.status != "" ? root.status : "已保留断点续传进度，点击「继续下载」可从上次位置恢复。";
+                    color: SettingsStyle.muted;
+                    font-size: 12px;
+                    wrap: word-wrap;
+                }
+
+                Rectangle {
+                    vertical-stretch: 1;
+                    min-height: 100px;
+                    background: SettingsStyle.surface;
+                    border-color: SettingsStyle.line;
+                    border-width: 1px;
+                    border-radius: SettingsStyle.card-radius;
+                    animate background, border-color { duration: SettingsStyle.color-duration; easing: ease-out; }
+                    ScrollView {
+                        width: 100%;
+                        height: 100%;
+                        horizontal-scrollbar-policy: always-off;
+                        content-width: self.width;
+                        VerticalLayout {
+                            alignment: start;
+                            padding: 14px;
+                            padding-right: 18px;
+                            spacing: 6px;
+                            Text {
+                                text: "更新说明";
+                                color: SettingsStyle.text;
+                                font-size: 12.5px;
+                                font-weight: 600;
+                            }
+                            Text {
+                                text: root.release-notes != "" ? root.release-notes : "更新内容请查看发布页。";
+                                color: SettingsStyle.muted;
+                                font-size: 12px;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    if !root.ready && !root.launching: HorizontalLayout {
+                        spacing: 6px;
+                        DockButton {
+                            text: "CNB 发布页";
+                            height: 36px;
+                            clicked => { root.action("open-cnb-releases"); }
+                        }
+                        DockButton {
+                            text: "GitHub 发布页";
+                            height: 36px;
+                            clicked => { root.action("open-github-releases"); }
+                        }
+                    }
+                    Rectangle { horizontal-stretch: 1; background: transparent; }
+
+                    if root.launching: DockButton {
+                        text: "正在启动安装程序…";
+                        primary: true;
+                        enabled: false;
+                        height: 36px;
+                        min-width: 156px;
+                    }
+
+                    if !root.launching && root.ready: HorizontalLayout {
+                        spacing: 8px;
+                        DockButton {
+                            text: "稍后再说";
+                            height: 36px;
+                            clicked => { root.action("close"); }
+                        }
+                        DockButton {
+                            text: "立即安装";
+                            primary: true;
+                            height: 36px;
+                            min-width: 132px;
+                            clicked => { root.action("install-update"); }
+                        }
+                    }
+
+                    if !root.launching && !root.ready && root.downloading: HorizontalLayout {
+                        spacing: 8px;
+                        DockButton {
+                            text: "取消下载";
+                            height: 36px;
+                            enabled: root.can-cancel;
+                            clicked => { root.action("cancel-download"); }
+                        }
+                        DockButton {
+                            text: "后台下载";
+                            height: 36px;
+                            clicked => { root.action("close"); }
+                        }
+                    }
+
+                    if !root.launching && !root.ready && !root.downloading: HorizontalLayout {
+                        spacing: 8px;
+                        DockButton {
+                            text: "暂不更新";
+                            height: 36px;
+                            clicked => { root.action("close"); }
+                        }
+                        DockButton {
+                            text: root.error != "" ? "重试下载" : root.has-partial ? "继续下载" : "开始下载";
+                            primary: true;
+                            height: 36px;
+                            min-width: 124px;
+                            clicked => { root.action("download-update"); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

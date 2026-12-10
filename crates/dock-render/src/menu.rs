@@ -415,9 +415,7 @@ fn glyph_for(icon: MenuIcon) -> MenuGlyph {
         MenuIcon::Start => MenuGlyph::Start,
         MenuIcon::Separator => MenuGlyph::Separator,
         MenuIcon::StoreApp => MenuGlyph::StoreApp,
-        MenuIcon::Pin => MenuGlyph::Pin,
         MenuIcon::Lock => MenuGlyph::Lock,
-        MenuIcon::AutoHide => MenuGlyph::AutoHide,
         MenuIcon::Shield => MenuGlyph::Shield,
         MenuIcon::NewWindow => MenuGlyph::NewWindow,
     }

@@ -5,8 +5,8 @@ use windows::Win32::Foundation::{
     ERROR_HOTKEY_ALREADY_REGISTERED, HINSTANCE, HWND, LPARAM, POINT, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{
-    DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DWMWCP_ROUND,
-    DWMWINDOWATTRIBUTE, DwmSetWindowAttribute,
+    DWMWA_TRANSITIONS_FORCEDISABLED, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
+    DWMWCP_DONOTROUND, DWMWCP_ROUND, DWMWINDOWATTRIBUTE, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{HBRUSH, ScreenToClient};
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
@@ -14,18 +14,19 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN,
-    RegisterHotKey, ReleaseCapture, SetCapture, UnregisterHotKey, VK_CONTROL, VK_LWIN, VK_MENU,
-    VK_RWIN, VK_SHIFT, VkKeyScanW,
+    RegisterHotKey, ReleaseCapture, SetCapture, UnregisterHotKey, VK_CONTROL, VK_ESCAPE, VK_LWIN,
+    VK_MENU, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, CS_HREDRAW, CS_VREDRAW, CreateWindowExW, EnumWindows, FindWindowExW,
-    FindWindowW, GW_HWNDPREV, GWL_EXSTYLE, GetClassNameW, GetCursorPos, GetForegroundWindow,
-    GetWindow, GetWindowLongPtrW, GetWindowThreadProcessId, HICON, HWND_MESSAGE, HWND_NOTOPMOST,
-    HWND_TOPMOST, IDC_ARROW, IsIconic, IsWindow, LoadCursorW, RegisterClassW, SMTO_ABORTIFHUNG,
-    SMTO_BLOCK, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SWP_SHOWWINDOW, SendMessageTimeoutW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
-    ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_COPYDATA, WNDCLASSW, WNDPROC, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    BeginDeferWindowPos, BringWindowToTop, CreateWindowExW, DeferWindowPos, EndDeferWindowPos,
+    EnumWindows, FindWindowExW, FindWindowW, GW_HWNDNEXT, GW_HWNDPREV, GWL_EXSTYLE, GetClassNameW,
+    GetCursorPos, GetForegroundWindow, GetWindow, GetWindowLongPtrW, GetWindowThreadProcessId,
+    HDWP, HICON, HWND_MESSAGE, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, IsIconic, IsWindow,
+    LoadCursorW, RegisterClassW, SMTO_ABORTIFHUNG, SMTO_BLOCK, SW_HIDE, SW_SHOWNOACTIVATE,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageTimeoutW,
+    SetForegroundWindow, SetWindowPos, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_COPYDATA,
+    WNDCLASS_STYLES, WNDCLASSW, WNDPROC, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{BOOL, PCWSTR};
 
@@ -40,7 +41,7 @@ pub fn register_class(name: &str, wndproc: WNDPROC) -> Result<HINSTANCE> {
     let cursor =
         unsafe { LoadCursorW(None, IDC_ARROW) }.map_err(|error| PlatformError::win32(&error))?;
     let class = WNDCLASSW {
-        style: CS_HREDRAW | CS_VREDRAW,
+        style: WNDCLASS_STYLES(0),
         lpfnWndProc: wndproc,
         cbClsExtra: 0,
         cbWndExtra: 0,
@@ -95,6 +96,16 @@ pub fn create_layered_popup(
     }
     .map_err(|error| PlatformError::win32(&error))?;
 
+    let disable_transitions = BOOL::from(true);
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_TRANSITIONS_FORCEDISABLED,
+            std::ptr::from_ref(&disable_transitions).cast(),
+            std::mem::size_of_val(&disable_transitions) as u32,
+        );
+    }
+
     Ok(hwnd)
 }
 
@@ -148,15 +159,7 @@ pub fn set_topmost(hwnd: HWND) {
 /// `WS_EX_TOPMOST` is already set so the Dock reclaims front-most order above
 /// other topmost windows or after `Win+D`.
 pub fn raise_topmost(hwnd: HWND, force_z: bool) {
-    let style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
-    let topmost = WS_EX_TOPMOST.0 as isize;
-    let missing = style & topmost == 0;
-    if missing {
-        unsafe {
-            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style | topmost);
-        }
-    }
-    if missing || force_z {
+    if !is_topmost(hwnd) || force_z {
         unsafe {
             let _ = SetWindowPos(
                 hwnd,
@@ -176,35 +179,301 @@ pub fn raise_topmost(hwnd: HWND, force_z: bool) {
 pub fn place_above_desktop(hwnd: HWND) {
     clear_topmost(hwnd);
 
-    if let Some(desktop) = find_desktop_host() {
-        let mut current = unsafe { GetWindow(desktop, GW_HWNDPREV) }.ok();
-        for _ in 0..256 {
-            let Some(candidate) = current else {
-                break;
-            };
-            if candidate != hwnd && !is_topmost(candidate) {
-                match unsafe {
-                    SetWindowPos(
-                        hwnd,
-                        Some(candidate),
-                        0,
-                        0,
-                        0,
-                        0,
-                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                    )
-                } {
-                    Ok(()) => return,
-                    Err(error) => {
-                        tracing::debug!(%error, "z-order candidate rejected");
-                    }
-                }
+    for candidate in find_desktop_candidates(&[hwnd]) {
+        match unsafe {
+            SetWindowPos(
+                hwnd,
+                Some(candidate),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            )
+        } {
+            Ok(()) => return,
+            Err(error) => {
+                tracing::debug!(%error, "z-order candidate rejected");
             }
-            current = unsafe { GetWindow(candidate, GW_HWNDPREV) }.ok();
         }
     }
 
     tracing::debug!("no permitted desktop z-order anchor; keeping normal window order");
+}
+
+/// Atomically updates Z-order (and optional initial visibility) for the dock
+/// window, optional frosted-glass backdrop, and optional open context menu.
+///
+/// Always keeps `glass` immediately beneath `dock` in the same Z band, never
+/// placing `glass` above `dock`, and short-circuits with zero `SetWindowPos`
+/// calls when the stack already matches the desired band and adjacency.
+pub fn place_dock_stack(
+    dock: HWND,
+    glass: Option<HWND>,
+    menu: Option<HWND>,
+    topmost: bool,
+    force_z: bool,
+    show: bool,
+    excluded: &[HWND],
+) {
+    let glass = glass.filter(|&g| g != dock && is_window(g));
+    let menu = menu.filter(|&m| m != dock && Some(m) != glass && is_window(m));
+
+    if !show && !force_z && stack_matches(dock, glass, menu, topmost) {
+        return;
+    }
+
+    let z_flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+
+    if topmost {
+        if let Some(m) = menu {
+            set_z_with_flags(m, HWND_TOPMOST, z_flags);
+            set_z_with_flags(dock, m, z_flags);
+        } else {
+            set_z_with_flags(dock, HWND_TOPMOST, z_flags);
+        }
+        if let Some(g) = glass {
+            set_z_with_flags(g, dock, z_flags);
+            if !is_topmost(g) {
+                // If Win32 ignored cross-band insert_after, promote `g` and
+                // immediately pull `dock` (and `menu`) above it in one batch.
+                set_z_with_flags(g, HWND_TOPMOST, z_flags);
+                set_z_with_flags(dock, HWND_TOPMOST, z_flags);
+                if let Some(m) = menu {
+                    set_z_with_flags(m, HWND_TOPMOST, z_flags);
+                }
+            }
+        }
+        if show {
+            let mut show_batch = Vec::with_capacity(3);
+            if let Some(g) = glass {
+                show_batch.push(g);
+            }
+            show_batch.push(dock);
+            if let Some(m) = menu {
+                show_batch.push(m);
+            }
+            show_batch_no_z(&show_batch);
+        }
+        return;
+    }
+
+    // Transitioning out of HWND_TOPMOST requires HWND_NOTOPMOST before placing
+    // behind a non-topmost anchor so Win32 clears WS_EX_TOPMOST cleanly.
+    if is_topmost(dock) || glass.is_some_and(is_topmost) {
+        if let Some(g) = glass {
+            set_z_with_flags(g, HWND_NOTOPMOST, z_flags);
+        }
+        set_z_with_flags(dock, HWND_NOTOPMOST, z_flags);
+    }
+
+    let mut placed = false;
+    for candidate in find_desktop_candidates(excluded) {
+        let already_anchored = !show
+            && unsafe { GetWindow(candidate, GW_HWNDNEXT) }.ok() == Some(dock)
+            && glass.is_none_or(|g| unsafe { GetWindow(dock, GW_HWNDNEXT) }.ok() == Some(g));
+        if already_anchored {
+            if let Some(m) = menu {
+                set_z_with_flags(m, HWND_TOPMOST, z_flags);
+            }
+            placed = true;
+            break;
+        }
+        // Place `glass` directly behind `candidate` first, then `dock` directly
+        // behind `candidate` (immediately above `glass`) so `glass` never sits
+        // orphaned above normal windows while `dock` sinks.
+        if let Some(g) = glass {
+            let _ = unsafe { SetWindowPos(g, Some(candidate), 0, 0, 0, 0, z_flags) };
+        }
+        if unsafe { SetWindowPos(dock, Some(candidate), 0, 0, 0, 0, z_flags) }.is_ok() {
+            if let Some(m) = menu {
+                set_z_with_flags(m, HWND_TOPMOST, z_flags);
+            }
+            placed = true;
+            break;
+        }
+    }
+
+    if !placed {
+        set_z_with_flags(dock, HWND_NOTOPMOST, z_flags);
+        if let Some(g) = glass {
+            set_z_with_flags(g, dock, z_flags);
+        }
+        if let Some(m) = menu {
+            set_z_with_flags(m, HWND_TOPMOST, z_flags);
+        }
+    }
+
+    if show {
+        let mut show_batch = Vec::with_capacity(3);
+        if let Some(g) = glass {
+            show_batch.push(g);
+        }
+        show_batch.push(dock);
+        if let Some(m) = menu {
+            show_batch.push(m);
+        }
+        show_batch_no_z(&show_batch);
+    }
+}
+
+/// Atomically repositions the dock window and (when active) its frosted glass
+/// backdrop in a single Win32 `DeferWindowPos` commit.
+pub fn move_dock_and_glass(
+    dock: HWND,
+    dock_pos: (i32, i32),
+    glass: Option<(HWND, i32, i32, u32, u32)>,
+) {
+    let valid_glass = glass.filter(|(g, ..)| *g != dock && is_window(*g));
+    let count = if valid_glass.is_some() { 2 } else { 1 };
+    if let Ok(hdwp) = unsafe { BeginDeferWindowPos(count) } {
+        let mut hdwp: HDWP = hdwp;
+        let next = unsafe {
+            DeferWindowPos(
+                hdwp,
+                dock,
+                None,
+                dock_pos.0,
+                dock_pos.1,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            )
+        };
+        match next {
+            Ok(updated) => {
+                hdwp = updated;
+                let ok = if let Some((g, gx, gy, gw, gh)) = valid_glass {
+                    unsafe {
+                        DeferWindowPos(
+                            hdwp,
+                            g,
+                            None,
+                            gx,
+                            gy,
+                            gw.max(1) as i32,
+                            gh.max(1) as i32,
+                            SWP_NOZORDER | SWP_NOACTIVATE,
+                        )
+                    }
+                    .map(|updated| {
+                        hdwp = updated;
+                    })
+                    .is_ok()
+                } else {
+                    true
+                };
+                if ok && unsafe { EndDeferWindowPos(hdwp) }.is_ok() {
+                    return;
+                }
+            }
+            Err(_) => {
+                let _ = unsafe { EndDeferWindowPos(hdwp) };
+            }
+        }
+    }
+
+    unsafe {
+        let _ = SetWindowPos(
+            dock,
+            None,
+            dock_pos.0,
+            dock_pos.1,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+        if let Some((g, gx, gy, gw, gh)) = valid_glass {
+            let _ = SetWindowPos(
+                g,
+                None,
+                gx,
+                gy,
+                gw.max(1) as i32,
+                gh.max(1) as i32,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+    }
+}
+
+/// Returns `true` when `hwnd` currently has `WS_EX_TOPMOST` set.
+#[must_use]
+pub fn is_window_topmost(hwnd: HWND) -> bool {
+    is_topmost(hwnd)
+}
+
+fn stack_matches(dock: HWND, glass: Option<HWND>, menu: Option<HWND>, topmost: bool) -> bool {
+    if is_topmost(dock) != topmost {
+        return false;
+    }
+    if let Some(g) = glass {
+        if is_topmost(g) != topmost {
+            return false;
+        }
+        if unsafe { GetWindow(dock, GW_HWNDNEXT) }.ok() != Some(g) {
+            return false;
+        }
+    }
+    if let Some(m) = menu
+        && !is_topmost(m)
+    {
+        return false;
+    }
+    true
+}
+
+fn show_batch_no_z(windows_list: &[HWND]) {
+    let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER | SWP_SHOWWINDOW;
+    if let Ok(mut hdwp) = unsafe { BeginDeferWindowPos(windows_list.len() as i32) } {
+        let mut ok = true;
+        for &hwnd in windows_list {
+            match unsafe { DeferWindowPos(hdwp, hwnd, None, 0, 0, 0, 0, flags) } {
+                Ok(updated) => hdwp = updated,
+                Err(_) => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if ok && unsafe { EndDeferWindowPos(hdwp) }.is_ok() {
+            return;
+        }
+        let _ = unsafe { EndDeferWindowPos(hdwp) };
+    }
+    for &hwnd in windows_list {
+        unsafe {
+            let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, flags);
+        }
+    }
+}
+
+fn set_z_with_flags(
+    hwnd: HWND,
+    insert_after: HWND,
+    flags: windows::Win32::UI::WindowsAndMessaging::SET_WINDOW_POS_FLAGS,
+) {
+    unsafe {
+        let _ = SetWindowPos(hwnd, Some(insert_after), 0, 0, 0, 0, flags);
+    }
+}
+
+fn find_desktop_candidates(excluded: &[HWND]) -> Vec<HWND> {
+    let mut candidates = Vec::new();
+    let Some(desktop) = find_desktop_host() else {
+        return candidates;
+    };
+    let mut current = unsafe { GetWindow(desktop, GW_HWNDPREV) }.ok();
+    for _ in 0..256 {
+        let Some(candidate) = current else {
+            break;
+        };
+        if !excluded.contains(&candidate) && !is_topmost(candidate) {
+            candidates.push(candidate);
+        }
+        current = unsafe { GetWindow(candidate, GW_HWNDPREV) }.ok();
+    }
+    candidates
 }
 
 fn find_desktop_host() -> Option<HWND> {
@@ -264,11 +533,8 @@ fn find_desktop_host() -> Option<HWND> {
 }
 
 fn clear_topmost(hwnd: HWND) {
-    let style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
-    let topmost = WS_EX_TOPMOST.0 as isize;
-    if style & topmost != 0 {
+    if is_topmost(hwnd) {
         unsafe {
-            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style & !topmost);
             let _ = SetWindowPos(
                 hwnd,
                 Some(HWND_NOTOPMOST),
@@ -556,85 +822,54 @@ impl Drop for HotkeyRegistration {
     }
 }
 
-/// Maps a plain, control-modified, or shifted ASCII character to its Windows
-/// virtual-key code when supported by [`HotkeyBinding`].
-#[must_use]
-pub fn parse_ascii_hotkey_vk(ch: char) -> Option<u32> {
-    let code = ch as u32;
-    let vk = match ch {
-        '\x01'..='\x1A' => 0x40 + code,
-        ' ' => 0x20,
-        '0'..='9' => code,
-        'a'..='z' => ch.to_ascii_uppercase() as u32,
-        'A'..='Z' => code,
-        ';' | ':' => 0xBA,
-        '=' | '+' => 0xBB,
-        ',' | '<' => 0xBC,
-        '-' | '_' => 0xBD,
-        '.' | '>' => 0xBE,
-        '/' | '?' => 0xBF,
-        '`' | '~' => 0xC0,
-        '[' | '{' => 0xDB,
-        '\\' | '|' => 0xDC,
-        ']' | '}' => 0xDD,
-        '\'' | '"' => 0xDE,
-        '!' => b'1' as u32,
-        '@' => b'2' as u32,
-        '#' => b'3' as u32,
-        '$' => b'4' as u32,
-        '%' => b'5' as u32,
-        '^' => b'6' as u32,
-        '&' => b'7' as u32,
-        '*' => b'8' as u32,
-        '(' => b'9' as u32,
-        ')' => b'0' as u32,
-        _ => return None,
-    };
-    HotkeyBinding::is_valid_key(vk).then_some(vk)
+/// Snapshot of physical modifier keys, Escape, and bindable non-modifier keys
+/// read directly from Win32 `GetAsyncKeyState` during shortcut recording.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HotkeyKeyboardSample {
+    /// Whether either Ctrl key is currently held.
+    pub ctrl: bool,
+    /// Whether either Alt key is currently held.
+    pub alt: bool,
+    /// Whether either Shift key is currently held.
+    pub shift: bool,
+    /// Whether either Windows key is currently held.
+    pub win: bool,
+    /// Whether the Escape key is currently held.
+    pub escape: bool,
+    /// Lowest active bindable non-modifier virtual-key code, if any.
+    pub key: Option<u32>,
 }
 
-/// Resolves a hotkey key and active modifier state using character mapping,
-/// `VkKeyScanW`, and live `GetAsyncKeyState` fallback when Windows swallows the
-/// translated character (e.g. `Ctrl + Alt + D`).
+/// Samples the current Win32 keyboard state for shortcut recording without
+/// installing a global low-level hook.
 #[must_use]
-pub fn probe_active_hotkey_from_state(
-    fallback_char: Option<char>,
-    ctrl: bool,
-    alt: bool,
-    shift: bool,
-    win: bool,
-) -> Option<(u32, bool, bool, bool, bool)> {
+pub fn sample_hotkey_keyboard() -> HotkeyKeyboardSample {
     let key_down = |vk: u16| -> bool {
         let state = unsafe { GetAsyncKeyState(i32::from(vk)) };
         (state as u16 & 0x8000) != 0
     };
-    let ctrl = ctrl || key_down(VK_CONTROL.0);
-    let alt = alt || key_down(VK_MENU.0);
-    let shift = shift || key_down(VK_SHIFT.0);
-    let win = win || key_down(VK_LWIN.0) || key_down(VK_RWIN.0);
+    let ctrl = key_down(VK_CONTROL.0);
+    let alt = key_down(VK_MENU.0);
+    let shift = key_down(VK_SHIFT.0);
+    let win = key_down(VK_LWIN.0) || key_down(VK_RWIN.0);
+    let escape = key_down(VK_ESCAPE.0);
 
-    let mut vk = fallback_char.and_then(parse_ascii_hotkey_vk);
-    if vk.is_none()
-        && let Some(ch) = fallback_char
-        && let Ok(code) = u16::try_from(u32::from(ch))
-    {
-        let scanned = unsafe { VkKeyScanW(code) };
-        if scanned != -1 {
-            let candidate = u32::from((scanned as u16) & 0xFF);
-            if HotkeyBinding::is_valid_key(candidate) {
-                vk = Some(candidate);
-            }
+    let mut key = None;
+    for candidate in 0x20u32..=0xDF {
+        if HotkeyBinding::is_valid_key(candidate) && key_down(candidate as u16) {
+            key = Some(candidate);
+            break;
         }
     }
-    if vk.is_none() {
-        for candidate in 0x20u32..=0xDF {
-            if HotkeyBinding::is_valid_key(candidate) && key_down(candidate as u16) {
-                vk = Some(candidate);
-                break;
-            }
-        }
+
+    HotkeyKeyboardSample {
+        ctrl,
+        alt,
+        shift,
+        win,
+        escape,
+        key,
     }
-    vk.map(|code| (code, ctrl, alt, shift, win))
 }
 
 const DWMWA_BORDER_COLOR: DWMWINDOWATTRIBUTE = DWMWINDOWATTRIBUTE(34);
@@ -679,16 +914,52 @@ pub fn apply_dwm_window_chrome(hwnd: HWND, rounded: bool, dark: bool, suppress_d
 
 #[cfg(test)]
 mod tests {
-    use super::parse_ascii_hotkey_vk;
+    use windows::Win32::Foundation::LRESULT;
+    use windows::Win32::UI::WindowsAndMessaging::{DefWindowProcW, DestroyWindow};
+
+    use super::*;
+
+    unsafe extern "system" fn test_wndproc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    }
 
     #[test]
-    fn ascii_hotkey_mapping_covers_ctrl_chars_letters_and_shifted_digits() {
-        assert_eq!(parse_ascii_hotkey_vk('\x04'), Some(0x44)); // Ctrl+D
-        assert_eq!(parse_ascii_hotkey_vk('d'), Some(0x44));
-        assert_eq!(parse_ascii_hotkey_vk('!'), Some(0x31)); // Shift+1
-        assert_eq!(parse_ascii_hotkey_vk(' '), Some(0x20));
-        assert_eq!(parse_ascii_hotkey_vk('`'), Some(0xC0));
-        assert_eq!(parse_ascii_hotkey_vk('~'), Some(0xC0));
-        assert_eq!(parse_ascii_hotkey_vk('\x1B'), None); // Escape is not bindable
+    fn place_dock_stack_keeps_glass_below_dock_across_layer_transitions() {
+        let class_name = format!("GlideDock.ZOrderTest.{}", std::process::id());
+        let instance = register_class(&class_name, Some(test_wndproc)).expect("register class");
+        let dock = create_layered_popup(instance, &class_name, "DockTest", 40, 20).expect("dock");
+        let glass =
+            create_layered_popup(instance, &class_name, "GlassTest", 40, 20).expect("glass");
+        let excluded = [dock, glass];
+
+        place_dock_stack(dock, Some(glass), None, false, true, false, &excluded);
+        assert!(!is_window_topmost(dock));
+        assert!(!is_window_topmost(glass));
+        assert_eq!(unsafe { GetWindow(dock, GW_HWNDNEXT) }.ok(), Some(glass));
+
+        place_dock_stack(dock, Some(glass), None, true, true, false, &excluded);
+        assert!(is_window_topmost(dock));
+        assert!(is_window_topmost(glass));
+        assert_eq!(unsafe { GetWindow(dock, GW_HWNDNEXT) }.ok(), Some(glass));
+
+        // Repeated force_z in topmost must keep glass behind dock.
+        place_dock_stack(dock, Some(glass), None, true, true, false, &excluded);
+        assert_eq!(unsafe { GetWindow(dock, GW_HWNDNEXT) }.ok(), Some(glass));
+
+        // Transitioning back to non-topmost must clear WS_EX_TOPMOST and preserve order.
+        place_dock_stack(dock, Some(glass), None, false, true, false, &excluded);
+        assert!(!is_window_topmost(dock));
+        assert!(!is_window_topmost(glass));
+        assert_eq!(unsafe { GetWindow(dock, GW_HWNDNEXT) }.ok(), Some(glass));
+
+        unsafe {
+            let _ = DestroyWindow(glass);
+            let _ = DestroyWindow(dock);
+        }
     }
 }

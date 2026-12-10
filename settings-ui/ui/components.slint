@@ -1,4 +1,4 @@
-import { ComboBox, ScrollView } from "std-widgets.slint";
+import { ScrollView } from "std-widgets.slint";
 import { SettingsStyle } from "styles.slint";
 
 export struct FontCatalogItem {
@@ -7,7 +7,227 @@ export struct FontCatalogItem {
     badge: string,
     size-text: string,
     installed: bool,
+    local: bool,
+    detail: string,
     selected: bool,
+}
+
+component DockSelectOptionRow inherits Rectangle {
+    in property <string> label;
+    in property <bool> selected: false;
+    callback clicked();
+
+    height: 32px;
+    border-radius: SettingsStyle.pill-radius;
+    background: root.selected
+        ? SettingsStyle.accent-soft
+        : (opt-touch.has-hover ? SettingsStyle.nav-hover : transparent);
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 6px;
+        Text {
+            horizontal-stretch: 1;
+            min-width: 0px;
+            text: root.label;
+            color: root.selected ? SettingsStyle.accent : SettingsStyle.text;
+            font-size: 12.5px;
+            font-weight: root.selected ? 600 : 400;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        if root.selected: VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 0;
+            Path {
+                width: 11px;
+                height: 11px;
+                viewbox-width: 12;
+                viewbox-height: 12;
+                fill: transparent;
+                stroke: SettingsStyle.accent;
+                stroke-width: 1.7px;
+                commands: "M 2.2 6.2 L 5 9 L 9.8 3.2";
+            }
+        }
+    }
+
+    opt-touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+export component DockSelect inherits Rectangle {
+    in property <[string]> model;
+    in property <int> current-index: 0;
+    in property <bool> enabled: true;
+    callback selected(int);
+
+    private property <string> current-label: (root.current-index >= 0 && root.current-index < root.model.length)
+        ? root.model[root.current-index]
+        : "";
+    private property <length> item-h: 32px;
+    private property <length> popup-h: min(260px, max(1, root.model.length) * root.item-h + 8px);
+    private property <bool> use-scroll: root.model.length > 7;
+    private property <bool> flip-up: (root.absolute-position.y + root.height + 4px + root.popup-h) > (SettingsStyle.window-height - 16px);
+
+    height: SettingsStyle.control-height;
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+    border-radius: SettingsStyle.control-radius;
+    opacity: root.enabled ? 1.0 : 0.45;
+    background: touch.pressed
+        ? SettingsStyle.nav-pressed
+        : touch.has-hover
+            ? SettingsStyle.surface-hover
+            : SettingsStyle.surface-subtle;
+    border-width: keyboard.has-focus ? 1.5px : 1px;
+    border-color: keyboard.has-focus
+        ? SettingsStyle.accent
+        : (touch.has-hover ? SettingsStyle.line-hover : SettingsStyle.line);
+    animate background, border-color { duration: SettingsStyle.fast-duration; easing: ease-out; }
+
+    forward-focus: keyboard;
+    accessible-role: combobox;
+    accessible-label: root.current-label;
+
+    function open-menu() {
+        if (root.enabled && root.model.length > 0) {
+            popup.show();
+        }
+    }
+
+    function select-option(idx: int) {
+        if (root.current-index != idx) {
+            root.selected(idx);
+        }
+        popup.close();
+    }
+
+    HorizontalLayout {
+        padding-left: 11px;
+        padding-right: 10px;
+        spacing: 8px;
+        Text {
+            horizontal-stretch: 1;
+            min-width: 0px;
+            text: root.current-label;
+            color: SettingsStyle.text;
+            font-size: 12.5px;
+            font-weight: 500;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 0;
+            Path {
+                width: 12px;
+                height: 12px;
+                viewbox-width: 12;
+                viewbox-height: 12;
+                fill: transparent;
+                stroke: SettingsStyle.muted;
+                stroke-width: 1.4px;
+                commands: "M 2.5 4.5 L 6 8 L 9.5 4.5";
+            }
+        }
+    }
+
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => {
+            keyboard.focus();
+            root.open-menu();
+        }
+    }
+
+    keyboard := FocusScope {
+        width: 0px;
+        enabled: root.enabled;
+        key-pressed(event) => {
+            if (event.text == Key.Space || event.text == Key.Return || event.text == Key.DownArrow) {
+                root.open-menu();
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    popup := PopupWindow {
+        x: 0px;
+        y: root.flip-up ? -(root.popup-h + 4px) : root.height + 4px;
+        width: root.width;
+        height: root.popup-h;
+        close-policy: close-on-click-outside;
+        forward-focus: popup-focus;
+
+        popup-focus := FocusScope {
+            width: root.width;
+            height: root.popup-h;
+            key-pressed(event) => {
+                if (event.text == Key.Escape || event.text == Key.Return || event.text == Key.Space) {
+                    popup.close();
+                    return accept;
+                }
+                if (event.text == Key.UpArrow) {
+                    if (root.current-index > 0) {
+                        root.selected(root.current-index - 1);
+                    }
+                    return accept;
+                }
+                if (event.text == Key.DownArrow) {
+                    if (root.current-index + 1 < root.model.length) {
+                        root.selected(root.current-index + 1);
+                    }
+                    return accept;
+                }
+                return reject;
+            }
+
+            Rectangle {
+                width: root.width;
+                height: root.popup-h;
+                border-radius: SettingsStyle.control-radius;
+                background: SettingsStyle.surface;
+                border-width: 1px;
+                border-color: SettingsStyle.line-hover;
+                drop-shadow-blur: 14px;
+                drop-shadow-offset-y: 4px;
+                drop-shadow-color: SettingsStyle.shadow;
+                clip: true;
+
+                if !root.use-scroll: VerticalLayout {
+                    padding: 4px;
+                    spacing: 0px;
+                    for option[idx] in root.model : DockSelectOptionRow {
+                        label: option;
+                        selected: idx == root.current-index;
+                        clicked => { root.select-option(idx); }
+                    }
+                }
+
+                if root.use-scroll: ScrollView {
+                    width: parent.width;
+                    height: parent.height;
+                    horizontal-scrollbar-policy: always-off;
+                    content-width: self.width;
+                    VerticalLayout {
+                        padding: 4px;
+                        spacing: 0px;
+                        for option[idx] in root.model : DockSelectOptionRow {
+                            label: option;
+                            selected: idx == root.current-index;
+                            clicked => { root.select-option(idx); }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 export component AccentSwitch inherits Rectangle {
@@ -536,11 +756,11 @@ export component SettingRow inherits VerticalLayout {
     spacing: 0px;
 
     HorizontalLayout {
-        min-height: 58px;
+        min-height: root.description == "" ? 48px : 56px;
         padding-left: SettingsStyle.card-padding;
         padding-right: SettingsStyle.card-padding;
-        padding-top: 12px;
-        padding-bottom: 12px;
+        padding-top: root.description == "" ? 10px : 12px;
+        padding-bottom: root.description == "" ? 10px : 12px;
         spacing: 16px;
 
         VerticalLayout {
@@ -573,6 +793,92 @@ export component SettingRow inherits VerticalLayout {
             VerticalLayout {
                 alignment: center;
                 @children
+            }
+        }
+    }
+
+    if root.divider: RowDivider {}
+}
+
+export component NavLinkRow inherits VerticalLayout {
+    in property <string> title;
+    in property <string> value: "";
+    in property <bool> divider: false;
+    callback clicked();
+
+    min-width: 0px;
+    vertical-stretch: 0;
+    spacing: 0px;
+
+    Rectangle {
+        min-height: 48px;
+        background: nav-touch.pressed
+            ? SettingsStyle.nav-pressed
+            : nav-touch.has-hover
+                ? SettingsStyle.surface-hover
+                : transparent;
+        animate background { duration: SettingsStyle.fast-duration; easing: ease-out; }
+
+        HorizontalLayout {
+            padding-left: SettingsStyle.card-padding;
+            padding-right: SettingsStyle.card-padding;
+            padding-top: 12px;
+            padding-bottom: 12px;
+            spacing: 12px;
+
+            Text {
+                horizontal-stretch: 1;
+                min-width: 0px;
+                text: root.title;
+                color: SettingsStyle.text;
+                font-size: 13.5px;
+                font-weight: 600;
+                vertical-alignment: center;
+                wrap: word-wrap;
+                animate color { duration: SettingsStyle.color-duration; easing: ease-out; }
+            }
+
+            HorizontalLayout {
+                horizontal-stretch: 0;
+                spacing: 8px;
+                if root.value != "": Text {
+                    text: root.value;
+                    color: SettingsStyle.muted;
+                    font-size: 12.5px;
+                    vertical-alignment: center;
+                    animate color { duration: SettingsStyle.color-duration; easing: ease-out; }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    Path {
+                        width: 12px;
+                        height: 12px;
+                        viewbox-width: 12;
+                        viewbox-height: 12;
+                        fill: transparent;
+                        stroke: SettingsStyle.muted;
+                        stroke-width: 1.5px;
+                        commands: "M 4.5 2.5 L 8 6 L 4.5 9.5";
+                    }
+                }
+            }
+        }
+
+        nav-touch := TouchArea {
+            mouse-cursor: pointer;
+            clicked => { root.clicked(); }
+        }
+
+        nav-key := FocusScope {
+            width: 0px;
+            accessible-role: button;
+            accessible-label: root.title;
+            key-pressed(event) => {
+                if (event.text == Key.Space || event.text == Key.Return) {
+                    root.clicked();
+                    return accept;
+                }
+                return reject;
             }
         }
     }
@@ -785,12 +1091,11 @@ component FontPairRow inherits VerticalLayout {
         VerticalLayout {
             alignment: center;
             horizontal-stretch: 0;
-            ComboBox {
+            DockSelect {
                 width: SettingsStyle.control-width-wide;
-                height: SettingsStyle.control-height;
                 model: root.model;
                 current-index: root.current-index;
-                selected(_) => { root.selected(self.current-index); }
+                selected(idx) => { root.selected(idx); }
             }
         }
     }
@@ -807,11 +1112,10 @@ component FontPairRow inherits VerticalLayout {
             wrap: word-wrap;
             animate color { duration: SettingsStyle.color-duration; easing: ease-out; }
         }
-        ComboBox {
-            height: SettingsStyle.control-height;
+        DockSelect {
             model: root.model;
             current-index: root.current-index;
-            selected(_) => { root.selected(self.current-index); }
+            selected(idx) => { root.selected(idx); }
         }
     }
 
@@ -871,289 +1175,73 @@ export component FontPairCard inherits Rectangle {
     }
 }
 
-export component FontLibraryCard inherits Rectangle {
-    in property <[FontCatalogItem]> items;
-    in property <bool> busy: false;
-    in property <string> active-id: "";
-    in property <float> progress: 0;
-    in property <string> status: "";
-    in property <bool> requires-uac: false;
-    in property <bool> can-cancel: false;
-    in property <bool> catalog-loading: false;
-    in property <string> catalog-tag: "";
-    in property <string> catalog-source: "";
-    in property <string> catalog-error: "";
-    in property <int> selected-install-count: 0;
-    in property <int> selected-remove-count: 0;
-    in property <string> selected-install-size: "";
-    callback download-font(string);
-    callback remove-font(string);
-    callback refresh-catalog();
-    callback toggle-select(string);
-    callback batch-download();
-    callback batch-remove();
-    callback clear-selection();
-    callback cancel-manage();
+export component ErrorToast inherits Rectangle {
+    in property <string> message: "";
+    callback dismissed();
 
-    min-width: 0px;
-    preferred-height: content.preferred-height;
-    height: self.preferred-height;
-    vertical-stretch: 0;
-    background: SettingsStyle.surface;
-    border-color: SettingsStyle.line;
+    visible: root.message != "";
+    height: toast-row.preferred-height;
+    border-radius: 10px;
+    background: SettingsStyle.error-bg;
     border-width: 1px;
-    border-radius: SettingsStyle.card-radius;
-    animate background, border-color { duration: SettingsStyle.color-duration; easing: ease-out; }
+    border-color: SettingsStyle.error-border;
+    drop-shadow-blur: 16px;
+    drop-shadow-offset-y: 4px;
+    drop-shadow-color: SettingsStyle.shadow;
+    animate opacity { duration: SettingsStyle.fast-duration; easing: ease-out; }
 
-    content := VerticalLayout {
-        padding: SettingsStyle.card-padding;
-        spacing: 12px;
-        CardHeader {
-            title: "云端字体资源库（批量下载 / 管理）";
-            description: root.requires-uac
-                ? "当前安装目录需要管理员权限；批量下载或移除多套字体仅需确认一次 UAC。已下载的字体会自动加入上方列表。"
-                : "从 won114514/fonts 云端仓库按需获取或批量管理 SIL OFL 1.1 开源中英文字体，支持断点续传。";
-            badge-text: root.catalog-loading
-                ? "同步中"
-                : root.catalog-tag != ""
-                    ? ("云端 " + root.catalog-tag)
-                    : "未同步";
-            badge-tone: root.catalog-loading
-                ? "neutral"
-                : root.catalog-error != ""
-                    ? "warn"
-                    : root.catalog-tag != ""
-                        ? "good"
-                        : "neutral";
-        }
-        HorizontalLayout {
-            spacing: 8px;
-            alignment: space-between;
-            Text {
-                horizontal-stretch: 1;
-                min-width: 0px;
-                text: root.catalog-loading
-                    ? "正在连接 CNB / GitHub 获取最新云端字体目录…"
-                    : root.catalog-source != ""
-                        ? ("目录来源：" + root.catalog-source)
-                        : "当前显示本地已安装字体；点击右侧刷新同步云端列表。";
-                color: SettingsStyle.muted;
-                font-size: 12px;
-                vertical-alignment: center;
-                overflow: elide;
-            }
-            HorizontalLayout {
-                horizontal-stretch: 0;
-                spacing: 6px;
-                if root.selected-install-count > 0 : DockButton {
-                    text: root.selected-install-size != ""
-                        ? ("批量下载 (" + root.selected-install-count + " · " + root.selected-install-size + ")")
-                        : ("批量下载 (" + root.selected-install-count + ")");
-                    height: 28px;
-                    horizontal-padding: 10px;
-                    primary: true;
-                    enabled: !root.busy;
-                    clicked => { root.batch-download(); }
-                }
-                if root.selected-remove-count > 0 : DockButton {
-                    text: "批量移除 (" + root.selected-remove-count + ")";
-                    height: 28px;
-                    horizontal-padding: 10px;
-                    enabled: !root.busy;
-                    clicked => { root.batch-remove(); }
-                }
-                if root.selected-install-count + root.selected-remove-count > 0 : DockButton {
-                    text: "清空";
-                    height: 28px;
-                    horizontal-padding: 10px;
-                    enabled: !root.busy;
-                    clicked => { root.clear-selection(); }
-                }
-                if root.busy && root.can-cancel : DockButton {
-                    text: "取消下载";
-                    height: 28px;
-                    horizontal-padding: 10px;
-                    clicked => { root.cancel-manage(); }
-                }
-                DockButton {
-                    text: root.catalog-loading ? "刷新中…" : "刷新";
-                    height: 28px;
-                    horizontal-padding: 10px;
-                    enabled: !root.busy && !root.catalog-loading;
-                    clicked => { root.refresh-catalog(); }
-                }
+    toast-row := HorizontalLayout {
+        padding-left: 14px;
+        padding-right: 10px;
+        padding-top: 10px;
+        padding-bottom: 10px;
+        spacing: 10px;
+
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 0;
+            Rectangle {
+                width: 8px;
+                height: 8px;
+                border-radius: 4px;
+                background: SettingsStyle.error-fg;
             }
         }
-        if root.catalog-error != "" : Text {
-            text: "云端目录拉取失败：" + root.catalog-error;
-            color: SettingsStyle.warn-fg;
-            font-size: 12px;
+
+        Text {
+            horizontal-stretch: 1;
+            min-width: 0px;
+            text: root.message;
+            color: SettingsStyle.error-fg;
+            font-size: 12.5px;
+            font-weight: 500;
+            vertical-alignment: center;
             wrap: word-wrap;
         }
-        if root.busy : AccentProgressBar {
-            progress: root.progress;
-            indeterminate: root.progress <= 0;
-            show-percent: true;
-        }
-        if root.status != "" : Text {
-            text: root.status;
-            color: SettingsStyle.muted;
-            font-size: 12px;
-            wrap: word-wrap;
-        }
-        if root.items.length == 0 : Rectangle {
-            min-height: 76px;
-            border-radius: SettingsStyle.control-radius;
-            border-width: 1px;
-            border-color: SettingsStyle.line-subtle;
-            background: SettingsStyle.surface-subtle;
-            Text {
-                text: root.catalog-loading
-                    ? "正在从云端加载字体列表…"
-                    : "暂无可用字体条目，请检查网络后点击“刷新”。";
-                color: SettingsStyle.muted;
-                font-size: 12.5px;
-                horizontal-alignment: center;
-                vertical-alignment: center;
-                wrap: word-wrap;
-            }
-        }
-        if root.items.length > 0 : ScrollView {
-            height: 248px;
-            horizontal-scrollbar-policy: always-off;
-            VerticalLayout {
-                spacing: 6px;
-                padding-right: 8px;
-                for item in root.items : Rectangle {
-                    min-height: 44px;
-                    border-radius: SettingsStyle.control-radius;
-                    border-width: 1px;
-                    border-color: item.selected ? SettingsStyle.accent : SettingsStyle.line;
-                    background: item.selected ? SettingsStyle.accent-soft : SettingsStyle.surface-subtle;
-                    animate background, border-color { duration: SettingsStyle.color-duration; easing: ease-out; }
-                    HorizontalLayout {
-                        padding-left: 10px;
-                        padding-right: 10px;
-                        padding-top: 7px;
-                        padding-bottom: 7px;
-                        spacing: 10px;
-                        VerticalLayout {
-                            alignment: center;
-                            horizontal-stretch: 0;
-                            Rectangle {
-                                width: 18px;
-                                height: 18px;
-                                border-radius: 5px;
-                                border-width: item.selected ? 0px : 1.5px;
-                                border-color: SettingsStyle.line-hover;
-                                background: item.selected ? SettingsStyle.accent : SettingsStyle.surface;
-                                opacity: root.busy ? 0.5 : 1.0;
-                                if item.selected : Path {
-                                    width: 12px;
-                                    height: 12px;
-                                    x: 3px;
-                                    y: 3px;
-                                    viewbox-width: 12;
-                                    viewbox-height: 12;
-                                    fill: transparent;
-                                    stroke: SettingsStyle.accent-fg;
-                                    stroke-width: 1.8px;
-                                    commands: "M 2.2 6.2 L 4.9 9 L 9.8 3.2";
-                                }
-                                TouchArea {
-                                    enabled: !root.busy;
-                                    mouse-cursor: root.busy ? default : pointer;
-                                    clicked => { root.toggle-select(item.id); }
-                                }
-                            }
-                        }
-                        Text {
-                            horizontal-stretch: 1;
-                            min-width: 0px;
-                            text: item.name;
-                            color: SettingsStyle.text;
-                            font-size: 12.5px;
-                            font-weight: 500;
-                            vertical-alignment: center;
-                            overflow: elide;
-                        }
-                        HorizontalLayout {
-                            horizontal-stretch: 0;
-                            spacing: 6px;
-                            VerticalLayout {
-                                alignment: center;
-                                Rectangle {
-                                    width: lang-badge.preferred-width + 14px;
-                                    height: 22px;
-                                    border-radius: SettingsStyle.pill-radius;
-                                    background: SettingsStyle.dark ? #26303d : #e6edf5;
-                                    lang-badge := Text {
-                                        text: item.badge;
-                                        color: SettingsStyle.muted;
-                                        font-size: 11px;
-                                        font-weight: 600;
-                                        horizontal-alignment: center;
-                                        vertical-alignment: center;
-                                    }
-                                }
-                            }
-                            if item.size-text != "" : VerticalLayout {
-                                alignment: center;
-                                Rectangle {
-                                    width: size-badge.preferred-width + 12px;
-                                    height: 22px;
-                                    border-radius: SettingsStyle.pill-radius;
-                                    background: SettingsStyle.dark ? #222934 : #eef2f6;
-                                    size-badge := Text {
-                                        text: item.size-text;
-                                        color: SettingsStyle.muted;
-                                        font-size: 11px;
-                                        font-weight: 500;
-                                        horizontal-alignment: center;
-                                        vertical-alignment: center;
-                                    }
-                                }
-                            }
-                            if item.installed : VerticalLayout {
-                                alignment: center;
-                                Rectangle {
-                                    width: inst-badge.preferred-width + 14px;
-                                    height: 22px;
-                                    border-radius: SettingsStyle.pill-radius;
-                                    background: SettingsStyle.success-bg;
-                                    inst-badge := Text {
-                                        text: "已安装";
-                                        color: SettingsStyle.success-fg;
-                                        font-size: 11px;
-                                        font-weight: 600;
-                                        horizontal-alignment: center;
-                                        vertical-alignment: center;
-                                    }
-                                }
-                            }
-                        }
-                        VerticalLayout {
-                            alignment: center;
-                            horizontal-stretch: 0;
-                            if item.installed : DockButton {
-                                text: root.busy && (root.active-id == item.id || root.active-id == "batch") ? "处理中…" : "移除";
-                                height: 28px;
-                                min-width: 78px;
-                                horizontal-padding: 12px;
-                                enabled: !root.busy;
-                                clicked => { root.remove-font(item.id); }
-                            }
-                            if !item.installed : DockButton {
-                                text: root.busy && (root.active-id == item.id || root.active-id == "batch") ? "下载中…" : "下载安装";
-                                height: 28px;
-                                min-width: 78px;
-                                horizontal-padding: 12px;
-                                primary: true;
-                                enabled: !root.busy;
-                                clicked => { root.download-font(item.id); }
-                            }
-                        }
-                    }
+
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 0;
+            Rectangle {
+                width: 24px;
+                height: 24px;
+                border-radius: SettingsStyle.pill-radius;
+                background: dismiss-touch.has-hover ? SettingsStyle.nav-hover : transparent;
+                Path {
+                    x: 7px;
+                    y: 7px;
+                    width: 10px;
+                    height: 10px;
+                    viewbox-width: 10;
+                    viewbox-height: 10;
+                    fill: transparent;
+                    stroke: SettingsStyle.error-fg;
+                    stroke-width: 1.6px;
+                    commands: "M 1.5 1.5 L 8.5 8.5 M 8.5 1.5 L 1.5 8.5";
+                }
+                dismiss-touch := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.dismissed(); }
                 }
             }
         }
@@ -1233,18 +1321,17 @@ export component DiagRow inherits VerticalLayout {
 
 export component HotkeyRow inherits VerticalLayout {
     in property <string> title;
-    in property <string> description;
+    in property <string> description: "";
     in property <string> key-label;
+    in property <string> recording-preview: "";
     in property <string> status-text: "";
     in property <bool> status-active: false;
     in-out property <bool> enabled: true;
     in-out property <bool> recording: false;
-    in property <bool> show-presets: true;
     in property <bool> divider: false;
 
     callback toggled();
     callback recording-state-changed(bool);
-    callback key-captured(string, bool, bool, bool, bool);
     callback apply-preset(string);
 
     min-width: 0px;
@@ -1317,7 +1404,9 @@ export component HotkeyRow inherits VerticalLayout {
                 animate background, border-color { duration: SettingsStyle.fast-duration; easing: ease-out; }
 
                 cap-text := Text {
-                    text: root.recording ? "请按下组合键… (Esc 取消)" : root.key-label;
+                    text: root.recording
+                        ? (root.recording-preview != "" ? root.recording-preview : "按下组合键…")
+                        : root.key-label;
                     color: root.recording ? SettingsStyle.accent : SettingsStyle.text;
                     font-size: 12.5px;
                     font-weight: root.recording ? 600 : 500;
@@ -1346,28 +1435,16 @@ export component HotkeyRow inherits VerticalLayout {
                             root.recording-state-changed(false);
                         }
                     }
-                    key-pressed(event) => {
+                    key-pressed => {
                         if (!root.recording) {
                             return reject;
                         }
-                        if (event.text == Key.Escape) {
-                            root.recording = false;
-                            root.recording-state-changed(false);
-                            return accept;
-                        }
-                        root.key-captured(
-                            event.text,
-                            event.modifiers.control,
-                            event.modifiers.alt,
-                            event.modifiers.shift,
-                            event.modifiers.meta,
-                        );
                         return accept;
                     }
                 }
             }
 
-            if root.show-presets: DockButton {
+            DockButton {
                 text: "Ctrl+Alt+D";
                 height: SettingsStyle.control-height;
                 horizontal-padding: 10px;
@@ -1378,7 +1455,7 @@ export component HotkeyRow inherits VerticalLayout {
                     root.apply-preset("ctrl-alt-d");
                 }
             }
-            if root.show-presets: DockButton {
+            DockButton {
                 text: "Alt+Space";
                 height: SettingsStyle.control-height;
                 horizontal-padding: 10px;
@@ -1389,7 +1466,7 @@ export component HotkeyRow inherits VerticalLayout {
                     root.apply-preset("alt-space");
                 }
             }
-            if root.show-presets: DockButton {
+            DockButton {
                 text: "Alt+`";
                 height: SettingsStyle.control-height;
                 horizontal-padding: 10px;
@@ -1401,7 +1478,7 @@ export component HotkeyRow inherits VerticalLayout {
                 }
             }
             DockButton {
-                text: "恢复默认";
+                text: "重置";
                 height: SettingsStyle.control-height;
                 horizontal-padding: 10px;
                 clicked => {
@@ -1412,18 +1489,18 @@ export component HotkeyRow inherits VerticalLayout {
             }
         }
 
-        if root.status-text != "": HorizontalLayout {
+        if root.enabled && !root.status-active && root.status-text != "": HorizontalLayout {
             spacing: 8px;
             alignment: start;
             StatusBadge {
-                text: root.status-active ? "已生效" : (root.enabled ? "未生效" : "已停用");
-                tone: root.status-active ? "good" : (root.enabled ? "warn" : "neutral");
+                text: "冲突";
+                tone: "warn";
             }
             VerticalLayout {
                 alignment: center;
                 Text {
                     text: root.status-text;
-                    color: SettingsStyle.muted;
+                    color: SettingsStyle.warn-fg;
                     font-size: 12px;
                     wrap: word-wrap;
                 }

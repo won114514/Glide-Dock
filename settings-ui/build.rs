@@ -1,8 +1,10 @@
 fn main() {
     for path in [
         "ui/settings.slint",
+        "ui/font-manager.slint",
         "ui/components.slint",
         "ui/notice-dialog.slint",
+        "ui/update-window.slint",
         "ui/window-controls.slint",
         "ui/styles.slint",
         "ui/pages/general.slint",
@@ -11,6 +13,7 @@ fn main() {
         "ui/pages/motion.slint",
         "ui/pages/diagnostics.slint",
         "ui/pages/about.slint",
+        "ui/pages/open-source.slint",
     ] {
         println!("cargo:rerun-if-changed={path}");
     }

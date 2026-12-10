@@ -5,17 +5,18 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+use dock_core::FontCatalogEntry;
 use dock_core::layout::Metrics;
-use dock_core::models::{Appearance, Behavior, DockFont, DockLayer, MonitorConfig, MotionConfig};
+use dock_core::models::{Appearance, Behavior, DockFont, MonitorConfig, MotionConfig};
 use dock_core::settings_ipc::{
     COPYDATA_UI_MAGIC, DockToUiEvent, HotkeyStatusView, NoticeKind, NoticeUpdate, SettingsCommand,
     SettingsDiagnosticsView, SettingsFontManageView, SettingsUpdate, SettingsUpdateView,
-    SettingsValues, StartupChoice, UiBootstrap, UiLaunchMode,
+    SettingsValues, StartupChoice, UiBootstrap, UiLaunchMode, UpdateWindowUpdate,
 };
-use dock_core::{DEFAULT_BUNDLED_FONT_ID, FOLLOW_ZH_FONT_ID, FontCatalogEntry, SYSTEM_FONT_ID};
 use dock_platform_windows::{
-    find_catalog_entry, find_font_by_id, is_builtin_admin_without_approval, is_elevated, is_window,
-    load_font_catalog, open_path, prefers_light_theme, release_mouse, send_copydata_from,
+    find_catalog_entry, fonts_dir_writable, fonts_root, is_builtin_admin_without_approval,
+    is_elevated, is_window, load_font_catalog, open_path, prefers_light_theme, release_mouse,
+    send_copydata_from,
     startup::{self, StartupMode, StartupState},
     window_process_id,
 };
@@ -44,7 +45,6 @@ pub(super) struct SettingsUiContext<'a> {
     pub(super) font_manage: &'a SettingsFontManageView,
     pub(super) diagnostics_view: &'a SettingsDiagnosticsView,
     pub(super) toggle_hotkey_status: &'a HotkeyStatusView,
-    pub(super) pin_hotkey_status: &'a HotkeyStatusView,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -89,6 +89,10 @@ pub(super) fn update_view_from_snapshot(snapshot: &UpdateSnapshot) -> SettingsUp
         check_interval_hours: snapshot.check_interval_hours,
         notify_popup: snapshot.notify_popup,
         route_mode: snapshot.route_mode,
+        installer_size: snapshot.installer_size,
+        can_cancel: snapshot.can_cancel,
+        has_partial: snapshot.has_partial,
+        error: snapshot.error.clone(),
     }
 }
 
@@ -164,13 +168,10 @@ impl SettingsHost {
                 executable: None,
             }
         });
-        let (font_id, font_en_id) = read_font_preferences(config_directory, ctx.font_catalog);
         let boot = UiBootstrap {
             mode,
             dock_hwnd: ctx.owner.0 as isize,
             app_version: env!("CARGO_PKG_VERSION").to_string(),
-            font_id,
-            font_en_id,
             available_fonts: ctx.font_catalog.to_vec(),
             values: ctx.values.clone(),
             startup_enabled: startup_state.enabled,
@@ -180,7 +181,6 @@ impl SettingsHost {
             font_manage: ctx.font_manage.clone(),
             diagnostics_view: ctx.diagnostics_view.clone(),
             toggle_hotkey_status: ctx.toggle_hotkey_status.clone(),
-            pin_hotkey_status: ctx.pin_hotkey_status.clone(),
         };
         let payload = serde_json::to_vec(&boot).map_err(std::io::Error::other)?;
         let mut child = Command::new(&helper)
@@ -220,7 +220,6 @@ impl SettingsHost {
             update_view: Some(update_view_from_snapshot(ctx.update_snapshot)),
             diagnostics_view: Some(ctx.diagnostics_view.clone()),
             toggle_hotkey_status: Some(ctx.toggle_hotkey_status.clone()),
-            pin_hotkey_status: Some(ctx.pin_hotkey_status.clone()),
             show: true,
             ..Default::default()
         };
@@ -230,36 +229,33 @@ impl SettingsHost {
         self.spawn_helper(UiLaunchMode::Settings, ctx)
     }
 
+    pub(super) fn open_update_window(
+        &mut self,
+        ctx: &SettingsUiContext<'_>,
+    ) -> Result<(), SettingsLaunchError> {
+        let update = UpdateWindowUpdate {
+            view: Some(update_view_from_snapshot(ctx.update_snapshot)),
+            theme: Some(ctx.values.appearance.theme),
+            accent: Some(ctx.values.appearance.accent),
+            system_dark: Some(!prefers_light_theme()),
+            show: true,
+        };
+        if self.send_event(DockToUiEvent::UpdateWindow(Box::new(update))) {
+            return Ok(());
+        }
+        self.spawn_helper(UiLaunchMode::Update, ctx)
+    }
+
     pub(super) fn open_notice(
         &mut self,
         kind: NoticeKind,
         ctx: &SettingsUiContext<'_>,
     ) -> Result<(), SettingsLaunchError> {
-        let snap = ctx.update_snapshot;
         let update = NoticeUpdate {
             kind: Some(kind),
             theme: Some(ctx.values.appearance.theme),
             system_dark: Some(!prefers_light_theme()),
             feedback: Some(String::new()),
-            update_versions: if kind == NoticeKind::UpdateReady {
-                Some((snap.current_version.clone(), snap.latest_version.clone()))
-            } else {
-                None
-            },
-            update_source: if kind == NoticeKind::UpdateReady {
-                Some(if snap.source.is_empty() {
-                    "校验完成".into()
-                } else {
-                    format!("线路 {} · 校验完成", snap.source)
-                })
-            } else {
-                None
-            },
-            update_notes: if kind == NoticeKind::UpdateReady {
-                Some(snap.release_notes.clone())
-            } else {
-                None
-            },
             show: true,
         };
         if self.send_event(DockToUiEvent::UpdateNotice(update)) {
@@ -304,6 +300,10 @@ impl SettingsHost {
             system_dark: Some(dark),
             ..Default::default()
         });
+        let _ = self.send_event(DockToUiEvent::UpdateWindow(Box::new(UpdateWindowUpdate {
+            system_dark: Some(dark),
+            ..Default::default()
+        })));
         let _ = self.send_event(DockToUiEvent::UpdateNotice(NoticeUpdate {
             system_dark: Some(dark),
             ..Default::default()
@@ -338,104 +338,10 @@ impl SettingsHost {
     }
 }
 
-fn font_preference_path(directory: &Path) -> PathBuf {
-    directory.join("settings-ui.json")
-}
-
-fn read_font_preferences(directory: &Path, catalog: &[FontCatalogEntry]) -> (String, String) {
-    let parsed = std::fs::read(font_preference_path(directory))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
-
-    let raw_zh = parsed.as_ref().and_then(|value| {
-        value
-            .get("FontId")
-            .or_else(|| value.get("fontId"))
-            .and_then(serde_json::Value::as_str)
-    });
-    let raw_en = parsed.as_ref().and_then(|value| {
-        value
-            .get("FontEnId")
-            .or_else(|| value.get("fontEnId"))
-            .and_then(serde_json::Value::as_str)
-    });
-
-    let zh_id = match raw_zh {
-        Some(id) if id.eq_ignore_ascii_case(SYSTEM_FONT_ID) => SYSTEM_FONT_ID.to_string(),
-        Some(id) if find_font_by_id(catalog, id).is_some() => dock_core::normalize_font_id(id),
-        _ if find_font_by_id(catalog, DEFAULT_BUNDLED_FONT_ID).is_some() => {
-            DEFAULT_BUNDLED_FONT_ID.to_string()
-        }
-        _ => SYSTEM_FONT_ID.to_string(),
-    };
-
-    let en_id = match raw_en {
-        Some(id) if id.eq_ignore_ascii_case(SYSTEM_FONT_ID) => SYSTEM_FONT_ID.to_string(),
-        Some(id) if id.eq_ignore_ascii_case(FOLLOW_ZH_FONT_ID) => FOLLOW_ZH_FONT_ID.to_string(),
-        Some(id) if find_font_by_id(catalog, id).is_some() => dock_core::normalize_en_font_id(id),
-        _ => SYSTEM_FONT_ID.to_string(),
-    };
-
-    (zh_id, en_id)
-}
-
-fn validate_settings_font_pair(
-    zh_id: &str,
-    en_id: &str,
-    catalog: &[FontCatalogEntry],
-) -> (String, String) {
-    let zh = if zh_id.eq_ignore_ascii_case(SYSTEM_FONT_ID) {
-        SYSTEM_FONT_ID.to_string()
-    } else if let Some(entry) = find_font_by_id(catalog, zh_id) {
-        entry.id.clone()
-    } else {
-        SYSTEM_FONT_ID.to_string()
-    };
-
-    let en = if en_id.eq_ignore_ascii_case(SYSTEM_FONT_ID) {
-        SYSTEM_FONT_ID.to_string()
-    } else if en_id.eq_ignore_ascii_case(FOLLOW_ZH_FONT_ID) {
-        FOLLOW_ZH_FONT_ID.to_string()
-    } else if let Some(entry) = find_font_by_id(catalog, en_id) {
-        entry.id.clone()
-    } else {
-        SYSTEM_FONT_ID.to_string()
-    };
-
-    (zh, en)
-}
-
-fn write_font_preferences(directory: &Path, zh_id: &str, en_id: &str) -> std::io::Result<()> {
-    std::fs::create_dir_all(directory)?;
-    let path = font_preference_path(directory);
-    let temporary = path.with_extension("json.tmp");
-    let mut value = std::fs::read(&path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-        .filter(serde_json::Value::is_object)
-        .unwrap_or_else(|| serde_json::json!({}));
-    let object = value
-        .as_object_mut()
-        .ok_or_else(|| std::io::Error::other("settings preference is not an object"))?;
-    object.insert("Version".into(), serde_json::json!(1));
-    object.insert("FontId".into(), serde_json::json!(zh_id));
-    object.insert("FontEnId".into(), serde_json::json!(en_id));
-    let mut bytes = serde_json::to_vec_pretty(&value).map_err(std::io::Error::other)?;
-    bytes.push(b'\n');
-    std::fs::write(&temporary, bytes)?;
-    match std::fs::rename(&temporary, &path) {
-        Ok(()) => Ok(()),
-        Err(error) => {
-            let _ = std::fs::remove_file(temporary);
-            Err(error)
-        }
-    }
-}
-
 impl DockApp {
     fn dispatch_settings_ui(
         &mut self,
-        notice: Option<NoticeKind>,
+        mode: UiLaunchMode,
         update_snapshot: &UpdateSnapshot,
     ) -> Result<(), SettingsLaunchError> {
         if !self.settings.has_live_child() && self.hotkeys_suspended {
@@ -453,11 +359,11 @@ impl DockApp {
             font_manage: &font_manage,
             diagnostics_view: &diagnostics_view,
             toggle_hotkey_status: &self.toggle_hotkey_status,
-            pin_hotkey_status: &self.pin_hotkey_status,
         };
-        match notice {
-            Some(kind) => self.settings.open_notice(kind, &ctx),
-            None => self.settings.open(&ctx),
+        match mode {
+            UiLaunchMode::Settings => self.settings.open(&ctx),
+            UiLaunchMode::Update => self.settings.open_update_window(&ctx),
+            UiLaunchMode::Notice(kind) => self.settings.open_notice(kind, &ctx),
         }
     }
 
@@ -473,7 +379,7 @@ impl DockApp {
         };
         if let Some(kind) = notice {
             let snapshot = self.updater.snapshot();
-            if let Err(error) = self.dispatch_settings_ui(Some(kind), &snapshot) {
+            if let Err(error) = self.dispatch_settings_ui(UiLaunchMode::Notice(kind), &snapshot) {
                 tracing::error!(%error, "failed to open privilege notice dialog");
             }
         }
@@ -489,7 +395,7 @@ impl DockApp {
         self.font_service.refresh_catalog(false);
         self.updater.check_if_needed();
         let snapshot = self.updater.snapshot();
-        if let Err(error) = self.dispatch_settings_ui(None, &snapshot) {
+        if let Err(error) = self.dispatch_settings_ui(UiLaunchMode::Settings, &snapshot) {
             tracing::error!(%error, "failed to open settings");
             self.set_error(format!("无法打开设置窗口：{error}"));
         }
@@ -501,7 +407,6 @@ impl DockApp {
         self.settings.update(SettingsUpdate {
             values: Some(SettingsValues::from_config(&self.config)),
             toggle_hotkey_status: Some(self.toggle_hotkey_status.clone()),
-            pin_hotkey_status: Some(self.pin_hotkey_status.clone()),
             ..Default::default()
         });
     }
@@ -510,7 +415,6 @@ impl DockApp {
     pub(super) fn sync_hotkey_statuses(&mut self) {
         self.settings.update(SettingsUpdate {
             toggle_hotkey_status: Some(self.toggle_hotkey_status.clone()),
-            pin_hotkey_status: Some(self.pin_hotkey_status.clone()),
             ..Default::default()
         });
     }
@@ -518,16 +422,14 @@ impl DockApp {
     pub(super) fn on_update_worker_ready(&mut self) {
         let snapshot = self.updater.snapshot();
         self.settings.update_update_view(&snapshot);
-        let Some(popup_snapshot) = self.updater.take_pending_popup() else {
+        let Some(popup_snapshot) = self.updater.take_pending_update_popup() else {
             return;
         };
-        if !popup_snapshot.ready || popup_snapshot.latest_version.is_empty() {
+        if popup_snapshot.latest_version.is_empty() {
             return;
         }
-        if let Err(error) =
-            self.dispatch_settings_ui(Some(NoticeKind::UpdateReady), &popup_snapshot)
-        {
-            tracing::warn!(%error, "failed to open update-ready notification");
+        if let Err(error) = self.dispatch_settings_ui(UiLaunchMode::Update, &popup_snapshot) {
+            tracing::warn!(%error, "failed to open update window");
         }
     }
 
@@ -563,15 +465,9 @@ impl DockApp {
             let _ = self.store.save(&self.config);
         }
         self.sync_dock_font();
-        let directory = self.store.path().parent().unwrap_or_else(|| Path::new("."));
-        let (ui_zh, ui_en) = read_font_preferences(directory, &self.font_catalog);
-        let _ = write_font_preferences(directory, &ui_zh, &ui_en);
         let diagnostics_view = self.settings_diagnostics_view();
         self.settings.update(SettingsUpdate {
-            status: (!view.status.is_empty()).then(|| view.status.clone()),
             values: Some(SettingsValues::from_config(&self.config)),
-            font_id: Some(ui_zh),
-            font_en_id: Some(ui_en),
             available_fonts: Some(self.font_catalog.clone()),
             font_manage: Some(view),
             diagnostics_view: Some(diagnostics_view),
@@ -596,6 +492,8 @@ impl DockApp {
                     other,
                     SettingsCommand::CheckForUpdates
                         | SettingsCommand::CheckForUpdatesIfNeeded
+                        | SettingsCommand::DownloadUpdate
+                        | SettingsCommand::CancelUpdateDownload
                         | SettingsCommand::SetUpdateConfig { .. }
                         | SettingsCommand::InstallUpdate
                 );
@@ -635,9 +533,19 @@ impl DockApp {
             SettingsCommand::OpenLogDirectory => {
                 let directory = dock_storage::log_dir();
                 if let Err(error) = std::fs::create_dir_all(&directory) {
-                    self.set_error(format!("无法创建日志目录：{error}"));
+                    let msg = format!("无法创建日志目录：{error}");
+                    self.set_error(msg.clone());
+                    self.settings.update(SettingsUpdate {
+                        error: Some(msg),
+                        ..Default::default()
+                    });
                 } else if let Err(error) = open_path(&directory.to_string_lossy()) {
-                    self.set_error(format!("无法打开日志目录：{error}"));
+                    let msg = format!("无法打开日志目录：{error}");
+                    self.set_error(msg.clone());
+                    self.settings.update(SettingsUpdate {
+                        error: Some(msg),
+                        ..Default::default()
+                    });
                 }
             }
             SettingsCommand::Reset => {
@@ -659,15 +567,12 @@ impl DockApp {
                     let diagnostics_view = self.settings_diagnostics_view();
                     self.settings.update(SettingsUpdate {
                         values: Some(SettingsValues::from_config(&self.config)),
-                        status: Some("配置已重新加载。".into()),
                         diagnostics_view: Some(diagnostics_view),
                         ..Default::default()
                     });
                 } else {
                     self.settings.update(SettingsUpdate {
-                        status: Some(
-                            "读取配置失败，Dock 保留了原设置。请查看日志了解详情。".into(),
-                        ),
+                        error: Some("读取配置失败，Dock 保留了原设置。请查看日志了解详情。".into()),
                         ..Default::default()
                     });
                 }
@@ -677,9 +582,6 @@ impl DockApp {
             }
             SettingsCommand::SetStartupMode(mode) => {
                 self.set_startup_mode(startup_mode_from(mode));
-            }
-            SettingsCommand::SetFonts { zh_id, en_id } => {
-                self.set_settings_fonts(zh_id, en_id);
             }
             SettingsCommand::RefreshFontCatalog => {
                 self.font_service.refresh_catalog(true);
@@ -713,6 +615,42 @@ impl DockApp {
             SettingsCommand::CancelFontManage => {
                 self.font_service.cancel();
             }
+            SettingsCommand::ImportLocalFonts(paths) => {
+                self.font_service
+                    .start_local_import(paths.into_iter().map(PathBuf::from).collect());
+            }
+            SettingsCommand::OpenFontsDirectory => {
+                let Some(dir) = fonts_root() else {
+                    self.settings.update(SettingsUpdate {
+                        error: Some("无法定位字体目录。".into()),
+                        ..Default::default()
+                    });
+                    return;
+                };
+                let target = if dir.exists() {
+                    dir
+                } else if fonts_dir_writable(&dir) {
+                    if let Err(error) = std::fs::create_dir_all(&dir) {
+                        self.settings.update(SettingsUpdate {
+                            error: Some(format!("无法创建字体目录：{error}")),
+                            ..Default::default()
+                        });
+                        return;
+                    }
+                    dir
+                } else {
+                    dir.ancestors()
+                        .find(|p| p.exists())
+                        .map(Path::to_path_buf)
+                        .unwrap_or(dir)
+                };
+                if let Err(error) = open_path(&target.to_string_lossy()) {
+                    self.settings.update(SettingsUpdate {
+                        error: Some(format!("无法打开字体目录：{error}")),
+                        ..Default::default()
+                    });
+                }
+            }
             SettingsCommand::RefreshDiagnostics => {
                 let diagnostics_view = self.settings_diagnostics_view();
                 self.settings.update(SettingsUpdate {
@@ -725,33 +663,36 @@ impl DockApp {
                 match copy_diagnostics(self.hwnd, &diagnostics_view.report) {
                     Ok(()) => self.settings.update(SettingsUpdate {
                         diagnostics_view: Some(diagnostics_view),
-                        status: Some("诊断信息已复制到剪贴板。".into()),
                         ..Default::default()
                     }),
                     Err(error) => self.settings.update(SettingsUpdate {
-                        status: Some(format!("复制失败：{error}")),
+                        error: Some(format!("复制失败：{error}")),
                         ..Default::default()
                     }),
                 }
             }
             SettingsCommand::CopyMotionConfig => {
-                let result = serde_json::to_string_pretty(&self.config.motion)
+                if let Err(error) = serde_json::to_string_pretty(&self.config.motion)
                     .map_err(std::io::Error::other)
-                    .and_then(|text| copy_diagnostics(self.hwnd, &text));
-                let status = result.map_or_else(
-                    |error| format!("复制动画配置失败：{error}"),
-                    |_| "动画配置 JSON 已复制到剪贴板。".into(),
-                );
-                self.settings.update(SettingsUpdate {
-                    status: Some(status),
-                    ..Default::default()
-                });
+                    .and_then(|text| copy_diagnostics(self.hwnd, &text))
+                {
+                    self.settings.update(SettingsUpdate {
+                        error: Some(format!("复制动画配置失败：{error}")),
+                        ..Default::default()
+                    });
+                }
             }
             SettingsCommand::CheckForUpdates => {
                 self.updater.check_now();
             }
             SettingsCommand::CheckForUpdatesIfNeeded => {
                 self.updater.check_if_needed();
+            }
+            SettingsCommand::DownloadUpdate => {
+                self.updater.start_download();
+            }
+            SettingsCommand::CancelUpdateDownload => {
+                self.updater.cancel_download();
             }
             SettingsCommand::SetUpdateConfig {
                 check_on_startup,
@@ -768,7 +709,6 @@ impl DockApp {
                 self.font_service.set_route_mode(route_mode);
                 let snapshot = self.updater.snapshot();
                 self.settings.update(SettingsUpdate {
-                    status: Some("更新检测与线路设置已保存。".into()),
                     update_view: Some(update_view_from_snapshot(&snapshot)),
                     ..Default::default()
                 });
@@ -821,18 +761,22 @@ impl DockApp {
 
     fn apply_settings(&mut self, mut values: SettingsValues) {
         if self.read_only {
-            self.set_error("配置为只读，设置不会保存".to_string());
+            let msg = "配置为只读，设置不会保存".to_string();
+            self.set_error(msg.clone());
+            self.settings.update(SettingsUpdate {
+                error: Some(msg),
+                ..Default::default()
+            });
             return;
         }
         values.normalize();
         let previous_metrics = self.metrics;
         let previous_offset = self.config.monitor.offset;
         let previous_glass = self.config.appearance.frosted_glass;
+        let previous_layer = self.config.appearance.layer;
         let previous_auto_hide = self.config.behavior.auto_hide;
         let previous_auto_hide_mode = self.config.behavior.auto_hide_mode;
-        if values.appearance.layer != DockLayer::Topmost {
-            self.last_non_topmost_layer = values.appearance.layer;
-        }
+        let previous_hotkey_enabled = self.config.behavior.toggle_hotkey.enabled;
         if values.behavior.locked
             && let Some(drag) = self.state.drag.take()
         {
@@ -847,7 +791,12 @@ impl DockApp {
         self.config.behavior = values.behavior;
         self.config.motion = values.motion;
         self.config.monitor = values.monitor;
-        if previous_auto_hide && !self.config.behavior.auto_hide {
+        if self.config.appearance.layer != previous_layer
+            || self.config.behavior.auto_hide != previous_auto_hide
+            || self.config.behavior.auto_hide_mode != previous_auto_hide_mode
+            || self.config.behavior.toggle_hotkey.enabled != previous_hotkey_enabled
+            || !self.config.behavior.auto_hide
+        {
             self.manual_hidden = false;
         }
         self.apply_motion_config();
@@ -857,12 +806,7 @@ impl DockApp {
         self.refresh_fullscreen_state();
         self.apply_dock_layer_with_force(true);
         self.sync_hotkeys(true);
-        if self.config.behavior.auto_hide != previous_auto_hide
-            || self.config.behavior.auto_hide_mode != previous_auto_hide_mode
-            || self.config.behavior.auto_hide
-        {
-            self.sync_auto_hide_state();
-        }
+        self.sync_auto_hide_state();
         self.sync_edge_poll_timer();
         self.sync_dock_font();
         let next_metrics = Metrics::new(
@@ -891,31 +835,26 @@ impl DockApp {
             startup::disable().map(|()| None)
         };
         let state = startup::query(directory);
-        let (status, enabled, mode) = match result {
+        let (error, enabled, mode) = match result {
             Ok(Some(warning)) => (
-                warning,
+                Some(warning),
                 state.as_ref().is_ok_and(|s| s.enabled),
                 state.map_or(mode, |s| s.preferred),
             ),
             Ok(None) => (
-                if enabled {
-                    "已设置开机启动。"
-                } else {
-                    "已关闭开机启动。"
-                }
-                .into(),
+                None,
                 state.as_ref().is_ok_and(|s| s.enabled),
                 state.map_or(mode, |s| s.preferred),
             ),
             Err(error) => (
-                format!("开机启动设置失败：{error}"),
+                Some(format!("开机启动设置失败：{error}")),
                 state.as_ref().is_ok_and(|s| s.enabled),
                 state.map_or(mode, |s| s.preferred),
             ),
         };
         let diagnostics_view = self.settings_diagnostics_view();
         self.settings.update(SettingsUpdate {
-            status: Some(status),
+            error,
             startup: Some((enabled, startup_choice(mode))),
             diagnostics_view: Some(diagnostics_view),
             ..Default::default()
@@ -925,42 +864,18 @@ impl DockApp {
     fn set_startup_mode(&mut self, mode: StartupMode) {
         let directory = self.store.path().parent().unwrap_or_else(|| Path::new("."));
         let result = startup::set_preferred_mode(mode, directory);
-        let status = result.map_or_else(
-            |error| format!("启动方式偏好无法保存：{error}"),
-            |_| "启动方式偏好已保存。".into(),
-        );
+        let error = result
+            .err()
+            .map(|err| format!("启动方式偏好无法保存：{err}"));
         // Report the real registration state; the mode preference alone must
         // not make the switch look disabled.
         let enabled = startup::query(directory).is_ok_and(|state| state.enabled);
         let diagnostics_view = self.settings_diagnostics_view();
         self.settings.update(SettingsUpdate {
-            status: Some(status),
+            error,
             startup: Some((enabled, startup_choice(mode))),
             diagnostics_view: Some(diagnostics_view),
             ..Default::default()
         });
-    }
-
-    fn set_settings_fonts(&mut self, zh_id: String, en_id: String) {
-        let directory = self.store.path().parent().unwrap_or_else(|| Path::new("."));
-        let (zh, en) = validate_settings_font_pair(&zh_id, &en_id, &self.font_catalog);
-        match write_font_preferences(directory, &zh, &en) {
-            Ok(()) => self.settings.update(SettingsUpdate {
-                font_id: Some(zh),
-                font_en_id: Some(en),
-                status: Some("设置窗口字体偏好已保存。".into()),
-                ..Default::default()
-            }),
-            Err(error) => {
-                let (fallback_zh, fallback_en) =
-                    read_font_preferences(directory, &self.font_catalog);
-                self.settings.update(SettingsUpdate {
-                    status: Some(format!("设置窗口字体偏好无法保存：{error}")),
-                    font_id: Some(fallback_zh),
-                    font_en_id: Some(fallback_en),
-                    ..Default::default()
-                });
-            }
-        }
     }
 }
