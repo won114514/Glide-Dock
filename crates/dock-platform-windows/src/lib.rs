@@ -6,6 +6,8 @@
 #![warn(missing_docs)]
 
 pub mod com;
+pub mod device;
+pub mod dpapi;
 pub mod dragdrop;
 pub mod error;
 pub mod font_release;
@@ -32,12 +34,17 @@ pub mod tray;
 pub mod window;
 
 pub use com::ComGuard;
+pub use device::{DeviceProfile, DisplaySnapshot, collect_device_profile, short_hwid};
+pub use dpapi::{
+    base64url_encode, generate_pkce_pair, pkce_s256_challenge, protect_current_user, random_bytes,
+    unprotect_current_user,
+};
 pub use dragdrop::{DropPayload, accept_files, parse_drop};
 pub use error::{PlatformError, Result};
 pub use fonts::{
     CachedCloudFontCatalog, find_catalog_entry, find_font_by_id, font_catalog_cache_path,
     font_download_cache_dir, fonts_dir_writable, fonts_root, load_cached_cloud_catalog,
-    load_font_catalog, merge_catalog_with_installed, parse_cloud_font_catalog,
+    load_font_catalog, merge_catalog_with_installed, parse_cloud_font_catalog, pick_feedback_files,
     pick_local_font_files, resolve_font_files, resolve_font_files_from, save_cached_cloud_catalog,
 };
 pub use glass::{GlassBackdrop, GlassSpec};

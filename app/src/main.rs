@@ -3,9 +3,11 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod cloud;
 mod font_manager;
 mod guard;
 mod launcher;
+mod logging;
 mod presenter;
 #[cfg(any(debug_assertions, feature = "preview"))]
 mod preview;
@@ -23,9 +25,6 @@ use dock_platform_windows::{
     register_class, wait_for_desktop, wide,
 };
 use dock_storage::ConfigStore;
-use tracing_subscriber::EnvFilter;
-use tracing_subscriber::layer::SubscriberExt;
-use tracing_subscriber::util::SubscriberInitExt;
 use windows::Win32::Foundation::{LPARAM, WPARAM};
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
@@ -64,7 +63,7 @@ fn main() -> std::process::ExitCode {
         }
     };
 
-    init_logging();
+    logging::init_session_logging();
     let result = run(options);
     match result {
         Ok(()) => std::process::ExitCode::SUCCESS,
@@ -445,36 +444,6 @@ fn message_loop(window: &DockWindowState) {
             DispatchMessageW(&message);
         }
     }
-}
-
-fn init_logging() {
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-    let console = tracing_subscriber::fmt::layer()
-        .with_writer(std::io::stderr)
-        .with_target(false)
-        .with_ansi(false);
-
-    let log_file = std::fs::create_dir_all(dock_storage::log_dir())
-        .ok()
-        .and_then(|()| {
-            std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(dock_storage::log_dir().join("glide-dock.log"))
-                .ok()
-        });
-    let file_layer = log_file.map(|file| {
-        tracing_subscriber::fmt::layer()
-            .with_writer(std::sync::Mutex::new(file))
-            .with_target(false)
-            .with_ansi(false)
-    });
-
-    let _ = tracing_subscriber::registry()
-        .with(filter)
-        .with(console)
-        .with(file_layer)
-        .try_init();
 }
 
 #[cfg(test)]

@@ -330,10 +330,77 @@ fn local_data_dir() -> PathBuf {
     config_dir()
 }
 
+/// Maximum number of per-session log files retained under `%LOCALAPPDATA%\Glide-Dock\logs`.
+pub const MAX_RETAINED_LOG_SESSIONS: usize = 5;
+
+/// Hard maximum byte size per per-session log file (2 MiB).
+pub const MAX_LOG_SESSION_BYTES: usize = 2 * 1024 * 1024;
+
+/// Maximum number of recent session log files bundled when submitting feedback.
+pub const MAX_UPLOAD_LOG_SESSIONS: usize = 3;
+
 /// Returns `%LOCALAPPDATA%\Glide-Dock\logs`, falling back to the config dir.
 #[must_use]
 pub fn log_dir() -> PathBuf {
     local_data_dir().join("logs")
+}
+
+/// Returns `%LOCALAPPDATA%\Glide-Dock\auth-session.bin`, storing DPAPI-encrypted desktop tokens.
+#[must_use]
+pub fn auth_session_path() -> PathBuf {
+    local_data_dir().join("auth-session.bin")
+}
+
+/// Returns `true` when `path` matches a rotated session log filename (`glide-dock-*.log`).
+#[must_use]
+pub fn is_session_log_file(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    name.starts_with("glide-dock-") && name.ends_with(".log")
+}
+
+/// Lists rotated session log files in `dir` ordered newest-first.
+#[must_use]
+pub fn list_session_log_files(dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut files: Vec<(std::time::SystemTime, String, PathBuf)> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.is_file() && is_session_log_file(path))
+        .map(|path| {
+            let modified = fs::metadata(&path)
+                .and_then(|m| m.modified())
+                .unwrap_or(UNIX_EPOCH);
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .to_string();
+            (modified, name, path)
+        })
+        .collect();
+    files.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    files.into_iter().map(|(_, _, path)| path).collect()
+}
+
+/// Keeps at most `keep` most recent session logs in `dir` and removes older files.
+///
+/// Also cleans up legacy unbounded `glide-dock.log` once session-rotated logs exist.
+pub fn prune_session_logs(dir: &Path, keep: usize) {
+    let files = list_session_log_files(dir);
+    for old in files.iter().skip(keep) {
+        let _ = fs::remove_file(old);
+    }
+    let legacy = dir.join("glide-dock.log");
+    if legacy.is_file() {
+        let too_big = fs::metadata(&legacy).is_ok_and(|m| m.len() > MAX_LOG_SESSION_BYTES as u64);
+        if too_big || !files.is_empty() {
+            let _ = fs::remove_file(legacy);
+        }
+    }
 }
 
 /// Returns `%LOCALAPPDATA%\Glide-Dock\icon-cache`, falling back to the config dir.
@@ -725,5 +792,32 @@ mod tests {
                 .and_then(|s| s.to_str()),
             Some("Glide-Dock")
         );
+    }
+
+    #[test]
+    fn prune_session_logs_keeps_only_newest_files() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test-data/glide-dock-prune-logs");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        for idx in 1..=7 {
+            let name = format!("glide-dock-20261210-12000{idx}-100{idx}.log");
+            fs::write(dir.join(name), b"line").expect("write");
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        fs::write(dir.join("glide-dock.log"), b"legacy").expect("legacy");
+
+        prune_session_logs(&dir, MAX_RETAINED_LOG_SESSIONS);
+        let kept = list_session_log_files(&dir);
+        assert_eq!(kept.len(), MAX_RETAINED_LOG_SESSIONS);
+        assert!(!dir.join("glide-dock.log").exists());
+        assert!(
+            kept[0]
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .contains("120007")
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

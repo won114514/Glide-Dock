@@ -1,6 +1,7 @@
 import { Palette, ScrollView } from "std-widgets.slint";
-import { ErrorToast, FontCatalogItem, PageTitle, SidebarNavItem } from "components.slint";
+import { ErrorToast, FeedbackAttachmentItem, FontCatalogItem, PageTitle, SidebarNavItem } from "components.slint";
 import { AboutPage } from "pages/about.slint";
+import { AccountPage } from "pages/account.slint";
 import { AppearancePage } from "pages/appearance.slint";
 import { BehaviorPage } from "pages/behavior.slint";
 import { DiagnosticsPage } from "pages/diagnostics.slint";
@@ -9,7 +10,8 @@ import { MotionPage } from "pages/motion.slint";
 import { OpenSourceNoticesPage } from "pages/open-source.slint";
 import { SettingsStyle } from "styles.slint";
 import { WindowControls } from "window-controls.slint";
-export { FontCatalogItem } from "components.slint";
+export { FeedbackAttachmentItem, FontCatalogItem } from "components.slint";
+export { AuthWindow } from "auth-window.slint";
 export { FontManagerWindow } from "font-manager.slint";
 export { NoticeDialog } from "notice-dialog.slint";
 export { UpdateWindow } from "update-window.slint";
@@ -59,7 +61,7 @@ export component SettingsWindow inherits Window {
     property <int> prev-page: 0;
     property <int> nav-dir-x: 0;
     property <int> nav-dir-y: 1;
-    property <string> page-title: ["常规", "外观", "行为", "动画", "诊断与维护", "关于"][root.page];
+    property <string> page-title: ["常规", "外观", "行为", "动画", "账号与反馈", "诊断与维护", "关于"][root.page];
     property <string> subpage-title: root.subpage == "open-source" ? "开源鸣谢" : "";
     property <string> parent-crumb: root.subpage == "open-source" ? "关于" : "";
 
@@ -128,6 +130,29 @@ export component SettingsWindow inherits Window {
     in-out property <string> diag-exe-path: "";
     in-out property <string> diag-config-path: "";
     in-out property <string> diag-log-dir: "";
+    in-out property <string> diag-hwid-short: "";
+    in-out property <string> diag-device-model: "";
+    in-out property <string> diag-os-version: "";
+    in-out property <string> diag-cpu-memory: "";
+    in-out property <string> diag-gpu-name: "";
+    in-out property <string> diag-displays: "";
+    in-out property <string> diag-renderer-mode: "";
+
+    in property <bool> account-logged-in: false;
+    in property <bool> account-authorizing: false;
+    in property <string> account-user-name: "";
+    in property <string> account-user-email: "";
+    in property <string> account-user-role: "";
+    in property <string> account-status: "";
+    in property <string> account-error: "";
+
+    in property <bool> feedback-submitting: false;
+    in property <string> feedback-stage: "";
+    in property <string> feedback-logs-summary: "";
+    in property <string> feedback-ticket-code: "";
+    in property <string> feedback-ticket-url: "";
+    in property <string> feedback-error: "";
+    in property <[FeedbackAttachmentItem]> feedback-files: [];
 
     callback settings-changed();
     callback action(string);
@@ -135,10 +160,17 @@ export component SettingsWindow inherits Window {
     callback font-en-selected(int);
     callback open-font-manager();
     callback open-update-window();
+    callback open-auth-window();
+    callback dismiss-account-error();
+    callback dismiss-feedback-notice();
+    callback pick-feedback-files();
+    callback remove-feedback-file(int);
     callback update-config-changed();
     callback page-changed(int);
     callback hotkey-recording-changed(bool);
     callback hotkey-preset-applied(string);
+    callback submit-desktop-feedback(string, string, string, bool);
+    callback open-feedback-ticket(string);
 
     page-enter-timer := Timer {
         interval: 16ms;
@@ -196,10 +228,10 @@ export component SettingsWindow inherits Window {
         root.prev-page = root.page;
         settings-scroll.content-y = 0px;
         root.trigger-page-transition(0, dir);
-        if (root.page == 4) {
+        if (root.page == 5) {
             root.action("refresh-diagnostics");
         }
-        if (root.page == 5) {
+        if (root.page == 6) {
             root.action("auto-check-updates");
         }
         root.page-changed(root.page);
@@ -297,7 +329,7 @@ export component SettingsWindow inherits Window {
                         }
                         Rectangle {
                             vertical-stretch: 0;
-                            height: 6 * root.nav-item-height + 5 * root.nav-spacing;
+                            height: 7 * root.nav-item-height + 6 * root.nav-spacing;
                             background: transparent;
 
                             VerticalLayout {
@@ -307,6 +339,7 @@ export component SettingsWindow inherits Window {
                                     { label: "外观", icon: "appearance" },
                                     { label: "行为", icon: "behavior" },
                                     { label: "动画", icon: "motion" },
+                                    { label: "账号与反馈", icon: "account" },
                                     { label: "诊断与维护", icon: "diagnostics" },
                                     { label: "关于", icon: "about" },
                                 ] : SidebarNavItem {
@@ -553,7 +586,33 @@ export component SettingsWindow inherits Window {
                                                     settings-changed => { root.settings-changed(); }
                                                     action(cmd) => { root.action(cmd); }
                                                 }
-                                                if root.page == 4: DiagnosticsPage {
+                                                if root.page == 4: AccountPage {
+                                                    account-logged-in: root.account-logged-in;
+                                                    account-authorizing: root.account-authorizing;
+                                                    account-user-name: root.account-user-name;
+                                                    account-user-email: root.account-user-email;
+                                                    account-user-role: root.account-user-role;
+                                                    account-status: root.account-status;
+                                                    account-error: root.account-error;
+                                                    feedback-submitting: root.feedback-submitting;
+                                                    feedback-stage: root.feedback-stage;
+                                                    feedback-logs-summary: root.feedback-logs-summary;
+                                                    feedback-ticket-code: root.feedback-ticket-code;
+                                                    feedback-ticket-url: root.feedback-ticket-url;
+                                                    feedback-error: root.feedback-error;
+                                                    feedback-files: root.feedback-files;
+                                                    action(cmd) => { root.action(cmd); }
+                                                    open-auth-window => { root.open-auth-window(); }
+                                                    dismiss-account-error => { root.dismiss-account-error(); }
+                                                    dismiss-feedback-notice => { root.dismiss-feedback-notice(); }
+                                                    pick-feedback-files => { root.pick-feedback-files(); }
+                                                    remove-feedback-file(idx) => { root.remove-feedback-file(idx); }
+                                                    submit-feedback(cat, title, desc, attach) => {
+                                                        root.submit-desktop-feedback(cat, title, desc, attach);
+                                                    }
+                                                    open-ticket(url) => { root.open-feedback-ticket(url); }
+                                                }
+                                                if root.page == 5: DiagnosticsPage {
                                                     app-version: root.app-version;
                                                     diag-version: root.diag-version;
                                                     diag-pid: root.diag-pid;
@@ -570,9 +629,16 @@ export component SettingsWindow inherits Window {
                                                     diag-config-path: root.diag-config-path;
                                                     diag-log-dir: root.diag-log-dir;
                                                     diag-shortcut: root.diag-shortcut;
+                                                    diag-hwid-short: root.diag-hwid-short;
+                                                    diag-device-model: root.diag-device-model;
+                                                    diag-os-version: root.diag-os-version;
+                                                    diag-cpu-memory: root.diag-cpu-memory;
+                                                    diag-gpu-name: root.diag-gpu-name;
+                                                    diag-displays: root.diag-displays;
+                                                    diag-renderer-mode: root.diag-renderer-mode;
                                                     action(cmd) => { root.action(cmd); }
                                                 }
-                                                if root.page == 5 && root.subpage == "": AboutPage {
+                                                if root.page == 6 && root.subpage == "": AboutPage {
                                                     app-version: root.app-version;
                                                     update-managed: root.update-managed;
                                                     update-checking: root.update-checking;
@@ -595,7 +661,7 @@ export component SettingsWindow inherits Window {
                                                     open-subpage(name) => { root.subpage = name; }
                                                     open-update-window => { root.open-update-window(); }
                                                 }
-                                                if root.page == 5 && root.subpage == "open-source": OpenSourceNoticesPage { }
+                                                if root.page == 6 && root.subpage == "open-source": OpenSourceNoticesPage { }
                                             }
                                         }
                                         Rectangle { horizontal-stretch: 1; min-width: root.outer-pad; background: transparent; }

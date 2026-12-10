@@ -45,6 +45,7 @@ const WM_MOUSELEAVE: u32 = 0x02A3;
 pub const WM_APP_OPEN_SETTINGS: u32 = WM_APP + 8;
 pub const WM_APP_ENSURE_TRAY: u32 = WM_APP + 9;
 pub(crate) const WM_APP_FONT_MANAGE: u32 = WM_APP + 10;
+pub(crate) const WM_APP_CLOUD_EVENT: u32 = WM_APP + 13;
 pub(crate) const WM_APP_SETTINGS_COMMAND: u32 = WM_APP + 7;
 
 const TIMER_TOOLTIP: usize = 2;
@@ -163,6 +164,8 @@ pub struct DockApp {
     settings: SettingsHost,
     updater: crate::update::UpdateService,
     font_service: crate::font_manager::FontManageService,
+    cloud: crate::cloud::CloudService,
+    started_at: Instant,
     tray: Option<TrayIcon>,
     tray_menu: Option<TrayMenuView>,
     _window_tracker: Option<WindowTracker>,
@@ -225,6 +228,18 @@ impl DockApp {
         let updater = crate::update::UpdateService::new(persist, hwnd.0 as isize);
         let font_route = updater.snapshot().route_mode;
         let font_service = crate::font_manager::FontManageService::new(hwnd.0 as isize, font_route);
+        let install_mode = if !persist {
+            "preview"
+        } else if std::env::current_exe().ok().and_then(|exe| {
+            exe.parent()
+                .map(|dir| dir.join("portable.flag").is_file() || dir.join("config.json").is_file())
+        }) == Some(true)
+        {
+            "portable"
+        } else {
+            "installed"
+        };
+        let cloud = crate::cloud::CloudService::new(persist, install_mode, hwnd.0 as isize);
         let font_catalog = load_font_catalog();
         let dock_font = config.appearance.dock_font.clone();
         let dock_font_en = config.appearance.dock_font_en.clone();
@@ -310,6 +325,8 @@ impl DockApp {
             settings: SettingsHost::default(),
             updater,
             font_service,
+            cloud,
+            started_at: Instant::now(),
             tray: None,
             tray_menu: None,
             _window_tracker: window_tracker,

@@ -161,19 +161,46 @@ pub fn fonts_dir_writable(root: &Path) -> bool {
 
 /// Opens a native Windows multi-select dialog to pick local `.ttf` / `.otf` font files.
 pub fn pick_local_font_files(owner: HWND) -> Result<Vec<PathBuf>, String> {
-    const ERROR_CANCELLED_HRESULT: i32 = 0x8007_04C7u32 as i32;
-    let dialog: IFileOpenDialog =
-        unsafe { CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER) }
-            .map_err(|error| format!("无法打开系统文件选择对话框：{error}"))?;
-    let title = wide("选择本地字体文件");
-    unsafe { dialog.SetTitle(PCWSTR(title.as_ptr())) }
-        .map_err(|error| format!("设置文件对话框标题失败：{error}"))?;
-
     let filters = [COMDLG_FILTERSPEC {
         pszName: w!("字体文件 (*.ttf; *.otf)"),
         pszSpec: w!("*.ttf;*.otf"),
     }];
-    unsafe { dialog.SetFileTypes(&filters) }
+    pick_files_with_filters(owner, "选择本地字体文件", &filters)
+}
+
+/// Opens a native Windows multi-select dialog to pick feedback attachments (logs, text, JSON, ZIP, images).
+pub fn pick_feedback_files(owner: HWND) -> Result<Vec<PathBuf>, String> {
+    let filters = [
+        COMDLG_FILTERSPEC {
+            pszName: w!("支持的反馈附件 (*.log; *.txt; *.json; *.zip; *.png; *.jpg; *.webp)"),
+            pszSpec: w!("*.log;*.txt;*.json;*.zip;*.png;*.jpg;*.jpeg;*.webp"),
+        },
+        COMDLG_FILTERSPEC {
+            pszName: w!("日志文件 (*.log; *.txt; *.zip)"),
+            pszSpec: w!("*.log;*.txt;*.zip"),
+        },
+        COMDLG_FILTERSPEC {
+            pszName: w!("截图文件 (*.png; *.jpg; *.webp)"),
+            pszSpec: w!("*.png;*.jpg;*.jpeg;*.webp"),
+        },
+    ];
+    pick_files_with_filters(owner, "选择反馈附件（单文件 ≤ 20 MB）", &filters)
+}
+
+fn pick_files_with_filters(
+    owner: HWND,
+    title_text: &str,
+    filters: &[COMDLG_FILTERSPEC],
+) -> Result<Vec<PathBuf>, String> {
+    const ERROR_CANCELLED_HRESULT: i32 = 0x8007_04C7u32 as i32;
+    let dialog: IFileOpenDialog =
+        unsafe { CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER) }
+            .map_err(|error| format!("无法打开系统文件选择对话框：{error}"))?;
+    let title = wide(title_text);
+    unsafe { dialog.SetTitle(PCWSTR(title.as_ptr())) }
+        .map_err(|error| format!("设置文件对话框标题失败：{error}"))?;
+
+    unsafe { dialog.SetFileTypes(filters) }
         .map_err(|error| format!("设置文件筛选器失败：{error}"))?;
 
     let options = unsafe { dialog.GetOptions() }
@@ -204,9 +231,9 @@ pub fn pick_local_font_files(owner: HWND) -> Result<Vec<PathBuf>, String> {
     let mut picked = Vec::with_capacity(count as usize);
     for idx in 0..count {
         let item = unsafe { results.GetItemAt(idx) }
-            .map_err(|error| format!("读取选中字体路径失败：{error}"))?;
+            .map_err(|error| format!("读取选中文件路径失败：{error}"))?;
         let raw_ptr = unsafe { item.GetDisplayName(SIGDN_FILESYSPATH) }
-            .map_err(|error| format!("解析字体文件路径失败：{error}"))?;
+            .map_err(|error| format!("解析文件路径失败：{error}"))?;
         let path_string = unsafe { raw_ptr.to_string() }.unwrap_or_default();
         unsafe {
             CoTaskMemFree(Some(raw_ptr.0.cast()));

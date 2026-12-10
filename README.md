@@ -148,7 +148,7 @@ Glide-Dock/
 - [GitHub 与 CNB 双平台发布](docs/RELEASING.md) — CI 流水线、Medium 完整性校验及双平台发布恢复机制
 - [预览图生成说明](preview/README.md) — 离线场景与实机截图的生成与验收方式
 - [安装器开发说明](installer/README.md) — Tauri 安装向导前后端架构与测试桩说明
-- [隐私政策](docs/PRIVACY_POLICY.md) — 零遥测承诺、本地数据处理范围、HTTPS 请求白名单与清理规则
+- [隐私政策](docs/PRIVACY_POLICY.md) — 零后台遥测承诺、桌面端按需授权与反馈数据处理清单、HTTPS 白名单与清理规则
 - [用户协议](docs/USER_AGREEMENT.md) — 最终用户许可及使用协议、开源许可边界与免责条款
 
 ---

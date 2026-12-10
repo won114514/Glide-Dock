@@ -27,6 +27,7 @@ pub(crate) struct DockPresenter {
     gpu: Option<GpuSurface>,
     // A renderer override or GPU fault keeps hardware disabled for this run.
     gpu_blocked: bool,
+    gpu_fallback_occurred: bool,
     input: InputMask,
 }
 
@@ -42,6 +43,7 @@ impl DockPresenter {
             surface: LayeredSurface::new(hwnd)?,
             gpu: None,
             gpu_blocked: forced_cpu,
+            gpu_fallback_occurred: false,
             input: InputMask::default(),
         })
     }
@@ -61,6 +63,7 @@ impl DockPresenter {
                 Ok(gpu) => self.gpu = Some(gpu),
                 Err(error) => {
                     self.gpu_blocked = true;
+                    self.gpu_fallback_occurred = true;
                     tracing::warn!(%error, "GPU initialization failed; using tiny-skia");
                 }
             }
@@ -83,6 +86,7 @@ impl DockPresenter {
                 Ok(false) => return Submission::Busy,
                 Err(error) => {
                     self.gpu_blocked = true;
+                    self.gpu_fallback_occurred = true;
                     self.detach();
                     tracing::warn!(%error, "GPU frame failed; repainting this HWND with tiny-skia");
                 }
@@ -118,6 +122,7 @@ impl DockPresenter {
             && let Err(error) = gpu.check_device()
         {
             self.gpu_blocked = true;
+            self.gpu_fallback_occurred = true;
             self.detach();
             tracing::warn!(%error, "GPU device lost; repainting this HWND with tiny-skia");
             return true;
@@ -139,6 +144,10 @@ impl DockPresenter {
 
     pub(crate) fn gpu_active(&self) -> bool {
         self.gpu.is_some()
+    }
+
+    pub(crate) fn gpu_fallback_occurred(&self) -> bool {
+        self.gpu_fallback_occurred
     }
 }
 

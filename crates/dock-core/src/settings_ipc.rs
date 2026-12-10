@@ -279,6 +279,73 @@ pub struct SettingsDiagnosticsView {
     pub log_dir: String,
     /// Full plain-text report formatted for clipboard copy.
     pub report: String,
+    /// Grouped short HWID (`XXXX-XXXX-XXXX`).
+    #[serde(default)]
+    pub hwid_short: String,
+    /// Hardware manufacturer and model name.
+    #[serde(default)]
+    pub device_model: String,
+    /// Windows OS version and build string.
+    #[serde(default)]
+    pub os_version: String,
+    /// CPU brand + logical cores + installed physical RAM summary.
+    #[serde(default)]
+    pub cpu_memory: String,
+    /// Primary GPU adapter and VRAM summary.
+    #[serde(default)]
+    pub gpu_name: String,
+    /// Connected monitors summary.
+    #[serde(default)]
+    pub displays: String,
+    /// Active renderer backend (`CPU` or `Direct2D GPU`).
+    #[serde(default)]
+    pub renderer_mode: String,
+}
+
+/// Snapshot of desktop account authorization status for Settings -> Account.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SettingsAccountView {
+    /// Whether a desktop token for an official account is currently persisted & valid.
+    pub logged_in: bool,
+    /// Whether a browser PKCE authorization flow is currently waiting for completion.
+    pub authorizing: bool,
+    /// Signed-in user display name.
+    pub user_name: String,
+    /// Signed-in user email.
+    pub user_email: String,
+    /// Account role (`user` or `admin`).
+    pub user_role: String,
+    /// Grouped short HWID fingerprint (`XXXX-XXXX-XXXX`).
+    pub hwid_short: String,
+    /// Hardware manufacturer + model name.
+    pub device_model: String,
+    /// OS version string.
+    pub os_version: String,
+    /// Primary GPU name.
+    pub gpu_name: String,
+    /// Current account authorization status banner.
+    pub status: String,
+    /// Non-empty when the last authorization or session check failed.
+    pub error: String,
+    /// Effective official API origin (default `https://dock.xiaowon.cn`).
+    pub api_origin: String,
+}
+
+/// Snapshot of in-app feedback submission & recent log bundle status.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SettingsFeedbackView {
+    /// Whether a feedback submission or log upload is in flight.
+    pub submitting: bool,
+    /// Human-readable submission stage.
+    pub stage: String,
+    /// Summary of recent 3 session log files that will be attached.
+    pub recent_logs_summary: String,
+    /// Ticket code of the latest created feedback item (e.g. `GD-20261210-ABCD`).
+    pub last_ticket_code: String,
+    /// Browser URL to inspect the latest created feedback item.
+    pub last_ticket_url: String,
+    /// Non-empty when the last submission failed.
+    pub error: String,
 }
 
 /// Summary of online font catalog download/removal state for Settings UI.
@@ -349,6 +416,12 @@ pub struct SettingsUpdate {
     /// Updated global summon hotkey status.
     #[serde(default)]
     pub toggle_hotkey_status: Option<HotkeyStatusView>,
+    /// Updated desktop account authorization & telemetry snapshot.
+    #[serde(default)]
+    pub account_view: Option<SettingsAccountView>,
+    /// Updated in-app feedback submission & log bundle snapshot.
+    #[serde(default)]
+    pub feedback_view: Option<SettingsFeedbackView>,
     /// Whether the settings window should be shown/focused.
     pub show: bool,
 }
@@ -414,6 +487,12 @@ pub struct UiBootstrap {
     /// Initial status of the global summon hotkey registration.
     #[serde(default)]
     pub toggle_hotkey_status: HotkeyStatusView,
+    /// Initial desktop account authorization & telemetry snapshot.
+    #[serde(default)]
+    pub account_view: SettingsAccountView,
+    /// Initial in-app feedback & recent log bundle summary.
+    #[serde(default)]
+    pub feedback_view: SettingsFeedbackView,
 }
 
 /// Messages sent from `glide-settings.exe` -> `glide-dock.exe` via `WM_COPYDATA`.
@@ -496,6 +575,36 @@ pub enum SettingsCommand {
     QuitDock,
     /// Temporarily suspends or resumes global hotkeys while recording a shortcut.
     SuspendHotkeys(bool),
+    /// Starts the browser PKCE OAuth authorization flow against `/authorize`.
+    StartDesktopAuth,
+    /// Cancels an active browser authorization flow.
+    CancelDesktopAuth,
+    /// Exchanges a manually pasted authorization code (`gdc_...`) for a desktop token.
+    SubmitManualAuthCode(String),
+    /// Revokes the active desktop token and clears local credentials.
+    LogoutDesktopAuth,
+    /// Opens the website `/settings` device management portal in the default browser.
+    OpenAccountPortal,
+    /// Submits an in-app bug/crash/feature feedback ticket with optional recent log bundle and user files.
+    SubmitDesktopFeedback {
+        /// Category ID (`bug`, `crash`, `performance`, `feature`, `other`).
+        category: String,
+        /// Ticket title (4..=160 chars).
+        title: String,
+        /// Ticket detailed description (10..=10000 chars).
+        description: String,
+        /// Whether to bundle and upload the latest 3 session logs via server API.
+        attach_logs: bool,
+        /// Additional local file paths picked by the user.
+        #[serde(default)]
+        extra_files: Vec<String>,
+    },
+    /// Clears the current account authorization error banner.
+    ClearAccountError,
+    /// Clears feedback error / stage / latest-ticket banner state.
+    ClearFeedbackNotice,
+    /// Opens a feedback ticket URL in the default browser.
+    OpenFeedbackTicket(String),
 }
 
 /// Messages pushed from `glide-dock.exe` -> `glide-settings.exe` via `WM_COPYDATA`.
@@ -595,5 +704,36 @@ mod tests {
             }
             other => panic!("unexpected event: {other:?}"),
         }
+    }
+
+    #[test]
+    fn roundtrips_account_and_feedback_ipc() {
+        let cmd = SettingsCommand::SubmitDesktopFeedback {
+            category: "crash".into(),
+            title: "Tray crash".into(),
+            description: "Clicked tray icon and app crashed".into(),
+            attach_logs: true,
+            extra_files: vec![r"C:\Temp\extra.log".into()],
+        };
+        let decoded: SettingsCommand =
+            serde_json::from_slice(&serde_json::to_vec(&cmd).unwrap()).unwrap();
+        assert!(matches!(
+            decoded,
+            SettingsCommand::SubmitDesktopFeedback {
+                attach_logs: true,
+                ..
+            }
+        ));
+
+        let acc = SettingsAccountView {
+            logged_in: true,
+            user_name: "won".into(),
+            hwid_short: "A1B2-C3D4-E5F6".into(),
+            api_origin: "https://dock.xiaowon.cn".into(),
+            ..Default::default()
+        };
+        let decoded_acc: SettingsAccountView =
+            serde_json::from_slice(&serde_json::to_vec(&acc).unwrap()).unwrap();
+        assert_eq!(decoded_acc, acc);
     }
 }
