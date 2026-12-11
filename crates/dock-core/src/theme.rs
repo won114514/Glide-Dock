@@ -3,12 +3,12 @@
 //! Colors are stored as straight (non-premultiplied) 8-bit RGBA so the theme can
 //! be unit tested without pulling in a rasterizer.
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::models::BackgroundStyle;
 
 /// User facing theme selection.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ThemeMode {
     /// Follow the Windows "app mode" setting.
@@ -18,6 +18,23 @@ pub enum ThemeMode {
     Light,
     /// Always use the dark palette.
     Dark,
+}
+
+impl ThemeMode {
+    fn from_id(value: &str) -> Option<Self> {
+        Some(match value.trim().to_ascii_lowercase().as_str() {
+            "system" => Self::System,
+            "light" => Self::Light,
+            "dark" => Self::Dark,
+            _ => return None,
+        })
+    }
+}
+
+impl<'de> Deserialize<'de> for ThemeMode {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        crate::models::deserialize_str_or_default(deserializer, Self::from_id)
+    }
 }
 
 impl ThemeMode {
@@ -156,7 +173,7 @@ impl Color {
 }
 
 /// User facing accent color.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AccentColor {
     /// Windows blue.
@@ -170,6 +187,25 @@ pub enum AccentColor {
     Orange,
     /// Rose pink.
     Pink,
+}
+
+impl AccentColor {
+    fn from_id(value: &str) -> Option<Self> {
+        Some(match value.trim().to_ascii_lowercase().as_str() {
+            "blue" => Self::Blue,
+            "teal" => Self::Teal,
+            "violet" => Self::Violet,
+            "orange" => Self::Orange,
+            "pink" => Self::Pink,
+            _ => return None,
+        })
+    }
+}
+
+impl<'de> Deserialize<'de> for AccentColor {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        crate::models::deserialize_str_or_default(deserializer, Self::from_id)
+    }
 }
 
 impl AccentColor {

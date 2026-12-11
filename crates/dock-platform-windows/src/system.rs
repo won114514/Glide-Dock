@@ -722,7 +722,24 @@ pub fn prefers_light_theme() -> bool {
     unsafe {
         let _ = RegCloseKey(key);
     }
-    status == ERROR_SUCCESS && data[0] != 0
+    status == ERROR_SUCCESS && kind == REG_DWORD && size == 4 && data[0] != 0
+}
+
+/// Generates a cryptographically random lowercase-hex token of `byte_len` bytes.
+///
+/// Returns `None` when the system RNG is unavailable; callers must treat that as
+/// failure to establish a secure session rather than substituting a weak token.
+#[must_use]
+pub fn secure_random_hex(byte_len: usize) -> Option<String> {
+    use windows::Win32::Security::Cryptography::{
+        BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom,
+    };
+    let mut bytes = vec![0u8; byte_len];
+    let status = unsafe { BCryptGenRandom(None, &mut bytes, BCRYPT_USE_SYSTEM_PREFERRED_RNG) };
+    if !status.is_ok() {
+        return None;
+    }
+    Some(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
 /// Enumerates the executable paths of all accessible running processes.

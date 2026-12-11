@@ -57,6 +57,7 @@ pub fn install(
     let registration_before = snapshot_registration(root)?;
     let mut old_moved = false;
     let mut new_moved = false;
+    let mut fonts_preserved = true;
     let result = (|| {
         report(InstallProgress {
             percent: 2,
@@ -83,7 +84,7 @@ pub fn install(
         fs::rename(&stage, &directory)?;
         new_moved = true;
         if options.update && old_moved {
-            preserve_existing_fonts(
+            fonts_preserved = preserve_existing_fonts(
                 &backup.join("assets").join("fonts"),
                 &directory.join("assets").join("fonts"),
             );
@@ -109,9 +110,26 @@ pub fn install(
         return Err(error);
     }
     if old_moved {
-        let _ = remove_install_tree(&backup, parent);
+        if fonts_preserved {
+            let _ = remove_install_tree(&backup, parent);
+        } else {
+            // Deleting the backup now would permanently lose the user's downloaded
+            // fonts; keep it and tell the user where to recover them.
+            report(InstallProgress {
+                percent: 99,
+                message: format!(
+                    "部分已下载字体未能迁移到新版本，旧版备份已保留在「{}」，可从中恢复 assets\\fonts。",
+                    backup.display()
+                ),
+            });
+        }
     }
-    if options.update && registration_matches(options.scope, LEGACY_UNINSTALL_KEY, &directory)? {
+    // Legacy-key cleanup is best-effort: a registry read failure here must not
+    // report the whole install as failed after files are already deployed and
+    // registered (a retry would then be blocked by "already installed").
+    if options.update
+        && registration_matches(options.scope, LEGACY_UNINSTALL_KEY, &directory).unwrap_or(false)
+    {
         let _ = RegKey::delete(root, LEGACY_UNINSTALL_KEY);
     }
     report(InstallProgress {
@@ -140,9 +158,12 @@ fn rename_with_retry(from: &Path, to: &Path) -> io::Result<()> {
     unreachable!()
 }
 
-fn preserve_existing_fonts(backup_fonts: &Path, target_fonts: &Path) {
+/// Copies user-downloaded font directories from the old install into the new one.
+/// Returns `false` if any font directory could not be preserved so the caller can
+/// keep the rollback backup instead of deleting the user's fonts.
+fn preserve_existing_fonts(backup_fonts: &Path, target_fonts: &Path) -> bool {
     if !backup_fonts.is_dir() {
-        return;
+        return true;
     }
     let legacy_entries: std::collections::HashMap<String, dock_core::FontCatalogEntry> =
         fs::read(backup_fonts.join("catalog.json"))
@@ -157,10 +178,13 @@ fn preserve_existing_fonts(backup_fonts: &Path, target_fonts: &Path) {
             })
             .unwrap_or_default();
 
-    let _ = fs::create_dir_all(target_fonts);
+    if fs::create_dir_all(target_fonts).is_err() {
+        return false;
+    }
     let Ok(entries) = fs::read_dir(backup_fonts) else {
-        return;
+        return false;
     };
+    let mut all_preserved = true;
     for entry in entries.flatten() {
         let Ok(file_type) = entry.file_type() else {
             continue;
@@ -169,20 +193,26 @@ fn preserve_existing_fonts(backup_fonts: &Path, target_fonts: &Path) {
             continue;
         }
         let target_subdir = target_fonts.join(entry.file_name());
-        if !target_subdir.exists() && copy_font_tree(&entry.path(), &target_subdir).is_ok() {
-            let sidecar_path = target_subdir.join("font.json");
-            if !sidecar_path.is_file()
-                && let Some(dir_name) = entry.file_name().to_str()
-                && let Some(legacy_entry) = legacy_entries.get(&dir_name.to_ascii_lowercase())
-            {
-                let sidecar =
-                    dock_core::InstalledFontSidecar::from_entry(legacy_entry, "legacy-upgrade");
-                if let Ok(bytes) = serde_json::to_vec_pretty(&sidecar) {
-                    let _ = fs::write(sidecar_path, bytes);
-                }
+        if target_subdir.exists() {
+            continue;
+        }
+        if copy_font_tree(&entry.path(), &target_subdir).is_err() {
+            all_preserved = false;
+            continue;
+        }
+        let sidecar_path = target_subdir.join("font.json");
+        if !sidecar_path.is_file()
+            && let Some(dir_name) = entry.file_name().to_str()
+            && let Some(legacy_entry) = legacy_entries.get(&dir_name.to_ascii_lowercase())
+        {
+            let sidecar =
+                dock_core::InstalledFontSidecar::from_entry(legacy_entry, "legacy-upgrade");
+            if let Ok(bytes) = serde_json::to_vec_pretty(&sidecar) {
+                let _ = fs::write(sidecar_path, bytes);
             }
         }
     }
+    all_preserved
 }
 
 fn copy_font_tree(source: &Path, destination: &Path) -> io::Result<()> {

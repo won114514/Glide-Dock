@@ -733,7 +733,7 @@ fn main() -> ExitCode {
     };
 
     let dock_hwnd_arg = parse_dock_hwnd(&args).unwrap_or(boot.dock_hwnd);
-    ipc::init_ipc_globals(dock_hwnd_arg);
+    ipc::init_ipc_globals(dock_hwnd_arg, boot.session_token.clone());
 
     let font_catalog = if boot.available_fonts.is_empty() {
         load_font_catalog()

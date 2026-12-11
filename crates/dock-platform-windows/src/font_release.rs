@@ -6,6 +6,7 @@ use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{self, BufReader, Write};
 use std::os::windows::fs::MetadataExt;
+use std::os::windows::io::FromRawHandle;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc;
@@ -18,7 +19,12 @@ use dock_core::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+use windows::Win32::Storage::FileSystem::{
+    BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ATTRIBUTE_DIRECTORY,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_SHARE_READ,
+    GetFileInformationByHandle, OPEN_EXISTING,
+};
+use windows::core::PCWSTR;
 use zip::ZipArchive;
 
 use crate::fonts::{
@@ -44,6 +50,8 @@ const MAX_CATALOG_BYTES: usize = 4 * 1024 * 1024;
 const MAX_FONT_ARCHIVE_BYTES: usize = 160 * 1024 * 1024;
 const MAX_FONT_ENTRY_BYTES: u64 = 80 * 1024 * 1024;
 const MAX_WORKER_CLI_BYTES: usize = 24 * 1024;
+/// Upper bound for the `@<temp_file>` batch payload read by the elevated worker.
+const MAX_WORKER_TASK_BYTES: usize = 1024 * 1024;
 const MAX_BATCH_OPS: usize = 128;
 const CNB_PRIORITY_GRACE: Duration = Duration::from_millis(400);
 const EXPLICIT_ROUTE_GRACE: Duration = Duration::from_millis(1500);
@@ -533,6 +541,15 @@ pub fn remove_installed_font_dir(target_fonts_root: &Path, dir: &str) -> io::Res
 }
 
 fn copy_dir_files(source: &Path, dest: &Path) -> io::Result<()> {
+    // Re-check at copy time: the staging directory lives in user-writable %TEMP%,
+    // so a same-user process could swap it for a junction after validation.
+    let dir_meta = fs::symlink_metadata(source)?;
+    if !dir_meta.is_dir() || (dir_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "staged font directory is not a regular directory",
+        ));
+    }
     fs::create_dir_all(dest)?;
     for item in fs::read_dir(source)? {
         let item = item?;
@@ -546,8 +563,42 @@ fn copy_dir_files(source: &Path, dest: &Path) -> io::Result<()> {
         if !safe_staged_filename(name_str) {
             continue;
         }
-        fs::copy(item.path(), dest.join(name))?;
+        copy_file_no_reparse(&item.path(), &dest.join(name))?;
     }
+    Ok(())
+}
+
+/// Copies one staged file by handle, opening with `FILE_FLAG_OPEN_REPARSE_POINT`
+/// so a junction/symlink swapped in after validation is rejected rather than
+/// followed, and verifying via the open handle that it is a regular file. This
+/// closes the validate-then-copy path race for elevated font installation.
+fn copy_file_no_reparse(source: &Path, dest: &Path) -> io::Result<()> {
+    let wide_source = crate::window::wide(&source.to_string_lossy());
+    let handle = unsafe {
+        CreateFileW(
+            PCWSTR::from_raw(wide_source.as_ptr()),
+            FILE_GENERIC_READ.0,
+            FILE_SHARE_READ,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT,
+            None,
+        )
+    }
+    .map_err(io::Error::other)?;
+    // SAFETY: `handle` is a valid owned file handle; `File` closes it on drop.
+    let mut source_file = unsafe { File::from_raw_handle(handle.0) };
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    unsafe { GetFileInformationByHandle(handle, &mut info) }.map_err(io::Error::other)?;
+    if info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT.0 | FILE_ATTRIBUTE_DIRECTORY.0) != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "staged font file is not a regular file",
+        ));
+    }
+    let mut dest_file = File::create(dest)?;
+    io::copy(&mut source_file, &mut dest_file)?;
+    dest_file.sync_all()?;
     Ok(())
 }
 
@@ -661,7 +712,10 @@ pub fn run_font_worker(args: &[String]) -> i32 {
     }
     match apply_batch_direct(&batch) {
         Ok(()) => 0,
-        Err(_) => 1,
+        Err(error) => {
+            tracing::error!(%error, "elevated font worker failed to apply batch");
+            1
+        }
     }
 }
 
@@ -755,6 +809,15 @@ fn parse_worker_batch(args: &[String]) -> Result<FontWorkerBatch, ()> {
         if !canonical_task.starts_with(&canonical_temp)
             || !name.starts_with("glide-font-batch-")
             || !name.ends_with(".json")
+        {
+            return Err(());
+        }
+        // Bound the task file so a pre-planted giant payload cannot OOM the
+        // elevated worker, and reject reparse points swapped in after staging.
+        let meta = fs::symlink_metadata(&canonical_task).map_err(|_| ())?;
+        if !meta.is_file()
+            || meta.len() > MAX_WORKER_TASK_BYTES as u64
+            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0
         {
             return Err(());
         }

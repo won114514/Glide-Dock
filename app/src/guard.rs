@@ -151,7 +151,25 @@ pub fn run(
             tracing::info!("setup stop signal received during backoff; guard stopping");
             return Ok(());
         }
-        let child = spawn_dock(config.as_deref(), autostart)?;
+        // A transient failure (e.g. AV briefly locking the exe) must not abandon
+        // the dock; retry a few times before giving up.
+        let mut spawned = None;
+        for attempt in 0..3u64 {
+            match spawn_dock(config.as_deref(), autostart) {
+                Ok(child) => {
+                    spawned = Some(child);
+                    break;
+                }
+                Err(error) => {
+                    tracing::warn!(%error, attempt, "guard restart spawn failed; retrying");
+                    std::thread::sleep(std::time::Duration::from_millis(300 * (attempt + 1)));
+                }
+            }
+        }
+        let Some(child) = spawned else {
+            tracing::error!("guard could not restart dock after retries; stopping");
+            return Ok(());
+        };
         pid = child.id();
         policy.record_restart(Instant::now());
         tracing::info!(pid, "guard restarted dock");

@@ -26,8 +26,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, HTCLIENT, HTTRANSPARENT, MA_ACTIVATE, MA_NOACTIVATE, PostQuitMessage, SetTimer,
     WA_INACTIVE, WM_ACTIVATE, WM_CAPTURECHANGED, WM_CLOSE, WM_COPYDATA, WM_DESTROY, WM_DROPFILES,
-    WM_ERASEBKGND, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE,
-    WM_MOUSEMOVE, WM_NCHITTEST, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER,
+    WM_ENDSESSION, WM_ERASEBKGND, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCHITTEST, WM_PAINT, WM_QUERYENDSESSION, WM_RBUTTONDOWN,
+    WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER,
 };
 
 use super::frame_stats::FrameStats;
@@ -249,6 +250,18 @@ impl DockApp {
             }
             WM_APP_LAUNCH_RESULT => {
                 self.on_launch_results();
+                LRESULT(0)
+            }
+            WM_QUERYENDSESSION => {
+                // Flush debounced edits before Windows ends the session; a forced
+                // logoff may not deliver a later WM_CLOSE.
+                self.save_now();
+                LRESULT(1)
+            }
+            WM_ENDSESSION => {
+                if wparam.0 != 0 {
+                    self.save_now();
+                }
                 LRESULT(0)
             }
             WM_CLOSE => {

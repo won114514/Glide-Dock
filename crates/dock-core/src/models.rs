@@ -14,8 +14,26 @@ pub const CONFIG_VERSION: u32 = 4;
 /// Largest supported hover magnification.
 pub const MAX_HOVER_SCALE: f32 = 3.5;
 
+/// Deserializes a persisted enum from its string identifier, falling back to
+/// the type's default for unknown values instead of failing the whole config.
+///
+/// A single mistyped or version-residual identifier must not discard every
+/// other setting; non-string values still error and are handled by the storage
+/// layer's structural recovery.
+pub(crate) fn deserialize_str_or_default<'de, D, T>(
+    deserializer: D,
+    parse: impl FnOnce(&str) -> Option<T>,
+) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Default,
+{
+    let value = String::deserialize(deserializer)?;
+    Ok(parse(&value).unwrap_or_default())
+}
+
 /// How a dock entry should be started.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LaunchType {
     /// Resolve from the target and shortcut on load; never persisted after
@@ -38,8 +56,29 @@ pub enum LaunchType {
     PackagedApp,
 }
 
+impl LaunchType {
+    fn from_id(value: &str) -> Option<Self> {
+        Some(match value.trim().to_ascii_lowercase().as_str() {
+            "auto" => Self::Auto,
+            "exe" => Self::Exe,
+            "shortcut" | "lnk" => Self::Shortcut,
+            "file" => Self::File,
+            "folder" => Self::Folder,
+            "url" => Self::Url,
+            "packaged_app" | "packaged" | "uwp" | "store" => Self::PackagedApp,
+            _ => return None,
+        })
+    }
+}
+
+impl<'de> Deserialize<'de> for LaunchType {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserialize_str_or_default(deserializer, Self::from_id)
+    }
+}
+
 /// The kind of a dock entry.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ItemKind {
     /// An executable, shortcut or packaged application.
@@ -53,6 +92,25 @@ pub enum ItemKind {
     Widget,
     /// A visual separator.
     Separator,
+}
+
+impl ItemKind {
+    fn from_id(value: &str) -> Option<Self> {
+        Some(match value.trim().to_ascii_lowercase().as_str() {
+            "application" => Self::Application,
+            "file" => Self::File,
+            "folder" => Self::Folder,
+            "widget" => Self::Widget,
+            "separator" => Self::Separator,
+            _ => return None,
+        })
+    }
+}
+
+impl<'de> Deserialize<'de> for ItemKind {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserialize_str_or_default(deserializer, Self::from_id)
+    }
 }
 
 /// A single dock entry.
@@ -178,6 +236,45 @@ impl DockItem {
         self.launch_type = self.infer_launch_type();
     }
 
+    /// Case-insensitive identity used to de-duplicate entries.
+    ///
+    /// Returns `None` for separators and for entries without a target path
+    /// (shell-namespace shortcuts), which must never be merged into one
+    /// another. Entries sharing a target but differing in shortcut, arguments
+    /// or working directory are distinct and both kept.
+    #[must_use]
+    pub fn dedup_key(&self) -> Option<String> {
+        if self.kind == ItemKind::Separator {
+            return None;
+        }
+        let target = self.target_path.trim();
+        if target.is_empty() {
+            return None;
+        }
+        let mut key = target.to_ascii_lowercase();
+        key.push('\u{0}');
+        key.push_str(
+            self.shortcut_path
+                .as_deref()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase()
+                .as_str(),
+        );
+        key.push('\u{0}');
+        key.push_str(self.arguments.as_deref().unwrap_or("").trim());
+        key.push('\u{0}');
+        key.push_str(
+            self.working_directory
+                .as_deref()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase()
+                .as_str(),
+        );
+        Some(key)
+    }
+
     /// The original `.lnk` path, when present.
     #[must_use]
     pub fn shortcut(&self) -> Option<&str> {
@@ -216,7 +313,7 @@ impl DockItem {
 
 /// Dock placement. Only [`DockPosition::Bottom`] is implemented in v0.1 but the
 /// field is persisted so future versions can migrate without data loss.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DockPosition {
     /// Dock along the bottom edge of the work area.
@@ -230,8 +327,26 @@ pub enum DockPosition {
     Right,
 }
 
+impl DockPosition {
+    fn from_id(value: &str) -> Option<Self> {
+        Some(match value.trim().to_ascii_lowercase().as_str() {
+            "bottom" => Self::Bottom,
+            "top" => Self::Top,
+            "left" => Self::Left,
+            "right" => Self::Right,
+            _ => return None,
+        })
+    }
+}
+
+impl<'de> Deserialize<'de> for DockPosition {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserialize_str_or_default(deserializer, Self::from_id)
+    }
+}
+
 /// Z-order behavior of the dock window.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DockLayer {
     /// Just above the wallpaper/desktop, below normal application windows.
@@ -241,6 +356,23 @@ pub enum DockLayer {
     Dynamic,
     /// Always above normal windows.
     Topmost,
+}
+
+impl DockLayer {
+    fn from_id(value: &str) -> Option<Self> {
+        Some(match value.trim().to_ascii_lowercase().as_str() {
+            "desktop" => Self::Desktop,
+            "dynamic" => Self::Dynamic,
+            "topmost" => Self::Topmost,
+            _ => return None,
+        })
+    }
+}
+
+impl<'de> Deserialize<'de> for DockLayer {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserialize_str_or_default(deserializer, Self::from_id)
+    }
 }
 
 /// Font identifier for text rendered inside the Dock itself.
@@ -586,7 +718,7 @@ impl Appearance {
     /// Clamps every field into its supported range.
     pub fn normalize(&mut self) {
         self.icon_size = clamp_finite(self.icon_size, 24.0, 128.0, 48.0);
-        self.spacing = clamp_finite(self.spacing, 0.0, 48.0, 10.0);
+        self.spacing = clamp_finite(self.spacing, 0.0, 48.0, 18.0);
         self.padding = clamp_finite(self.padding, 4.0, 48.0, 14.0);
         self.corner_radius = clamp_finite(self.corner_radius, 0.0, 64.0, 20.0);
         self.opacity = clamp_finite(self.opacity, 0.0, 1.0, 0.78);
@@ -799,7 +931,7 @@ impl MotionConfig {
 }
 
 /// Auto-hide activation strategy when [`Behavior::auto_hide`] is enabled.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AutoHideMode {
     /// Hide whenever the dock is idle and not hovered.
@@ -807,6 +939,22 @@ pub enum AutoHideMode {
     Always,
     /// Hide only when a visible application window overlaps the dock area.
     Smart,
+}
+
+impl AutoHideMode {
+    fn from_id(value: &str) -> Option<Self> {
+        Some(match value.trim().to_ascii_lowercase().as_str() {
+            "always" => Self::Always,
+            "smart" => Self::Smart,
+            _ => return None,
+        })
+    }
+}
+
+impl<'de> Deserialize<'de> for AutoHideMode {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserialize_str_or_default(deserializer, Self::from_id)
+    }
 }
 
 /// Modifier keys for a global Win32 hotkey chord.
@@ -1102,7 +1250,13 @@ impl DockConfig {
             }
             item.display_name = item.display_name.trim().to_string();
             if item.display_name.is_empty() {
-                item.display_name = file_stem(&item.target_path).to_string();
+                // A packaged app's target is an AUMID (`Package_Family!App`), not a
+                // path; `file_stem` would truncate it at the first dot.
+                item.display_name = if item.launch_type == LaunchType::PackagedApp {
+                    item.target_path.trim().to_string()
+                } else {
+                    file_stem(&item.target_path).to_string()
+                };
             }
             if item.display_name.is_empty() {
                 item.display_name = "Untitled".to_string();
@@ -1119,19 +1273,14 @@ impl DockConfig {
             }
         }
 
-        // De-duplicate on the resolved target path, case-insensitively, keeping
-        // the first occurrence so the user's ordering wins.
-        let mut seen: Vec<String> = Vec::with_capacity(self.items.len());
-        self.items.retain(|item| {
-            if item.kind == ItemKind::Separator {
-                return true;
-            }
-            let key = item.target_path.trim().to_lowercase();
-            if seen.iter().any(|existing| existing == &key) {
-                return false;
-            }
-            seen.push(key);
-            true
+        // De-duplicate on the full entry identity (target + shortcut + arguments
+        // + working directory), case-insensitively, keeping the first occurrence
+        // so the user's ordering wins. Separators and target-less shell shortcuts
+        // are never merged.
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        self.items.retain(|item| match item.dedup_key() {
+            None => true,
+            Some(key) => seen.insert(key),
         });
 
         // Make sure every item owns a unique, non-zero id. The first occurrence
@@ -1156,40 +1305,42 @@ impl DockConfig {
             }
             let mut candidate = 1u32;
             while counts.contains_key(&candidate) || assigned.contains(&candidate) {
-                candidate += 1;
+                match candidate.checked_add(1) {
+                    Some(next) => candidate = next,
+                    None => break,
+                }
             }
             item.id = candidate;
             assigned.push(candidate);
         }
 
         let max_id = self.items.iter().map(|item| item.id).max().unwrap_or(0);
-        self.next_item_id = self.next_item_id.max(max_id + 1).max(1);
+        self.next_item_id = self.next_item_id.max(max_id.saturating_add(1)).max(1);
     }
 
     /// Allocates the next unused id.
     pub fn allocate_id(&mut self) -> u32 {
         let mut id = self.next_item_id.max(1);
         while self.items.iter().any(|item| item.id == id) {
-            id += 1;
+            match id.checked_add(1) {
+                Some(next) => id = next,
+                None => break,
+            }
         }
-        self.next_item_id = id + 1;
+        self.next_item_id = id.saturating_add(1);
         id
     }
 
-    /// Appends an item unless its target path is already present.
+    /// Appends an item unless its identity is already present.
     ///
     /// Returns the index of the inserted (or existing) entry.
     #[cfg(test)]
     pub fn upsert_item(&mut self, item: DockItem) -> usize {
-        if item.kind == ItemKind::Separator {
-            self.items.push(item);
-            return self.items.len() - 1;
-        }
-        let key = item.target_path.trim().to_lowercase();
-        if let Some(index) = self
-            .items
-            .iter()
-            .position(|existing| existing.target_path.trim().to_lowercase() == key)
+        if let Some(key) = item.dedup_key()
+            && let Some(index) = self
+                .items
+                .iter()
+                .position(|existing| existing.dedup_key().as_deref() == Some(key.as_str()))
         {
             return index;
         }
@@ -1628,6 +1779,83 @@ mod tests {
         assert_eq!(
             config.behavior.toggle_hotkey,
             HotkeyBinding::default_toggle()
+        );
+    }
+
+    #[test]
+    fn unknown_persisted_enum_values_fall_back_to_defaults() {
+        let config: DockConfig = serde_json::from_str(
+            r#"{
+                "version": 4,
+                "appearance": { "theme": "sepia", "accent": "chartreuse", "position": "middle", "layer": "orbit" },
+                "behavior": { "auto_hide_mode": "sometimes" },
+                "items": [ { "id": 1, "kind": "hologram", "launch_type": "teleport", "target_path": "C:\\a.exe" } ]
+            }"#,
+        )
+        .expect("unknown enums must not fail the whole config");
+        assert_eq!(config.appearance.theme, ThemeMode::System);
+        assert_eq!(config.appearance.accent, AccentColor::Blue);
+        assert_eq!(config.appearance.position, DockPosition::Bottom);
+        assert_eq!(config.appearance.layer, DockLayer::Desktop);
+        assert_eq!(config.behavior.auto_hide_mode, AutoHideMode::Always);
+        assert_eq!(config.items[0].kind, ItemKind::Application);
+        assert_eq!(config.items[0].launch_type, LaunchType::Auto);
+    }
+
+    #[test]
+    fn launch_type_aliases_still_deserialize() {
+        let item: DockItem = serde_json::from_str(
+            r#"{ "id": 1, "launch_type": "lnk", "target_path": "C:\\a.lnk" }"#,
+        )
+        .expect("lnk alias");
+        assert_eq!(item.launch_type, LaunchType::Shortcut);
+        let store: DockItem =
+            serde_json::from_str(r#"{ "id": 2, "launch_type": "uwp", "target_path": "App!App" }"#)
+                .expect("uwp alias");
+        assert_eq!(store.launch_type, LaunchType::PackagedApp);
+    }
+
+    #[test]
+    fn dedup_keeps_distinct_arguments_and_targetless_shortcuts() {
+        let mut config = DockConfig::default();
+        let mut a = sample_item(1, "A", "C:\\App\\tool.exe");
+        a.arguments = Some("--profile one".into());
+        let mut b = sample_item(2, "B", "C:\\App\\tool.exe");
+        b.arguments = Some("--profile two".into());
+        config.items.push(a);
+        config.items.push(b);
+        // Two shell-namespace shortcuts with empty targets but different .lnk paths.
+        let mut s1 = sample_item(3, "S1", "");
+        s1.shortcut_path = Some("C:\\Links\\one.lnk".into());
+        let mut s2 = sample_item(4, "S2", "");
+        s2.shortcut_path = Some("C:\\Links\\two.lnk".into());
+        config.items.push(s1);
+        config.items.push(s2);
+        config.normalize();
+        assert_eq!(config.items.len(), 4, "distinct entries must survive");
+    }
+
+    #[test]
+    fn allocate_id_near_u32_max_does_not_panic() {
+        let mut config = DockConfig::default();
+        config.items.push(sample_item(u32::MAX, "A", "C:\\a.exe"));
+        config.next_item_id = u32::MAX;
+        config.normalize();
+        let _ = config.allocate_id();
+    }
+
+    #[test]
+    fn packaged_app_empty_name_keeps_aumid() {
+        let mut config = DockConfig::default();
+        config.items.push(DockItem::packaged_app(
+            1,
+            "",
+            "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App",
+        ));
+        config.normalize();
+        assert_eq!(
+            config.items[0].display_name,
+            "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"
         );
     }
 }

@@ -26,7 +26,10 @@ pub fn accept_files(hwnd: HWND) {
 #[must_use]
 pub fn parse_drop(hdrop: HDROP) -> DropPayload {
     let mut paths = Vec::new();
-    let count = unsafe { DragQueryFileW(hdrop, u32::MAX, None) };
+    // A forged HDROP can claim an absurd file count; bound the loop so a malicious
+    // local sender cannot spin the UI thread billions of times.
+    const MAX_DROP_FILES: u32 = 4096;
+    let count = unsafe { DragQueryFileW(hdrop, u32::MAX, None) }.min(MAX_DROP_FILES);
     for index in 0..count {
         let length = unsafe { DragQueryFileW(hdrop, index, None) } as usize;
         if length == 0 {

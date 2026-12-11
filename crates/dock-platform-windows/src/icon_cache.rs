@@ -16,7 +16,7 @@ use sha2::{Digest, Sha256};
 use crate::icons::IconImage;
 
 const MAGIC: [u8; 4] = *b"GDIC";
-const FORMAT_VERSION: u32 = 1;
+const FORMAT_VERSION: u32 = 2;
 const HEADER_BYTES: usize = 48;
 const MAX_ICON_EDGE: u32 = 1024;
 const FLAG_VIRTUAL: u32 = 1 << 0;
@@ -26,6 +26,9 @@ const PACKAGED_TTL_SECS: u64 = 7 * 24 * 3600;
 const MAX_CACHE_ENTRIES: usize = 256;
 const PRUNE_TARGET_ENTRIES: usize = 192;
 const PRUNE_INTERVAL_WRITES: usize = 16;
+/// A live atomic write finishes in milliseconds, so any `.tmp` older than this
+/// is an orphan left behind by a crashed process and can be removed.
+const TMP_GRACE_SECS: u64 = 3600;
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 static WRITE_COUNT: AtomicUsize = AtomicUsize::new(0);
@@ -93,6 +96,10 @@ impl IconCache {
         if fnv1a_64(&rgba) != header.rgba_checksum {
             return None;
         }
+
+        // Refresh mtime so prune-by-mtime behaves like LRU: entries that keep
+        // hitting the cache stay fresh instead of being evicted as "oldest".
+        touch(&entry_path);
 
         Some(IconImage {
             width: header.width,
@@ -335,17 +342,32 @@ fn prune_stale_entries(dir: &Path, max_entries: usize, target_entries: usize) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
+    let now = unix_now_secs();
     let mut cached = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.extension().and_then(|s| s.to_str()) != Some("gdi") {
-            continue;
-        }
         let modified = entry
             .metadata()
             .and_then(|meta| meta.modified())
             .unwrap_or(UNIX_EPOCH);
-        cached.push((modified, path));
+        match path.extension().and_then(|s| s.to_str()) {
+            // Orphaned temp from a crashed write; sweep regardless of count.
+            Some("tmp") => {
+                if now.saturating_sub(systemtime_secs(modified)) > TMP_GRACE_SECS {
+                    let _ = fs::remove_file(&path);
+                }
+            }
+            Some("gdi") => {
+                // Old-format or corrupt entries are unreachable; drop them now
+                // instead of waiting for the count-based eviction below.
+                if is_current_version(&path) {
+                    cached.push((modified, path));
+                } else {
+                    let _ = fs::remove_file(&path);
+                }
+            }
+            _ => {}
+        }
     }
     if cached.len() <= max_entries {
         return;
@@ -355,6 +377,31 @@ fn prune_stale_entries(dir: &Path, max_entries: usize, target_entries: usize) {
     for (_, path) in cached.into_iter().take(to_remove) {
         let _ = fs::remove_file(path);
     }
+}
+
+/// Best-effort mtime refresh on a cache hit; failures (e.g. read-only dir) are
+/// ignored because pruning is purely advisory.
+fn touch(path: &Path) {
+    if let Ok(file) = fs::OpenOptions::new().write(true).open(path) {
+        let _ = file.set_modified(SystemTime::now());
+    }
+}
+
+fn is_current_version(path: &Path) -> bool {
+    let Ok(mut file) = File::open(path) else {
+        return false;
+    };
+    let mut header = [0u8; HEADER_BYTES];
+    if file.read_exact(&mut header).is_err() {
+        return false;
+    }
+    Header::decode(&header).is_some_and(|header| header.version == FORMAT_VERSION)
+}
+
+fn systemtime_secs(time: SystemTime) -> u64 {
+    time.duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -498,6 +545,79 @@ mod tests {
             .count();
         assert_eq!(remaining, 2);
 
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn prune_sweeps_orphaned_tmp_and_old_version_entries() {
+        use std::time::Duration;
+        let dir = test_dir("sweep");
+        let cache = IconCache::new(dir.clone());
+        let target = dir.join("app.exe");
+        fs::write(&target, b"v1").expect("write target");
+        let paths = vec![target.to_string_lossy().into_owned()];
+        cache.save(&paths, 96, &sample_image(2, 3));
+        let current = cache_entry_path(&dir, &paths, 96).expect("entry");
+
+        // An unreachable old-format entry.
+        let mut bytes = fs::read(&current).expect("read current");
+        bytes[4..8].copy_from_slice(&1u32.to_le_bytes());
+        let orphan = dir.join("oldversion.gdi");
+        fs::write(&orphan, &bytes).expect("write orphan");
+
+        // A crashed-write temp (old) and an in-flight temp (fresh).
+        let old_tmp = dir.join("stale.1-0.tmp");
+        fs::write(&old_tmp, b"partial").expect("write old tmp");
+        let old = SystemTime::now() - Duration::from_secs(TMP_GRACE_SECS + 60);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&old_tmp)
+            .expect("open old tmp")
+            .set_modified(old)
+            .expect("age old tmp");
+        let fresh_tmp = dir.join("live.2-0.tmp");
+        fs::write(&fresh_tmp, b"partial").expect("write fresh tmp");
+
+        prune_stale_entries(&dir, 256, 192);
+
+        assert!(current.exists());
+        assert!(fresh_tmp.exists());
+        assert!(!orphan.exists());
+        assert!(!old_tmp.exists());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn cache_hit_keeps_hot_entry_alive_under_prune() {
+        use std::time::Duration;
+        let dir = test_dir("lru");
+        let cache = IconCache::new(dir.clone());
+        let a = dir.join("a.exe");
+        let b = dir.join("b.exe");
+        fs::write(&a, b"a").expect("write a");
+        fs::write(&b, b"b").expect("write b");
+        let pa = vec![a.to_string_lossy().into_owned()];
+        let pb = vec![b.to_string_lossy().into_owned()];
+        cache.save(&pa, 96, &sample_image(2, 1));
+        cache.save(&pb, 96, &sample_image(2, 2));
+        let ea = cache_entry_path(&dir, &pa, 96).expect("entry a");
+        let eb = cache_entry_path(&dir, &pb, 96).expect("entry b");
+
+        // Age both equally, then a cache hit on `a` must refresh only `a`.
+        let old = SystemTime::now() - Duration::from_secs(1000);
+        for entry in [&ea, &eb] {
+            fs::OpenOptions::new()
+                .write(true)
+                .open(entry)
+                .expect("open entry")
+                .set_modified(old)
+                .expect("age entry");
+        }
+        assert!(cache.load(&pa, 96).is_some());
+
+        prune_stale_entries(&dir, 1, 1);
+        assert!(ea.exists(), "hot entry survives");
+        assert!(!eb.exists(), "cold entry evicted");
         let _ = fs::remove_dir_all(dir);
     }
 }

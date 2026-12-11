@@ -11,10 +11,17 @@
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use dock_core::{CONFIG_VERSION, DockConfig};
 use serde_json::Value;
+
+/// Distinguishes concurrent/temporal save temp files within one process.
+static SAVE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Maximum number of `config.json.corrupt-*.json` recovery backups retained.
+const MAX_CORRUPT_BACKUPS: usize = 3;
 
 /// Errors that can escape a load/save operation.
 #[derive(Debug, thiserror::Error)]
@@ -182,7 +189,15 @@ impl ConfigStore {
         }
 
         if version > CONFIG_VERSION {
-            let mut config: DockConfig = serde_json::from_value(value.clone()).unwrap_or_default();
+            let mut config: DockConfig = match serde_json::from_value(value.clone()) {
+                Ok(config) => config,
+                Err(error) => {
+                    warnings.push(format!(
+                        "configuration from a newer build also has an invalid structure: {error}"
+                    ));
+                    DockConfig::default()
+                }
+            };
             config.normalize();
             tracing::warn!(version, "configuration is from a newer build; read-only");
             warnings.push(format!(
@@ -208,9 +223,12 @@ impl ConfigStore {
         let mut config: DockConfig = match serde_json::from_value(migrated_value) {
             Ok(config) => config,
             Err(error) => {
-                // A structurally broken but syntactically valid file is
-                // recovered like corrupt JSON rather than aborting startup.
-                let message = format!("config.json has an invalid structure: {error}");
+                // A structurally broken but syntactically valid file is backed up
+                // and opened READ-ONLY: writing defaults back would permanently
+                // erase the user's recoverable items and settings.
+                let message = format!(
+                    "config.json has an invalid structure: {error}; opened read-only to protect the original file"
+                );
                 tracing::error!(path = %self.path.display(), %error, "configuration is invalid");
                 warnings.push(message);
                 let backup = self.backup_corrupt().ok();
@@ -221,7 +239,7 @@ impl ConfigStore {
                     config: DockConfig::default(),
                     warnings,
                     backup,
-                    read_only: false,
+                    read_only: true,
                     migrated: false,
                 });
             }
@@ -252,7 +270,10 @@ impl ConfigStore {
             .map_err(|error| StorageError::Serialize(error.to_string()))?;
         bytes.push(b'\n');
 
-        let temp_path = self.path.with_extension("json.tmp");
+        let seq = SAVE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let temp_path = self
+            .path
+            .with_extension(format!("json.{}-{seq}.tmp", std::process::id()));
         {
             let mut file = fs::File::create(&temp_path).map_err(|error| StorageError::Io {
                 path: temp_path.clone(),
@@ -268,13 +289,35 @@ impl ConfigStore {
             })?;
         }
 
-        fs::rename(&temp_path, &self.path).map_err(|error| {
-            let _ = fs::remove_file(&temp_path);
-            StorageError::Io {
+        // Keep a single rolling backup of the last good config for manual rollback.
+        if self.path.is_file() {
+            let _ = fs::copy(&self.path, self.path.with_extension("json.bak"));
+        }
+
+        // Windows rename can transiently fail while AV/editors/OneDrive hold the
+        // target; retry briefly. On final failure keep the temp file so the bytes
+        // already written stay recoverable instead of being deleted.
+        let mut last_error = None;
+        for attempt in 0..3u64 {
+            match fs::rename(&temp_path, &self.path) {
+                Ok(()) => {
+                    last_error = None;
+                    break;
+                }
+                Err(error) => {
+                    last_error = Some(error);
+                    if attempt < 2 {
+                        std::thread::sleep(Duration::from_millis(20 * (attempt + 1)));
+                    }
+                }
+            }
+        }
+        if let Some(error) = last_error {
+            return Err(StorageError::Io {
                 path: self.path.clone(),
                 message: error.to_string(),
-            }
-        })?;
+            });
+        }
 
         tracing::info!(
             path = %self.path.display(),
@@ -286,7 +329,8 @@ impl ConfigStore {
         Ok(())
     }
 
-    /// Copies the current file to `config.corrupt-<unix>.json`.
+    /// Copies the current file to `config.json.corrupt-<unix_ms>.json` and prunes
+    /// older recovery backups beyond [`MAX_CORRUPT_BACKUPS`].
     fn backup_corrupt(&self) -> Result<PathBuf, StorageError> {
         let stamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -297,16 +341,34 @@ impl ConfigStore {
             .file_name()
             .and_then(|name| name.to_str())
             .unwrap_or("config.json");
-        let backup = self
-            .directory()
-            .join(format!("{file_name}.corrupt-{stamp}.json"));
+        let directory = self.directory();
+        let backup = directory.join(format!("{file_name}.corrupt-{stamp}.json"));
         fs::copy(&self.path, &backup).map_err(|error| StorageError::Io {
-            path: backup,
+            path: backup.clone(),
             message: error.to_string(),
         })?;
-        Ok(self
-            .directory()
-            .join(format!("{file_name}.corrupt-{stamp}.json")))
+
+        let prefix = format!("{file_name}.corrupt-");
+        let mut backups: Vec<PathBuf> = fs::read_dir(&directory)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with(&prefix) && name.ends_with(".json"))
+            })
+            .collect();
+        // Names embed a millisecond stamp, so lexical order is chronological.
+        backups.sort();
+        for old in backups
+            .iter()
+            .take(backups.len().saturating_sub(MAX_CORRUPT_BACKUPS))
+        {
+            let _ = fs::remove_file(old);
+        }
+        Ok(backup)
     }
 }
 
@@ -455,7 +517,10 @@ fn migrate_v0_to_v1(object: &mut serde_json::Map<String, Value>) {
                     .unwrap_or(0)
             })
             .unwrap_or(0);
-        object.insert("next_item_id".to_string(), Value::from(max_id + 1));
+        object.insert(
+            "next_item_id".to_string(),
+            Value::from(max_id.min(u64::from(u32::MAX)).saturating_add(1)),
+        );
     }
 
     if let Some(items) = object.get_mut("items").and_then(Value::as_array_mut) {
@@ -877,5 +942,77 @@ mod tests {
                 .contains("120007")
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn structural_failure_is_read_only_and_backed_up() {
+        let (store, dir) = temp_store("structural");
+        fs::create_dir_all(&dir).expect("mkdir");
+        // Valid JSON object, but `icon_size` is a string instead of a number.
+        fs::write(
+            store.path(),
+            br#"{ "version": 4, "appearance": { "icon_size": "48" }, "items": [ { "id": 1, "target_path": "C:\\a.exe" } ] }"#,
+        )
+        .expect("write");
+        let outcome = store.load().expect("load");
+        assert!(outcome.read_only, "must not overwrite a recoverable config");
+        assert!(outcome.backup.is_some());
+        assert!(
+            outcome
+                .warnings
+                .iter()
+                .any(|w| w.contains("invalid structure"))
+        );
+        // The original file is preserved untouched for manual recovery.
+        let original = fs::read_to_string(store.path()).expect("read");
+        assert!(original.contains("\"48\""));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn save_keeps_rolling_bak_of_previous_config() {
+        let (store, dir) = temp_store("bak");
+        fs::create_dir_all(&dir).expect("mkdir");
+        let mut config = DockConfig::default();
+        config
+            .items
+            .push(dock_core::DockItem::application(1, "A", "C:\\a.exe"));
+        store.save(&config).expect("first save");
+        config
+            .items
+            .push(dock_core::DockItem::application(2, "B", "C:\\b.exe"));
+        store.save(&config).expect("second save");
+        let bak = store.path().with_extension("json.bak");
+        assert!(bak.is_file(), "rolling backup exists");
+        let bak_text = fs::read_to_string(bak).expect("read bak");
+        assert!(bak_text.contains("C:\\\\a.exe"));
+        assert!(
+            !bak_text.contains("C:\\\\b.exe"),
+            "bak holds the previous good config"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn corrupt_backups_are_capped() {
+        let (store, dir) = temp_store("corrupt-cap");
+        fs::create_dir_all(&dir).expect("mkdir");
+        for stamp in 1..=6u64 {
+            fs::write(
+                dir.join(format!("config.json.corrupt-{stamp}.json")),
+                b"old",
+            )
+            .expect("seed");
+        }
+        fs::write(store.path(), b"{ broken").expect("write");
+        let outcome = store.load().expect("load");
+        assert!(outcome.backup.is_some());
+        let count = fs::read_dir(&dir)
+            .expect("dir")
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".corrupt-"))
+            .count();
+        assert!(count <= MAX_CORRUPT_BACKUPS, "got {count} corrupt backups");
+        let _ = fs::remove_dir_all(dir);
     }
 }

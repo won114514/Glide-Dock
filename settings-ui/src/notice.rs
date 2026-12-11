@@ -43,7 +43,9 @@ pub(crate) fn create_notice_dialog(
             let _ = actions.send(SettingsCommand::CopyNoticeCommand);
         }
         "quit-dock" => {
-            let _ = actions.send(SettingsCommand::QuitDock);
+            // Transmit QuitDock synchronously before exiting: the async sender
+            // thread could be killed mid-send if the event loop quits immediately.
+            let _ = crate::ipc::send_command_blocking(SettingsCommand::QuitDock);
             let _ = slint::quit_event_loop();
         }
         _ => {}

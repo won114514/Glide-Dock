@@ -126,16 +126,15 @@ impl FontManageService {
     }
 
     pub(super) fn snapshot(&self) -> SettingsFontManageView {
-        let requires_uac = Self::check_requires_uac();
-        let mut guard = self.inner.lock_recover();
-        guard.view.requires_uac = requires_uac;
+        // requires_uac is refreshed at task boundaries by the worker; probing the
+        // install directory on every progress snapshot would write/delete a probe
+        // file on the UI thread many times per second during a download.
+        let guard = self.inner.lock_recover();
         guard.view.clone()
     }
 
     pub(super) fn take_updates(&self) -> (SettingsFontManageView, bool, Vec<String>) {
-        let requires_uac = Self::check_requires_uac();
         let mut guard = self.inner.lock_recover();
-        guard.view.requires_uac = requires_uac;
         let dirty = std::mem::take(&mut guard.catalog_dirty);
         let removed_ids = std::mem::take(&mut guard.removed_ids);
         (guard.view.clone(), dirty, removed_ids)

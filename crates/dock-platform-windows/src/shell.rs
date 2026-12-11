@@ -7,10 +7,12 @@ use dock_core::models::{
 };
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Security::{TOKEN_DUPLICATE, TOKEN_QUERY};
+use windows::Win32::Storage::FileSystem::GetDriveTypeW;
 use windows::Win32::System::Com::{
     CLSCTX_ALL, CLSCTX_INPROC_SERVER, CoCreateInstance, IPersistFile, STGM_READ,
 };
 use windows::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
+use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows::Win32::System::Threading::{
     CREATE_UNICODE_ENVIRONMENT, CreateProcessW, GetCurrentProcess, OpenProcessToken,
     PROCESS_INFORMATION, STARTF_USESHOWWINDOW, STARTUPINFOW,
@@ -156,37 +158,59 @@ struct ShortcutTarget {
 
 fn resolve_shortcut(path: &str) -> Option<ShortcutTarget> {
     unsafe {
-        let link: IShellLinkW = CoCreateInstance(
+        let link: IShellLinkW = match CoCreateInstance(
             &CLSID_SHELL_LINK,
             None::<&windows::core::IUnknown>,
             CLSCTX_INPROC_SERVER,
-        )
-        .ok()?;
-        let persist: IPersistFile = link.cast().ok()?;
+        ) {
+            Ok(link) => link,
+            Err(error) => {
+                tracing::debug!(%error, path, "shortcut COM creation failed");
+                return None;
+            }
+        };
+        let persist: IPersistFile = match link.cast() {
+            Ok(persist) => persist,
+            Err(error) => {
+                tracing::debug!(%error, path, "shortcut IPersistFile cast failed");
+                return None;
+            }
+        };
         let wide_path = wide(path);
-        persist
-            .Load(PCWSTR::from_raw(wide_path.as_ptr()), STGM_READ)
-            .ok()?;
+        if let Err(error) = persist.Load(PCWSTR::from_raw(wide_path.as_ptr()), STGM_READ) {
+            tracing::debug!(%error, path, "shortcut load failed");
+            return None;
+        }
 
         let mut buffer = [0u16; 1024];
-        let target = if link.GetPath(&mut buffer, std::ptr::null_mut(), 0).is_ok() {
-            from_wide(&buffer)
-        } else {
-            String::new()
+        let target = match link.GetPath(&mut buffer, std::ptr::null_mut(), 0) {
+            Ok(()) => from_wide(&buffer),
+            Err(error) => {
+                tracing::debug!(%error, path, "shortcut GetPath failed");
+                String::new()
+            }
         };
         let mut buffer = [0u16; 1024];
-        let arguments = if link.GetArguments(&mut buffer).is_ok() {
-            let text = from_wide(&buffer);
-            (!text.is_empty()).then_some(text)
-        } else {
-            None
+        let arguments = match link.GetArguments(&mut buffer) {
+            Ok(()) => {
+                let text = from_wide(&buffer);
+                (!text.is_empty()).then_some(text)
+            }
+            Err(error) => {
+                tracing::debug!(%error, path, "shortcut GetArguments failed");
+                None
+            }
         };
         let mut buffer = [0u16; 1024];
-        let working_directory = if link.GetWorkingDirectory(&mut buffer).is_ok() {
-            let text = from_wide(&buffer);
-            (!text.is_empty()).then_some(text)
-        } else {
-            None
+        let working_directory = match link.GetWorkingDirectory(&mut buffer) {
+            Ok(()) => {
+                let text = from_wide(&buffer);
+                (!text.is_empty()).then_some(text)
+            }
+            Err(error) => {
+                tracing::debug!(%error, path, "shortcut GetWorkingDirectory failed");
+                None
+            }
         };
 
         Some(ShortcutTarget {
@@ -526,17 +550,32 @@ pub fn reveal(item: &DockItem) -> std::result::Result<(), String> {
     if !parent.exists() {
         return Err(format!("路径不存在: {}", parent.display()));
     }
-    let parameters = format!("/select,\"{}\"", path.replace('"', ""));
+    if path.contains('"') {
+        return Err("路径包含非法字符".to_string());
+    }
+    // A trailing separator would escape the closing quote of `/select,"..."`.
+    let select_path = path.trim_end_matches(['\\', '/']);
+    let parameters = wide(&format!("/select,\"{select_path}\""));
     let operation = wide("open");
-    let explorer = wide("explorer.exe");
-    let parameters = wide(&parameters);
+    // Resolve explorer.exe from the system directory so a planted copy in the
+    // process CWD/PATH cannot be launched instead, and anchor the child's CWD.
+    let mut system_dir = [0u16; 260];
+    let len = unsafe { GetSystemDirectoryW(Some(&mut system_dir)) } as usize;
+    let (explorer, directory) = if len > 0 && len < system_dir.len() {
+        let dir = String::from_utf16_lossy(&system_dir[..len]);
+        (wide(&format!("{dir}\\explorer.exe")), Some(wide(&dir)))
+    } else {
+        (wide("explorer.exe"), None)
+    };
     let result = unsafe {
         ShellExecuteW(
             None,
             PCWSTR::from_raw(operation.as_ptr()),
             PCWSTR::from_raw(explorer.as_ptr()),
             PCWSTR::from_raw(parameters.as_ptr()),
-            PCWSTR::default(),
+            directory
+                .as_ref()
+                .map_or(PCWSTR::default(), |dir| PCWSTR::from_raw(dir.as_ptr())),
             SW_SHOWNORMAL,
         )
     };
@@ -583,6 +622,63 @@ pub fn open_path(path: &str) -> std::result::Result<(), String> {
     } else {
         Ok(())
     }
+}
+
+/// Whether filesystem metadata queries for `path` may stall on the network.
+///
+/// Uses only string inspection and `GetDriveTypeW`, which consults the mount
+/// manager without contacting any server, so this is safe on the UI thread.
+/// Unknown and disconnected drives are conservatively treated as remote.
+#[must_use]
+pub fn is_remote_path(path: &str) -> bool {
+    let path = path.trim();
+    // Win32 normalizes `/` to `\`, so `//server/share` and `//?/UNC/...` reach the
+    // network too; inspect a normalized form (only allocate when needed).
+    let normalized;
+    let path = if path.contains('/') {
+        normalized = path.replace('/', "\\");
+        normalized.as_str()
+    } else {
+        path
+    };
+    if let Some(rest) = path.strip_prefix("\\\\") {
+        if let Some(extended) = rest.strip_prefix("?\\") {
+            if extended
+                .get(..4)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("UNC\\"))
+            {
+                return true;
+            }
+            // `\\?\GLOBALROOT\...` bypasses Win32 path normalization and can name
+            // remote devices; treat it conservatively as remote.
+            if extended
+                .get(..11)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("GLOBALROOT\\"))
+            {
+                return true;
+            }
+            return drive_is_remote(extended);
+        }
+        // UNC shares and \\.\ device paths.
+        return true;
+    }
+    drive_is_remote(path)
+}
+
+fn drive_is_remote(path: &str) -> bool {
+    // Win32 drive-type codes (GetDriveTypeW); the `windows` crate does not
+    // export named constants for these.
+    const DRIVE_UNKNOWN: u32 = 0;
+    const DRIVE_NO_ROOT_DIR: u32 = 1;
+    const DRIVE_REMOTE: u32 = 4;
+    let bytes = path.as_bytes();
+    if bytes.len() < 2 || bytes[1] != b':' || !bytes[0].is_ascii_alphabetic() {
+        return false;
+    }
+    let root = format!("{}:\\", bytes[0] as char);
+    let wide_root = wide(&root);
+    let drive_type = unsafe { GetDriveTypeW(PCWSTR::from_raw(wide_root.as_ptr())) };
+    matches!(drive_type, DRIVE_UNKNOWN | DRIVE_NO_ROOT_DIR | DRIVE_REMOTE)
 }
 
 fn classify(path: &str) -> ItemKind {
@@ -718,6 +814,20 @@ pub fn expand_environment(input: &str) -> String {
 mod tests {
     use super::*;
     use crate::com::ComGuard;
+
+    #[test]
+    fn remote_path_detection() {
+        assert!(is_remote_path("\\\\server\\share\\app.exe"));
+        assert!(is_remote_path("\\\\?\\UNC\\server\\share\\app.exe"));
+        assert!(is_remote_path("  \\\\server\\share  "));
+        assert!(is_remote_path("//server/share/app.exe"));
+        assert!(is_remote_path("\\\\?\\GLOBALROOT\\Device\\Mup\\share"));
+        assert!(!is_remote_path("C:\\Windows\\notepad.exe"));
+        assert!(!is_remote_path("shell:AppsFolder\\SomeApp"));
+        assert!(!is_remote_path("relative\\path.exe"));
+        assert!(!is_remote_path("https://example.com/app.exe"));
+        assert!(!is_remote_path(""));
+    }
 
     #[test]
     fn environment_expansion_keeps_unknown_variables() {

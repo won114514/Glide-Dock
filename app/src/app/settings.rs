@@ -9,14 +9,15 @@ use dock_core::FontCatalogEntry;
 use dock_core::layout::Metrics;
 use dock_core::models::{Appearance, Behavior, DockFont, MonitorConfig, MotionConfig};
 use dock_core::settings_ipc::{
-    COPYDATA_UI_MAGIC, DockToUiEvent, HotkeyStatusView, NoticeKind, NoticeUpdate, SettingsCommand,
-    SettingsDiagnosticsView, SettingsFontManageView, SettingsUpdate, SettingsUpdateView,
-    SettingsValues, StartupChoice, UiBootstrap, UiLaunchMode, UpdateWindowUpdate,
+    COPYDATA_UI_MAGIC, DockToUiEvent, DockToUiEventFrame, HotkeyStatusView, NoticeKind,
+    NoticeUpdate, SettingsCommand, SettingsCommandFrame, SettingsDiagnosticsView,
+    SettingsFontManageView, SettingsUpdate, SettingsUpdateView, SettingsValues, StartupChoice,
+    UiBootstrap, UiLaunchMode, UpdateWindowUpdate,
 };
 use dock_platform_windows::{
     find_catalog_entry, fonts_dir_writable, fonts_root, is_builtin_admin_without_approval,
     is_elevated, is_window, load_font_catalog, open_path, prefers_light_theme, release_mouse,
-    send_copydata_from,
+    secure_random_hex, send_copydata_from,
     startup::{self, StartupMode, StartupState},
     window_process_id,
 };
@@ -33,7 +34,14 @@ pub(super) struct SettingsHost {
     /// The dock window, passed as the sender of every `WM_COPYDATA`.
     owner: HWND,
     pending_events: Vec<DockToUiEvent>,
+    /// Random token authenticating IPC frames to/from the spawned settings process.
+    session_token: String,
+    /// Last time an intermediate update-progress view was pushed (throttle anchor).
+    last_update_view_push: Option<Instant>,
 }
+
+/// Maximum queued events awaiting UI window registration before dropping oldest.
+const MAX_PENDING_EVENTS: usize = 64;
 
 /// Snapshot of Dock state passed when opening or spawning the settings UI.
 pub(super) struct SettingsUiContext<'a> {
@@ -98,7 +106,9 @@ pub(super) fn update_view_from_snapshot(snapshot: &UpdateSnapshot) -> SettingsUp
 
 impl SettingsHost {
     /// Whether a `WM_COPYDATA` sender belongs to the spawned settings process.
-    pub(super) fn accepts_sender(&self, sender: HWND) -> bool {
+    pub(super) fn accepts_sender(&mut self, sender: HWND) -> bool {
+        // Reap an exited child first so a recycled PID cannot match a stale child.
+        self.poll_child();
         let Some(sender_pid) = window_process_id(sender) else {
             return false;
         };
@@ -136,18 +146,35 @@ impl SettingsHost {
                 self.pending_events.clear();
                 return false;
             }
-            if let Ok(payload) = serde_json::to_vec(&event) {
-                if send_copydata_from(self.owner, hwnd, COPYDATA_UI_MAGIC, &payload).is_ok() {
+            let frame = DockToUiEventFrame {
+                token: self.session_token.clone(),
+                event,
+            };
+            match serde_json::to_vec(&frame) {
+                Ok(payload) => {
+                    if send_copydata_from(self.owner, hwnd, COPYDATA_UI_MAGIC, &payload).is_ok() {
+                        return true;
+                    }
+                    self.ui_hwnd = None;
+                    self.child = None;
+                    self.pending_events.clear();
+                    return false;
+                }
+                Err(_) => {
+                    self.queue_pending(frame.event);
                     return true;
                 }
-                self.ui_hwnd = None;
-                self.child = None;
-                self.pending_events.clear();
-                return false;
             }
         }
-        self.pending_events.push(event);
+        self.queue_pending(event);
         true
+    }
+
+    fn queue_pending(&mut self, event: DockToUiEvent) {
+        if self.pending_events.len() >= MAX_PENDING_EVENTS {
+            self.pending_events.remove(0);
+        }
+        self.pending_events.push(event);
     }
 
     fn spawn_helper(
@@ -168,6 +195,8 @@ impl SettingsHost {
                 executable: None,
             }
         });
+        let session_token = secure_random_hex(16)
+            .ok_or_else(|| std::io::Error::other("无法生成设置进程会话语令"))?;
         let boot = UiBootstrap {
             mode,
             dock_hwnd: ctx.owner.0 as isize,
@@ -181,6 +210,7 @@ impl SettingsHost {
             font_manage: ctx.font_manage.clone(),
             diagnostics_view: ctx.diagnostics_view.clone(),
             toggle_hotkey_status: ctx.toggle_hotkey_status.clone(),
+            session_token: session_token.clone(),
         };
         let payload = serde_json::to_vec(&boot).map_err(std::io::Error::other)?;
         let mut child = Command::new(&helper)
@@ -188,13 +218,23 @@ impl SettingsHost {
             .arg((ctx.owner.0 as isize).to_string())
             .stdin(Stdio::piped())
             .spawn()?;
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin.write_all(&payload)?;
-        }
+        let stdin = child.stdin.take();
         self.child = Some(child);
         self.owner = ctx.owner;
         self.ui_hwnd = None;
+        self.session_token = session_token;
         self.pending_events.clear();
+        if let Some(mut stdin) = stdin {
+            // Write the bootstrap off the UI thread: a slow child start (e.g. AV
+            // scanning glide-settings.exe) must not freeze the dock message loop.
+            // Dropping stdin afterwards signals EOF so a failed write cannot leave
+            // the child blocked waiting for a complete bootstrap.
+            std::thread::spawn(move || {
+                if let Err(error) = stdin.write_all(&payload) {
+                    tracing::warn!(%error, "failed to write settings bootstrap");
+                }
+            });
+        }
         Ok(())
     }
 
@@ -206,7 +246,11 @@ impl SettingsHost {
         self.ui_hwnd = Some(ui_hwnd);
         let queued = std::mem::take(&mut self.pending_events);
         for event in queued {
-            if let Ok(payload) = serde_json::to_vec(&event) {
+            let frame = DockToUiEventFrame {
+                token: self.session_token.clone(),
+                event,
+            };
+            if let Ok(payload) = serde_json::to_vec(&frame) {
                 let _ = send_copydata_from(self.owner, ui_hwnd, COPYDATA_UI_MAGIC, &payload);
             }
         }
@@ -329,12 +373,25 @@ impl SettingsHost {
 
     pub(super) fn update_update_view(&mut self, snapshot: &UpdateSnapshot) {
         self.poll_child();
-        if self.child.is_some() {
-            self.update(SettingsUpdate {
-                update_view: Some(update_view_from_snapshot(snapshot)),
-                ..Default::default()
-            });
+        if self.child.is_none() {
+            return;
         }
+        // Each download percent posts a worker message; pushing every one through
+        // a blocking SendMessageTimeout can stall the dock when the UI is busy.
+        // Throttle intermediate progress, but always push terminal states.
+        let terminal = !snapshot.downloading || snapshot.ready || !snapshot.error.is_empty();
+        let now = Instant::now();
+        if !terminal
+            && let Some(last) = self.last_update_view_push
+            && now.duration_since(last) < Duration::from_millis(200)
+        {
+            return;
+        }
+        self.last_update_view_push = Some(now);
+        self.update(SettingsUpdate {
+            update_view: Some(update_view_from_snapshot(snapshot)),
+            ..Default::default()
+        });
     }
 }
 
@@ -476,11 +533,17 @@ impl DockApp {
     }
 
     pub(super) fn on_settings_copydata(&mut self, bytes: &[u8]) {
-        let Ok(command) = serde_json::from_slice::<SettingsCommand>(bytes) else {
+        let Ok(frame) = serde_json::from_slice::<SettingsCommandFrame>(bytes) else {
             tracing::warn!("ignoring malformed settings IPC payload");
             return;
         };
-        match command {
+        // The sender HWND in wparam is attacker-controlled, so the PID check alone
+        // is spoofable; require the per-session token delivered over private stdin.
+        if frame.token.is_empty() || frame.token != self.settings.session_token {
+            tracing::warn!("ignoring settings IPC frame with invalid session token");
+            return;
+        }
+        match frame.command {
             SettingsCommand::RegisterUiWindow(raw_hwnd) => {
                 self.settings.register_ui_window(HWND(raw_hwnd as *mut _));
             }

@@ -17,7 +17,7 @@ use dock_platform_windows::{
     DockZPlacement, GlassBackdrop, HotkeyRegistration, IconCache, IconImage, IconService,
     MonitorMetrics, PlatformError, ResolveService, StoreAppService, TrayIcon, WindowTracker,
     WorkArea, accept_files, animations_enabled, is_foreground_fullscreen_on, is_low_integrity,
-    load_font_catalog, metrics_for_window, prefers_light_theme, release_mouse,
+    is_remote_path, load_font_catalog, metrics_for_window, prefers_light_theme, release_mouse,
     set_window_activatable, set_window_visible, windows_build,
 };
 use dock_render::icons::IconMap;
@@ -617,7 +617,9 @@ pub(super) fn compute_unresolved(config: &DockConfig) -> BTreeSet<u32> {
             item.kind != ItemKind::Separator
                 && item.kind != ItemKind::Widget
                 && item.launch_type != LaunchType::PackagedApp
-                && (item.target_path.trim().is_empty() || !Path::new(&item.target_path).exists())
+                && (item.target_path.trim().is_empty()
+                    || (!is_remote_path(&item.target_path)
+                        && !Path::new(&item.target_path).exists()))
         })
         .map(|item| item.id)
         .collect()

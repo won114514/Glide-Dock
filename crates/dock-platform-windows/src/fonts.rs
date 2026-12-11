@@ -428,13 +428,36 @@ pub fn resolve_font_files(entry: &FontCatalogEntry) -> Vec<PathBuf> {
 /// Resolves font file paths for `entry` relative to `root`.
 #[must_use]
 pub fn resolve_font_files_from(root: &Path, entry: &FontCatalogEntry) -> Vec<PathBuf> {
+    // Defense in depth: sidecar-derived entries bypass cloud-catalog normalize, so
+    // re-check the relative dir/files before joining them into a filesystem path.
+    if !safe_font_dir(&entry.dir) {
+        return Vec::new();
+    }
     let dir = root.join(&entry.dir);
     entry
         .files
         .iter()
+        .filter(|name| safe_font_file(name))
         .map(|name| dir.join(name))
         .filter(|path| path.is_file())
         .collect()
+}
+
+/// A single relative font directory component with no separators or traversal.
+fn safe_font_dir(dir: &str) -> bool {
+    !dir.is_empty()
+        && dir
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// A font binary filename (`.ttf` / `.otf`) with no path components.
+fn safe_font_file(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    (lower.ends_with(".ttf") || lower.ends_with(".otf"))
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.contains("..")
 }
 
 /// Looks up an installed catalog entry by normalized ID.

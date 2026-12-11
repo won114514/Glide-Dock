@@ -105,6 +105,9 @@ pub fn menu_layout(fonts: &dyn TextBackend, entries: &[MenuEntry], scale: f32) -
             MenuEntry::Separator => content_height += separator_height,
         }
     }
+    // Bound the bubble so a pathological label cannot request a giant pixmap;
+    // over-long text is ellipsized at draw time.
+    let text_width = text_width.min(360.0 * scale);
     let bubble_width =
         (bubble_pad_x * 2.0 + row_pad_left + icon_size + icon_gap + text_width + row_pad_right)
             .max(168.0 * scale);
@@ -154,10 +157,14 @@ pub(crate) fn render_menu_scene(
     let bubble = layout.bubble;
     let palette = scene.palette;
 
+    // Only true separators draw a divider line; disabled action rows are also
+    // non-clickable but must not be rendered as separators.
+    let is_separator =
+        |row: &MenuRow| matches!(scene.entries.get(row.entry), Some(MenuEntry::Separator));
     let separators: Vec<i32> = layout
         .rows
         .iter()
-        .filter(|row| !row.clickable)
+        .filter(|row| is_separator(row))
         .map(|row| row.rect.center().y.round() as i32)
         .collect();
     let backdrop_key = MenuBackdropKey {
@@ -172,7 +179,7 @@ pub(crate) fn render_menu_scene(
         .iter()
         .find(|cached| cached.key == backdrop_key)
     {
-        cached.pixmap.clone()
+        cached.pixmap.as_ref().clone()
     } else {
         let mut base = Pixmap::new(width, height)?;
         // Dual-pass soft shadow: wide ambient lift + tight contact shadow.
@@ -225,7 +232,7 @@ pub(crate) fn render_menu_scene(
             painter::color(palette.menu_border),
         );
         for row in &layout.rows {
-            if !row.clickable {
+            if is_separator(row) {
                 let y = row.rect.center().y;
                 painter::line(
                     &mut base,
@@ -241,7 +248,7 @@ pub(crate) fn render_menu_scene(
         }
         caches.menu_backdrops.push(MenuBackdropCache {
             key: backdrop_key,
-            pixmap: base.clone(),
+            pixmap: std::sync::Arc::new(base.clone()),
         });
         base
     };
@@ -365,7 +372,10 @@ pub(crate) fn render_menu_scene(
         let text_x = icon_box.right() + 9.0 * scale;
         let chevron_space = if *chevron { 16.0 * scale } else { 0.0 };
         let max_text = (row.rect.right() - 10.0 * scale - chevron_space - text_x).max(10.0);
-        let label = text.ellipsize(label, max_text, font_size, Weight::Regular);
+        let (label, _) =
+            caches
+                .layout
+                .get_or_measure(text, label, max_text, font_size, Weight::Regular);
         text.draw(
             &mut pixmap,
             &label,
@@ -419,5 +429,55 @@ fn glyph_for(icon: MenuIcon) -> MenuGlyph {
         MenuIcon::Lock => MenuGlyph::Lock,
         MenuIcon::Shield => MenuGlyph::Shield,
         MenuIcon::NewWindow => MenuGlyph::NewWindow,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cache::RenderCaches;
+    use crate::text_backend::NoText;
+    use dock_core::state::MenuAction;
+    use dock_core::theme::Palette;
+
+    fn center_pixel(entries: &[MenuEntry]) -> [u8; 4] {
+        let layout = menu_layout(&NoText, entries, 1.0);
+        let scene = MenuScene {
+            entries,
+            layout: &layout,
+            hovered: None,
+            pressed: None,
+            palette: Palette::dark(),
+        };
+        let mut caches = RenderCaches::default();
+        let frame = render_menu_scene(&NoText, &mut caches, &scene).expect("menu frame");
+        let center = layout.rows[0].rect.center();
+        let (cx, cy) = (center.x.round() as u32, center.y.round() as u32);
+        let offset = (cy as usize * frame.pixmap.width() as usize + cx as usize) * 4;
+        let data = frame.pixmap.data();
+        [
+            data[offset],
+            data[offset + 1],
+            data[offset + 2],
+            data[offset + 3],
+        ]
+    }
+
+    #[test]
+    fn disabled_action_is_not_rendered_as_a_separator() {
+        // Same label/icon/geometry; only the disabled flag differs. A disabled row
+        // must not paint a divider line through its center (the old bug keyed
+        // separator drawing on `!clickable`, which disabled rows also satisfy).
+        let disabled = [MenuEntry::disabled("已锁定", MenuIcon::Lock)];
+        let enabled = [MenuEntry::action(
+            "已锁定",
+            MenuAction::Noop,
+            MenuIcon::Lock,
+        )];
+        assert_eq!(
+            center_pixel(&disabled),
+            center_pixel(&enabled),
+            "disabled row center must match a normal row, not a separator line"
+        );
     }
 }

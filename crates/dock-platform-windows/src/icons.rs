@@ -5,12 +5,12 @@
 //! an `mpsc` channel plus a posted `WM_ICON_READY` message.
 
 use std::ffi::c_void;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, LPARAM, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
@@ -22,7 +22,9 @@ use windows::Win32::UI::Shell::{
     IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF, SIIGBF_BIGGERSIZEOK,
     SIIGBF_ICONONLY, SIIGBF_RESIZETOFIT,
 };
-use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
+use windows::Win32::UI::WindowsAndMessaging::{
+    DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, PostMessageW, TranslateMessage, WM_APP,
+};
 use windows::core::PCWSTR;
 
 use crate::com::ComGuard;
@@ -115,27 +117,37 @@ impl IconService {
                 let cache = cache_dir.map(IconCache::new);
                 let mut com: Option<ComGuard> = None;
                 let mut loaded_from_com = false;
+                let mut com_idle_since: Option<Instant> = None;
                 loop {
-                    let next = if loaded_from_com {
-                        match request_receiver.recv_timeout(Duration::from_secs(2)) {
-                            Ok(req) => Some(req),
+                    // An STA must pump messages or Shell callbacks dispatched to
+                    // this apartment can deadlock while we block on the channel.
+                    if com.is_some() {
+                        pump_sta_messages();
+                    }
+                    let request = if loaded_from_com {
+                        match request_receiver.recv_timeout(Duration::from_millis(50)) {
+                            Ok(req) => {
+                                com_idle_since = None;
+                                req
+                            }
                             Err(RecvTimeoutError::Timeout) => {
-                                unsafe {
-                                    CoFreeUnusedLibrariesEx(0, Some(0));
+                                let idle_start = *com_idle_since.get_or_insert_with(Instant::now);
+                                if idle_start.elapsed() >= Duration::from_secs(2) {
+                                    unsafe {
+                                        CoFreeUnusedLibrariesEx(0, Some(0));
+                                    }
+                                    loaded_from_com = false;
+                                    com_idle_since = None;
                                 }
-                                loaded_from_com = false;
                                 continue;
                             }
                             Err(RecvTimeoutError::Disconnected) => break,
                         }
                     } else {
                         match request_receiver.recv() {
-                            Ok(req) => Some(req),
+                            Ok(req) => req,
                             Err(_) => break,
                         }
-                    };
-                    let Some(request) = next else {
-                        continue;
                     };
                     if request.generation < worker_generation.load(Ordering::Acquire) {
                         continue;
@@ -143,6 +155,7 @@ impl IconService {
                     let (result, used_com) = process_request(&request, cache.as_ref(), &mut com);
                     if used_com {
                         loaded_from_com = true;
+                        com_idle_since = Some(Instant::now());
                     }
                     let _ = result_sender.send(result);
                     unsafe {
@@ -186,6 +199,18 @@ impl IconService {
     #[must_use]
     pub fn drain(&self) -> Vec<IconResult> {
         self.receiver.try_iter().collect()
+    }
+}
+
+/// Dispatches pending thread messages so Shell COM callbacks can run while the
+/// worker waits; a blocked STA apartment can otherwise deadlock the shell.
+fn pump_sta_messages() {
+    let mut msg = MSG::default();
+    unsafe {
+        while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
     }
 }
 
@@ -261,14 +286,21 @@ pub fn extract_icon(path: &str, size: u32) -> Result<IconImage> {
     }
     .map_err(|error| PlatformError::com(&error))?;
 
-    let flags = SIIGBF(SIIGBF_RESIZETOFIT.0 | SIIGBF_BIGGERSIZEOK.0);
+    let mut flags = SIIGBF_RESIZETOFIT.0 | SIIGBF_BIGGERSIZEOK.0;
+    // For directories the default GetImage may return a folder *thumbnail*
+    // rendered on an opaque black tile (and cache it), so force the
+    // transparent shell icon instead. Skip the stat for remote paths: a
+    // disconnected network drive would otherwise block this worker for seconds.
+    if !crate::shell::is_remote_path(path) && Path::new(path).is_dir() {
+        flags |= SIIGBF_ICONONLY.0;
+    }
     let hbitmap = unsafe {
         item.GetImage(
             SIZE {
                 cx: size as i32,
                 cy: size as i32,
             },
-            flags,
+            SIIGBF(flags),
         )
     }
     .map_err(|error| PlatformError::icon(&error))?;
@@ -532,142 +564,140 @@ mod tests {
     #[ignore]
     #[test]
     fn diag_folder_icon_pixels() {
-        use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
-        use windows::Win32::UI::Shell::{IPersistFile, IShellLinkW};
-
         let _com = ComGuard::sta();
-        let test_dir = crate::test_data_dir().join("diag_folder");
-        let empty_dir = test_dir.join("empty");
-        let nonempty_dir = test_dir.join("nonempty");
-        let nested_dir = test_dir.join("nested");
-        let _ = std::fs::create_dir_all(&empty_dir);
-        let _ = std::fs::create_dir_all(&nonempty_dir);
-        let _ = std::fs::create_dir_all(nested_dir.join("sub"));
-        let _ = std::fs::write(nonempty_dir.join("sample.txt"), b"hello");
-        // Write a tiny valid 1x1 PNG in nested_dir
-        let tiny_png = encode_straight_png(&[255, 0, 0, 255], 1, 1);
-        let _ = std::fs::write(nested_dir.join("img.png"), &tiny_png);
 
-        let lnk_path = test_dir.join("folder.lnk");
-        if let Ok(link) = unsafe {
-            CoCreateInstance::<_, IShellLinkW>(
-                &windows::Win32::UI::Shell::ShellLink,
-                None,
-                CLSCTX_INPROC_SERVER,
-            )
-        } {
-            let target_w = wide(nonempty_dir.to_string_lossy().as_ref());
-            let lnk_w = wide(lnk_path.to_string_lossy().as_ref());
-            unsafe {
-                let _ = link.SetPath(PCWSTR::from_raw(target_w.as_ptr()));
-                if let Ok(file) = link.cast::<IPersistFile>() {
-                    let _ = file.Save(PCWSTR::from_raw(lnk_w.as_ptr()), true);
+        // 1. Check packaged Store apps pixel parity between default and SIIGBF_ICONONLY
+        if let Ok(apps) = crate::store::scan_store_apps() {
+            let mut size_diffs = 0usize;
+            let mut pixel_diffs = 0usize;
+            for app in &apps {
+                let path = format!("shell:AppsFolder\\{}", app.aumid);
+                let wide_path = wide(&path);
+                let Ok(item) = (unsafe {
+                    SHCreateItemFromParsingName::<_, _, IShellItemImageFactory>(
+                        PCWSTR::from_raw(wide_path.as_ptr()),
+                        None::<&IBindCtx>,
+                    )
+                }) else {
+                    continue;
+                };
+                let Ok(hb_def) = (unsafe {
+                    item.GetImage(
+                        SIZE { cx: 128, cy: 128 },
+                        SIIGBF(SIIGBF_RESIZETOFIT.0 | SIIGBF_BIGGERSIZEOK.0),
+                    )
+                }) else {
+                    continue;
+                };
+                let Ok(hb_ico) = (unsafe {
+                    item.GetImage(
+                        SIZE { cx: 128, cy: 128 },
+                        SIIGBF(SIIGBF_RESIZETOFIT.0 | SIIGBF_BIGGERSIZEOK.0 | SIIGBF_ICONONLY.0),
+                    )
+                }) else {
+                    unsafe {
+                        let _ = DeleteObject(HGDIOBJ(hb_def.0));
+                    }
+                    eprintln!("STORE ICONONLY FAILED: {}", app.display_name);
+                    continue;
+                };
+                let img_def = hbitmap_to_image(hb_def).unwrap();
+                let img_ico = hbitmap_to_image(hb_ico).unwrap();
+                unsafe {
+                    let _ = DeleteObject(HGDIOBJ(hb_def.0));
+                    let _ = DeleteObject(HGDIOBJ(hb_ico.0));
                 }
-            }
-        }
-
-        let paths = [
-            "D:\\Project\\Glide-Dock".to_string(),
-            "D:\\Project".to_string(),
-            "D:\\Project\\fonts".to_string(),
-            "C:\\Windows".to_string(),
-            empty_dir.to_string_lossy().into_owned(),
-            nonempty_dir.to_string_lossy().into_owned(),
-            nested_dir.to_string_lossy().into_owned(),
-            lnk_path.to_string_lossy().into_owned(),
-        ];
-
-        for path in &paths {
-            for size in [64i32, 96, 128, 256] {
-                for icon_only in [false, true] {
-                    let wide_path = wide(path);
-                    let item: IShellItemImageFactory = match unsafe {
-                        SHCreateItemFromParsingName(
-                            PCWSTR::from_raw(wide_path.as_ptr()),
-                            None::<&IBindCtx>,
-                        )
-                    } {
-                        Ok(item) => item,
-                        Err(e) => {
-                            eprintln!("{path}: SHCreateItemFromParsingName ERR {e}");
-                            continue;
-                        }
-                    };
-                    let mut raw_flags = SIIGBF_RESIZETOFIT.0 | SIIGBF_BIGGERSIZEOK.0;
-                    if icon_only {
-                        raw_flags |= SIIGBF_ICONONLY.0;
-                    }
-                    let hbitmap = match unsafe {
-                        item.GetImage(SIZE { cx: size, cy: size }, SIIGBF(raw_flags))
-                    } {
-                        Ok(hb) => hb,
-                        Err(e) => {
-                            eprintln!("{path} size={size} icon_only={icon_only}: ERR {e}");
-                            continue;
-                        }
-                    };
-                    let mut bitmap = BITMAP::default();
-                    unsafe {
-                        GetObjectW(
-                            HGDIOBJ(hbitmap.0),
-                            std::mem::size_of::<BITMAP>() as i32,
-                            Some(&mut bitmap as *mut BITMAP as *mut c_void),
-                        );
-                    }
-                    let w = bitmap.bmWidth as u32;
-                    let h = bitmap.bmHeight as u32;
-                    let mut info = BITMAPINFO {
-                        bmiHeader: BITMAPINFOHEADER {
-                            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                            biWidth: w as i32,
-                            biHeight: -(h as i32),
-                            biPlanes: 1,
-                            biBitCount: 32,
-                            biCompression: 0,
-                            biSizeImage: w * h * 4,
-                            ..Default::default()
-                        },
-                        ..Default::default()
-                    };
-                    let mut buf = vec![0u8; (w * h * 4) as usize];
-                    let dc = unsafe { GetDC(None) };
-                    unsafe {
-                        GetDIBits(
-                            dc,
-                            hbitmap,
-                            0,
-                            h,
-                            Some(buf.as_mut_ptr().cast()),
-                            &mut info,
-                            DIB_RGB_COLORS,
-                        );
-                        let _ = ReleaseDC(None, dc);
-                        let _ = DeleteObject(HGDIOBJ(hbitmap.0));
-                    }
-                    let non_zero_alpha = buf.chunks_exact(4).filter(|p| p[3] != 0).count();
-                    let opaque_black = buf
-                        .chunks_exact(4)
-                        .filter(|p| p == &[0, 0, 0, 255])
-                        .count();
-                    let invalid_premul = buf
-                        .chunks_exact(4)
-                        .filter(|p| p[0] > p[3] || p[1] > p[3] || p[2] > p[3])
-                        .count();
-                    let zero_a_nonzero_rgb = buf
-                        .chunks_exact(4)
-                        .filter(|p| p[3] == 0 && (p[0] != 0 || p[1] != 0 || p[2] != 0))
-                        .count();
-                    let corner = &buf[0..4];
-                    let corner_br = &buf[buf.len() - 4..];
+                if (img_def.width, img_def.height) != (img_ico.width, img_ico.height) {
+                    size_diffs += 1;
                     eprintln!(
-                        "{path} size={size} icon_only={icon_only}: {w}x{h} bpp={} nz_a={non_zero_alpha}/{} op_blk={opaque_black} gt_a={invalid_premul} a0_rgb={zero_a_nonzero_rgb} tl={corner:?} br={corner_br:?}",
-                        bitmap.bmBitsPixel,
-                        w * h
+                        "STORE SIZE DIFF {}: def={}x{} ico={}x{}",
+                        app.display_name,
+                        img_def.width,
+                        img_def.height,
+                        img_ico.width,
+                        img_ico.height
+                    );
+                } else if img_def.rgba != img_ico.rgba {
+                    pixel_diffs += 1;
+                    let def_nza = img_def
+                        .rgba
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .filter(|p| p[3] != 0)
+                        .count();
+                    let ico_nza = img_ico
+                        .rgba
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .filter(|p| p[3] != 0)
+                        .count();
+                    eprintln!(
+                        "STORE PIXEL DIFF {}: {}x{} def_nza={def_nza} ico_nza={ico_nza}",
+                        app.display_name, img_def.width, img_def.height
                     );
                 }
             }
+            eprintln!(
+                "Checked {} store apps: size_diffs={size_diffs} pixel_diffs={pixel_diffs}",
+                apps.len()
+            );
         }
-        let _ = std::fs::remove_dir_all(&test_dir);
+
+        // 2. Check why assets paths failed earlier and check trailing backslash on folders
+        for path in [
+            "D:\\Project",
+            "D:\\Project\\",
+            "D:\\",
+            "C:\\Windows\\System32\\imageres.dll",
+            "D:\\Project\\Glide-Dock\\assets\\logo.png",
+        ] {
+            let wide_path = wide(path);
+            let res: windows::core::Result<IShellItemImageFactory> = unsafe {
+                SHCreateItemFromParsingName(PCWSTR::from_raw(wide_path.as_ptr()), None::<&IBindCtx>)
+            };
+            match res {
+                Ok(item) => {
+                    for (mode, extra) in [("default", 0), ("icon_only", SIIGBF_ICONONLY.0)] {
+                        let flags = SIIGBF(SIIGBF_RESIZETOFIT.0 | SIIGBF_BIGGERSIZEOK.0 | extra);
+                        if let Ok(hb) = unsafe { item.GetImage(SIZE { cx: 128, cy: 128 }, flags) } {
+                            let img = hbitmap_to_image(hb).unwrap();
+                            unsafe {
+                                let _ = DeleteObject(HGDIOBJ(hb.0));
+                            }
+                            let nz_a = img
+                                .rgba
+                                .as_chunks::<4>()
+                                .0
+                                .iter()
+                                .filter(|p| p[3] != 0)
+                                .count();
+                            let tl = &img.rgba[0..4];
+                            eprintln!(
+                                "{path} [{mode}]: {}x{} nz_a={nz_a}/{} tl={tl:?}",
+                                img.width,
+                                img.height,
+                                img.width * img.height
+                            );
+                        }
+                    }
+                }
+                Err(e) => eprintln!("{path}: ERR {e}"),
+            }
+        }
+
+        // 3. extract_icon must force ICONONLY for directories so folder icons
+        // stay transparent instead of rendering on an opaque black tile.
+        for path in ["D:\\Project\\", "D:\\Project"] {
+            let img = extract_icon(path, 128).unwrap();
+            let tl = &img.rgba[0..4];
+            eprintln!(
+                "extract_icon({path}): {}x{} tl={tl:?}",
+                img.width, img.height
+            );
+            assert_eq!(tl[3], 0, "corner of folder icon must be transparent");
+        }
     }
 
     #[test]

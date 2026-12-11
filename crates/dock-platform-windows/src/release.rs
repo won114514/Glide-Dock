@@ -92,8 +92,16 @@ impl ReleaseSource {
     }
 
     /// Direct download URL for asset `name` under `tag` in `repo`.
+    ///
+    /// Returns an empty string when `tag` or `name` contains characters that could
+    /// inject path/query segments into the allowed host; callers fail closed on an
+    /// empty URL rather than fetching a manipulated address.
     #[must_use]
     pub fn asset_url_for(self, repo: ReleaseRepo, tag: &str, name: &str) -> String {
+        if !is_safe_url_segment(tag) || !is_safe_url_segment(name) {
+            tracing::warn!(tag, name, "rejecting release asset URL with unsafe segment");
+            return String::new();
+        }
         match self {
             Self::Cnb => {
                 format!(
@@ -115,6 +123,17 @@ impl ReleaseSource {
     pub fn asset_url(self, tag: &str, name: &str) -> String {
         self.asset_url_for(APP_RELEASE_REPO, tag, name)
     }
+}
+
+/// A release tag or asset filename is restricted to URL-safe characters so it
+/// cannot smuggle additional path segments, queries, or credentials into the
+/// download URL. `..` is rejected to prevent path traversal.
+fn is_safe_url_segment(segment: &str) -> bool {
+    !segment.is_empty()
+        && !segment.contains("..")
+        && segment
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-' || b == b'_')
 }
 
 /// Normalized release attachment metadata decoded from CNB OpenAPI or GitHub REST payloads.
@@ -437,6 +456,29 @@ mod tests {
         assert_eq!(
             ReleaseSource::Github.asset_url_for(FONTS_RELEASE_REPO, "v1.0.0", "catalog.json"),
             "https://github.com/won114514/fonts/releases/download/v1.0.0/catalog.json"
+        );
+    }
+
+    #[test]
+    fn asset_url_rejects_unsafe_segments() {
+        for bad in ["../evil", "a/b", "x?y=1", "x#frag", "user@host", "a b", ""] {
+            assert!(
+                ReleaseSource::Github
+                    .asset_url_for(APP_RELEASE_REPO, bad, "ok.exe")
+                    .is_empty(),
+                "tag {bad:?} must be rejected"
+            );
+            assert!(
+                ReleaseSource::Cnb
+                    .asset_url_for(FONTS_RELEASE_REPO, "v1.0.0", bad)
+                    .is_empty(),
+                "name {bad:?} must be rejected"
+            );
+        }
+        assert!(
+            !ReleaseSource::Github
+                .asset_url_for(FONTS_RELEASE_REPO, "v1.0.0", "Glide-Dock-font-x.zip")
+                .is_empty()
         );
     }
 }

@@ -70,7 +70,12 @@ impl IconMap {
 
     /// Inserts an icon for an item id.
     pub fn insert(&mut self, item_id: u32, pixmap: Pixmap) {
-        if !self.icons.contains_key(&item_id) {
+        if self.icons.contains_key(&item_id) {
+            // Refresh eviction order so a recently updated icon is not evicted
+            // ahead of stale ones.
+            self.order.retain(|id| *id != item_id);
+            self.order.push_back(item_id);
+        } else {
             while self.icons.len() >= self.capacity {
                 let Some(oldest) = self.order.pop_front() else {
                     break;

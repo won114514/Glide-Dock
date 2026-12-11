@@ -64,7 +64,18 @@ impl TrayMenuView {
         unsafe {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, GetWindowLongPtrW(owner, GWLP_USERDATA));
         }
-        let surface = LayeredSurface::new(hwnd)?;
+        let surface = match LayeredSurface::new(hwnd) {
+            Ok(surface) => surface,
+            Err(error) => {
+                // Clear the borrowed userdata and destroy the HWND so a later
+                // broadcast message cannot dereference freed DockWindowState.
+                unsafe {
+                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                    let _ = DestroyWindow(hwnd);
+                }
+                return Err(error.into());
+            }
+        };
         Ok(Self {
             hwnd,
             surface,

@@ -9,8 +9,8 @@ use dock_core::models::{DockItem, ItemKind, LaunchType};
 use dock_core::theme::ResolvedTheme;
 use dock_platform_windows::{
     DockZPlacement, GlassBackdrop, GlassSpec, MonitorMetrics, cursor_position, foreground_window,
-    metrics_for_window, move_dock_and_glass, paths_match, place_dock, release_mouse,
-    restore_foreground_window, set_bounds, set_window_visible, trim_working_set,
+    is_remote_path, metrics_for_window, move_dock_and_glass, paths_match, place_dock,
+    release_mouse, restore_foreground_window, set_bounds, set_window_visible, trim_working_set,
     visible_window_paths,
 };
 use dock_render::{DockFrame, DockScene, DragVisual};
@@ -361,6 +361,24 @@ impl DockApp {
     }
 
     pub fn on_frame(&mut self) {
+        // Mirror the wndproc panic guard: a render/animation panic must not unwind
+        // through the message loop and kill the process (the guard would restart
+        // it until the budget is exhausted). Halt animation instead; input can
+        // still resume frames.
+        let outcome =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.on_frame_inner()));
+        if let Err(payload) = outcome {
+            let message = payload
+                .downcast_ref::<&str>()
+                .map(|text| (*text).to_string())
+                .or_else(|| payload.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "unknown panic".to_string());
+            tracing::error!(%message, "panic in frame loop; halting animation");
+            self.stop_frames();
+        }
+    }
+
+    fn on_frame_inner(&mut self) {
         if let Some(stats) = &mut self.frame_stats {
             stats.begin_frame();
         }
@@ -818,7 +836,12 @@ impl DockApp {
     fn dispatch_icon_requests(&mut self, requests: Vec<(u32, Vec<String>)>) -> bool {
         let mut loaded = false;
         for (item_id, paths) in requests {
-            if let Some(cache) = &self.icon_cache
+            // cache.load stats every candidate path; a disconnected network
+            // path can stall the message loop for seconds. Remote items go
+            // straight to the worker, which re-checks the cache off-thread.
+            let remote = paths.iter().any(|path| is_remote_path(path));
+            if !remote
+                && let Some(cache) = &self.icon_cache
                 && let Some(image) = cache.load(&paths, self.requested_icon_size)
                 && let Some(pixmap) = icon_to_pixmap(image)
             {
@@ -883,10 +906,9 @@ impl DockApp {
             && self.config.behavior.show_tooltips
             && !self.state.menu_open
         {
-            unsafe {
-                let _ = SetTimer(Some(self.hwnd), TIMER_TOOLTIP, TOOLTIP_DELAY_MS, None);
-            }
-            self.tooltip_timer = true;
+            let created =
+                unsafe { SetTimer(Some(self.hwnd), TIMER_TOOLTIP, TOOLTIP_DELAY_MS, None) };
+            self.tooltip_timer = created != 0;
         }
     }
 
@@ -906,10 +928,11 @@ impl DockApp {
         self.error_spring.spring.value = 0.0;
         self.error_spring.set_target(1.0);
         self.kill_timer(TIMER_ERROR);
-        unsafe {
-            let _ = SetTimer(Some(self.hwnd), TIMER_ERROR, ERROR_LIFETIME_MS, None);
+        let created = unsafe { SetTimer(Some(self.hwnd), TIMER_ERROR, ERROR_LIFETIME_MS, None) };
+        self.error_timer = created != 0;
+        if created == 0 {
+            tracing::warn!("error dismissal timer unavailable; bubble clears on next interaction");
         }
-        self.error_timer = true;
         self.animate();
     }
 

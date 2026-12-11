@@ -57,8 +57,8 @@ pub use preview::{
 };
 pub use resolver::{ResolveResult, ResolveService, WM_PATHS_RESOLVED};
 pub use shell::{
-    ResolvedEntry, expand_environment, launch, launch_as_admin, open_path, open_start_menu,
-    resolve, reveal,
+    ResolvedEntry, expand_environment, is_remote_path, launch, launch_as_admin, open_path,
+    open_start_menu, resolve, reveal,
 };
 pub use store::{StoreApp, StoreAppService, WM_APP_STORE_APPS, pick_store_app, scan_store_apps};
 pub use surface::LayeredSurface;
@@ -67,8 +67,8 @@ pub use system::{
     SingleInstanceOutcome, animations_enabled, focus_or_toggle_running_app, has_visible_window,
     has_window_overlapping_rect, is_admin_approval_mode_enabled, is_builtin_admin_without_approval,
     is_builtin_administrator, is_dock_occluded, is_elevated, is_foreground_fullscreen_on,
-    is_low_integrity, paths_match, prefers_light_theme, show_message, trim_working_set,
-    visible_window_paths, wait_for_desktop, windows_build,
+    is_low_integrity, paths_match, prefers_light_theme, secure_random_hex, show_message,
+    trim_working_set, visible_window_paths, wait_for_desktop, windows_build,
 };
 pub use text::{
     LocalFontMetadata, TextBitmap, TextRenderer, TextWeight, centered_baseline, inspect_font_file,

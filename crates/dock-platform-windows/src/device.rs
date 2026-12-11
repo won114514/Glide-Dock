@@ -18,7 +18,6 @@ use windows::Win32::System::SystemInformation::{
 };
 use windows::core::{BOOL, PWSTR};
 
-use crate::monitor::metrics_for_window;
 use crate::registry::Key;
 use crate::system::windows_build;
 
@@ -334,8 +333,6 @@ fn read_displays() -> Vec<DisplaySnapshot> {
         };
         let is_primary =
             unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() && (info.dwFlags & 1) != 0;
-        let m = metrics_for_window(windows::Win32::Foundation::HWND::default());
-        let _ = m;
         // Read exact monitor metrics via MonitorFromPoint center inside rcMonitor.
         let center = windows::Win32::Foundation::POINT {
             x: (info.rcMonitor.left + info.rcMonitor.right) / 2,

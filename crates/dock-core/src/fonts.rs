@@ -1,6 +1,6 @@
 //! Pure data metadata types for Glide-Dock's cloud and installed optional fonts.
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 /// Reserved font ID selecting the default Windows system font stack.
 pub const SYSTEM_FONT_ID: &str = "system";
@@ -12,7 +12,7 @@ pub const DEFAULT_BUNDLED_FONT_ID: &str = "noto-sans-sc";
 pub const FOLLOW_ZH_FONT_ID: &str = "follow-zh";
 
 /// Script coverage classification for a catalog font entry.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum FontLanguage {
     /// Chinese / CJK typeface (usually also covers basic Latin glyphs).
@@ -22,6 +22,19 @@ pub enum FontLanguage {
     En,
     /// Explicitly marketed for both Chinese and English UI usage.
     Both,
+}
+
+impl<'de> Deserialize<'de> for FontLanguage {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        crate::models::deserialize_str_or_default(deserializer, |value| {
+            Some(match value.trim().to_ascii_lowercase().as_str() {
+                "zh" => Self::Zh,
+                "en" => Self::En,
+                "both" => Self::Both,
+                _ => return None,
+            })
+        })
+    }
 }
 
 impl FontLanguage {
@@ -184,6 +197,10 @@ impl InstalledFontSidecar {
 
 impl CloudFontCatalog {
     /// Validates and normalizes every font entry inside a decoded cloud catalog.
+    ///
+    /// Identifiers and relative paths are checked here because this is the single
+    /// entry point for both freshly downloaded and disk-cached catalogs; a
+    /// tampered entry must not later be joined into a filesystem path.
     pub fn normalize(&mut self) -> Result<(), String> {
         if !matches!(self.version, 0..=2) {
             return Err(format!("不支持的字体目录版本：{}", self.version));
@@ -193,15 +210,69 @@ impl CloudFontCatalog {
         }
         for entry in &mut self.fonts {
             entry.id = normalize_font_id(&entry.id);
+            if !is_safe_font_id(&entry.id) {
+                return Err(format!("字体标识符无效：{}", entry.id));
+            }
+            if !is_safe_relative_dir(&entry.dir) {
+                return Err(format!("字体目录名无效：{}", entry.dir));
+            }
+            if entry.files.is_empty()
+                || entry
+                    .files
+                    .iter()
+                    .any(|name| !is_font_binary_filename(name))
+            {
+                return Err(format!("字体文件列表无效：{}", entry.id));
+            }
+            if !entry.sha256.is_empty() && !is_valid_sha256_hex(&entry.sha256) {
+                return Err(format!("字体校验和格式无效：{}", entry.id));
+            }
             entry.installed = false;
             entry.local = false;
             entry.total_bytes = 0;
             if entry.archive.is_empty() {
                 entry.archive = format!("Glide-Dock-font-{}.zip", entry.id);
+            } else if !is_safe_archive_name(&entry.archive) {
+                return Err(format!("字体压缩包名无效：{}", entry.archive));
             }
         }
         Ok(())
     }
+}
+
+/// A font identifier is lowercase kebab/snake case and never a path fragment.
+fn is_safe_font_id(id: &str) -> bool {
+    !id.is_empty()
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+}
+
+/// A single relative directory component with no separators or traversal.
+fn is_safe_relative_dir(dir: &str) -> bool {
+    !dir.is_empty()
+        && dir
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// A font binary filename (`.ttf` / `.otf`) with no path components.
+fn is_font_binary_filename(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    (lower.ends_with(".ttf") || lower.ends_with(".otf"))
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.contains("..")
+}
+
+/// A downloadable archive filename with no path components.
+fn is_safe_archive_name(name: &str) -> bool {
+    name.ends_with(".zip") && !name.contains('/') && !name.contains('\\') && !name.contains("..")
+}
+
+/// Whether `value` is a 64-character lowercase-or-uppercase hex SHA-256 digest.
+fn is_valid_sha256_hex(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 /// Formats a byte count into a compact human-readable label (for example `"8.2 MB"` or `"512 KB"`).
@@ -287,5 +358,87 @@ mod tests {
         assert_eq!(format_byte_size(512), "512 B");
         assert_eq!(format_byte_size(4096), "4 KB");
         assert_eq!(format_byte_size(8_600_000), "8.2 MB");
+    }
+
+    fn entry_with(dir: &str, files: Vec<String>, id: &str) -> CloudFontCatalog {
+        CloudFontCatalog {
+            version: 2,
+            tag: "v1.0.0".into(),
+            generated_at: String::new(),
+            fonts: vec![FontCatalogEntry {
+                id: id.into(),
+                name: "Test".into(),
+                family: "Test".into(),
+                language: FontLanguage::Zh,
+                dir: dir.into(),
+                files,
+                license: "OFL".into(),
+                bundled: false,
+                archive: String::new(),
+                archive_bytes: 0,
+                sha256: String::new(),
+                total_bytes: 0,
+                installed: false,
+                local: false,
+            }],
+        }
+    }
+
+    #[test]
+    fn normalize_rejects_path_traversal_in_dir_files_and_id() {
+        assert!(
+            entry_with("..\\evil", vec!["a.ttf".into()], "ok")
+                .normalize()
+                .is_err()
+        );
+        assert!(
+            entry_with("a/b", vec!["a.ttf".into()], "ok")
+                .normalize()
+                .is_err()
+        );
+        assert!(
+            entry_with("Ok", vec!["..\\evil.ttf".into()], "ok")
+                .normalize()
+                .is_err()
+        );
+        assert!(
+            entry_with("Ok", vec!["a.txt".into()], "ok")
+                .normalize()
+                .is_err()
+        );
+        assert!(entry_with("Ok", vec![], "ok").normalize().is_err());
+        assert!(
+            entry_with("Ok", vec!["a.ttf".into()], "../evil")
+                .normalize()
+                .is_err()
+        );
+        assert!(
+            entry_with("Ok", vec!["a.ttf".into()], "has space")
+                .normalize()
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn normalize_rejects_bad_checksum_and_archive() {
+        let mut cat = entry_with("Ok", vec!["a.ttf".into()], "ok");
+        cat.fonts[0].sha256 = "not-a-hash".into();
+        assert!(cat.normalize().is_err());
+
+        let mut cat = entry_with("Ok", vec!["a.ttf".into()], "ok");
+        cat.fonts[0].archive = "..\\evil.zip".into();
+        assert!(cat.normalize().is_err());
+    }
+
+    #[test]
+    fn normalize_accepts_mixed_case_dir_and_kebab_id() {
+        let mut cat = entry_with(
+            "SmileySans",
+            vec!["SmileySans-Oblique.ttf".into()],
+            "Smiley-Sans",
+        );
+        assert!(cat.normalize().is_ok());
+        assert_eq!(cat.fonts[0].id, "smiley-sans");
+        assert_eq!(cat.fonts[0].archive, "Glide-Dock-font-smiley-sans.zip");
     }
 }

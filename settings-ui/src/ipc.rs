@@ -5,7 +5,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use dock_core::LockRecover;
 use dock_core::settings_ipc::{
-    COPYDATA_UI_MAGIC, DockToUiEvent, MAX_COPYDATA_BYTES, SettingsCommand,
+    COPYDATA_UI_MAGIC, DockToUiEventFrame, MAX_COPYDATA_BYTES, SettingsCommand,
+    SettingsCommandFrame,
 };
 use dock_platform_windows::{
     copydata_payload, create_message_window, is_window, register_class, send_copydata_from,
@@ -23,10 +24,12 @@ const WATCH_DOCK_MS: u32 = 500;
 
 static IPC_OWNER_HWND: OnceLock<isize> = OnceLock::new();
 static IPC_CLOSE_PENDING: OnceLock<Arc<Mutex<Option<isize>>>> = OnceLock::new();
+static IPC_SESSION_TOKEN: OnceLock<String> = OnceLock::new();
 
-pub(crate) fn init_ipc_globals(dock_hwnd: isize) {
+pub(crate) fn init_ipc_globals(dock_hwnd: isize, session_token: String) {
     let _ = IPC_OWNER_HWND.set(dock_hwnd);
     let _ = IPC_CLOSE_PENDING.set(Arc::new(Mutex::new(None)));
+    let _ = IPC_SESSION_TOKEN.set(session_token);
 }
 
 pub(crate) fn close_ipc_window() {
@@ -42,6 +45,36 @@ pub(crate) fn close_ipc_window() {
             );
         }
     }
+}
+
+/// Sends one command synchronously from the IPC window, blocking until the Dock
+/// processes it (or times out). Used for terminal commands such as `QuitDock`
+/// where the process must not exit before the message is actually transmitted —
+/// the async coalescing sender thread could otherwise be killed mid-send.
+pub(crate) fn send_command_blocking(command: SettingsCommand) -> bool {
+    let Some(&dock_raw) = IPC_OWNER_HWND.get() else {
+        return false;
+    };
+    let Some(slot) = IPC_CLOSE_PENDING.get() else {
+        return false;
+    };
+    let Some(sender_raw) = *slot.lock_recover() else {
+        return false;
+    };
+    let frame = SettingsCommandFrame {
+        token: IPC_SESSION_TOKEN.get().cloned().unwrap_or_default(),
+        command,
+    };
+    let Ok(payload) = serde_json::to_vec(&frame) else {
+        return false;
+    };
+    send_copydata_from(
+        HWND(sender_raw as *mut _),
+        HWND(dock_raw as *mut _),
+        COPYDATA_UI_MAGIC,
+        &payload,
+    )
+    .is_ok()
 }
 
 pub(crate) fn spawn_ipc_threads(dock_hwnd: isize) -> Sender<SettingsCommand> {
@@ -80,7 +113,11 @@ fn run_command_sender(
         };
         let (command, next) = coalesce_apply(command, || cmd_rx.try_recv().ok());
         carried = next;
-        let Ok(payload) = serde_json::to_vec(&command) else {
+        let frame = SettingsCommandFrame {
+            token: IPC_SESSION_TOKEN.get().cloned().unwrap_or_default(),
+            command,
+        };
+        let Ok(payload) = serde_json::to_vec(&frame) else {
             continue;
         };
         let _ = send_copydata_from(sender, target, COPYDATA_UI_MAGIC, &payload);
@@ -125,9 +162,13 @@ unsafe extern "system" fn ipc_wndproc(
             if from_dock
                 && let Some(bytes) =
                     unsafe { copydata_payload(lparam, COPYDATA_UI_MAGIC, MAX_COPYDATA_BYTES) }
-                && let Ok(event) = serde_json::from_slice::<DockToUiEvent>(&bytes)
+                && let Ok(frame) = serde_json::from_slice::<DockToUiEventFrame>(&bytes)
+                && IPC_SESSION_TOKEN
+                    .get()
+                    .is_some_and(|token| !token.is_empty() && frame.token == *token)
             {
-                let _ = slint::invoke_from_event_loop(move || crate::handle_dock_event(event));
+                let _ =
+                    slint::invoke_from_event_loop(move || crate::handle_dock_event(frame.event));
                 return LRESULT(1);
             }
             LRESULT(0)

@@ -202,7 +202,15 @@ pub struct StartupState {
 /// Queries current-user registrations without changing them.
 pub fn query(config_directory: &Path) -> io::Result<StartupState> {
     let preferred = read_preference(config_directory);
-    let task = task_query()?;
+    // A disabled/unavailable Task Scheduler service must not hide the Run-key
+    // registration; degrade to "no task" and keep reading the Run value.
+    let task = match task_query() {
+        Ok(task) => task,
+        Err(error) => {
+            tracing::warn!(%error, "Task Scheduler query failed; reading Run registration only");
+            None
+        }
+    };
     let run = Key::open(
         HKEY_CURRENT_USER,
         RUN_PATH,
@@ -306,11 +314,30 @@ pub fn remove_for_install_with_elevation(
     let state = query(config_directory)?;
     if state
         .executable
-        .is_some_and(|path| path.starts_with(install_directory))
+        .is_some_and(|path| is_at_or_below(&path, install_directory))
     {
         disable_with_elevation(elevate)?;
     }
     Ok(())
+}
+
+/// Case-insensitive component-wise ancestry test (Windows paths are case-folded;
+/// the task path is canonicalized while `InstallLocation` keeps user casing).
+fn is_at_or_below(path: &Path, ancestor: &Path) -> bool {
+    let mut components = path.components();
+    for expected in ancestor.components() {
+        let Some(actual) = components.next() else {
+            return false;
+        };
+        if !actual
+            .as_os_str()
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&expected.as_os_str().to_string_lossy())
+        {
+            return false;
+        }
+    }
+    true
 }
 
 #[derive(Debug, Clone)]
@@ -531,7 +558,14 @@ fn strip_verbatim_prefix(path: &Path) -> PathBuf {
     if let Some(unc) = text.strip_prefix(r"\\?\UNC\") {
         PathBuf::from(format!(r"\\{unc}"))
     } else if let Some(local) = text.strip_prefix(r"\\?\") {
-        PathBuf::from(local)
+        // Only drive-letter paths survive losing the verbatim prefix; Volume{GUID}
+        // and other device paths must keep it to remain valid.
+        let bytes = local.as_bytes();
+        if bytes.first().is_some_and(u8::is_ascii_alphabetic) && bytes.get(1) == Some(&b':') {
+            PathBuf::from(local)
+        } else {
+            path.to_path_buf()
+        }
     } else {
         path.to_path_buf()
     }
@@ -586,17 +620,13 @@ fn write_preference(directory: &Path, mode: StartupMode) -> io::Result<()> {
     let target = directory.join("startup-mode.txt");
     let temporary = directory.join("startup-mode.txt.tmp");
     fs::write(&temporary, value)?;
-    match fs::rename(&temporary, &target) {
-        Ok(()) => Ok(()),
-        Err(error) if target.exists() => {
-            fs::remove_file(&target)?;
-            fs::rename(&temporary, &target).map_err(|_| error)
-        }
-        Err(error) => {
-            let _ = fs::remove_file(temporary);
-            Err(error)
-        }
+    // Windows rename replaces an existing target atomically; deleting the target
+    // first would lose the preference if the second rename also failed.
+    if let Err(error) = fs::rename(&temporary, &target) {
+        let _ = fs::remove_file(&temporary);
+        return Err(error);
     }
+    Ok(())
 }
 
 fn section_text(xml: &str, section: &str, tag: &str) -> Option<String> {
@@ -620,11 +650,12 @@ fn tag_text(xml: &str, tag: &str) -> Option<String> {
     let end = start + xml[start..].find(&format!("</{tag}>"))?;
     Some(
         xml[start..end]
-            .replace("&amp;", "&")
             .replace("&lt;", "<")
             .replace("&gt;", ">")
             .replace("&quot;", "\"")
-            .replace("&apos;", "'"),
+            .replace("&apos;", "'")
+            // Decode `&amp;` last so a literal `&amp;lt;` becomes `&lt;`, not `<`.
+            .replace("&amp;", "&"),
     )
 }
 
@@ -648,27 +679,7 @@ fn same_path(left: &Path, right: &Path) -> bool {
 }
 
 fn windows_quote(argument: &str) -> String {
-    let mut quoted = String::with_capacity(argument.len() + 2);
-    quoted.push('"');
-    let mut slashes = 0;
-    for character in argument.chars() {
-        match character {
-            '\\' => slashes += 1,
-            '"' => {
-                quoted.extend(std::iter::repeat_n('\\', slashes * 2 + 1));
-                quoted.push('"');
-                slashes = 0;
-            }
-            _ => {
-                quoted.extend(std::iter::repeat_n('\\', slashes));
-                slashes = 0;
-                quoted.push(character);
-            }
-        }
-    }
-    quoted.extend(std::iter::repeat_n('\\', slashes * 2));
-    quoted.push('"');
-    quoted
+    crate::process::quote_argument(argument)
 }
 
 #[cfg(test)]

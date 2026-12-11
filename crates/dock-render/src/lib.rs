@@ -22,9 +22,24 @@ pub use scene::{DockScene, DragVisual, StartMenuStyle};
 pub use text_backend::{NoText, TextBackend, Weight};
 
 use dock_core::state::MenuEntry;
-use tiny_skia::{Color, FilterQuality, Pixmap, PixmapPaint};
+use tiny_skia::{BlendMode, Color, FilterQuality, Pixmap, PixmapPaint, Transform};
 
 use crate::cache::RenderCaches;
+
+/// Largest single frame edge accepted before refusing to allocate.
+const MAX_FRAME_EDGE: u32 = 16_384;
+/// Largest total frame pixel count (64 MiB of RGBA) accepted before refusing.
+const MAX_FRAME_PIXELS: u64 = 16_777_216;
+
+/// Guards against absurd frame dimensions aborting the process inside the
+/// allocator: a pathological item count must degrade to "no frame", not crash.
+fn frame_allocatable(width: u32, height: u32) -> bool {
+    width > 0
+        && height > 0
+        && width <= MAX_FRAME_EDGE
+        && height <= MAX_FRAME_EDGE
+        && u64::from(width) * u64::from(height) <= MAX_FRAME_PIXELS
+}
 
 /// The Glide-Dock renderer. Owns the active text backend and render caches.
 pub struct Renderer {
@@ -86,12 +101,20 @@ impl Renderer {
     /// Builds the ordered draw commands and the input geometry once per frame.
     #[must_use]
     pub fn prepare_frame(&mut self, scene: &DockScene<'_>) -> DockFrame {
+        // Placeholders for every entry are live during async icon load; size the
+        // raster cache to the working set so it cannot evict itself mid-frame.
+        self.caches
+            .raster
+            .set_capacity(scene.config.items.len().saturating_mul(2));
         scene::prepare_dock_frame(&*self.text, &mut self.caches, self.start_style, scene)
     }
 
     /// Executes the prepared frame with tiny-skia into a fresh pixmap.
     #[must_use]
     pub fn render_frame(&mut self, frame: &DockFrame) -> Option<Pixmap> {
+        if !frame_allocatable(frame.width, frame.height) {
+            return None;
+        }
         let mut pixmap = Pixmap::new(frame.width, frame.height)?;
         self.render_frame_into(frame, &mut pixmap);
         Some(pixmap)
@@ -101,6 +124,9 @@ impl Renderer {
     /// when dimensions are unchanged.
     #[must_use]
     pub fn render_frame_reusing(&mut self, frame: &DockFrame) -> Option<&Pixmap> {
+        if !frame_allocatable(frame.width, frame.height) {
+            return None;
+        }
         let reuse = self
             .canvas
             .as_ref()
@@ -182,7 +208,43 @@ impl Renderer {
                     blur,
                     offset,
                     color,
-                } => painter::shadow(pixmap, rect, radius, blur, offset, color),
+                } => {
+                    let key = crate::cache::ShadowKey::new(
+                        pixmap.width(),
+                        pixmap.height(),
+                        rect,
+                        radius,
+                        blur,
+                        offset,
+                        color,
+                    );
+                    let cached = self.caches.shadows.get_or_render(key, || {
+                        crate::shadow::shadow_layer_cropped(
+                            pixmap.width(),
+                            pixmap.height(),
+                            rect,
+                            radius,
+                            blur,
+                            offset,
+                            color,
+                        )
+                    });
+                    if let Some(cropped) = cached {
+                        let paint = PixmapPaint {
+                            opacity: 1.0,
+                            blend_mode: BlendMode::SourceOver,
+                            quality: FilterQuality::Nearest,
+                        };
+                        pixmap.draw_pixmap(
+                            cropped.x,
+                            cropped.y,
+                            cropped.pixmap.as_ref(),
+                            &paint,
+                            Transform::identity(),
+                            None,
+                        );
+                    }
+                }
                 DrawCommand::Bitmap {
                     ref pixels,
                     transform,

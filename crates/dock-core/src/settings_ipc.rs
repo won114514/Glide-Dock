@@ -155,6 +155,7 @@ pub enum UiLaunchMode {
 
 /// Normalized editable settings slice shared between Dock and Settings UI.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct SettingsValues {
     /// Appearance configuration.
     pub appearance: Appearance,
@@ -432,6 +433,33 @@ pub struct UiBootstrap {
     /// Initial status of the global summon hotkey registration.
     #[serde(default)]
     pub toggle_hotkey_status: HotkeyStatusView,
+    /// Random per-session token authenticating subsequent `WM_COPYDATA` frames.
+    ///
+    /// Delivered only over the private stdin pipe; every command/event frame must
+    /// echo it so a foreign local process cannot impersonate either peer just by
+    /// naming a valid HWND in `wparam`.
+    #[serde(default)]
+    pub session_token: String,
+}
+
+/// Authenticating envelope for `glide-settings.exe` -> `glide-dock.exe` frames.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SettingsCommandFrame {
+    /// Session token issued in [`UiBootstrap`]; empty frames are rejected.
+    #[serde(default)]
+    pub token: String,
+    /// The command payload.
+    pub command: SettingsCommand,
+}
+
+/// Authenticating envelope for `glide-dock.exe` -> `glide-settings.exe` frames.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DockToUiEventFrame {
+    /// Session token issued in [`UiBootstrap`]; empty frames are rejected.
+    #[serde(default)]
+    pub token: String,
+    /// The event payload.
+    pub event: DockToUiEvent,
 }
 
 /// Messages sent from `glide-settings.exe` -> `glide-dock.exe` via `WM_COPYDATA`.
@@ -615,5 +643,46 @@ mod tests {
             }
             other => panic!("unexpected event: {other:?}"),
         }
+    }
+
+    #[test]
+    fn command_and_event_frames_roundtrip_with_token() {
+        let frame = SettingsCommandFrame {
+            token: "abc123".into(),
+            command: SettingsCommand::SetStartup {
+                enabled: true,
+                mode: StartupChoice::Run,
+            },
+        };
+        let decoded: SettingsCommandFrame =
+            serde_json::from_slice(&serde_json::to_vec(&frame).unwrap()).unwrap();
+        assert_eq!(decoded.token, "abc123");
+        assert!(matches!(
+            decoded.command,
+            SettingsCommand::SetStartup {
+                enabled: true,
+                mode: StartupChoice::Run
+            }
+        ));
+
+        let event = DockToUiEventFrame {
+            token: "abc123".into(),
+            event: DockToUiEvent::CloseUi,
+        };
+        let decoded: DockToUiEventFrame =
+            serde_json::from_slice(&serde_json::to_vec(&event).unwrap()).unwrap();
+        assert_eq!(decoded.token, "abc123");
+        assert!(matches!(decoded.event, DockToUiEvent::CloseUi));
+    }
+
+    #[test]
+    fn settings_values_and_bootstrap_token_default_when_missing() {
+        let values: SettingsValues = serde_json::from_str("{}").unwrap();
+        assert_eq!(values, SettingsValues::default());
+
+        let frame: SettingsCommandFrame =
+            serde_json::from_str(r#"{ "command": "Reload" }"#).unwrap();
+        assert!(frame.token.is_empty());
+        assert!(matches!(frame.command, SettingsCommand::Reload));
     }
 }

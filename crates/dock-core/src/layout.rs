@@ -203,20 +203,28 @@ impl DockGeometry {
     /// Computes geometry with a narrow slot and tighter gaps around separators.
     #[must_use]
     pub fn with_items(items: &[DockItem], metrics: &Metrics) -> Self {
-        let widths: Vec<f32> = items
+        let kinds: Vec<ItemKind> = items.iter().map(|item| item.kind).collect();
+        Self::with_kinds(&kinds, metrics)
+    }
+
+    /// Computes geometry from entry kinds alone, avoiding clones of the full
+    /// items on per-frame drag-preview paths.
+    #[must_use]
+    pub fn with_kinds(kinds: &[ItemKind], metrics: &Metrics) -> Self {
+        let widths: Vec<f32> = kinds
             .iter()
-            .map(|item| {
-                if item.kind == ItemKind::Separator {
+            .map(|kind| {
+                if *kind == ItemKind::Separator {
                     metrics.separator_width
                 } else {
                     metrics.icon
                 }
             })
             .collect();
-        let gaps = items
+        let gaps = kinds
             .windows(2)
             .map(|pair| {
-                if pair.iter().any(|item| item.kind == ItemKind::Separator) {
+                if pair.contains(&ItemKind::Separator) {
                     metrics.separator_gap
                 } else {
                     metrics.gap
@@ -597,14 +605,14 @@ pub fn drag_preview_slot_centers(
         let mut orig_indices = Vec::with_capacity(items.len() - 1);
         for (index, item) in items.iter().enumerate() {
             if index != from {
-                remaining.push(item.clone());
+                remaining.push(item.kind);
                 orig_indices.push(index);
             }
         }
         if remaining.is_empty() {
             return (targets, None);
         }
-        let preview = DockGeometry::with_items(&remaining, metrics);
+        let preview = DockGeometry::with_kinds(&remaining, metrics);
         let shift = geometry.dock_base.center().x - preview.dock_base.center().x;
         for (preview_idx, orig_idx) in orig_indices.into_iter().enumerate() {
             if let Some(&center) = preview.slot_centers_slice().get(preview_idx) {
@@ -625,20 +633,20 @@ pub fn drag_preview_slot_centers(
             continue;
         }
         if logical == to && !inserted {
-            reordered.push(items[from].clone());
+            reordered.push(items[from].kind);
             orig_for_preview.push(from);
             inserted = true;
         }
-        reordered.push(item.clone());
+        reordered.push(item.kind);
         orig_for_preview.push(index);
         logical += 1;
     }
     if !inserted {
-        reordered.push(items[from].clone());
+        reordered.push(items[from].kind);
         orig_for_preview.push(from);
     }
 
-    let preview = DockGeometry::with_items(&reordered, metrics);
+    let preview = DockGeometry::with_kinds(&reordered, metrics);
     let shift = geometry.dock_base.center().x - preview.dock_base.center().x;
     for (preview_idx, orig_idx) in orig_for_preview.into_iter().enumerate() {
         if let Some(&center) = preview.slot_centers_slice().get(preview_idx) {

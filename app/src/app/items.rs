@@ -8,8 +8,8 @@ use dock_core::events::DockCommand;
 use dock_core::models::{DockItem, ItemKind, LaunchType};
 use dock_platform_windows::{
     ResolvedEntry, RunningWindowAction, WindowTracker, cursor_position,
-    focus_or_toggle_running_app, load_font_catalog, open_path, open_start_menu, pick_store_app,
-    release_mouse, reveal, trim_working_set,
+    focus_or_toggle_running_app, is_remote_path, load_font_catalog, open_path, open_start_menu,
+    pick_store_app, release_mouse, reveal, trim_working_set,
 };
 use dock_render::icons::IconMap;
 use windows::Win32::UI::WindowsAndMessaging::{KillTimer, SetTimer};
@@ -149,17 +149,21 @@ impl DockApp {
             if resolved.target_path.trim().is_empty() {
                 continue;
             }
-            if self
-                .config
-                .items
-                .iter()
-                .any(|item| item.target_path.eq_ignore_ascii_case(&resolved.target_path))
+            let mut item = resolved.into_item(0);
+            if let Some(key) = item.dedup_key()
+                && self
+                    .config
+                    .items
+                    .iter()
+                    .any(|existing| existing.dedup_key().as_deref() == Some(key.as_str()))
             {
                 continue;
             }
             let id = self.config.allocate_id();
-            let item = resolved.into_item(id);
-            if item.launch_type != LaunchType::PackagedApp && !Path::new(&item.target_path).exists()
+            item.id = id;
+            if item.launch_type != LaunchType::PackagedApp
+                && !is_remote_path(&item.target_path)
+                && !Path::new(&item.target_path).exists()
             {
                 self.state.unresolved.insert(id);
             }
@@ -203,39 +207,7 @@ impl DockApp {
     }
 
     fn move_item(&mut self, from: usize, to: usize) {
-        let length = self.config.items.len();
-        if from >= length || length == 0 {
-            return;
-        }
-        let hovered_id = self
-            .state
-            .hovered
-            .and_then(|index| self.config.items.get(index).map(|item| item.id));
-        let to = to.min(length - 1);
-        if from == to {
-            return;
-        }
-        let old_items = self.config.items.clone();
-        let old_geometry = self.geometry.clone();
-        let moved_id = old_items.get(from).map(|item| item.id).unwrap_or(0);
-        let item = self.config.items.remove(from);
-        self.config.items.insert(to, item);
-
-        self.state.hovered =
-            hovered_id.and_then(|id| self.config.items.iter().position(|item| item.id == id));
-        self.relayout_window(self.window_visible);
-        self.motion.commit_drag_reorder(
-            &old_items,
-            &self.config.items,
-            &old_geometry,
-            &self.geometry,
-            moved_id,
-            None,
-        );
-        self.motion
-            .set_pointer(self.now(), self.state.cursor, self.state.hovered);
-        self.mark_dirty();
-        self.animate();
+        self.move_item_with_motion(from, to, None);
     }
 
     pub(super) fn move_item_with_motion(
@@ -410,11 +382,17 @@ impl DockApp {
             }
             return;
         }
-        unsafe {
+        let created = unsafe {
             let _ = KillTimer(Some(self.hwnd), TIMER_SAVE);
-            let _ = SetTimer(Some(self.hwnd), TIMER_SAVE, SAVE_DEBOUNCE_MS, None);
+            SetTimer(Some(self.hwnd), TIMER_SAVE, SAVE_DEBOUNCE_MS, None)
+        };
+        self.save_timer = created != 0;
+        if created == 0 {
+            // Timer resources exhausted: persist now rather than losing the edit
+            // behind a debounce timer that will never fire.
+            tracing::warn!("save timer unavailable; saving immediately");
+            self.save_now();
         }
-        self.save_timer = true;
     }
 
     pub(super) fn save_now(&mut self) {

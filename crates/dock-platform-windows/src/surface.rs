@@ -76,6 +76,10 @@ impl LayeredSurface {
         }
         self.release_bitmap();
 
+        let size_image = width
+            .checked_mul(height)
+            .and_then(|pixels| pixels.checked_mul(4))
+            .ok_or_else(|| PlatformError::Window("DIB dimensions overflow".into()))?;
         let info = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
@@ -84,7 +88,7 @@ impl LayeredSurface {
                 biPlanes: 1,
                 biBitCount: 32,
                 biCompression: 0, // BI_RGB
-                biSizeImage: width * height * 4,
+                biSizeImage: size_image,
                 biXPelsPerMeter: 0,
                 biYPelsPerMeter: 0,
                 biClrUsed: 0,

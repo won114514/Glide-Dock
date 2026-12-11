@@ -52,6 +52,11 @@ pub fn run_elevated(exe: &Path, arguments: &str) -> windows::core::Result<u32> {
         ShellExecuteExW(&mut info)?;
     }
     let process = OwnedHandle(info.hProcess);
+    if process.0.is_invalid() {
+        return Err(windows::core::Error::from_hresult(
+            windows::core::HRESULT::from_win32(windows::Win32::Foundation::ERROR_INVALID_HANDLE.0),
+        ));
+    }
     if unsafe { WaitForSingleObject(process.0, INFINITE) } != WAIT_OBJECT_0 {
         return Err(windows::core::Error::from_thread());
     }

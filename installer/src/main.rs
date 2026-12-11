@@ -13,6 +13,7 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -635,7 +636,7 @@ fn run_from_temporary_copy(args: &[String]) -> io::Result<()> {
     Ok(())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn setup_info(session: State<'_, Session>) -> Result<SetupInfo, String> {
     let existing = session.existing.clone();
     #[cfg(not(glide_uninstaller))]
@@ -882,7 +883,7 @@ fn launch_installed_app(session: State<'_, Session>) -> Result<(), String> {
 }
 
 #[cfg(not(glide_uninstaller))]
-#[tauri::command]
+#[tauri::command(async)]
 fn start_install(
     session: State<'_, Session>,
     update: bool,
@@ -1025,11 +1026,20 @@ fn start_operation_with(
     )
     .map_err(|error| format!("无法准备安装状态：{error}"))?;
     let result = if elevated {
+        // Share the wizard's status directory with the elevated worker: under
+        // cross-account UAC the worker runs as a different user whose %TEMP%
+        // differs, so without this the wizard would poll forever at 1%. Quote it
+        // because the path may contain spaces and args are joined verbatim.
+        let status_dir =
+            dock_platform_windows::process::quote_argument(&status_dir().to_string_lossy());
         request
             .worker_payload()
             .map_err(|error| (error, false))
             .and_then(|(operation, payload)| {
-                spawn_elevated(&executable, &[WORKER_FLAG, operation, &token, &payload])
+                spawn_elevated(
+                    &executable,
+                    &[WORKER_FLAG, operation, &token, &payload, &status_dir],
+                )
             })
     } else {
         execute_local(request, token.clone()).map_err(|error| (error, false))
@@ -1079,6 +1089,10 @@ impl OperationRequest {
     }
 }
 
+/// A running operation whose status file has not been updated for this long is
+/// treated as a dead/hung worker so the wizard stops polling forever.
+const OPERATION_WATCHDOG_SECS: u64 = 120;
+
 #[tauri::command]
 fn operation_status(token: String, session: State<'_, Session>) -> Result<OperationStatus, String> {
     let active = session
@@ -1088,9 +1102,30 @@ fn operation_status(token: String, session: State<'_, Session>) -> Result<Operat
     if active.as_deref() != Some(&token) {
         return Err("安装操作已过期。".into());
     }
-    let text = fs::read_to_string(status_path(&token))
-        .map_err(|error| format!("读取安装进度失败：{error}"))?;
-    serde_json::from_str(&text).map_err(|error| format!("安装进度格式无效：{error}"))
+    let path = status_path(&token);
+    let text = fs::read_to_string(&path).map_err(|error| format!("读取安装进度失败：{error}"))?;
+    let status: OperationStatus =
+        serde_json::from_str(&text).map_err(|error| format!("安装进度格式无效：{error}"))?;
+    if status.phase == "running" {
+        let stale = fs::metadata(&path)
+            .and_then(|meta| meta.modified())
+            .ok()
+            .and_then(|modified| modified.elapsed().ok())
+            .is_some_and(|elapsed| {
+                elapsed > std::time::Duration::from_secs(OPERATION_WATCHDOG_SECS)
+            });
+        if stale {
+            let failed = OperationStatus {
+                percent: status.percent,
+                message: "安装程序长时间无响应，可能已意外退出。请关闭向导后重试。".into(),
+                phase: "failed".into(),
+                warnings: status.warnings,
+            };
+            let _ = write_status(&token, failed.clone());
+            return Ok(failed);
+        }
+    }
+    Ok(status)
 }
 
 #[tauri::command]
@@ -1114,8 +1149,17 @@ fn finish_operation(token: String, session: State<'_, Session>) -> Result<(), St
 }
 
 fn run_worker(args: &[String]) -> i32 {
-    if args.len() != 4 {
+    // args: [flag, operation, token, payload, status_dir?]. The optional fifth
+    // argument carries the wizard's status directory so an elevated worker running
+    // as a different user still writes progress where the wizard polls for it.
+    if args.len() != 4 && args.len() != 5 {
         return 2;
+    }
+    if let Some(dir) = args.get(4) {
+        let path = PathBuf::from(dir);
+        if path.is_absolute() {
+            let _ = STATUS_DIR_OVERRIDE.set(path);
+        }
     }
     let token = &args[2];
     if !valid_token(token) {
@@ -1338,7 +1382,14 @@ pub(crate) fn test_data_dir() -> PathBuf {
     dir
 }
 
+/// Status directory override set by an elevated worker so it writes progress
+/// into the originating wizard's (possibly different-user) temp directory.
+static STATUS_DIR_OVERRIDE: OnceLock<PathBuf> = OnceLock::new();
+
 fn status_dir() -> PathBuf {
+    if let Some(dir) = STATUS_DIR_OVERRIDE.get() {
+        return dir.clone();
+    }
     #[cfg(test)]
     {
         test_data_dir()
