@@ -23,16 +23,27 @@ static SAVE_SEQ: AtomicU64 = AtomicU64::new(0);
 /// Maximum number of `config.json.corrupt-*.json` recovery backups retained.
 const MAX_CORRUPT_BACKUPS: usize = 3;
 
+/// Whether a failed rename is worth another attempt rather than a guaranteed repeat.
+///
+/// `ERROR_ACCESS_DENIED` (5), `ERROR_SHARING_VIOLATION` (32) and `ERROR_LOCK_VIOLATION`
+/// (33) clear once the other handle closes; anything else (missing parent, read-only
+/// volume) will not change within the backoff window.
+fn is_transient_rename_failure(error: &std::io::Error) -> bool {
+    matches!(error.kind(), std::io::ErrorKind::PermissionDenied)
+        || matches!(error.raw_os_error(), Some(5 | 32 | 33))
+}
+
 /// Errors that can escape a load/save operation.
 #[derive(Debug, thiserror::Error)]
 pub enum StorageError {
     /// Filesystem operation failed.
-    #[error("I/O error on {path}: {message}")]
+    #[error("I/O error on {path}: {source}")]
     Io {
         /// Path involved in the failure.
         path: PathBuf,
-        /// Human readable reason.
-        message: String,
+        /// Underlying OS error, preserved so callers can branch on [`std::io::ErrorKind`].
+        #[source]
+        source: std::io::Error,
     },
     /// The configuration root was not a JSON object.
     #[error("configuration root must be a JSON object")]
@@ -111,7 +122,7 @@ impl ConfigStore {
 
         let bytes = fs::read(&self.path).map_err(|error| StorageError::Io {
             path: self.path.clone(),
-            message: error.to_string(),
+            source: error,
         })?;
 
         let value: Value = match serde_json::from_slice(&bytes) {
@@ -263,7 +274,7 @@ impl ConfigStore {
         let directory = self.directory();
         fs::create_dir_all(&directory).map_err(|error| StorageError::Io {
             path: directory.clone(),
-            message: error.to_string(),
+            source: error,
         })?;
 
         let mut bytes = serde_json::to_vec_pretty(config)
@@ -277,15 +288,15 @@ impl ConfigStore {
         {
             let mut file = fs::File::create(&temp_path).map_err(|error| StorageError::Io {
                 path: temp_path.clone(),
-                message: error.to_string(),
+                source: error,
             })?;
             file.write_all(&bytes).map_err(|error| StorageError::Io {
                 path: temp_path.clone(),
-                message: error.to_string(),
+                source: error,
             })?;
             file.sync_all().map_err(|error| StorageError::Io {
                 path: temp_path.clone(),
-                message: error.to_string(),
+                source: error,
             })?;
         }
 
@@ -305,17 +316,21 @@ impl ConfigStore {
                     break;
                 }
                 Err(error) => {
+                    let retryable = is_transient_rename_failure(&error);
                     last_error = Some(error);
+                    if !retryable {
+                        break;
+                    }
                     if attempt < 2 {
                         std::thread::sleep(Duration::from_millis(20 * (attempt + 1)));
                     }
                 }
             }
         }
-        if let Some(error) = last_error {
+        if let Some(source) = last_error {
             return Err(StorageError::Io {
                 path: self.path.clone(),
-                message: error.to_string(),
+                source,
             });
         }
 
@@ -345,7 +360,7 @@ impl ConfigStore {
         let backup = directory.join(format!("{file_name}.corrupt-{stamp}.json"));
         fs::copy(&self.path, &backup).map_err(|error| StorageError::Io {
             path: backup.clone(),
-            message: error.to_string(),
+            source: error,
         })?;
 
         let prefix = format!("{file_name}.corrupt-");
@@ -1014,5 +1029,60 @@ mod tests {
             .count();
         assert!(count <= MAX_CORRUPT_BACKUPS, "got {count} corrupt backups");
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn io_error_keeps_its_os_source() {
+        let (_, dir) = temp_store("io-source");
+        fs::create_dir_all(&dir).expect("mkdir");
+        // A regular file standing where the config directory should be, so the
+        // failing operation is deterministic instead of environment dependent.
+        let blocker = dir.join("config.json");
+        fs::write(&blocker, b"not a directory").expect("write blocker");
+        let store = ConfigStore::new(blocker.join("nested.json"));
+
+        let error = store
+            .save(&DockConfig::default())
+            .expect_err("save must fail below a file");
+        let StorageError::Io { path, source } = &error else {
+            panic!("unexpected variant: {error:?}");
+        };
+        assert_eq!(path, &blocker, "reports the path that could not be created");
+        assert_ne!(
+            source.kind(),
+            std::io::ErrorKind::Other,
+            "callers branch on a meaningful kind"
+        );
+        assert!(
+            std::error::Error::source(&error)
+                .and_then(|src| src.downcast_ref::<std::io::Error>())
+                .is_some(),
+            "the chain stays walkable"
+        );
+        assert!(error.to_string().starts_with("I/O error on "));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn only_transient_rename_failures_are_retryable() {
+        assert!(is_transient_rename_failure(&std::io::Error::from(
+            std::io::ErrorKind::PermissionDenied
+        )));
+        for sharing in [5, 32, 33] {
+            assert!(
+                is_transient_rename_failure(&std::io::Error::from_raw_os_error(sharing)),
+                "os error {sharing} clears once the other handle closes"
+            );
+        }
+        for permanent in [
+            std::io::ErrorKind::NotFound,
+            std::io::ErrorKind::InvalidInput,
+            std::io::ErrorKind::StorageFull,
+        ] {
+            assert!(
+                !is_transient_rename_failure(&std::io::Error::from(permanent)),
+                "{permanent:?} will not change within the backoff window"
+            );
+        }
     }
 }
