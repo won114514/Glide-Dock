@@ -46,7 +46,7 @@ pub use glass::{GlassBackdrop, GlassSpec};
 pub use icon_cache::IconCache;
 pub use icons::{IconImage, IconResult, IconService, WM_ICON_READY, extract_icon};
 pub use monitor::{
-    MenuPlacement, MonitorMetrics, WorkArea, has_monitor_below, metrics_for_point,
+    MenuPlacement, MonitorMetrics, VsyncPacer, WorkArea, has_monitor_below, metrics_for_point,
     metrics_for_window, place_dock, place_menu_bubble, primary_work_area,
 };
 #[cfg(any(debug_assertions, feature = "preview"))]

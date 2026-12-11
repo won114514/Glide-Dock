@@ -20,7 +20,7 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::Com::{CoFreeUnusedLibrariesEx, IBindCtx};
 use windows::Win32::UI::Shell::{
     IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF, SIIGBF_BIGGERSIZEOK,
-    SIIGBF_RESIZETOFIT,
+    SIIGBF_ICONONLY, SIIGBF_RESIZETOFIT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 use windows::core::PCWSTR;
@@ -527,6 +527,147 @@ mod tests {
         let bgra = [10u8, 20, 30, 0];
         let image = normalize_bgra(&bgra, 1, 1);
         assert_eq!(image.rgba, vec![30, 20, 10, 255]);
+    }
+
+    #[ignore]
+    #[test]
+    fn diag_folder_icon_pixels() {
+        use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+        use windows::Win32::UI::Shell::{IPersistFile, IShellLinkW};
+
+        let _com = ComGuard::sta();
+        let test_dir = crate::test_data_dir().join("diag_folder");
+        let empty_dir = test_dir.join("empty");
+        let nonempty_dir = test_dir.join("nonempty");
+        let nested_dir = test_dir.join("nested");
+        let _ = std::fs::create_dir_all(&empty_dir);
+        let _ = std::fs::create_dir_all(&nonempty_dir);
+        let _ = std::fs::create_dir_all(nested_dir.join("sub"));
+        let _ = std::fs::write(nonempty_dir.join("sample.txt"), b"hello");
+        // Write a tiny valid 1x1 PNG in nested_dir
+        let tiny_png = encode_straight_png(&[255, 0, 0, 255], 1, 1);
+        let _ = std::fs::write(nested_dir.join("img.png"), &tiny_png);
+
+        let lnk_path = test_dir.join("folder.lnk");
+        if let Ok(link) = unsafe {
+            CoCreateInstance::<_, IShellLinkW>(
+                &windows::Win32::UI::Shell::ShellLink,
+                None,
+                CLSCTX_INPROC_SERVER,
+            )
+        } {
+            let target_w = wide(nonempty_dir.to_string_lossy().as_ref());
+            let lnk_w = wide(lnk_path.to_string_lossy().as_ref());
+            unsafe {
+                let _ = link.SetPath(PCWSTR::from_raw(target_w.as_ptr()));
+                if let Ok(file) = link.cast::<IPersistFile>() {
+                    let _ = file.Save(PCWSTR::from_raw(lnk_w.as_ptr()), true);
+                }
+            }
+        }
+
+        let paths = [
+            "D:\\Project\\Glide-Dock".to_string(),
+            "D:\\Project".to_string(),
+            "D:\\Project\\fonts".to_string(),
+            "C:\\Windows".to_string(),
+            empty_dir.to_string_lossy().into_owned(),
+            nonempty_dir.to_string_lossy().into_owned(),
+            nested_dir.to_string_lossy().into_owned(),
+            lnk_path.to_string_lossy().into_owned(),
+        ];
+
+        for path in &paths {
+            for size in [64i32, 96, 128, 256] {
+                for icon_only in [false, true] {
+                    let wide_path = wide(path);
+                    let item: IShellItemImageFactory = match unsafe {
+                        SHCreateItemFromParsingName(
+                            PCWSTR::from_raw(wide_path.as_ptr()),
+                            None::<&IBindCtx>,
+                        )
+                    } {
+                        Ok(item) => item,
+                        Err(e) => {
+                            eprintln!("{path}: SHCreateItemFromParsingName ERR {e}");
+                            continue;
+                        }
+                    };
+                    let mut raw_flags = SIIGBF_RESIZETOFIT.0 | SIIGBF_BIGGERSIZEOK.0;
+                    if icon_only {
+                        raw_flags |= SIIGBF_ICONONLY.0;
+                    }
+                    let hbitmap = match unsafe {
+                        item.GetImage(SIZE { cx: size, cy: size }, SIIGBF(raw_flags))
+                    } {
+                        Ok(hb) => hb,
+                        Err(e) => {
+                            eprintln!("{path} size={size} icon_only={icon_only}: ERR {e}");
+                            continue;
+                        }
+                    };
+                    let mut bitmap = BITMAP::default();
+                    unsafe {
+                        GetObjectW(
+                            HGDIOBJ(hbitmap.0),
+                            std::mem::size_of::<BITMAP>() as i32,
+                            Some(&mut bitmap as *mut BITMAP as *mut c_void),
+                        );
+                    }
+                    let w = bitmap.bmWidth as u32;
+                    let h = bitmap.bmHeight as u32;
+                    let mut info = BITMAPINFO {
+                        bmiHeader: BITMAPINFOHEADER {
+                            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                            biWidth: w as i32,
+                            biHeight: -(h as i32),
+                            biPlanes: 1,
+                            biBitCount: 32,
+                            biCompression: 0,
+                            biSizeImage: w * h * 4,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    };
+                    let mut buf = vec![0u8; (w * h * 4) as usize];
+                    let dc = unsafe { GetDC(None) };
+                    unsafe {
+                        GetDIBits(
+                            dc,
+                            hbitmap,
+                            0,
+                            h,
+                            Some(buf.as_mut_ptr().cast()),
+                            &mut info,
+                            DIB_RGB_COLORS,
+                        );
+                        let _ = ReleaseDC(None, dc);
+                        let _ = DeleteObject(HGDIOBJ(hbitmap.0));
+                    }
+                    let non_zero_alpha = buf.chunks_exact(4).filter(|p| p[3] != 0).count();
+                    let opaque_black = buf
+                        .chunks_exact(4)
+                        .filter(|p| p == &[0, 0, 0, 255])
+                        .count();
+                    let invalid_premul = buf
+                        .chunks_exact(4)
+                        .filter(|p| p[0] > p[3] || p[1] > p[3] || p[2] > p[3])
+                        .count();
+                    let zero_a_nonzero_rgb = buf
+                        .chunks_exact(4)
+                        .filter(|p| p[3] == 0 && (p[0] != 0 || p[1] != 0 || p[2] != 0))
+                        .count();
+                    let corner = &buf[0..4];
+                    let corner_br = &buf[buf.len() - 4..];
+                    eprintln!(
+                        "{path} size={size} icon_only={icon_only}: {w}x{h} bpp={} nz_a={non_zero_alpha}/{} op_blk={opaque_black} gt_a={invalid_premul} a0_rgb={zero_a_nonzero_rgb} tl={corner:?} br={corner_br:?}",
+                        bitmap.bmBitsPixel,
+                        w * h
+                    );
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&test_dir);
     }
 
     #[test]

@@ -13,7 +13,8 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[cfg(not(glide_uninstaller))]
 use dock_core::theme::ThemeMode;
@@ -25,9 +26,10 @@ use elevation::{create_uninstall_copy, remove_worker_copy};
 use engine::{InstallOptions, RecommendedApp};
 use engine::{InstallRecord, InstallScope, PreflightCheck};
 use serde::{Deserialize, Serialize};
-#[cfg(not(glide_uninstaller))]
-use tauri::WebviewWindow;
-use tauri::{State, WebviewUrl, WebviewWindowBuilder};
+use tauri::{
+    LogicalSize, Manager, PhysicalPosition, Position, Size, State, WebviewUrl, WebviewWindow,
+    WebviewWindowBuilder,
+};
 use webview2_com::AcceleratorKeyPressedEventHandler;
 use windows::Win32::Foundation::HWND;
 #[cfg(not(glide_uninstaller))]
@@ -51,6 +53,7 @@ struct Session {
     auto_update: bool,
     existing: Option<InstallRecord>,
     operation: Mutex<Option<String>>,
+    resize_generation: AtomicU64,
 }
 
 #[cfg(not(glide_uninstaller))]
@@ -162,6 +165,7 @@ fn main() {
         auto_update: args.iter().any(|arg| arg == "--auto-update"),
         existing,
         operation: Mutex::new(None),
+        resize_generation: AtomicU64::new(0),
     };
 
     let builder = tauri::Builder::default().manage(session);
@@ -171,6 +175,7 @@ fn main() {
         start_uninstall,
         operation_status,
         finish_operation,
+        set_window_compact,
     ]);
     #[cfg(not(glide_uninstaller))]
     let builder = builder.invoke_handler(tauri::generate_handler![
@@ -185,6 +190,7 @@ fn main() {
         start_uninstall,
         operation_status,
         finish_operation,
+        set_window_compact,
     ]);
     let result = builder
         .setup(|app| {
@@ -203,6 +209,320 @@ fn main() {
     }
 }
 
+fn clamped_window_size(window: &WebviewWindow, compact: bool) -> (f64, f64) {
+    let (target_w, target_h) = if compact {
+        (640.0, 480.0)
+    } else {
+        (840.0, 620.0)
+    };
+    window
+        .current_monitor()
+        .ok()
+        .flatten()
+        .or_else(|| window.primary_monitor().ok().flatten())
+        .map_or((target_w, target_h), |monitor| {
+            let work = monitor.work_area();
+            let scale = monitor.scale_factor();
+            (
+                (f64::from(work.size.width) / scale - 32.0).clamp(1.0, target_w),
+                (f64::from(work.size.height) / scale - 32.0).clamp(1.0, target_h),
+            )
+        })
+}
+
+fn outer_frame_insets(window: &WebviewWindow) -> (i32, i32) {
+    match (window.outer_size(), window.inner_size()) {
+        (Ok(outer), Ok(inner)) => (
+            (outer.width as i32 - inner.width as i32).max(0),
+            (outer.height as i32 - inner.height as i32).max(0),
+        ),
+        _ => (0, 0),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WindowRect {
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+}
+
+fn cubic_bezier_ease(x1: f64, y1: f64, x2: f64, y2: f64, t: f64) -> f64 {
+    let x_target = t.clamp(0.0, 1.0);
+    if x_target <= 0.0 {
+        return 0.0;
+    }
+    if x_target >= 1.0 {
+        return 1.0;
+    }
+    let sample = |p1: f64, p2: f64, u: f64| -> f64 {
+        let c = 3.0 * p1;
+        let b = 3.0 * (p2 - p1) - c;
+        let a = 1.0 - c - b;
+        ((a * u + b) * u + c) * u
+    };
+    let slope_x = |u: f64| -> f64 {
+        let c = 3.0 * x1;
+        let b = 3.0 * (x2 - x1) - c;
+        let a = 1.0 - c - b;
+        (3.0 * a * u + 2.0 * b) * u + c
+    };
+
+    let mut lo = 0.0;
+    let mut hi = 1.0;
+    let mut u = x_target;
+    for _ in 0..8 {
+        let err = sample(x1, x2, u) - x_target;
+        if err.abs() < 1e-6 {
+            break;
+        }
+        if err < 0.0 {
+            lo = u;
+        } else {
+            hi = u;
+        }
+        let d = slope_x(u);
+        if d.abs() > 1e-6 {
+            let next = u - err / d;
+            u = if next > lo && next < hi {
+                next
+            } else {
+                0.5 * (lo + hi)
+            };
+        } else {
+            u = 0.5 * (lo + hi);
+        }
+    }
+    sample(y1, y2, u).clamp(0.0, 1.0)
+}
+
+fn interpolate_window_rect(
+    start: WindowRect,
+    end_width: i32,
+    end_height: i32,
+    work_area: Option<WindowRect>,
+    progress: f64,
+) -> WindowRect {
+    let t = progress.clamp(0.0, 1.0);
+    // Smooth accelerate-decelerate curve: zero velocity at t=0 prevents first-frame
+    // WebView2 clipping while gliding softly to rest.
+    let eased = cubic_bezier_ease(0.32, 0.0, 0.18, 1.0, t);
+    let width_f = f64::from(start.width) + f64::from(end_width - start.width) * eased;
+    let height_f = f64::from(start.height) + f64::from(end_height - start.height) * eased;
+    let width = (width_f.round() as i32).max(1);
+    let height = (height_f.round() as i32).max(1);
+    let center_x = f64::from(start.x) + f64::from(start.width) * 0.5;
+    let center_y = f64::from(start.y) + f64::from(start.height) * 0.5;
+    let mut x = (center_x - width_f * 0.5).round() as i32;
+    let mut y = (center_y - height_f * 0.5).round() as i32;
+
+    if let Some(work) = work_area {
+        let max_x = work.x + work.width - width;
+        let max_y = work.y + work.height - height;
+        x = x.clamp(work.x, max_x.max(work.x));
+        y = y.clamp(work.y, max_y.max(work.y));
+    }
+
+    WindowRect {
+        x,
+        y,
+        width,
+        height,
+    }
+}
+
+fn apply_final_window_bounds(
+    window: &WebviewWindow,
+    target: Size,
+    start: Option<WindowRect>,
+    end_outer: (i32, i32),
+    work_area: Option<WindowRect>,
+) -> Result<(), String> {
+    if let (Some(start), Ok(hwnd)) = (start, window.hwnd()) {
+        let final_rect = interpolate_window_rect(start, end_outer.0, end_outer.1, work_area, 1.0);
+        dock_platform_windows::set_bounds(
+            HWND(hwnd.0),
+            final_rect.x,
+            final_rect.y,
+            final_rect.width.max(1) as u32,
+            final_rect.height.max(1) as u32,
+            false,
+        );
+    } else {
+        window.set_size(target).map_err(|error| error.to_string())?;
+        if let (Some(start), Ok(next)) = (start, window.outer_size()) {
+            let final_rect = interpolate_window_rect(
+                start,
+                next.width as i32,
+                next.height as i32,
+                work_area,
+                1.0,
+            );
+            let _ = window.set_position(Position::Physical(PhysicalPosition::new(
+                final_rect.x,
+                final_rect.y,
+            )));
+        }
+    }
+
+    window
+        .set_min_size(Some(target))
+        .map_err(|error| error.to_string())?;
+    window
+        .set_max_size(Some(target))
+        .map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+#[tauri::command]
+fn set_window_compact(
+    window: WebviewWindow,
+    session: State<'_, Session>,
+    compact: bool,
+) -> Result<(), String> {
+    let generation = session.resize_generation.fetch_add(1, Ordering::SeqCst) + 1;
+    let start = match (window.outer_position(), window.outer_size()) {
+        (Ok(pos), Ok(size)) => Some(WindowRect {
+            x: pos.x,
+            y: pos.y,
+            width: size.width as i32,
+            height: size.height as i32,
+        }),
+        _ => None,
+    };
+    let work_area = window
+        .current_monitor()
+        .ok()
+        .flatten()
+        .or_else(|| window.primary_monitor().ok().flatten())
+        .map(|monitor| {
+            let work = monitor.work_area();
+            WindowRect {
+                x: work.position.x,
+                y: work.position.y,
+                width: work.size.width as i32,
+                height: work.size.height as i32,
+            }
+        });
+    let (target_w, target_h) = clamped_window_size(&window, compact);
+    let target = Size::Logical(LogicalSize::new(target_w, target_h));
+    let scale = window.scale_factor().unwrap_or(1.0);
+    let (inset_w, inset_h) = outer_frame_insets(&window);
+    let end_outer_w = (target_w * scale).round() as i32 + inset_w;
+    let end_outer_h = (target_h * scale).round() as i32 + inset_h;
+
+    if start.is_some_and(|rect| {
+        (rect.width - end_outer_w).abs() <= 1 && (rect.height - end_outer_h).abs() <= 1
+    }) {
+        return Ok(());
+    }
+
+    window
+        .set_min_size(None::<Size>)
+        .map_err(|error| error.to_string())?;
+    window
+        .set_max_size(None::<Size>)
+        .map_err(|error| error.to_string())?;
+
+    let Some(start) = start.filter(|rect| {
+        dock_platform_windows::animations_enabled()
+            && ((rect.width - end_outer_w).abs() > 2 || (rect.height - end_outer_h).abs() > 2)
+    }) else {
+        return apply_final_window_bounds(
+            &window,
+            target,
+            start,
+            (end_outer_w, end_outer_h),
+            work_area,
+        );
+    };
+
+    let Ok(hwnd) = window.hwnd() else {
+        return apply_final_window_bounds(
+            &window,
+            target,
+            Some(start),
+            (end_outer_w, end_outer_h),
+            work_area,
+        );
+    };
+    let hwnd_raw = hwnd.0 as isize;
+    let app_handle = window.app_handle().clone();
+
+    let window_for_thread = window.clone();
+    let spawn_result = std::thread::Builder::new()
+        .name("glide-setup-resize".into())
+        .spawn(move || {
+            const DURATION: Duration = Duration::from_millis(260);
+            let pacer = dock_platform_windows::VsyncPacer::for_window(HWND(hwnd_raw as *mut _));
+            let began = Instant::now();
+            let mut last_rect = start;
+
+            loop {
+                pacer.wait_next_frame();
+                let elapsed = began.elapsed();
+                let progress = (elapsed.as_secs_f64() / DURATION.as_secs_f64()).min(1.0);
+                let rect =
+                    interpolate_window_rect(start, end_outer_w, end_outer_h, work_area, progress);
+                if rect == last_rect && progress < 1.0 {
+                    continue;
+                }
+                last_rect = rect;
+
+                let (tx, rx) = std::sync::mpsc::sync_channel(1);
+                let win_for_frame = window_for_thread.clone();
+                let win_for_closure = win_for_frame.clone();
+                let handle_for_frame = app_handle.clone();
+                if win_for_frame
+                    .run_on_main_thread(move || {
+                        let current = handle_for_frame.state::<Session>();
+                        if current.resize_generation.load(Ordering::SeqCst) != generation {
+                            let _ = tx.send(false);
+                            return;
+                        }
+                        if progress >= 1.0 {
+                            let _ = apply_final_window_bounds(
+                                &win_for_closure,
+                                target,
+                                Some(start),
+                                (end_outer_w, end_outer_h),
+                                work_area,
+                            );
+                        } else {
+                            dock_platform_windows::set_bounds(
+                                HWND(hwnd_raw as *mut _),
+                                rect.x,
+                                rect.y,
+                                rect.width.max(1) as u32,
+                                rect.height.max(1) as u32,
+                                false,
+                            );
+                        }
+                        let _ = tx.send(true);
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+                if !rx.recv().unwrap_or(false) || progress >= 1.0 {
+                    break;
+                }
+            }
+        });
+
+    if spawn_result.is_err() {
+        return apply_final_window_bounds(
+            &window,
+            target,
+            Some(start),
+            (end_outer_w, end_outer_h),
+            work_area,
+        );
+    }
+    Ok(())
+}
+
 fn show_startup_error(detail: &str) {
     let message = format!("{PRODUCT_TITLE}未能启动。\n\n{detail}");
     eprintln!("{message}");
@@ -218,11 +538,18 @@ fn create_setup_window(app: &tauri::App) -> tauri::Result<()> {
             (f64::from(work.size.height) / scale - 32.0).clamp(1.0, 620.0),
         )
     });
+    let dark = !dock_platform_windows::prefers_light_theme();
+    let background = if dark {
+        tauri::window::Color(0x14, 0x14, 0x14, 255)
+    } else {
+        tauri::window::Color(0xFF, 0xFF, 0xFF, 255)
+    };
     let window = WebviewWindowBuilder::new(app, "setup", WebviewUrl::App("index.html".into()))
         .title(PRODUCT_TITLE)
         .inner_size(width, height)
         .min_inner_size(width, height)
         .max_inner_size(width, height)
+        .background_color(background)
         .center()
         .decorations(false)
         .shadow(true)
@@ -258,7 +585,6 @@ fn create_setup_window(app: &tauri::App) -> tauri::Result<()> {
         };
     })?;
     let handle = window.hwnd()?;
-    let dark = !dock_platform_windows::prefers_light_theme();
     dock_platform_windows::apply_dwm_window_chrome(HWND(handle.0), true, dark, true);
     window.show()?;
     Ok(())
@@ -1100,6 +1426,7 @@ mod routing_tests {
             auto_update: false,
             existing: None,
             operation: Mutex::new(None),
+            resize_generation: AtomicU64::new(0),
         };
         let source = std::env::current_exe().unwrap();
         let before = fs::metadata(&source).unwrap().len();
@@ -1151,6 +1478,7 @@ mod routing_tests {
                 auto_update: false,
                 existing: None,
                 operation: Mutex::new(None),
+                resize_generation: AtomicU64::new(0),
             };
             let request = request(scope);
             let elevated = request.needs_elevation(already_elevated);
@@ -1185,6 +1513,7 @@ mod routing_tests {
             auto_update: false,
             existing: None,
             operation: Mutex::new(None),
+            resize_generation: AtomicU64::new(0),
         };
         let captured = std::cell::RefCell::new(String::new());
         let error = start_operation_with(
@@ -1268,5 +1597,51 @@ mod routing_tests {
             assert!(!directory.exists());
         }
         assert!(!engine::installer_ready());
+    }
+
+    #[test]
+    fn compact_resize_animation_interpolates_from_center_and_clamps_to_work_area() {
+        let start = WindowRect {
+            x: 100,
+            y: 100,
+            width: 840,
+            height: 620,
+        };
+        let work = Some(WindowRect {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1040,
+        });
+        let early = interpolate_window_rect(start, 640, 480, work, 0.05);
+        // Gentle start without a sudden frame-1 jump.
+        assert!(start.width - early.width <= 4);
+        assert!(start.height - early.height <= 4);
+
+        let mid = interpolate_window_rect(start, 640, 480, work, 0.5);
+        assert!(mid.width < start.width && mid.width > 640);
+        assert!(mid.height < start.height && mid.height > 480);
+        assert!((mid.x + mid.width / 2 - (start.x + start.width / 2)).abs() <= 1);
+        assert!((mid.y + mid.height / 2 - (start.y + start.height / 2)).abs() <= 1);
+
+        let end = interpolate_window_rect(start, 640, 480, work, 1.0);
+        assert_eq!(
+            end,
+            WindowRect {
+                x: 200,
+                y: 170,
+                width: 640,
+                height: 480,
+            }
+        );
+
+        let near_edge = WindowRect {
+            x: -50,
+            y: -20,
+            width: 840,
+            height: 620,
+        };
+        let clamped = interpolate_window_rect(near_edge, 640, 480, work, 1.0);
+        assert!(clamped.x >= 0 && clamped.y >= 0);
     }
 }

@@ -1,27 +1,72 @@
-import { MessageBar, MessageBarBody } from '@fluentui/react-components';
-import { Checkmark16Regular, CheckmarkCircle48Regular, SpinnerIos16Regular } from '@fluentui/react-icons';
+import { useEffect, useState } from 'react';
+import { Checkmark16Regular, CheckmarkCircle48Regular } from '@fluentui/react-icons';
 import { BrandMark } from './BrandMark';
+import { FeedbackBanner } from './FeedbackBanner';
+import type { Mode } from './backend';
 import type { InstallerState } from './useInstaller';
+
+const STEP_COPY: Record<Mode, readonly string[]> = {
+  install: [
+    '正在解压核心文件...',
+    '正在创建快捷方式与环境配置...',
+    '即将完成，请稍候',
+  ],
+  update: [
+    '正在校验并替换程序文件...',
+    '正在同步快捷方式与运行环境...',
+    '即将完成，请稍候',
+  ],
+  uninstall: [
+    '正在移除程序文件...',
+    '正在清理快捷方式与环境配置...',
+    '即将完成，请稍候',
+  ],
+};
 
 export function OperationStageView({
   state: s,
   completionTitle,
   showFeedbackDetails,
   autoUpdateRunning = false,
+  onPauseFeedbackAutoDismiss,
+  onResumeFeedbackAutoDismiss,
 }: {
   state: InstallerState;
   completionTitle: string;
   showFeedbackDetails: boolean;
   autoUpdateRunning?: boolean;
+  onPauseFeedbackAutoDismiss: () => void;
+  onResumeFeedbackAutoDismiss: () => void;
 }) {
   const isComplete = s.complete;
   const fillPercent = Math.max(0, Math.min(100, s.displayProgress));
   const percent = Math.round(fillPercent);
   const runningTitle = s.mode === 'uninstall'
-    ? '正在卸载…'
+    ? '正在卸载 Glide-Dock'
     : s.mode === 'update'
-      ? '正在更新…'
-      : '正在安装…';
+      ? '正在更新 Glide-Dock'
+      : '正在安装 Glide-Dock';
+
+  const steps = STEP_COPY[s.mode];
+  const [stepIndex, setStepIndex] = useState(0);
+
+  useEffect(() => {
+    if (isComplete || s.phase !== 'running') {
+      setStepIndex(0);
+      return;
+    }
+    const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false;
+    if (reduced) {
+      return;
+    }
+    const id = window.setInterval(() => {
+      setStepIndex((prev) => (prev + 1) % steps.length);
+    }, 2200);
+    return () => window.clearInterval(id);
+  }, [isComplete, s.phase, steps.length]);
+
+  const progressStageIndex = fillPercent >= 75 ? 2 : fillPercent >= 35 ? 1 : 0;
+  const activeSubtitle = steps[Math.max(stepIndex, progressStageIndex) % steps.length];
 
   return (
     <section
@@ -65,7 +110,10 @@ export function OperationStageView({
           {...(isComplete ? { inert: '' as unknown as boolean } : {})}
         >
           <div className="stage-progress-inner">
-            <div className="progress-bar-row">
+            <p key={activeSubtitle} className="stage-subtitle" role={isComplete ? undefined : 'status'} aria-live="polite">
+              {activeSubtitle}
+            </p>
+            <div className="progress-bar-stack">
               <div
                 id="progress-track"
                 className="progress-track"
@@ -79,29 +127,19 @@ export function OperationStageView({
               </div>
               <span className="progress-percent" aria-hidden="true">{percent}%</span>
             </div>
-            <div
-              className="progress-status"
-              role={isComplete ? undefined : 'status'}
-              aria-live={isComplete ? undefined : 'polite'}
-            >
-              <SpinnerIos16Regular className="progress-spinner" aria-hidden="true" />
-              <span
-                id={isComplete ? undefined : 'operation-message'}
-                className="progress-message"
-                title={s.feedback.message}
-              >
-                {s.feedback.message}
-              </span>
-            </div>
           </div>
         </div>
 
         {isComplete && showFeedbackDetails && (
-          <div className="feedback-details stage-feedback-details">
-            <MessageBar intent={s.feedback.intent === 'error' ? 'error' : 'warning'}>
-              <MessageBarBody>{s.feedback.message}</MessageBarBody>
-            </MessageBar>
-          </div>
+          <FeedbackBanner
+            message={s.feedback.message}
+            intent={s.feedback.intent}
+            exiting={s.feedbackExiting}
+            className="stage-feedback-details"
+            onDismiss={s.dismissFeedback}
+            onPause={() => onPauseFeedbackAutoDismiss()}
+            onResume={() => onResumeFeedbackAutoDismiss()}
+          />
         )}
       </div>
     </section>

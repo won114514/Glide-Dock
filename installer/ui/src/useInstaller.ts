@@ -8,9 +8,10 @@ export type FeedbackIntent = 'info' | 'success' | 'warning' | 'error';
 export type AppSourceFilter = 'all' | 'start' | 'desktop';
 export type FontLangFilter = 'all' | 'zh' | 'en';
 
-const CHROME_EXIT_MS = 320;
-const PROGRESS_SETTLE_MS = 360;
+const CHROME_EXIT_MS = 160;
+const PROGRESS_SETTLE_MS = 270;
 const COMPLETION_SETTLE_MS = 220;
+const FEEDBACK_EXIT_MS = 200;
 
 const pageOrder: Page[] = ['location', 'setup', 'confirm'];
 const setupSubOrder: SetupSubPage[] = ['preferences', 'apps', 'fonts'];
@@ -49,7 +50,10 @@ export function useInstaller() {
   const [fontLangFilter, setFontLangFilter] = useState<FontLangFilter>('all');
   const [uninstallOpen, setUninstallOpen] = useState(false);
   const [deletePersonalData, setDeletePersonalData] = useState(false);
-  const [feedback, setFeedback] = useState<{ message: string; intent: FeedbackIntent }>({ message: '', intent: 'info' });
+  const [feedback, setFeedbackState] = useState<{ message: string; intent: FeedbackIntent }>({ message: '', intent: 'info' });
+  const [feedbackExiting, setFeedbackExiting] = useState(false);
+  const [feedbackPaused, setFeedbackPaused] = useState(false);
+  const feedbackExitTimerRef = useRef<number | undefined>(undefined);
   const [pending, setPending] = useState(false);
   const [exitingChrome, setExitingChrome] = useState(false);
   const [browsing, setBrowsing] = useState(false);
@@ -72,6 +76,24 @@ export function useInstaller() {
   const complete = phase === 'complete';
   const isAutoUpdate = mode === 'update' && !!info?.auto_update;
   const canInstall = !!info?.payload_ready && info.checks.every(check => check.passed) && (mode !== 'update' || !!info.update_eligibility?.allowed);
+
+  function setFeedback(next: { message: string; intent: FeedbackIntent }) {
+    if (feedbackExitTimerRef.current !== undefined) {
+      window.clearTimeout(feedbackExitTimerRef.current);
+      feedbackExitTimerRef.current = undefined;
+    }
+    setFeedbackExiting(false);
+    setFeedbackPaused(false);
+    setFeedbackState(next);
+  }
+
+  useEffect(() => {
+    return () => {
+      if (feedbackExitTimerRef.current !== undefined) {
+        window.clearTimeout(feedbackExitTimerRef.current);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     disposedRef.current = false;
@@ -248,6 +270,7 @@ export function useInstaller() {
         if (status.phase === 'failed') {
           setDisplayProgress(0);
           smoothRef.current = createSmoothProgress(0);
+          void invoke('set_window_compact', { compact: false }).catch(() => {});
         }
       } catch (error) {
         if (cancelled) return;
@@ -259,9 +282,49 @@ export function useInstaller() {
     return () => { cancelled = true; window.clearTimeout(timer); };
   }, [token]);
 
+  useEffect(() => {
+    if (phase === 'running' || feedbackPaused || feedbackExiting) return;
+    if (!feedback.message || !['error', 'warning'].includes(feedback.intent)) return;
+    const timer = window.setTimeout(() => {
+      dismissFeedback();
+    }, 5000);
+    return () => window.clearTimeout(timer);
+  }, [feedback, phase, feedbackPaused, feedbackExiting]);
+
+  function clearFeedbackImmediate() {
+    setFeedback({ message: '', intent: 'info' });
+  }
+
+  function dismissFeedback() {
+    if (!feedback.message || feedbackExiting) return;
+    setFeedbackPaused(false);
+    if (prefersReducedMotion()) {
+      clearFeedbackImmediate();
+      return;
+    }
+    setFeedbackExiting(true);
+    if (feedbackExitTimerRef.current !== undefined) {
+      window.clearTimeout(feedbackExitTimerRef.current);
+    }
+    feedbackExitTimerRef.current = window.setTimeout(() => {
+      feedbackExitTimerRef.current = undefined;
+      if (!disposedRef.current) {
+        setFeedbackExiting(false);
+        setFeedbackState({ message: '', intent: 'info' });
+      }
+    }, FEEDBACK_EXIT_MS);
+  }
+
+  function clearTransientFeedback() {
+    if (feedback.message && !feedbackExiting && ['error', 'warning'].includes(feedback.intent)) {
+      dismissFeedback();
+    }
+  }
+
   async function changeScope(next: Scope) {
     if (busyRef.current || mode !== 'install') return;
     const request = ++scopeRequest.current;
+    clearTransientFeedback();
     setScope(next);
     try {
       const path = await invoke<string>('default_destination', { scope: next });
@@ -273,6 +336,7 @@ export function useInstaller() {
 
   function changePath(path: string) {
     scopeRequest.current += 1;
+    clearTransientFeedback();
     setInstallPath(path);
   }
 
@@ -280,6 +344,7 @@ export function useInstaller() {
     if (busyRef.current || browsingRef.current) return;
     browsingRef.current = true;
     setBrowsing(true);
+    clearTransientFeedback();
     const request = ++scopeRequest.current;
     try {
       const path = await invoke<string | null>('browse_destination');
@@ -294,7 +359,8 @@ export function useInstaller() {
   function enterPage(next: Page, targetSubPage?: SetupSubPage) {
     setPage(next);
     if (targetSubPage) setSubPage(targetSubPage);
-    if (phase === 'idle') setFeedback({ message: '', intent: 'info' });
+    if (phase === 'failed') setPhase('idle');
+    clearFeedbackImmediate();
   }
 
   function navigate(next: Page) {
@@ -306,7 +372,8 @@ export function useInstaller() {
   function navigateSubPage(next: SetupSubPage) {
     if (busyRef.current || page !== 'setup') return;
     setSubPage(next);
-    if (phase === 'idle') setFeedback({ message: '', intent: 'info' });
+    if (phase === 'failed') setPhase('idle');
+    clearFeedbackImmediate();
   }
 
   function nextPage() {
@@ -474,10 +541,12 @@ export function useInstaller() {
         if (!(await waitMs(CHROME_EXIT_MS))) return;
         setExitingChrome(false);
         setPhase('running');
+        void invoke('set_window_compact', { compact: true }).catch(() => {});
         if (!(await waitMs(PROGRESS_SETTLE_MS))) return;
       } else {
         setExitingChrome(false);
         setPhase('running');
+        void invoke('set_window_compact', { compact: true }).catch(() => {});
       }
       const operation = await invoke<string>(command, args);
       if (disposedRef.current) return;
@@ -489,6 +558,7 @@ export function useInstaller() {
       setPhase('failed');
       setDisplayProgress(0);
       smoothRef.current = createSmoothProgress(0);
+      void invoke('set_window_compact', { compact: false }).catch(() => {});
       setFeedback({ message: errorText(error), intent: 'error' });
     } finally {
       if (!disposedRef.current) setPending(false);
@@ -564,7 +634,7 @@ export function useInstaller() {
   return {
     info, loadError, mode, page, subPage, furthestPage, scope, installPath, destination, checking, theme, startupEnabled,
     startupMode, desktopShortcut, selected, query, appSourceFilter, setAppSourceFilter,
-    uninstallOpen, deletePersonalData, feedback, busy, exitingChrome, browsing, complete, isAutoUpdate, launchOnFinish, launching, displayProgress, phase, visibleApps, appIcons,
+    uninstallOpen, deletePersonalData, feedback, feedbackExiting, dismissFeedback, setFeedbackPaused, busy, exitingChrome, browsing, complete, isAutoUpdate, launchOnFinish, launching, displayProgress, phase, visibleApps, appIcons,
     fonts, fontCatalogTag, fontCatalogSource, fontsLoading, fontsError, fontRouteMode, selectedFontsBytes,
     selectedFonts, setSelectedFonts, fontQuery, setFontQuery, fontLangFilter, setFontLangFilter, visibleFonts,
     toggleFont, selectRecommendedFonts, selectVisibleFonts, refreshFonts, changeFontRoute,

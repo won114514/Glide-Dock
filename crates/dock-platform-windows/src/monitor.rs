@@ -1,11 +1,17 @@
 //! Monitor work areas and dock placement.
 
-use windows::Win32::Foundation::{HWND, POINT, RECT};
-use windows::Win32::Graphics::Dwm::{DWM_TIMING_INFO, DwmGetCompositionTimingInfo};
+use std::time::{Duration, Instant};
+
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, POINT, RECT};
+use windows::Win32::Graphics::Dwm::{DWM_TIMING_INFO, DwmFlush, DwmGetCompositionTimingInfo};
 use windows::Win32::Graphics::Gdi::{
     DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW, GetMonitorInfoW, HMONITOR,
     MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, MONITORINFO, MONITORINFOEXW, MonitorFromPoint,
     MonitorFromWindow,
+};
+use windows::Win32::System::Threading::{
+    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, INFINITE, SetWaitableTimer,
+    TIMER_ALL_ACCESS, WaitForSingleObject,
 };
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
 use windows::core::PCWSTR;
@@ -294,6 +300,69 @@ pub fn place_menu_bubble(
         x: bubble_left - off_x,
         y: bubble_top - off_y,
         flipped,
+    }
+}
+
+/// Paces an animation loop to the DWM vertical refresh, falling back to a
+/// high-resolution waitable timer when `DwmFlush` is unavailable or returns
+/// immediately (for example in headless or RDP sessions).
+pub struct VsyncPacer {
+    timer: Option<HANDLE>,
+    frame_period: Duration,
+}
+
+impl VsyncPacer {
+    /// Creates a pacer aligned to the refresh rate of the monitor containing
+    /// `hwnd`.
+    #[must_use]
+    pub fn for_window(hwnd: HWND) -> Self {
+        let hz = metrics_for_window(hwnd).refresh_hz.clamp(30, 240);
+        let frame_period = Duration::from_secs_f64(1.0 / f64::from(hz));
+        let timer = unsafe {
+            CreateWaitableTimerExW(
+                None,
+                PCWSTR::null(),
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                TIMER_ALL_ACCESS.0,
+            )
+        }
+        .ok();
+        Self {
+            timer,
+            frame_period,
+        }
+    }
+
+    /// Blocks until the next DWM composition tick (or one display frame period).
+    pub fn wait_next_frame(&self) {
+        let start = Instant::now();
+        let flushed = unsafe { DwmFlush() }.is_ok();
+        let elapsed = start.elapsed();
+        if flushed && elapsed >= Duration::from_millis(2) {
+            return;
+        }
+        let remaining = self.frame_period.saturating_sub(elapsed);
+        if remaining.is_zero() {
+            return;
+        }
+        if let Some(timer) = self.timer {
+            let due_time = -(remaining.as_nanos().div_ceil(100).max(1) as i64);
+            if unsafe { SetWaitableTimer(timer, &due_time, 0, None, None, false) }.is_ok() {
+                let _ = unsafe { WaitForSingleObject(timer, INFINITE) };
+                return;
+            }
+        }
+        std::thread::sleep(remaining);
+    }
+}
+
+impl Drop for VsyncPacer {
+    fn drop(&mut self) {
+        if let Some(timer) = self.timer.take() {
+            unsafe {
+                let _ = CloseHandle(timer);
+            }
+        }
     }
 }
 

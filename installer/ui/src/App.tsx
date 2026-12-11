@@ -12,6 +12,9 @@ import {
   TextFont16Regular, Warning16Regular,
 } from '@fluentui/react-icons';
 import { BrandMark } from './BrandMark';
+import { FeedbackBanner } from './FeedbackBanner';
+import { LegalDialog } from './LegalDialog';
+import type { LegalTab } from './LegalDialog';
 import type { Page, RouteMode, Scope, SetupSubPage, StartupMode, Theme } from './backend';
 import { OperationStageView } from './ProgressView';
 import { useInstaller } from './useInstaller';
@@ -251,7 +254,56 @@ function PageHeading({ title, subtitle }: { title: string; subtitle?: string }) 
   );
 }
 
-function Location({ state: s }: { state: InstallerState }) {
+function LegalNoticeBar({
+  disabled,
+  actionText,
+  onOpenLegal,
+}: {
+  disabled: boolean;
+  actionText: string;
+  onOpenLegal: (tab: LegalTab) => void;
+}) {
+  return (
+    <p className="legal-notice-bar">
+      <span>{actionText}即表示同意</span>
+      <button
+        type="button"
+        className="legal-inline-link"
+        disabled={disabled}
+        onClick={() => onOpenLegal('terms')}
+      >
+        《用户协议》
+      </button>
+      <span>、</span>
+      <button
+        type="button"
+        className="legal-inline-link"
+        disabled={disabled}
+        onClick={() => onOpenLegal('privacy')}
+      >
+        《隐私政策》
+      </button>
+      <span>与</span>
+      <button
+        type="button"
+        className="legal-inline-link"
+        disabled={disabled}
+        onClick={() => onOpenLegal('licenses')}
+      >
+        《开源许可》
+      </button>
+      <span>。</span>
+    </p>
+  );
+}
+
+function Location({
+  state: s,
+  onOpenLegal,
+}: {
+  state: InstallerState;
+  onOpenLegal: (tab: LegalTab) => void;
+}) {
   const cleanMsg = s.destination.message.replace(/。$/, '');
   const pathMessage = cleanMsg + (s.destination.space ? ' · ' + s.destination.space : '');
   return (
@@ -323,6 +375,7 @@ function Location({ state: s }: { state: InstallerState }) {
             onChange={(_, data) => s.setDesktopShortcut(!!data.checked)}
           />
         </div>
+        <LegalNoticeBar disabled={s.busy} actionText="继续安装" onOpenLegal={onOpenLegal} />
       </div>
     </section>
   );
@@ -672,7 +725,13 @@ function EnvironmentChecks({ state }: { state: InstallerState }) {
   );
 }
 
-function Confirmation({ state: s }: { state: InstallerState }) {
+function Confirmation({
+  state: s,
+  onOpenLegal,
+}: {
+  state: InstallerState;
+  onOpenLegal: (tab: LegalTab) => void;
+}) {
   const updating = s.mode === 'update';
   const apps = s.info?.apps.filter((_, index) => s.selected.has(index)) ?? [];
   const fonts = s.fonts.filter(font => s.selectedFonts.has(font.id));
@@ -723,6 +782,11 @@ function Confirmation({ state: s }: { state: InstallerState }) {
         </MessageBar>
       )}
       {s.scope === 'all-users' && <p className="muted-note">此操作会请求 Windows 管理员确认。</p>}
+      <LegalNoticeBar
+        disabled={s.busy}
+        actionText={updating ? '继续更新' : '开始安装'}
+        onOpenLegal={onOpenLegal}
+      />
     </section>
   );
 }
@@ -823,8 +887,15 @@ function UninstallDialog({ state: s }: { state: InstallerState }) {
 export default function App() {
   const state = useInstaller();
   const [dark, setDark] = useState(() => window.matchMedia('(prefers-color-scheme: dark)').matches);
+  const [legalOpen, setLegalOpen] = useState(false);
+  const [legalTab, setLegalTab] = useState<LegalTab>('terms');
   const content = useRef<HTMLElement>(null);
   const fluentTheme = useMemo(() => createInstallerTheme(dark), [dark]);
+
+  const openLegal = (tab: LegalTab) => {
+    setLegalTab(tab);
+    setLegalOpen(true);
+  };
 
   useEffect(() => {
     const media = window.matchMedia('(prefers-color-scheme: dark)');
@@ -843,14 +914,17 @@ export default function App() {
 
   const showFeedbackDetails = !state.loadError && ['error', 'warning'].includes(state.feedback.intent);
   const footerMessage = showFeedbackDetails
-    ? state.feedback.intent === 'error'
-      ? '操作未完成，请查看详细信息后重试。'
-      : '请查看提示。'
+    ? state.feedbackExiting
+      ? ''
+      : state.feedback.intent === 'error'
+        ? '操作未完成，请查看详细信息后重试。'
+        : '请查看提示。'
     : state.feedback.message;
   const completionTitle = state.mode === 'uninstall' ? '卸载已完成' : state.mode === 'update' ? '更新已完成' : '安装已完成';
-  const hideSidebar = state.exitingChrome || state.phase === 'running' || state.complete;
-  const hideFooter = state.exitingChrome || state.phase === 'running';
-  const isCentered = state.phase === 'running' || state.complete;
+  const isRunning = state.phase === 'running';
+  const hideSidebar = isRunning || state.complete;
+  const hideFooter = isRunning;
+  const isCentered = isRunning || state.complete;
 
   return (
     <FluentProvider
@@ -862,14 +936,15 @@ export default function App() {
       <div
         className={
           'setup-window'
+          + (state.exitingChrome ? ' is-exiting-chrome' : '')
           + (hideSidebar ? ' is-sidebar-hidden' : '')
           + (hideFooter ? ' is-footer-hidden' : '')
-          + (state.exitingChrome ? ' is-exiting-content' : '')
+          + (isRunning ? ' is-running' : '')
         }
       >
         <Titlebar state={state} />
         <div className="setup-body">
-          <Sidebar state={state} hidden={hideSidebar} />
+          <Sidebar state={state} hidden={hideSidebar || state.exitingChrome} />
           <div className="workspace">
             <main
               ref={content}
@@ -892,27 +967,32 @@ export default function App() {
                   completionTitle={completionTitle}
                   showFeedbackDetails={showFeedbackDetails}
                   autoUpdateRunning={state.mode === 'update' && !!state.info.auto_update && !state.complete}
+                  onPauseFeedbackAutoDismiss={() => state.setFeedbackPaused(true)}
+                  onResumeFeedbackAutoDismiss={() => state.setFeedbackPaused(false)}
                 />
               ) : state.mode === 'update' && state.info.auto_update ? (
                 <AutomaticUpdatePage state={state} />
               ) : state.mode === 'uninstall' ? (
                 <UninstallPage state={state} />
               ) : state.mode === 'update' || state.page === 'confirm' ? (
-                <Confirmation state={state} />
+                <Confirmation state={state} onOpenLegal={openLegal} />
               ) : state.page === 'setup' ? (
                 <SetupStep state={state} />
               ) : (
-                <Location state={state} />
+                <Location state={state} onOpenLegal={openLegal} />
               )}
               {showFeedbackDetails && !state.complete && state.phase !== 'running' && (
-                <div className="feedback-details">
-                  <MessageBar intent={state.feedback.intent === 'error' ? 'error' : 'warning'}>
-                    <MessageBarBody>{state.feedback.message}</MessageBarBody>
-                  </MessageBar>
-                </div>
+                <FeedbackBanner
+                  message={state.feedback.message}
+                  intent={state.feedback.intent}
+                  exiting={state.feedbackExiting}
+                  onDismiss={state.dismissFeedback}
+                  onPause={() => state.setFeedbackPaused(true)}
+                  onResume={() => state.setFeedbackPaused(false)}
+                />
               )}
             </main>
-            <div className="footer-shell" inert={hideFooter} aria-hidden={hideFooter}>
+            <div className="footer-shell" inert={hideFooter || state.exitingChrome} aria-hidden={hideFooter || state.exitingChrome}>
               <div className="footer-inner">
                 <div className="footer-divider" />
                 <footer className="footer">
@@ -976,6 +1056,12 @@ export default function App() {
           </div>
         </div>
         <UninstallDialog state={state} />
+        <LegalDialog
+          open={legalOpen}
+          tab={legalTab}
+          onTabChange={setLegalTab}
+          onClose={() => setLegalOpen(false)}
+        />
       </div>
     </FluentProvider>
   );

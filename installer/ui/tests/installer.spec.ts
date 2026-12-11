@@ -345,7 +345,8 @@ test('auto-update argument skips checklist, runs preflight, and enters update pr
   await expect(page.locator('#setup-page')).toHaveCount(0);
   await expect.poll(() => page.evaluate(() => (window as any).__calls.some((call: any) => call.command === 'check_destination' && call.args.update === true))).toBe(true);
   await expect(page.getByRole('progressbar', { name: '操作进度' })).toBeVisible();
-  await expect(page.locator('#operation-message')).toHaveAttribute('title', '正在处理程序文件…');
+  await expect(page.locator('.progress-status')).toHaveCount(0);
+  await expect.poll(() => page.evaluate(() => (window as any).__calls.some((call: any) => call.command === 'start_install'))).toBe(true);
   const call = await page.evaluate(() => (window as any).__calls.find((call: any) => call.command === 'start_install'));
   expect(call.args.update).toBe(true);
   expect(call.args.options.update).toBe(true);
@@ -498,6 +499,15 @@ test('design invariants: max 4 font sizes, zero gradients, and overlay-only shad
   };
 
   await checkStep(); // location
+  await page.getByRole('button', { name: '《隐私政策》' }).click();
+  await expect(page.locator('#legal-dialog')).toBeVisible();
+  await checkStep(); // legal privacy
+  await page.locator('#legal-tab-terms').click();
+  await checkStep(); // legal terms
+  await page.locator('#legal-tab-licenses').click();
+  await checkStep(); // legal licenses
+  await page.locator('#legal-dialog-close').click();
+  await expect(page.locator('#legal-dialog')).toHaveCount(0);
   await preferences(page);
   await checkStep(); // preferences
   await page.locator('#subtab-apps').click();
@@ -629,19 +639,41 @@ for (const colorScheme of ['light', 'dark'] as const) {
     await expect(page.locator('#confirm-page')).toBeVisible();
     await page.locator('#primary-button').click();
 
-    // Immediately after click, chrome is exiting and backend install has not launched yet.
+    // Immediately after click, chrome is fading out without collapsing sidebar layout, and backend install has not launched yet.
+    await expect(page.locator('.setup-window')).toHaveClass(/is-exiting-chrome/);
+    expect(await page.locator('.sidebar').evaluate(el => getComputedStyle(el).marginLeft)).toBe('0px');
     expect(await page.evaluate(() => (window as any).__calls.filter((call: any) => call.command === 'start_install').length)).toBe(0);
 
     await expect(page.locator('#progress-page')).toBeVisible();
+    await expect(page.locator('.stage-heading.is-running-title')).toHaveText('正在安装 Glide-Dock');
+    await expect(page.locator('.stage-subtitle')).toHaveText(/正在|即将/);
     await expect.poll(() => page.evaluate(() => (window as any).__calls.filter((call: any) => call.command === 'start_install').length)).toBe(1);
+    expect(await page.evaluate(() => (window as any).__calls.some((call: any) => call.command === 'set_window_compact' && call.args.compact === true))).toBe(true);
     await expect(page.locator('.sidebar')).toHaveAttribute('aria-hidden', 'true');
     await expect(page.locator('.footer-shell')).toHaveAttribute('aria-hidden', 'true');
     await expect(page.locator('.progress-stage-item')).toHaveCount(0);
     await expect(page.getByRole('progressbar', { name: '操作进度' })).toHaveCount(1);
     await expect(page.locator('#progress-track')).toBeVisible();
     await expect(page.locator('.progress-percent')).toHaveText(/\d+%/);
-    await expect(page.locator('.progress-spinner')).toBeVisible();
-    await expect(page.locator('#operation-message')).toBeVisible();
+    await expect(page.locator('.progress-status')).toHaveCount(0);
+    await expect(page.locator('.progress-spinner')).toHaveCount(0);
+    await expect(page.locator('#operation-message')).toHaveCount(0);
+    const centerDelta = await page.evaluate(() => {
+      const emblem = document.querySelector('.stage-emblem')!.getBoundingClientRect();
+      const track = document.querySelector('#progress-track')!.getBoundingClientRect();
+      const pct = document.querySelector('.progress-percent')!.getBoundingClientRect();
+      const emblemMid = emblem.left + emblem.width / 2;
+      const trackMid = track.left + track.width / 2;
+      const pctMid = pct.left + pct.width / 2;
+      return {
+        trackOffset: Math.abs(trackMid - emblemMid),
+        pctOffset: Math.abs(pctMid - emblemMid),
+        pctBelowTrack: pct.top >= track.bottom,
+      };
+    });
+    expect(centerDelta.trackOffset).toBeLessThanOrEqual(1);
+    expect(centerDelta.pctOffset).toBeLessThanOrEqual(1);
+    expect(centerDelta.pctBelowTrack).toBe(true);
     expect(await page.locator('body').innerText()).not.toMatch(/[✓✔]/);
 
     // Wait for exit/entrance CSS transitions to finish before measuring collapsed chrome & capturing screenshot.
@@ -653,6 +685,12 @@ for (const colorScheme of ['light', 'dark'] as const) {
     });
     expect(chromeBox.sidebarRight).toBeLessThanOrEqual(1);
     expect(chromeBox.footerHeight).toBeLessThanOrEqual(1);
+    const emblemBox = await page.locator('.stage-emblem').evaluate(el => {
+      const s = getComputedStyle(el);
+      return { bg: s.backgroundColor, border: s.borderTopColor };
+    });
+    expect(emblemBox.bg).toBe('rgba(0, 0, 0, 0)');
+    expect(emblemBox.border).toBe('rgba(0, 0, 0, 0)');
 
     const overflow = await page.locator('#main-content').evaluate(element => element.scrollHeight - element.clientHeight);
     expect(overflow).toBeLessThanOrEqual(1);
@@ -773,4 +811,97 @@ test('auto-update with warnings stays open with close button and no launch check
   await page.locator('#primary-button').click();
   await expect.poll(() => page.evaluate(() => (window as any).__calls.filter((call: any) => call.command === 'window.close').length)).toBe(1);
   expect(await page.evaluate(() => (window as any).__calls.some((call: any) => call.command === 'launch_installed_app'))).toBe(false);
+});
+
+test('embedded legal agreements open offline from location and confirm pages without external navigation', async ({ page }) => {
+  await open(page);
+  await expect(page.locator('.legal-notice-bar')).toBeVisible();
+  await page.getByRole('button', { name: '《隐私政策》' }).click();
+  const dialog = page.locator('#legal-dialog');
+  await expect(dialog).toBeVisible();
+  await expect(dialog).toContainText('Glide-Dock 隐私政策');
+  await expect(dialog).toContainText('零后台遥测');
+  await expect(dialog.locator('a')).toHaveCount(0);
+
+  await page.locator('#legal-tab-terms').click();
+  await expect(dialog).toContainText('最终用户许可及使用协议');
+  await expect(dialog).toContainText('MIT OR Apache-2.0');
+
+  await page.locator('#legal-tab-licenses').click();
+  await expect(dialog).toContainText('MIT License');
+  await expect(dialog).toContainText('Apache License 2.0');
+
+  await page.locator('#legal-dialog-close').click();
+  await expect(dialog).toHaveCount(0);
+
+  await confirm(page);
+  await page.getByRole('button', { name: '《用户协议》' }).click();
+  await expect(dialog).toBeVisible();
+  await expect(dialog).toContainText('第一条 协议确认与接受');
+  await page.keyboard.press('Escape');
+  await expect(dialog).toHaveCount(0);
+});
+
+test('error banner can be dismissed manually, clears on input edits, and auto-dismisses', async ({ page }) => {
+  await open(page, {
+    browseResponses: [
+      { error: '无法打开文件夹选择器：测试错误' },
+      { error: '再次测试错误' },
+    ],
+  });
+
+  // 1. Manual dismiss via close button plays exit transition before unmounting
+  await page.locator('#browse-button').click();
+  await expect(page.locator('.feedback-details')).toBeVisible();
+  await page.getByRole('button', { name: '关闭提示' }).click();
+  await expect(page.locator('.feedback-details')).toHaveClass(/is-exiting/);
+  await expect(page.locator('.feedback-details')).toHaveCount(0);
+  await expect(page.locator('#operation-message')).toHaveCount(0);
+
+  // 2. Clears automatically when editing path
+  await page.locator('#browse-button').click();
+  await expect(page.locator('.feedback-details')).toBeVisible();
+  await page.locator('#install-path').fill('D:\\NewPath\\Glide-Dock');
+  await expect(page.locator('.feedback-details')).toHaveCount(0);
+
+  // 3. Auto-dismisses after timeout when idle
+  await open(page, { launchError: true });
+  await confirm(page);
+  await page.locator('#primary-button').click();
+  await expect(page.locator('#completion-view')).toBeVisible();
+  await page.locator('#primary-button').click();
+  await expect(page.locator('.feedback-details')).toBeVisible();
+  await expect(page.locator('.feedback-details')).toHaveCount(0, { timeout: 6500 });
+});
+
+test('main content suppresses click focus outline and accidental UI selection, and progress fits compact 640x480 card', async ({ page }) => {
+  await open(page, { holdOperation: true });
+  await page.locator('#main-content').click({ position: { x: 16, y: 16 } });
+  const styles = await page.evaluate(() => {
+    const main = document.querySelector('#main-content')!;
+    const win = document.querySelector('.setup-window')!;
+    const input = document.querySelector('#install-path')!;
+    return {
+      outlineStyle: getComputedStyle(main).outlineStyle,
+      windowSelect: getComputedStyle(win).userSelect,
+      inputSelect: getComputedStyle(input).userSelect,
+    };
+  });
+  expect(styles.outlineStyle).toBe('none');
+  expect(styles.windowSelect).toBe('none');
+  expect(styles.inputSelect).toBe('text');
+
+  await confirm(page);
+  await page.setViewportSize({ width: 640, height: 480 });
+  await page.locator('#primary-button').click();
+  await expect(page.locator('#progress-page')).toBeVisible();
+  await page.waitForTimeout(400);
+  const overflow = await page.locator('#main-content').evaluate(el => el.scrollHeight - el.clientHeight);
+  expect(overflow).toBeLessThanOrEqual(1);
+  await layout(page, { immersive: true });
+
+  await page.evaluate(() => { (window as any).__holdOperation = false; });
+  await expect(page.locator('#completion-view')).toBeVisible();
+  await expect.poll(() => page.locator('#primary-button').evaluate(el => el.getBoundingClientRect().bottom)).toBeLessThanOrEqual(481);
+  await layout(page);
 });

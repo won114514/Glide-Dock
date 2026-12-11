@@ -1,9 +1,10 @@
 import { defineConfig } from 'vite';
+import { legalDocs } from './legal-docs.mjs';
 import { thirdPartyNotices } from './third-party-notices.mjs';
 
 export default defineConfig({
   base: './',
-  plugins: [thirdPartyNotices()],
+  plugins: [legalDocs(), thirdPartyNotices()],
   build: {
     outDir: '../../target/installer-ui',
     emptyOutDir: true,

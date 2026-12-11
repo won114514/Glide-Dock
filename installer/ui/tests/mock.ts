@@ -107,7 +107,7 @@ export function setupMock(options: MockOptions = {}) {
         const percent = [55, 20, 100][Math.min(progressRead++, 2)];
         return { percent, phase: percent === 100 ? 'complete' : 'running', message: percent === 100 ? '操作已完成。' : '正在处理程序文件…' };
       }
-      if (command === 'finish_operation') return null;
+      if (command === 'finish_operation' || command === 'set_window_compact') return null;
       if (command === 'launch_installed_app') {
         if (options.launchError) throw new Error('无法启动 Glide-Dock：测试错误');
         return null;

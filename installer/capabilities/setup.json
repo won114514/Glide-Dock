@@ -20,6 +20,7 @@
     "allow-start-install",
     "allow-start-uninstall",
     "allow-operation-status",
-    "allow-finish-operation"
+    "allow-finish-operation",
+    "allow-set-window-compact"
   ]
 }

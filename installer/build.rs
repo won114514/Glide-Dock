@@ -47,6 +47,7 @@ fn main() {
                     "start_uninstall",
                     "operation_status",
                     "finish_operation",
+                    "set_window_compact",
                 ]
             } else {
                 &[
@@ -61,6 +62,7 @@ fn main() {
                     "start_uninstall",
                     "operation_status",
                     "finish_operation",
+                    "set_window_compact",
                 ]
             })),
     )
