@@ -11,6 +11,11 @@ use windows::Win32::Graphics::Dwm::{
 use windows::Win32::Graphics::Gdi::{HBRUSH, ScreenToClient};
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Memory::{
+    MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
+    PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_READONLY, PAGE_READWRITE, PAGE_WRITECOPY,
+    VirtualQuery,
+};
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN,
@@ -757,12 +762,58 @@ pub fn send_copydata_from(sender: HWND, hwnd: HWND, tag: usize, payload: &[u8]) 
     }
 }
 
+/// Base page protection bits that permit reads.
+///
+/// `Protect` also carries the modifier bits above `0xFF` (`PAGE_GUARD`, `PAGE_NOCACHE`,
+/// `PAGE_WRITECOMBINE`), so only the low byte describes accessibility.
+const READABLE_PAGE_PROTECT: u32 = PAGE_READONLY.0
+    | PAGE_READWRITE.0
+    | PAGE_WRITECOPY.0
+    | PAGE_EXECUTE_READ.0
+    | PAGE_EXECUTE_READWRITE.0
+    | PAGE_EXECUTE_WRITECOPY.0;
+
+/// Whether `[ptr, ptr + len)` lies inside one committed region that may be read.
+///
+/// `VirtualQuery` only describes the region containing `ptr`, so a buffer running past its
+/// end is rejected even when its first byte is mapped.
+fn readable_region(ptr: *const std::ffi::c_void, len: usize) -> bool {
+    if ptr.is_null() || len == 0 {
+        return false;
+    }
+    let mut info = MEMORY_BASIC_INFORMATION::default();
+    let written = unsafe {
+        VirtualQuery(
+            Some(ptr),
+            &mut info,
+            std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+        )
+    };
+    if written < std::mem::size_of::<MEMORY_BASIC_INFORMATION>() {
+        return false;
+    }
+    if info.State != MEM_COMMIT || info.Protect.0 & PAGE_GUARD.0 != 0 {
+        return false;
+    }
+    let base = info.Protect.0 & 0xFF;
+    if base == 0 || base & !READABLE_PAGE_PROTECT != 0 {
+        return false;
+    }
+    let offset = (ptr as usize).saturating_sub(info.BaseAddress as usize);
+    offset.saturating_add(len) <= info.RegionSize
+}
+
 /// Validates and copies the payload from an incoming `WM_COPYDATA` `LPARAM`.
+///
+/// The kernel marshals the sender's buffer into this process, so a well-formed message
+/// always points at readable committed memory. Both dereferences are still gated on
+/// `VirtualQuery`: the session token is the authentication boundary, and this keeps an
+/// in-process misuse or a malformed structure from turning into an access violation.
 ///
 /// # Safety
 ///
-/// The caller must invoke this only while handling a live `WM_COPYDATA` message
-/// whose `lparam` points to a valid `COPYDATASTRUCT` owned by the sender.
+/// The caller must invoke this only while handling a live `WM_COPYDATA` message whose
+/// `lparam` was supplied by Windows rather than fabricated.
 #[must_use]
 pub unsafe fn copydata_payload(
     lparam: LPARAM,
@@ -770,7 +821,10 @@ pub unsafe fn copydata_payload(
     max_bytes: usize,
 ) -> Option<Vec<u8>> {
     let ptr = lparam.0 as *const COPYDATASTRUCT;
-    if ptr.is_null() {
+    if !readable_region(
+        ptr.cast::<std::ffi::c_void>(),
+        std::mem::size_of::<COPYDATASTRUCT>(),
+    ) {
         return None;
     }
     let data = unsafe { &*ptr };
@@ -779,6 +833,9 @@ pub unsafe fn copydata_payload(
     }
     let len = data.cbData as usize;
     if len == 0 || len > max_bytes {
+        return None;
+    }
+    if !readable_region(data.lpData, len) {
         return None;
     }
     let slice = unsafe { std::slice::from_raw_parts(data.lpData.cast::<u8>(), len) };
@@ -1153,6 +1210,76 @@ mod tests {
             let _ = DestroyWindow(sibling);
             let _ = DestroyWindow(glass);
             let _ = DestroyWindow(dock);
+        }
+    }
+
+    #[test]
+    fn copydata_payload_requires_readable_memory() {
+        const TAG: usize = 0x4C44_4F43;
+        // Beyond the last user-mode address, so VirtualQuery cannot describe it.
+        const OUTSIDE_USER_SPACE: usize = 0x0000_7FFF_FFFF_F000;
+
+        let mut buffer = [7u8, 8, 9, 10];
+        let payload = std::ptr::from_mut(&mut buffer).cast::<std::ffi::c_void>();
+        assert!(
+            readable_region(payload, buffer.len()),
+            "a live stack buffer is committed and readable"
+        );
+
+        let valid = COPYDATASTRUCT {
+            dwData: TAG,
+            cbData: buffer.len() as u32,
+            lpData: payload,
+        };
+        let frame = |struct_ptr: &COPYDATASTRUCT| LPARAM(std::ptr::from_ref(struct_ptr) as isize);
+        assert_eq!(
+            unsafe { copydata_payload(frame(&valid), TAG, 64) },
+            Some(buffer.to_vec())
+        );
+
+        assert!(unsafe { copydata_payload(LPARAM(0), TAG, 64) }.is_none());
+        assert!(
+            unsafe { copydata_payload(LPARAM(OUTSIDE_USER_SPACE as isize), TAG, 64) }.is_none(),
+            "an lparam outside the address space must not be dereferenced"
+        );
+        let dangling = COPYDATASTRUCT {
+            lpData: OUTSIDE_USER_SPACE as *mut std::ffi::c_void,
+            ..valid
+        };
+        assert!(
+            unsafe { copydata_payload(frame(&dangling), TAG, 64) }.is_none(),
+            "unmapped lpData must not be copied"
+        );
+
+        let rejects = [
+            (
+                "foreign tag",
+                COPYDATASTRUCT {
+                    dwData: TAG + 1,
+                    ..valid
+                },
+            ),
+            ("empty payload", COPYDATASTRUCT { cbData: 0, ..valid }),
+            (
+                "oversized",
+                COPYDATASTRUCT {
+                    cbData: 65,
+                    ..valid
+                },
+            ),
+            (
+                "null lpData",
+                COPYDATASTRUCT {
+                    lpData: std::ptr::null_mut(),
+                    ..valid
+                },
+            ),
+        ];
+        for (case, struct_) in rejects {
+            assert!(
+                unsafe { copydata_payload(frame(&struct_), TAG, 64) }.is_none(),
+                "frame with {case} must be rejected"
+            );
         }
     }
 }
