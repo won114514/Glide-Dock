@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use dock_core::FontCatalogEntry;
 use dock_core::layout::Metrics;
-use dock_core::models::{Appearance, Behavior, DockFont, MonitorConfig, MotionConfig};
+use dock_core::models::{DockConfig, DockFont};
 use dock_core::settings_ipc::{
     COPYDATA_UI_MAGIC, DockToUiEvent, DockToUiEventFrame, HotkeyStatusView, NoticeKind,
     NoticeUpdate, SettingsCommand, SettingsCommandFrame, SettingsDiagnosticsView,
@@ -102,6 +102,75 @@ pub(super) fn update_view_from_snapshot(snapshot: &UpdateSnapshot) -> SettingsUp
         has_partial: snapshot.has_partial,
         error: snapshot.error.clone(),
     }
+}
+
+/// What the platform layer has to redo after a settings write.
+///
+/// The configuration itself is updated by [`apply_values`]; anything needing a window,
+/// timer, hotkey or mouse handle is reported here instead, which keeps the mapping from
+/// settings to consequences testable without an HWND.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct SettingsEffect {
+    /// The dock became locked, so a live drag must be released.
+    release_drag: bool,
+    /// A layer or hide/hotkey setting changed, so the manual-hide latch no longer applies.
+    reset_manual_hidden: bool,
+    /// The background style changed and the glass state must be recomputed.
+    refresh_glass: bool,
+    /// Icon metrics or the monitor offset moved, so the window needs a new geometry.
+    relayout: bool,
+}
+
+/// Writes a settings panel snapshot into the configuration and reports the consequences.
+fn apply_values(
+    config: &mut DockConfig,
+    mut values: SettingsValues,
+    previous_metrics: Metrics,
+    dpi_scale: f32,
+) -> SettingsEffect {
+    values.normalize();
+    let previous_offset = config.monitor.offset;
+    let previous_style = config.appearance.background_style;
+    let previous_layer = config.appearance.layer;
+    let previous_auto_hide = config.behavior.auto_hide;
+    let previous_auto_hide_mode = config.behavior.auto_hide_mode;
+    let previous_hotkey_enabled = config.behavior.toggle_hotkey.enabled;
+    config.appearance = values.appearance;
+    config.behavior = values.behavior;
+    config.motion = values.motion;
+    config.monitor = values.monitor;
+    SettingsEffect {
+        release_drag: config.behavior.locked,
+        reset_manual_hidden: config.appearance.layer != previous_layer
+            || config.behavior.auto_hide != previous_auto_hide
+            || config.behavior.auto_hide_mode != previous_auto_hide_mode
+            || config.behavior.toggle_hotkey.enabled != previous_hotkey_enabled
+            || !config.behavior.auto_hide,
+        refresh_glass: config.appearance.background_style != previous_style,
+        relayout: Metrics::new(
+            &config.appearance,
+            &config.behavior,
+            &config.motion,
+            dpi_scale,
+        ) != previous_metrics
+            || (config.monitor.offset - previous_offset).abs() > f32::EPSILON,
+    }
+}
+
+/// Whether a command can change what the update panel shows.
+///
+/// Slider drags send an `Apply` per move, and pushing an unchanged update view costs a
+/// full IPC round trip.
+fn touches_updates(command: &SettingsCommand) -> bool {
+    matches!(
+        command,
+        SettingsCommand::CheckForUpdates
+            | SettingsCommand::CheckForUpdatesIfNeeded
+            | SettingsCommand::DownloadUpdate
+            | SettingsCommand::CancelUpdateDownload
+            | SettingsCommand::SetUpdateConfig { .. }
+            | SettingsCommand::InstallUpdate
+    )
 }
 
 impl SettingsHost {
@@ -548,20 +617,9 @@ impl DockApp {
                 self.settings.register_ui_window(HWND(raw_hwnd as *mut _));
             }
             other => {
-                // Slider drags send many `Apply` commands; the update panel only
-                // changes for update-related commands, so skip the extra IPC
-                // round trip for everything else.
-                let touches_updates = matches!(
-                    other,
-                    SettingsCommand::CheckForUpdates
-                        | SettingsCommand::CheckForUpdatesIfNeeded
-                        | SettingsCommand::DownloadUpdate
-                        | SettingsCommand::CancelUpdateDownload
-                        | SettingsCommand::SetUpdateConfig { .. }
-                        | SettingsCommand::InstallUpdate
-                );
+                let refresh_updates = touches_updates(&other);
                 self.handle_settings_command(other);
-                if touches_updates {
+                if refresh_updates {
                     let snapshot = self.updater.snapshot();
                     self.settings.update_update_view(&snapshot);
                 }
@@ -612,12 +670,9 @@ impl DockApp {
                 }
             }
             SettingsCommand::Reset => {
-                let mut values = SettingsValues::from_config(&self.config);
-                values.appearance = Appearance::default();
-                values.behavior = Behavior::default();
-                values.motion = MotionConfig::default();
-                values.monitor = MonitorConfig::default();
-                self.apply_settings(values);
+                // Items, update and font settings live outside `SettingsValues`, so the
+                // defaults only restore the four editable sections.
+                self.apply_settings(SettingsValues::default());
                 let diagnostics_view = self.settings_diagnostics_view();
                 self.settings.update(SettingsUpdate {
                     values: Some(SettingsValues::from_config(&self.config)),
@@ -825,7 +880,7 @@ impl DockApp {
         }
     }
 
-    fn apply_settings(&mut self, mut values: SettingsValues) {
+    fn apply_settings(&mut self, values: SettingsValues) {
         if self.read_only {
             let msg = "配置为只读，设置不会保存".to_string();
             self.set_error(msg.clone());
@@ -835,15 +890,13 @@ impl DockApp {
             });
             return;
         }
-        values.normalize();
-        let previous_metrics = self.metrics;
-        let previous_offset = self.config.monitor.offset;
-        let previous_style = self.config.appearance.background_style;
-        let previous_layer = self.config.appearance.layer;
-        let previous_auto_hide = self.config.behavior.auto_hide;
-        let previous_auto_hide_mode = self.config.behavior.auto_hide_mode;
-        let previous_hotkey_enabled = self.config.behavior.toggle_hotkey.enabled;
-        if values.behavior.locked
+        let effect = apply_values(
+            &mut self.config,
+            values,
+            self.metrics,
+            self.monitor.dpi_scale,
+        );
+        if effect.release_drag
             && let Some(drag) = self.state.drag.take()
         {
             release_mouse();
@@ -853,22 +906,13 @@ impl DockApp {
             }
             self.state.pressed = None;
         }
-        self.config.appearance = values.appearance;
-        self.config.behavior = values.behavior;
-        self.config.motion = values.motion;
-        self.config.monitor = values.monitor;
-        if self.config.appearance.layer != previous_layer
-            || self.config.behavior.auto_hide != previous_auto_hide
-            || self.config.behavior.auto_hide_mode != previous_auto_hide_mode
-            || self.config.behavior.toggle_hotkey.enabled != previous_hotkey_enabled
-            || !self.config.behavior.auto_hide
-        {
+        if effect.reset_manual_hidden {
             self.manual_hidden = false;
         }
         self.apply_motion_config();
         self.theme = resolve_theme(self.config.appearance.theme);
         self.palette = palette_for(&self.config, self.theme);
-        if self.config.appearance.background_style != previous_style {
+        if effect.refresh_glass {
             self.refresh_glass_state();
         }
         self.update_native_glass();
@@ -879,15 +923,7 @@ impl DockApp {
         self.sync_auto_hide_state();
         self.sync_edge_poll_timer();
         self.sync_dock_font();
-        let next_metrics = Metrics::new(
-            &self.config.appearance,
-            &self.config.behavior,
-            &self.config.motion,
-            self.monitor.dpi_scale,
-        );
-        if next_metrics != previous_metrics
-            || (self.config.monitor.offset - previous_offset).abs() > f32::EPSILON
-        {
+        if effect.relayout {
             self.relayout_window(self.window_visible);
         }
         self.animate();
@@ -944,5 +980,150 @@ impl DockApp {
             diagnostics_view: Some(diagnostics_view),
             ..Default::default()
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use dock_core::models::{Appearance, BackgroundStyle, Behavior, DockItem, MonitorConfig};
+    use dock_core::settings_ipc::ReleaseRouteMode;
+
+    use super::*;
+
+    fn metrics_of(config: &DockConfig, dpi_scale: f32) -> Metrics {
+        Metrics::new(
+            &config.appearance,
+            &config.behavior,
+            &config.motion,
+            dpi_scale,
+        )
+    }
+
+    #[test]
+    fn apply_values_writes_the_normalized_sections_only() {
+        let mut config = DockConfig::default();
+        config
+            .items
+            .push(DockItem::application(1, "A", "C:\\Apps\\a.exe"));
+        let items = config.items.clone();
+        let version = config.version;
+
+        let mut requested = SettingsValues::from_config(&config);
+        requested.appearance.icon_size = 9_000.0;
+        let mut expected = requested.clone();
+        expected.normalize();
+        assert!(
+            expected.appearance.icon_size < 9_000.0,
+            "the request must be out of range for this to prove anything"
+        );
+
+        let effect = apply_values(
+            &mut config,
+            requested,
+            metrics_of(&DockConfig::default(), 1.0),
+            1.0,
+        );
+        assert_eq!(config.appearance, expected.appearance);
+        assert_eq!(config.behavior, expected.behavior);
+        assert_eq!(config.motion, expected.motion);
+        assert_eq!(config.monitor, expected.monitor);
+        assert_eq!(config.items, items, "a settings write owns no items");
+        assert_eq!(config.version, version);
+        assert!(effect.relayout);
+    }
+
+    #[test]
+    fn effects_separate_glass_layout_and_drag() {
+        let config = DockConfig::default();
+        let before = metrics_of(&config, 1.0);
+
+        // Metrics ignore the background style, so only the glass state is redone.
+        let mut styled = SettingsValues::from_config(&config);
+        styled.appearance.background_style = BackgroundStyle::Crystal;
+        let effect = apply_values(&mut config.clone(), styled, before, 1.0);
+        assert!(effect.refresh_glass);
+        assert!(!effect.relayout);
+        assert!(!effect.release_drag);
+
+        // Re-applying the current values changes nothing except the manual-hide latch,
+        // which resets whenever auto-hide is off.
+        let same = SettingsValues::from_config(&config);
+        let effect = apply_values(&mut config.clone(), same.clone(), before, 1.0);
+        assert_eq!(
+            effect,
+            SettingsEffect {
+                reset_manual_hidden: !same.behavior.auto_hide,
+                ..Default::default()
+            }
+        );
+
+        let mut locked = SettingsValues::from_config(&config);
+        locked.behavior.locked = true;
+        let effect = apply_values(&mut config.clone(), locked, before, 1.0);
+        assert!(effect.release_drag);
+    }
+
+    #[test]
+    fn relayout_follows_metrics_offset_and_scaling() {
+        let config = DockConfig::default();
+        let before = metrics_of(&config, 1.0);
+
+        let mut moved = SettingsValues::from_config(&config);
+        moved.monitor.offset = config.monitor.offset + 40.0;
+        let effect = apply_values(&mut config.clone(), moved, before, 1.0);
+        assert!(
+            effect.relayout,
+            "metrics alone would not notice a moved dock"
+        );
+
+        // Same values, different DPI: the geometry changes under the dock.
+        let unchanged = SettingsValues::from_config(&config);
+        let effect = apply_values(&mut config.clone(), unchanged, before, 2.0);
+        assert!(effect.relayout);
+    }
+
+    #[test]
+    fn reset_restores_defaults_and_keeps_the_dock_list() {
+        let mut config = DockConfig::default();
+        config.appearance.icon_size = 96.0;
+        config.behavior.locked = true;
+        config
+            .items
+            .push(DockItem::application(7, "A", "C:\\Apps\\a.exe"));
+
+        let before = metrics_of(&config, 1.0);
+        apply_values(&mut config, SettingsValues::default(), before, 1.0);
+        assert_eq!(config.appearance, Appearance::default());
+        assert_eq!(config.behavior, Behavior::default());
+        assert_eq!(config.motion, dock_core::models::MotionConfig::default());
+        assert_eq!(config.monitor, MonitorConfig::default());
+        assert_eq!(config.items.len(), 1, "reset must keep the user's items");
+    }
+
+    #[test]
+    fn only_update_commands_refresh_the_update_panel() {
+        for command in [
+            SettingsCommand::CheckForUpdates,
+            SettingsCommand::CheckForUpdatesIfNeeded,
+            SettingsCommand::DownloadUpdate,
+            SettingsCommand::CancelUpdateDownload,
+            SettingsCommand::SetUpdateConfig {
+                check_on_startup: true,
+                check_interval_hours: 24,
+                notify_popup: true,
+                route_mode: ReleaseRouteMode::Smart,
+            },
+            SettingsCommand::InstallUpdate,
+        ] {
+            assert!(touches_updates(&command), "{command:?}");
+        }
+        for command in [
+            SettingsCommand::Apply(Box::default()),
+            SettingsCommand::Reset,
+            SettingsCommand::RefreshDiagnostics,
+            SettingsCommand::QuitDock,
+        ] {
+            assert!(!touches_updates(&command), "{command:?}");
+        }
     }
 }
