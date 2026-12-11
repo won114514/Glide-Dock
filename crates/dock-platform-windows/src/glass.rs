@@ -6,6 +6,7 @@
 //! an acrylic tint brush. Keeping the root visual opaque and scaling only the
 //! tint alpha ensures sharp unblurred desktop pixels never bleed through.
 
+use std::cell::Cell;
 use std::ffi::c_void;
 use std::ptr;
 
@@ -22,7 +23,9 @@ use windows::UI::Composition::{
     CompositionEffectFactoryLoadStatus, CompositionEffectSourceParameter,
     CompositionRoundedRectangleGeometry, Compositor, ContainerVisual, SpriteVisual,
 };
-use windows::Win32::Foundation::{E_INVALIDARG, E_POINTER, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{
+    E_INVALIDARG, E_POINTER, HWND, LPARAM, LRESULT, RPC_E_CHANGED_MODE, WPARAM,
+};
 use windows::Win32::Graphics::Direct2D::Common::D2D1_BORDER_MODE_HARD;
 use windows::Win32::Graphics::Direct2D::{
     CLSID_D2D1GaussianBlur, CLSID_D2D1Saturation, D2D1_GAUSSIANBLUR_OPTIMIZATION_BALANCED,
@@ -358,6 +361,37 @@ fn create_frosted_brush(
     compile_effect_brush(compositor, &blur, host_brush)
 }
 
+thread_local! {
+    /// Whether this thread already holds the WinRT apartment reference.
+    static WINRT_APARTMENT: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Gives the calling thread a WinRT apartment for `Windows.UI.Composition`.
+///
+/// The reference is never released because the backdrop outlives nothing else on the
+/// dock's UI thread, so `RoInitialize` must run once: every call adds to the per-thread
+/// count that no `RoUninitialize` will ever bring back down.
+///
+/// Returns `false` when no apartment could be established, so the caller degrades to the
+/// painted backdrop instead of building a visual tree that cannot be resolved.
+fn ensure_winrt_apartment() -> bool {
+    if WINRT_APARTMENT.with(|held| held.get()) {
+        return true;
+    }
+    // An apartment another component opened (typically MTA) still resolves activation,
+    // and the mode cannot be changed from here anyway.
+    let initialized = match unsafe { RoInitialize(RO_INIT_SINGLETHREADED) } {
+        Ok(()) => true,
+        Err(error) if error.code() == RPC_E_CHANGED_MODE => true,
+        Err(error) => {
+            tracing::warn!(%error, "WinRT apartment unavailable; using painted backdrop");
+            false
+        }
+    };
+    WINRT_APARTMENT.with(|held| held.set(initialized));
+    initialized
+}
+
 /// A live host-backdrop glass rectangle.
 pub struct GlassBackdrop {
     hwnd: HWND,
@@ -382,8 +416,8 @@ impl GlassBackdrop {
     /// Creates the glass window and builds its composition tree while keeping
     /// the HWND hidden so callers can commit Dock content and atomically show both.
     pub fn create_hidden(spec: GlassSpec) -> Option<Self> {
-        unsafe {
-            let _ = RoInitialize(RO_INIT_SINGLETHREADED);
+        if !ensure_winrt_apartment() {
+            return None;
         }
         let instance = register_class(GLASS_WINDOW_CLASS, Some(glass_wndproc)).ok()?;
         let class = wide(GLASS_WINDOW_CLASS);
@@ -762,6 +796,19 @@ fn tint_color(style: BackgroundStyle, dark: bool, opacity: f32) -> Color {
 mod tests {
     use super::*;
     use windows::Foundation::PropertyType;
+
+    #[test]
+    fn winrt_apartment_is_per_thread_and_idempotent() {
+        assert!(ensure_winrt_apartment());
+        assert!(
+            ensure_winrt_apartment(),
+            "a repeated backdrop setup must not add another apartment reference"
+        );
+        let other = std::thread::spawn(ensure_winrt_apartment)
+            .join()
+            .expect("thread");
+        assert!(other, "a fresh thread gets its own reference");
+    }
 
     #[test]
     fn blur_sigma_scales_with_dpi() {
