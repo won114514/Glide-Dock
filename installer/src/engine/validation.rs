@@ -74,17 +74,21 @@ pub(super) fn local_path(directory: &Path) -> io::Result<PathBuf> {
 }
 
 #[cfg(not(glide_uninstaller))]
-pub(super) fn payload_path(entry: &zip::read::ZipFile<'_>) -> zip::result::ZipResult<PathBuf> {
+pub(super) fn payload_path<R: io::Read>(
+    entry: &zip::read::ZipFile<'_, R>,
+) -> zip::result::ZipResult<PathBuf> {
     let path = entry
         .enclosed_name()
-        .ok_or(zip::result::ZipError::InvalidArchive("unsafe payload path"))?;
+        .ok_or(zip::result::ZipError::InvalidArchive(
+            "unsafe payload path".into(),
+        ))?;
     if path.components().any(|part| match part {
         Component::Normal(name) => !safe_component(name),
         Component::CurDir => false,
         _ => true,
     }) {
         return Err(zip::result::ZipError::InvalidArchive(
-            "unsafe payload path component",
+            "unsafe payload path component".into(),
         ));
     }
     Ok(path.to_path_buf())

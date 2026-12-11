@@ -253,12 +253,12 @@ pub(super) fn inspect_payload() -> zip::result::ZipResult<PayloadInfo> {
         bytes = bytes
             .checked_add(entry.size())
             .ok_or(zip::result::ZipError::InvalidArchive(
-                "payload size overflow",
+                "payload size overflow".into(),
             ))?;
     }
     if !has_dock {
         return Err(zip::result::ZipError::InvalidArchive(
-            "Glide-Dock executable is missing",
+            "Glide-Dock executable is missing".into(),
         ));
     }
     Ok(PayloadInfo {
