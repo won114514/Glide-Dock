@@ -237,7 +237,10 @@ pub fn clamp01(t: f32) -> f32 {
     t.clamp(0.0, 1.0)
 }
 
-/// Linear interpolation.
+/// Linear interpolation; `t` is passed through unclamped so extrapolation works.
+///
+/// Motion timelines that must not overshoot their endpoints use
+/// [`crate::motion::tuning::lerp_clamped`] instead.
 #[must_use]
 pub fn lerp(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t

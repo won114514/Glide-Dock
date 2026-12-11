@@ -23,8 +23,6 @@ pub const SETTLE_S: f32 = 0.140;
 pub const WAIT_PERIOD_S: f32 = 1.000;
 /// How long an unconfirmed launch may keep a frame timer alive.
 pub const WAIT_TIMEOUT_S: f32 = 12.000;
-/// Longest accepted frame delta, in seconds.
-pub const MAX_FRAME_DT: f32 = 0.034;
 /// Hard clamp for composed vertical offsets, in DIP.
 pub const MAX_OFFSET_DIP: f32 = 16.0;
 /// Hard clamp for the composed render scale multiplier.
@@ -116,12 +114,6 @@ impl MotionTuning {
         tuning.max_scale = 1.0;
         tuning
     }
-
-    /// Duration of the current hover timeline scaled by the user preference.
-    #[must_use]
-    pub fn scaled(&self, seconds: f32) -> f32 {
-        (seconds * self.time_scale).max(0.0)
-    }
 }
 
 /// Stiffness that settles a spring to 2% within `duration` seconds.
@@ -151,10 +143,14 @@ pub fn ease_in_out_cubic(t: f32) -> f32 {
     }
 }
 
-/// Linear interpolation with clamped `t`.
+/// Linear interpolation whose `t` is clamped to `0..=1`.
+///
+/// Timeline phases are sampled by elapsed time, so `t` routinely runs past the
+/// end of a segment before the phase changes; clamping keeps the sampled pose on
+/// the segment instead of extrapolating into the next one.
 #[must_use]
-pub fn lerp(a: f32, b: f32, t: f32) -> f32 {
-    a + (b - a) * t.clamp(0.0, 1.0)
+pub fn lerp_clamped(a: f32, b: f32, t: f32) -> f32 {
+    crate::geometry::lerp(a, b, crate::geometry::clamp01(t))
 }
 
 #[cfg(test)]
@@ -207,5 +203,16 @@ mod tests {
     fn spring_stiffness_grows_when_duration_shrinks() {
         assert!(spring_stiffness(0.12, 0.7) > spring_stiffness(0.4, 0.7));
         assert!(spring_stiffness(0.18, 0.5) > spring_stiffness(0.18, 1.0));
+    }
+
+    #[test]
+    fn lerp_clamped_stays_on_the_segment() {
+        assert!((lerp_clamped(0.0, 10.0, 0.5) - 5.0).abs() < f32::EPSILON);
+        assert!((lerp_clamped(0.0, 10.0, 2.0) - 10.0).abs() < f32::EPSILON);
+        assert!(lerp_clamped(0.0, 10.0, -1.0).abs() < f32::EPSILON);
+        assert!(
+            (crate::geometry::lerp(0.0, 10.0, 2.0) - 20.0).abs() < f32::EPSILON,
+            "the geometry helper extrapolates on purpose"
+        );
     }
 }

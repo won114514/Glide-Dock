@@ -22,7 +22,7 @@ mod status;
 
 use std::collections::{BTreeSet, HashMap};
 
-use crate::animation::Spring;
+use crate::animation::{MAX_FRAME_DT, Spring};
 use crate::geometry::Point;
 use crate::layout::{DockGeometry, Metrics, drag_preview_slot_centers};
 use crate::magnification::{MagnificationController, MagnificationSettings};
@@ -139,8 +139,6 @@ pub struct MotionEngine {
     items: HashMap<u32, ItemMotion>,
     cursor: Option<Point>,
     hovered: Option<usize>,
-    anchor_changed: bool,
-    anchor_changed_at: f32,
     glow_started: f32,
     envelope: TimedEnvelope,
     wave: WaveState,
@@ -158,8 +156,6 @@ impl MotionEngine {
             items: HashMap::new(),
             cursor: None,
             hovered: None,
-            anchor_changed: false,
-            anchor_changed_at: 0.0,
             glow_started: 0.0,
             envelope: TimedEnvelope::default(),
             wave: WaveState::default(),
@@ -192,7 +188,6 @@ impl MotionEngine {
         self.items.clear();
         self.cursor = None;
         self.hovered = None;
-        self.anchor_changed = false;
         self.envelope = TimedEnvelope::default();
         self.wave.reset();
     }
@@ -204,16 +199,20 @@ impl MotionEngine {
             return;
         }
         self.hovered = hovered;
+        // The wave channel is sampled only by the Wave preset; running it for the
+        // others would keep the frame timer alive for a pose nobody sees.
+        let wave_preset = self.tuning.hover_preset == HoverPreset::Wave;
         if let Some(index) = hovered {
-            self.anchor_changed = true;
-            self.anchor_changed_at = now;
             self.glow_started = now;
-            self.wave.trigger(now, index, Vec::new());
+            if wave_preset {
+                self.wave.trigger(now, index, Vec::new());
+            }
             self.envelope
                 .retarget(now, 1.0, self.tuning.hover_s.max(0.001));
         } else {
-            self.anchor_changed = false;
-            self.wave.leave(now);
+            if wave_preset {
+                self.wave.leave(now);
+            }
             self.envelope
                 .retarget(now, 0.0, self.tuning.exit_s.max(0.001));
         }
@@ -432,12 +431,15 @@ impl MotionEngine {
         if !self.tuning.enabled {
             return self.neutral_snapshot(now, items, metrics, running);
         }
-        let dt = dt.clamp(0.0, tuning::MAX_FRAME_DT);
+        let dt = dt.clamp(0.0, MAX_FRAME_DT);
         let count = items.len();
         let hovered = self.hovered.filter(|index| *index < count);
-        self.update_hover_targets(now, items, hovered, geometry, metrics);
-        self.wave
-            .sync_weights(hovered, count, self.tuning.range_slots);
+        let wave_preset = self.tuning.hover_preset == HoverPreset::Wave;
+        self.update_hover_targets(items, hovered, geometry, metrics);
+        if wave_preset {
+            self.wave
+                .sync_weights(hovered, count, self.tuning.range_slots);
+        }
 
         let cursor = self.cursor;
 
@@ -529,7 +531,9 @@ impl MotionEngine {
                 active = true;
             }
         }
-        active |= self.wave.is_active(now, self.tuning.time_scale);
+        if wave_preset {
+            active |= self.wave.is_active(now, self.tuning.time_scale);
+        }
         if self.tuning.hover_preset == HoverPreset::Glow
             && self.tuning.hover_enabled
             && hovered.is_some()
@@ -567,8 +571,7 @@ impl MotionEngine {
             }
         }
 
-        let wave_active =
-            self.tuning.hover_enabled && self.tuning.hover_preset == HoverPreset::Wave;
+        let wave_active = self.tuning.hover_enabled && wave_preset;
         if wave_active {
             self.wave.sample_into(
                 now,
@@ -616,7 +619,7 @@ impl MotionEngine {
             };
             snapshot.layout_scales[index] = layout_scale;
             let press_frame = state.press.frame(now, metrics);
-            let launch_frame = state.launch.frame(now, self.tuning.reduced, metrics);
+            let launch_frame = state.launch.frame(now, metrics);
             let press_active = state.press.holds_status(now);
             let status = status_frame(&state.launch, press_active, self.tuning.reduced, now);
             let breathing = if self.tuning.hover_preset == HoverPreset::Glow
@@ -666,7 +669,6 @@ impl MotionEngine {
         }
         self.envelope.settle();
         self.wave.reset();
-        self.anchor_changed = false;
     }
 
     fn neutral_snapshot(
@@ -698,7 +700,7 @@ impl MotionEngine {
                 // clear a static waiting dot in reduced-motion mode.
                 snapshot.active = true;
             }
-            let launch_frame = state.launch.frame(now, true, metrics);
+            let launch_frame = state.launch.frame(now, metrics);
             let status = status_frame(&state.launch, false, true, now);
             snapshot.icons[index] = compose(ComposeInput {
                 hover_lift: 0.0,
@@ -731,7 +733,6 @@ impl MotionEngine {
 
     fn update_hover_targets(
         &mut self,
-        now: f32,
         items: &[DockItem],
         hovered: Option<usize>,
         geometry: &DockGeometry,
@@ -739,7 +740,6 @@ impl MotionEngine {
     ) {
         if !self.tuning.hover_enabled {
             self.wave.reset();
-            self.anchor_changed = false;
             for item in items {
                 if let Some(state) = self.items.get_mut(&item.id) {
                     state.hover_scale.set_target(1.0);
@@ -764,8 +764,6 @@ impl MotionEngine {
         };
         let fluid_scale = fluid_hover_scale(self.tuning.max_scale);
         let lift = bounce_lift(metrics, self.tuning.max_scale);
-        let anchor_changed = self.anchor_changed;
-        let anchor_changed_at = self.anchor_changed_at;
 
         for (index, item) in items.iter().enumerate() {
             let Some(state) = self.items.get_mut(&item.id) else {
@@ -815,11 +813,6 @@ impl MotionEngine {
                     state.hover_scale.set_target(1.0);
                 }
             }
-        }
-
-        if anchor_changed && now >= anchor_changed_at + items.len().saturating_sub(1) as f32 * 0.035
-        {
-            self.anchor_changed = false;
         }
     }
 }
@@ -1160,6 +1153,33 @@ mod tests {
         let later = engine.update(0.200, 0.0, &items, &geometry, &metrics, &BTreeSet::new());
         assert!(early.layout_scales[2] > early.layout_scales[0]);
         assert!(later.layout_scales[1] > early.layout_scales[1]);
+    }
+
+    /// Separators settle every hover channel, so after the pointer leaves the only
+    /// thing that can still demand frames is a channel that should not have run.
+    #[test]
+    fn wave_timer_only_runs_for_the_wave_preset() {
+        let items: Vec<DockItem> = (1..=4).map(DockItem::separator).collect();
+        let metrics = metrics();
+        let geometry = DockGeometry::new(items.len(), &metrics);
+        let cursor = Point::new(geometry.slot_centers()[1], geometry.content_base.center().y);
+        let empty = BTreeSet::new();
+
+        for hover in [HoverPreset::Wave, HoverPreset::Bounce] {
+            let mut engine = engine(hover, LaunchPreset::GlideLaunch, items.len());
+            engine.set_pointer(0.0, Some(cursor), Some(1));
+            engine.update(0.05, 0.05, &items, &geometry, &metrics, &empty);
+            engine.set_pointer(0.10, None, None);
+            // Past the 140 ms exit envelope, inside the wave decay window.
+            let after_leave = engine.update(0.30, 0.2, &items, &geometry, &metrics, &empty);
+            let wave_still_decaying = hover == HoverPreset::Wave;
+            assert_eq!(
+                after_leave.active,
+                wave_still_decaying,
+                "{hover:?} must {} hold frames once the pointer is gone",
+                if wave_still_decaying { "still" } else { "not" }
+            );
+        }
     }
 
     #[test]

@@ -135,7 +135,6 @@ mod tests {
             launch: LaunchFrame {
                 scale: 0.5,
                 launching: true,
-                active: true,
                 ..LaunchFrame::default()
             },
             status: StatusFrame::default(),

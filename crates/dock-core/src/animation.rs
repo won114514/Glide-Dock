@@ -7,9 +7,9 @@
 
 /// Default integration substep (seconds).
 const SUBSTEP: f32 = 1.0 / 240.0;
-/// Largest frame delta we integrate in one go. Bigger deltas (sleep, drag) are
+/// Longest frame delta we integrate in one go. Bigger deltas (sleep, drag) are
 /// clamped so the dock never jumps.
-const MAX_DT: f32 = 0.034;
+pub const MAX_FRAME_DT: f32 = 0.034;
 /// Position tolerance for "settled".
 const POSITION_EPSILON: f32 = 0.001;
 /// Velocity tolerance for "settled".
@@ -62,7 +62,7 @@ impl Spring {
     /// `stiffness` is the spring constant `k`, `damping` the damping ratio
     /// `zeta`. Returns `true` while the spring still needs frames.
     pub fn step(&mut self, dt: f32, stiffness: f32, damping: f32) -> bool {
-        let dt = dt.clamp(0.0, MAX_DT);
+        let dt = dt.clamp(0.0, MAX_FRAME_DT);
         let stiffness = stiffness.max(1.0);
         let damping = damping.clamp(0.05, 2.0);
         let omega = stiffness.sqrt();

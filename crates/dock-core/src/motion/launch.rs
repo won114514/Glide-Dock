@@ -8,7 +8,9 @@
 use crate::layout::Metrics;
 use crate::models::LaunchPreset;
 use crate::motion::RippleMotion;
-use crate::motion::tuning::{SETTLE_S, WAIT_TIMEOUT_S, ease_in_out_cubic, ease_out_cubic, lerp};
+use crate::motion::tuning::{
+    SETTLE_S, WAIT_TIMEOUT_S, ease_in_out_cubic, ease_out_cubic, lerp_clamped,
+};
 
 /// Visual phase of one icon's launch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,12 +36,8 @@ pub(crate) struct LaunchFrame {
     pub glow: f32,
     /// Optional expanding ring.
     pub ripple: Option<RippleMotion>,
-    /// Waiting-dot opacity when the icon waits for a window.
-    pub waiting_opacity: Option<f32>,
     /// Whether the launch timeline is currently playing.
     pub launching: bool,
-    /// Whether the launch layer still needs frames.
-    pub active: bool,
 }
 
 impl Default for LaunchFrame {
@@ -49,9 +47,7 @@ impl Default for LaunchFrame {
             offset_y: 0.0,
             glow: 0.0,
             ripple: None,
-            waiting_opacity: None,
             launching: false,
-            active: false,
         }
     }
 }
@@ -197,7 +193,7 @@ impl LaunchState {
         match self.phase {
             LaunchPhase::Idle => {}
             LaunchPhase::Running => {
-                let current = self.frame(now, false, metrics);
+                let current = self.frame(now, metrics);
                 self.from_scale = current.scale;
                 self.from_offset = current.offset_y;
                 self.phase = LaunchPhase::Settling;
@@ -257,10 +253,13 @@ impl LaunchState {
     }
 
     /// Samples the launch layer.
+    ///
+    /// The waiting dot belongs to the status channel, so the waiting phase has no
+    /// visual contribution here.
     #[must_use]
-    pub fn frame(&self, now: f32, reduced: bool, metrics: &Metrics) -> LaunchFrame {
+    pub fn frame(&self, now: f32, metrics: &Metrics) -> LaunchFrame {
         match self.phase {
-            LaunchPhase::Idle => LaunchFrame::default(),
+            LaunchPhase::Idle | LaunchPhase::Waiting => LaunchFrame::default(),
             LaunchPhase::Running => {
                 let elapsed = (now - self.started).max(0.0);
                 let (scale, offset_y, glow, ripple) = sample_launch(
@@ -275,27 +274,15 @@ impl LaunchState {
                     offset_y,
                     glow,
                     ripple,
-                    waiting_opacity: None,
                     launching: true,
-                    active: elapsed < launch_duration(self.preset),
                 }
             }
-            LaunchPhase::Waiting => LaunchFrame {
-                waiting_opacity: Some(if reduced {
-                    0.75
-                } else {
-                    crate::motion::status::waiting_opacity(self.waiting_elapsed(now))
-                }),
-                active: !reduced,
-                ..LaunchFrame::default()
-            },
             LaunchPhase::Settling => {
                 let t = ((now - self.started) / SETTLE_S).clamp(0.0, 1.0);
                 let e = ease_out_cubic(t);
                 LaunchFrame {
-                    scale: lerp(self.from_scale, 1.0, e),
-                    offset_y: lerp(self.from_offset, 0.0, e),
-                    active: t < 1.0,
+                    scale: lerp_clamped(self.from_scale, 1.0, e),
+                    offset_y: lerp_clamped(self.from_offset, 0.0, e),
                     ..LaunchFrame::default()
                 }
             }
@@ -340,17 +327,27 @@ fn sample_launch(
             if elapsed < 0.100 {
                 let e = ease_out_cubic(elapsed / 0.100);
                 (
-                    lerp(from_scale, 1.16, e),
-                    lerp(from_offset, up, e),
+                    lerp_clamped(from_scale, 1.16, e),
+                    lerp_clamped(from_offset, up, e),
                     0.0,
                     None,
                 )
             } else if elapsed < 0.210 {
                 let e = ease_in_out_cubic((elapsed - 0.100) / 0.110);
-                (lerp(1.16, 1.04, e), lerp(up, down, e), 0.0, None)
+                (
+                    lerp_clamped(1.16, 1.04, e),
+                    lerp_clamped(up, down, e),
+                    0.0,
+                    None,
+                )
             } else if elapsed < 0.340 {
                 let e = ease_out_cubic((elapsed - 0.210) / 0.130);
-                (lerp(1.04, 1.0, e), lerp(down, 0.0, e), 0.0, None)
+                (
+                    lerp_clamped(1.04, 1.0, e),
+                    lerp_clamped(down, 0.0, e),
+                    0.0,
+                    None,
+                )
             } else {
                 (1.0, 0.0, 0.0, None)
             }
@@ -358,16 +355,16 @@ fn sample_launch(
         LaunchPreset::TripleBounce => {
             if elapsed < 0.100 {
                 let e = ease_out_cubic(elapsed / 0.100);
-                (lerp(from_scale, 1.15, e), 0.0, 0.0, None)
+                (lerp_clamped(from_scale, 1.15, e), 0.0, 0.0, None)
             } else if elapsed < 0.230 {
                 let e = ease_in_out_cubic((elapsed - 0.100) / 0.130);
-                (lerp(1.15, 0.97, e), 0.0, 0.0, None)
+                (lerp_clamped(1.15, 0.97, e), 0.0, 0.0, None)
             } else if elapsed < 0.350 {
                 let e = ease_in_out_cubic((elapsed - 0.230) / 0.120);
-                (lerp(0.97, 1.04, e), 0.0, 0.0, None)
+                (lerp_clamped(0.97, 1.04, e), 0.0, 0.0, None)
             } else if elapsed < 0.520 {
                 let e = ease_out_cubic((elapsed - 0.350) / 0.170);
-                (lerp(1.04, 1.0, e), 0.0, 0.0, None)
+                (lerp_clamped(1.04, 1.0, e), 0.0, 0.0, None)
             } else {
                 (1.0, 0.0, 0.0, None)
             }
@@ -375,15 +372,15 @@ fn sample_launch(
         LaunchPreset::RippleLaunch => {
             let t = (elapsed / 0.420).clamp(0.0, 1.0);
             let scale = if t < 0.286 {
-                lerp(from_scale, 1.06, ease_out_cubic(t / 0.286))
+                lerp_clamped(from_scale, 1.06, ease_out_cubic(t / 0.286))
             } else {
-                lerp(1.06, 1.0, ease_in_out_cubic((t - 0.286) / 0.714))
+                lerp_clamped(1.06, 1.0, ease_in_out_cubic((t - 0.286) / 0.714))
             };
             let ripple = if t < 1.0 {
                 Some(RippleMotion {
-                    radius: metrics.icon * lerp(0.5, 1.8, ease_out_cubic(t)),
-                    width: lerp(2.5, 0.5, t) * metrics.scale,
-                    opacity: lerp(0.55, 0.0, ease_out_cubic(t)),
+                    radius: metrics.icon * lerp_clamped(0.5, 1.8, ease_out_cubic(t)),
+                    width: lerp_clamped(2.5, 0.5, t) * metrics.scale,
+                    opacity: lerp_clamped(0.55, 0.0, ease_out_cubic(t)),
                 })
             } else {
                 None
@@ -394,18 +391,18 @@ fn sample_launch(
             let t = (elapsed / 0.400).clamp(0.0, 1.0);
             let (scale, glow) = if t < 0.300 {
                 (
-                    lerp(from_scale, 1.10, ease_out_cubic(t / 0.300)),
-                    lerp(0.0, 0.90, ease_out_cubic(t / 0.300)),
+                    lerp_clamped(from_scale, 1.10, ease_out_cubic(t / 0.300)),
+                    lerp_clamped(0.0, 0.90, ease_out_cubic(t / 0.300)),
                 )
             } else if t < 0.600 {
                 (
-                    lerp(1.10, 1.03, ease_in_out_cubic((t - 0.300) / 0.300)),
-                    lerp(0.90, 0.45, ease_in_out_cubic((t - 0.300) / 0.300)),
+                    lerp_clamped(1.10, 1.03, ease_in_out_cubic((t - 0.300) / 0.300)),
+                    lerp_clamped(0.90, 0.45, ease_in_out_cubic((t - 0.300) / 0.300)),
                 )
             } else {
                 (
-                    lerp(1.03, 1.0, ease_out_cubic((t - 0.600) / 0.400)),
-                    lerp(0.45, 0.0, ease_out_cubic((t - 0.600) / 0.400)),
+                    lerp_clamped(1.03, 1.0, ease_out_cubic((t - 0.600) / 0.400)),
+                    lerp_clamped(0.45, 0.0, ease_out_cubic((t - 0.600) / 0.400)),
                 )
             };
             (scale, 0.0, glow, None)
@@ -417,6 +414,7 @@ fn sample_launch(
 mod tests {
     use super::*;
     use crate::models::{Appearance, Behavior, MotionConfig};
+    use crate::motion::status::status_frame;
 
     fn metrics() -> Metrics {
         Metrics::new(
@@ -437,7 +435,7 @@ mod tests {
         let mut launch = LaunchState::default();
         launch.begin(0.0, LaunchPreset::GlideLaunch, true, 1.0, 0.0, false);
         for (time, scale, offset) in [(0.100, 1.16, -8.0), (0.210, 1.04, -2.0), (0.340, 1.0, 0.0)] {
-            let frame = launch.frame(time, false, &metrics);
+            let frame = launch.frame(time, &metrics);
             assert!(close(frame.scale, scale), "scale at {time}");
             assert!(close(frame.offset_y, offset), "offset at {time}");
         }
@@ -452,7 +450,7 @@ mod tests {
         for (time, scale) in presets {
             let mut launch = LaunchState::default();
             launch.begin(0.0, LaunchPreset::TripleBounce, true, 1.0, 0.0, true);
-            assert!(close(launch.frame(time, false, &metrics).scale, scale));
+            assert!(close(launch.frame(time, &metrics).scale, scale));
         }
     }
 
@@ -461,11 +459,11 @@ mod tests {
         let metrics = metrics();
         let mut launch = LaunchState::default();
         launch.begin(0.0, LaunchPreset::RippleLaunch, true, 1.0, 0.0, true);
-        let early = launch.frame(0.020, false, &metrics).ripple.expect("ripple");
-        let late = launch.frame(0.380, false, &metrics).ripple.expect("ripple");
+        let early = launch.frame(0.020, &metrics).ripple.expect("ripple");
+        let late = launch.frame(0.380, &metrics).ripple.expect("ripple");
         assert!(late.radius > early.radius);
         assert!(late.opacity < early.opacity);
-        assert!(launch.frame(0.420, false, &metrics).ripple.is_none());
+        assert!(launch.frame(0.420, &metrics).ripple.is_none());
     }
 
     #[test]
@@ -473,24 +471,23 @@ mod tests {
         let metrics = metrics();
         let mut launch = LaunchState::default();
         launch.begin(0.0, LaunchPreset::PulseLaunch, true, 1.0, 0.0, true);
-        let peak = launch.frame(0.120, false, &metrics);
+        let peak = launch.frame(0.120, &metrics);
         assert!(peak.scale > 1.09);
         assert!(peak.glow > 0.5);
-        assert!(launch.frame(0.400, false, &metrics).scale <= 1.001);
+        assert!(launch.frame(0.400, &metrics).scale <= 1.001);
     }
 
     #[test]
     fn launch_end_waits_until_window_confirmation() {
-        let metrics = metrics();
         let mut launch = LaunchState::default();
         launch.begin(0.0, LaunchPreset::GlideLaunch, true, 1.0, 0.0, false);
         assert!(launch.advance(0.340, false));
         assert_eq!(launch.phase(), LaunchPhase::Waiting);
         assert!(
-            launch
-                .frame(0.500, false, &metrics)
+            status_frame(&launch, false, false, 0.500)
                 .waiting_opacity
-                .is_some()
+                .is_some(),
+            "the status channel renders the waiting dot"
         );
         launch.window_detected();
         assert_eq!(launch.phase(), LaunchPhase::Idle);
@@ -503,17 +500,16 @@ mod tests {
         let now = 0.08;
         let mut state = LaunchState::default();
         state.begin(0.0, LaunchPreset::GlideLaunch, true, 0.9, 0.0, false);
-        let before = state.frame(now, false, &metrics);
+        let before = state.frame(now, &metrics);
         state.fail(now, &metrics);
-        let after = state.frame(now, false, &metrics);
+        let after = state.frame(now, &metrics);
         assert_eq!(before.scale, after.scale);
         assert_eq!(before.offset_y, after.offset_y);
-        assert!(state.frame(now + 0.13, false, &metrics).active);
+        assert_eq!(state.phase(), LaunchPhase::Settling);
+        assert!(state.is_active());
         state.advance(now + 0.14, false);
-        assert_eq!(
-            state.frame(now + 0.14, false, &metrics),
-            LaunchFrame::default()
-        );
+        assert!(!state.is_active());
+        assert_eq!(state.frame(now + 0.14, &metrics), LaunchFrame::default());
     }
 
     #[test]

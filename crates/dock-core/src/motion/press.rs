@@ -4,7 +4,7 @@ use crate::layout::Metrics;
 use crate::motion::RippleMotion;
 use crate::motion::tuning::{
     PRESS_DOWN_S, PRESS_RELEASE_S, PRESSED_SCALE, RELEASE_PEAK, SETTLE_S, ease_in_out_cubic,
-    ease_out_cubic, lerp,
+    ease_out_cubic, lerp_clamped,
 };
 
 /// Optional extra feedback attached to a hover preset.
@@ -159,19 +159,19 @@ impl PressState {
             Phase::Idle => 1.0,
             Phase::Down => {
                 let t = ((now - self.started) / PRESS_DOWN_S).clamp(0.0, 1.0);
-                lerp(self.from_scale, PRESSED_SCALE, ease_out_cubic(t))
+                lerp_clamped(self.from_scale, PRESSED_SCALE, ease_out_cubic(t))
             }
             Phase::Release => {
                 let t = ((now - self.started) / PRESS_RELEASE_S).clamp(0.0, 1.0);
                 if t < 0.42 {
-                    lerp(self.from_scale, RELEASE_PEAK, ease_out_cubic(t / 0.42))
+                    lerp_clamped(self.from_scale, RELEASE_PEAK, ease_out_cubic(t / 0.42))
                 } else {
-                    lerp(RELEASE_PEAK, 1.0, ease_in_out_cubic((t - 0.42) / 0.58))
+                    lerp_clamped(RELEASE_PEAK, 1.0, ease_in_out_cubic((t - 0.42) / 0.58))
                 }
             }
             Phase::Settling => {
                 let t = ((now - self.started) / SETTLE_S).clamp(0.0, 1.0);
-                lerp(self.from_scale, 1.0, ease_out_cubic(t))
+                lerp_clamped(self.from_scale, 1.0, ease_out_cubic(t))
             }
         }
     }
@@ -198,9 +198,9 @@ impl PressState {
             PressAccent::GlowWave => {
                 let t = elapsed / accent.duration();
                 frame.ripple = Some(RippleMotion {
-                    radius: metrics.icon * lerp(0.5, 1.7, t),
-                    width: lerp(2.0, 0.5, t) * metrics.scale,
-                    opacity: lerp(0.45, 0.0, ease_out_cubic(t)),
+                    radius: metrics.icon * lerp_clamped(0.5, 1.7, t),
+                    width: lerp_clamped(2.0, 0.5, t) * metrics.scale,
+                    opacity: lerp_clamped(0.45, 0.0, ease_out_cubic(t)),
                 });
                 frame.glow = (1.0 - t) * 0.35;
             }
@@ -212,13 +212,13 @@ impl PressState {
 /// Two decreasing bounces: 0 / -6 / 0 / -2 / 0 DIP at 0/100/230/350/520 ms.
 fn double_bounce_px(elapsed: f32) -> f32 {
     if elapsed < 0.100 {
-        lerp(0.0, 6.0, ease_out_cubic(elapsed / 0.100))
+        lerp_clamped(0.0, 6.0, ease_out_cubic(elapsed / 0.100))
     } else if elapsed < 0.230 {
-        lerp(6.0, 0.0, ease_in_out_cubic((elapsed - 0.100) / 0.130))
+        lerp_clamped(6.0, 0.0, ease_in_out_cubic((elapsed - 0.100) / 0.130))
     } else if elapsed < 0.350 {
-        lerp(0.0, 2.0, ease_in_out_cubic((elapsed - 0.230) / 0.120))
+        lerp_clamped(0.0, 2.0, ease_in_out_cubic((elapsed - 0.230) / 0.120))
     } else {
-        lerp(2.0, 0.0, ease_out_cubic((elapsed - 0.350) / 0.170))
+        lerp_clamped(2.0, 0.0, ease_out_cubic((elapsed - 0.350) / 0.170))
     }
 }
 
