@@ -515,7 +515,7 @@ impl BackgroundStyle {
     pub const fn label(self) -> &'static str {
         match self {
             Self::Frosted => "毛玻璃",
-            Self::LiquidGlass => "液态玻璃",
+            Self::LiquidGlass => "液态玻璃（高开销）",
             Self::Crystal => "晶透玻璃",
             Self::ClearGlass => "清透玻璃",
             Self::Translucent => "极简半透",
