@@ -14,11 +14,12 @@ use dock_core::settings_ipc::HotkeyStatusView;
 use dock_core::theme::{Palette, ResolvedTheme, ThemeMode};
 use dock_core::{DockState, FontCatalogEntry, MotionEngine, MotionTuning};
 use dock_platform_windows::{
-    DockZPlacement, GlassBackdrop, HotkeyRegistration, IconCache, IconImage, IconService,
-    MonitorMetrics, PlatformError, ResolveService, StoreAppService, TrayIcon, WindowTracker,
-    WorkArea, accept_files, animations_enabled, is_foreground_fullscreen_on, is_low_integrity,
-    is_remote_path, load_font_catalog, metrics_for_window, prefers_light_theme, release_mouse,
-    set_window_activatable, set_window_visible, windows_build,
+    DisplayAffinity, DockZPlacement, GlassBackdrop, HotkeyRegistration, IconCache, IconImage,
+    IconService, MonitorMetrics, PlatformError, ResolveService, ScreenCapture, StoreAppService,
+    TrayIcon, WindowTracker, WorkArea, accept_files, animations_enabled,
+    is_foreground_fullscreen_on, is_low_integrity, is_remote_path, load_font_catalog,
+    metrics_for_window, prefers_light_theme, release_mouse, set_window_activatable,
+    set_window_visible, windows_build,
 };
 use dock_render::icons::IconMap;
 use dock_render::{HitShape, Renderer, StartMenuStyle};
@@ -167,6 +168,9 @@ pub struct DockApp {
     glass: Option<GlassBackdrop>,
     native_glass: bool,
     glass_failed: bool,
+    capture: Option<ScreenCapture>,
+    affinity: Option<DisplayAffinity>,
+    refractive_failed: bool,
     settings: SettingsHost,
     updater: crate::update::UpdateService,
     font_service: crate::font_manager::FontManageService,
@@ -318,6 +322,9 @@ impl DockApp {
             glass: None,
             native_glass: false,
             glass_failed: false,
+            capture: None,
+            affinity: None,
+            refractive_failed: false,
             settings: SettingsHost::default(),
             updater,
             font_service,

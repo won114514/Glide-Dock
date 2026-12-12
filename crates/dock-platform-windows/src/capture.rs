@@ -13,6 +13,7 @@ use windows::Win32::Graphics::Gdi::{
     SelectObject,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
+    GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
     SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
 };
 
@@ -238,6 +239,21 @@ impl Drop for ScreenCapture {
         unsafe {
             let _ = DeleteDC(self.mem_dc);
         }
+    }
+}
+
+/// Bounds of the virtual screen: `(x, y, width, height)`, possibly negative origin.
+///
+/// Capture regions must be clamped to this, otherwise `BitBlt` returns black for
+/// the off-screen part and the blur smears a dark edge into the glass.
+pub fn virtual_screen_bounds() -> (i32, i32, i32, i32) {
+    unsafe {
+        (
+            GetSystemMetrics(SM_XVIRTUALSCREEN),
+            GetSystemMetrics(SM_YVIRTUALSCREEN),
+            GetSystemMetrics(SM_CXVIRTUALSCREEN),
+            GetSystemMetrics(SM_CYVIRTUALSCREEN),
+        )
     }
 }
 

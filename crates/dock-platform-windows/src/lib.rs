@@ -33,7 +33,10 @@ pub mod tracker;
 pub mod tray;
 pub mod window;
 
-pub use capture::{DecodedImage, DisplayAffinity, RgbaFrame, ScreenCapture, capture_screen_region};
+pub use capture::{
+    DecodedImage, DisplayAffinity, RgbaFrame, ScreenCapture, capture_screen_region,
+    virtual_screen_bounds,
+};
 pub use com::ComGuard;
 pub use device::{DeviceProfile, DisplaySnapshot, collect_device_profile};
 pub use dragdrop::{DropPayload, accept_files, parse_drop};
