@@ -261,3 +261,31 @@ cargo run --locked -p glide-dock -- --render-preview preview
 
 - 三档均达成目标，静止后 2 秒观察期零动画唤醒；Release 构建在三种层级 × 毛玻璃开关 6 种组合下通过 `125% → 150% → 125%` DPI 切换与独立进程点击穿透验收。
 - Windows 10 1809+ 实机兼容验收持续跟进中。
+
+### 7.4 液态玻璃（折射）对空闲门槛的例外
+
+`liquid_glass` 自捕获屏幕做实时折射，**背景延迟不可接受**，因此启用且 Dock 可见时帧循环持续运行、逐帧捕获。
+这使 §7.3 的「最终静止帧后无动画唤醒」**不适用于该材质**：静止时 `wakes` 必然非零，这是设计而非回归。
+隐藏 Dock、自动隐藏收起或切换材质会立即停止捕获与帧循环，恢复零空闲开销。
+其余材质（`frosted` / `crystal` / `clear_glass` / `translucent` / `transparent`）门槛不变。
+
+测量协议：`GLIDE_DOCK_FRAME_STATS=1` 的直方图只在停帧收敛时输出，而折射材质不会自行停帧，
+因此用 `behavior.auto_hide = true` 让自动隐藏触发收敛，读取可见期间的累计统计。
+
+#### 2026-12-12 实机记录（Windows 11 build 26300、180 Hz、125% 缩放、8 图标、Debug、自动隐藏 3 s）
+
+| 材质 | 渲染 | wakes | submitted | fps | p95_ms | cpu_ms_per_frame |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| `liquid_glass` | CPU | 284 | 283 | 87.9 | 11.5 | 5.47 |
+| `liquid_glass` | GPU | 408 | 407 | 126.4 | 11.5 | 2.69 |
+| `frosted`（静止后） | CPU | 1 | 1 | — | — | — |
+| `frosted`（悬停突发） | CPU | 39 | 38 | 180.2 | 6.0 | 1.23 |
+
+结论与未达标项（如实记录，不静默放宽）：
+
+- 折射在 `dock-render` 内以纯 Rust 执行，CPU 与 GPU 后端共用同一份实现，故 GPU 加速只降低图标/文字光栅化成本，
+  不消除折射本身的 CPU 成本（5.47 → 2.69 ms/帧）。
+- 60 Hz 屏（刷新周期 16.7 ms、门槛 25 ms）上 p95 11.5 ms 达标；**180 Hz 屏（门槛 8.3 ms）上 p95 与满帧均不达标**。
+   remedy 是把折射搬到 Direct2D `CLSID_D2D1DisplacementMap`（API 已确认可用），而不是降低捕获频率——延迟不可接受。
+- 持续捕获的常驻 CPU 约为单核 48%（CPU 路径）/ 34%（GPU 路径，按 fps×cpu_ms 估算），
+  低配设备可能不流畅；设置页与托盘标签已就此提示用户。

@@ -76,8 +76,8 @@ cargo run --release -p glide-dock -- --settings
 | `38-dock-crystal-dark.png` | 晶透玻璃（`background_style = crystal`）轻模糊高通透材质展示图 |
 | `39-dock-clear-glass-dark.png` | 清透玻璃（`background_style = clear_glass`）无模糊低浓度透明玻璃展示图 |
 | `40-dock-transparent-dark.png` | 纯透明（`background_style = transparent`）无背景桌面悬浮展示图 |
-| `41-dock-liquid-glass-dark.png` | 深色液态玻璃（`background_style = liquid_glass`）轻模糊高饱和度、顶部内高光渐变与镜面折射描边展示图 |
-| `42-dock-liquid-glass-light.png` | 浅色液态玻璃（`background_style = liquid_glass`）Win11 Light Bloom 壁纸通透折射高光展示图 |
+| `41-dock-liquid-glass-dark.png` | 深色液态玻璃（`background_style = liquid_glass`）真实边缘折射 + 法线驱动角度镜面高光展示图 |
+| `42-dock-liquid-glass-light.png` | 浅色液态玻璃（`background_style = liquid_glass`）Win11 Light Bloom 壁纸真实边缘折射高光展示图 |
 
 评审重点：
 
@@ -85,5 +85,8 @@ cargo run --release -p glide-dock -- --settings
 - 亚克力毛玻璃胶囊是否与真机 `GlassBackdrop` 一致（无外描边、无外投影、无顶部高光）；
 - 本机真实常用应用图标与现代自由轮廓矢量回退图标的融合一致性；
 - 2.0× DirectWrite 中英文混排、右键菜单、运行圆点、失效角标、错误提示与动效预设的可读性。
+- 液态玻璃（41/42）：壁纸高频细节在胶囊边缘应被**弯折/压缩**（真折射），平坦内部保持模糊但不变形；
+  高光应成**光源侧亮弧**（左上亮、右下暗），而非整圈均匀或上亮下暗的竖直渐变；圆角边缘无亮/暗毛边。
+  这两张图由合成壁纸喂入与真机同一份 `dock_render::glass` 折射生成，离线即可复核光学。
 
 > 默认 `--preview-icons auto` 优先提取本机现代应用与快捷方式图标，仅在缺失或检测到纯直角旧式方块图标时回退内置现代矢量图标；`--preview-icons showcase` 仅使用内置矢量图标，`--preview-icons system` 则读取旧版 `demo_config()` 示例集合。
