@@ -14,7 +14,7 @@ use crate::painter;
 pub struct FrostedGlassSpec {
     /// Active light/dark theme.
     pub theme: ResolvedTheme,
-    /// Native backdrop material style (`Frosted`, `LiquidGlass`, or `Crystal`).
+    /// Native backdrop material style (`Frosted` or `Crystal`).
     pub style: BackgroundStyle,
     /// Configured dock background opacity in `0.0..=1.0`.
     pub opacity: f32,
@@ -37,7 +37,7 @@ pub fn draw_frosted_backdrop(canvas: &mut Pixmap, rect: Rect, radius: f32, spec:
         BackgroundStyle::Frosted
     };
     let (min_r, max_r) = match effective_style {
-        BackgroundStyle::LiquidGlass | BackgroundStyle::Crystal => (2.0, 24.0),
+        BackgroundStyle::Crystal => (2.0, 24.0),
         _ => (4.0, 48.0),
     };
     let blur_radius = (effective_style.blur_radius_dip() * scale)
@@ -170,7 +170,6 @@ fn apply_acrylic_tint_and_noise(
     let tint_alpha = (base_tint_alpha * opacity).clamp(0.0, 0.92);
     let inv_tint = 1.0 - tint_alpha;
     let noise_weight = match style {
-        BackgroundStyle::LiquidGlass => 0.0,
         BackgroundStyle::Crystal => 0.45,
         _ => 1.0,
     };

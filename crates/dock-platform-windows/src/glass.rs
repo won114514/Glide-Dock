@@ -79,7 +79,7 @@ pub struct GlassSpec {
     pub height: u32,
     /// Corner radius in physical pixels.
     pub radius: f32,
-    /// Native backdrop material style (`Frosted`, `LiquidGlass`, or `Crystal`).
+    /// Native backdrop material style (`Frosted` or `Crystal`).
     pub style: BackgroundStyle,
     /// Whether the active resolved theme is dark.
     pub dark: bool,
@@ -280,7 +280,7 @@ pub(crate) fn blur_sigma_for_style(style: BackgroundStyle, dpi_scale: f32) -> f3
         BackgroundStyle::Frosted.blur_radius_dip()
     };
     let (min_r, max_r) = match style {
-        BackgroundStyle::LiquidGlass | BackgroundStyle::Crystal => (2.0, 24.0),
+        BackgroundStyle::Crystal => (2.0, 24.0),
         _ => (4.0, 48.0),
     };
     let r = (base * dpi_scale.clamp(0.5, 4.0))
@@ -869,12 +869,6 @@ mod tests {
         assert!((c1 - (6.0_f32 * 7.0).sqrt()).abs() < 0.01);
         assert!((c2 - (12.0_f32 * 13.0).sqrt()).abs() < 0.01);
         assert!(c1 < s1 && c2 < s2);
-
-        let l1 = blur_sigma_for_style(BackgroundStyle::LiquidGlass, 1.0);
-        let l2 = blur_sigma_for_style(BackgroundStyle::LiquidGlass, 2.0);
-        assert!((l1 - (4.0_f32 * 5.0).sqrt()).abs() < 0.01);
-        assert!((l2 - (8.0_f32 * 9.0).sqrt()).abs() < 0.01);
-        assert!(l1 < c1 && l2 < c2);
     }
 
     #[test]
@@ -907,22 +901,6 @@ mod tests {
         );
         let crystal_zero = tint_color(BackgroundStyle::Crystal, true, 0.0);
         assert_eq!(crystal_zero.A, 0);
-
-        let liquid_dark = tint_color(BackgroundStyle::LiquidGlass, true, 0.78);
-        assert_eq!(
-            (liquid_dark.R, liquid_dark.G, liquid_dark.B, liquid_dark.A),
-            (22, 30, 52, 25)
-        );
-        let liquid_light = tint_color(BackgroundStyle::LiquidGlass, false, 0.78);
-        assert_eq!(
-            (
-                liquid_light.R,
-                liquid_light.G,
-                liquid_light.B,
-                liquid_light.A
-            ),
-            (255, 255, 255, 37)
-        );
     }
 
     #[implement(IGraphicsEffectSource)]

@@ -33,7 +33,7 @@ Windows 11 桌面 Dock 工具，主体由 Rust 编写，设置界面采用独立
 ### 渲染、外观与交互
 
 - **CPU 默认渲染与可选 GPU 加速**：默认采用 `tiny-skia` CPU 光栅化（`gpu_acceleration` 默认为 `false`）；在设置中心“外观”页开启“GPU 加速”后启用 D3D11 + Direct2D + DirectComposition 路径，若初始化或提交失败则自动单向回退到 CPU 渲染，无需重启。设置环境变量 `GLIDE_DOCK_RENDERER=cpu` 可强制使用 CPU 路径。
-- **六档背景材质与纯透明交互**：支持浅色 / 深色 / 跟随 Windows 系统主题及多种强调色；背景材质提供**毛玻璃**（默认）、**液态玻璃**（轻柔光学微模糊、高饱和通透、顶部曲面高光与镜面折射描边）、**晶透玻璃**、**清透玻璃**、**极简半透**与**纯透明** 6 档（`0%–100%` 透明度调节），并在托盘菜单同步提供快捷切换；实时模式通过 Windows Composition `HostBackdropBrush` 结合 Direct2D 高斯模糊与饱和度效果链实现，纯透明及 `0%` 透明度下完整保留图标间隙悬停与右键热区。
+- **五档背景材质与纯透明交互**：支持浅色 / 深色 / 跟随 Windows 系统主题及多种强调色；背景材质提供**毛玻璃**（默认）、**晶透玻璃**、**清透玻璃**、**极简半透**与**纯透明** 5 档（`0%–100%` 透明度调节），并在托盘菜单同步提供快捷切换；实时模式通过 Windows Composition `HostBackdropBrush` 结合 Direct2D 高斯模糊与饱和度效果链实现，纯透明及 `0%` 透明度下完整保留图标间隙悬停与右键热区。
 - **屏幕位置、动态层级与全屏让步**：响应 DPI 与显示器变化事件并重新布局；支持桌面同级（默认）、动态层级、始终置顶三种层级，在前景窗口切换及展示桌面后主动恢复目标 Z 序，支持“全屏应用让步”与屏幕底边悬停唤醒（带触发/保持滞回防抖动）。
 - **自动隐藏（始终 / 智能）**：支持在设置中心“行为”页启用自动隐藏，提供“始终自动隐藏”与“智能隐藏（仅当窗口遮挡 Dock 区域时）”两种策略及延迟调节；隐藏时配合工作区底边区域裁剪平滑滑出并在完全收起后停止帧循环，鼠标贴近底边即可唤出到最前一层。
 - **全局快捷键与键盘导航**：默认注册 `Ctrl + Alt + D`（可在“行为”页录制自定义快捷键，或选用 `Alt + Space` / `` Alt + ` `` 等预设）快速呼出/隐藏 Dock；呼出后支持 `←/→`、`Home/End`、`Enter/Space`、数字键 `1–9`、`Shift+F10` 与 `Esc` 全键盘导航，失焦自动收起。
@@ -63,7 +63,6 @@ Windows 11 桌面 Dock 工具，主体由 Rust 编写，设置界面采用独立
   <img src="preview/05-dock-menu.png" alt="Dock 图标右键菜单" width="400" />
   <img src="preview/07-dock-drag.png" alt="拖拽重排与插入指示" width="400" />
   <br />
-  <img src="preview/41-dock-liquid-glass-dark.png" alt="液态玻璃材质预览" width="400" />
   <img src="preview/40-dock-transparent-dark.png" alt="纯透明材质预览" width="400" />
   <br />
   <img src="preview/15-motion-glide-zoom.png" alt="Glide Zoom 悬停预设" width="400" />

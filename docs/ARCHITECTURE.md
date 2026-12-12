@@ -196,7 +196,7 @@ flowchart LR
         CPU["CPU 路径 (默认)\ntiny-skia 光栅化复用 Canvas\n→ LayeredSurface::present()\n(UpdateLayeredWindow)"]
         GPU["GPU 路径 (可选)\nD3D11 + Direct2D (D2dPainter)\n→ DXGI Flip-Sequential SwapChain\n→ DirectComposition Visual"]
         Mask["InputMask 增量扫描行差分\n→ UpdateLayeredWindowIndirect\n写入 alpha=1 命中区 / alpha=0 穿透区"]
-        Glass["GlassBackdrop (底层独立 HWND)\nWUC HostBackdropBrush + D2D1GaussianBlur + Saturation\nfrosted(18·DPI) / liquid_glass(4·DPI+高光折射层) / crystal(6·DPI)，其余走无边框半透或纯透明热区"]
+        Glass["GlassBackdrop (底层独立 HWND)\nWUC HostBackdropBrush + D2D1GaussianBlur + Saturation\nfrosted(18·DPI) / crystal(6·DPI)，其余走无边框半透或纯透明热区"]
     end
 
     Cmds --> Gate

@@ -375,7 +375,7 @@ pub fn render_previews_with_mode(
     )?;
     bg_menu_desktop.save_png(directory.join("28-dock-bg-menu.png"))?;
 
-    // 29 + 38..=42: Background material variations (`Translucent`, `Crystal`, `ClearGlass`, `Transparent`, `LiquidGlass` dark/light).
+    // 29 + 38..=40: Background material variations (`Translucent`, `Crystal`, `ClearGlass`, `Transparent`).
     for (style, style_theme, filename) in [
         (
             BackgroundStyle::Translucent,
@@ -392,16 +392,6 @@ pub fn render_previews_with_mode(
             BackgroundStyle::Transparent,
             dark,
             "40-dock-transparent-dark.png",
-        ),
-        (
-            BackgroundStyle::LiquidGlass,
-            dark,
-            "41-dock-liquid-glass-dark.png",
-        ),
-        (
-            BackgroundStyle::LiquidGlass,
-            ResolvedTheme::Light,
-            "42-dock-liquid-glass-light.png",
         ),
     ] {
         let mut style_config = config.clone();
@@ -1794,36 +1784,5 @@ mod tests {
         )
         .expect("crystal hovered");
         assert!(crystal.frame.interactive_dock_backdrop.is_some());
-
-        config.appearance.background_style = BackgroundStyle::LiquidGlass;
-        let liquid = prepare_dock_sample(
-            &mut renderer,
-            &config,
-            &icons,
-            ResolvedTheme::Dark,
-            DockSample {
-                hover_index: Some(primary_hover_index(&config)),
-                cursor_offset: Point::default(),
-                tooltip: false,
-                drag: None,
-                running: &running,
-                unresolved: None,
-                error: None,
-                motion: MotionSample::SettledHover,
-            },
-        )
-        .expect("liquid glass hovered");
-        assert_eq!(liquid.layout.dock, liquid.geometry.dock_base);
-        assert!(liquid.frame.interactive_dock_backdrop.is_some());
-        assert!(
-            liquid.frame.commands.iter().any(|cmd| {
-                matches!(cmd, dock_render::DrawCommand::FillVerticalGradient { .. })
-            })
-        );
-        assert!(
-            liquid.frame.commands.iter().any(|cmd| {
-                matches!(cmd, dock_render::DrawCommand::StrokeVerticalGradient { .. })
-            })
-        );
     }
 }

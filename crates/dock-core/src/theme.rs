@@ -79,10 +79,6 @@ impl ResolvedTheme {
     pub const fn background_tint_base(self, style: BackgroundStyle) -> Color {
         match style {
             BackgroundStyle::Frosted | BackgroundStyle::Translucent => self.glass_tint_base(),
-            BackgroundStyle::LiquidGlass => match self {
-                Self::Dark => Color::rgba(22, 30, 52, 32),
-                Self::Light => Color::rgba(255, 255, 255, 48),
-            },
             BackgroundStyle::Crystal => match self {
                 Self::Dark => Color::rgba(26, 32, 54, 48),
                 Self::Light => Color::rgba(248, 250, 255, 54),
@@ -479,18 +475,6 @@ mod tests {
         let dark = Palette::dark();
         let light = Palette::light();
 
-        assert_eq!(
-            dark.dock_background(BackgroundStyle::LiquidGlass, 0.78),
-            Color::rgba(22, 30, 52, 25)
-        );
-        assert_eq!(
-            light.dock_background(BackgroundStyle::LiquidGlass, 0.78),
-            Color::rgba(255, 255, 255, 37)
-        );
-        assert_eq!(
-            dark.dock_background(BackgroundStyle::LiquidGlass, 0.0),
-            Color::rgba(22, 30, 52, 0)
-        );
         assert_eq!(
             dark.dock_background(BackgroundStyle::Crystal, 0.78),
             Color::rgba(26, 32, 54, 37)

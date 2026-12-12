@@ -76,8 +76,6 @@ cargo run --release -p glide-dock -- --settings
 | `38-dock-crystal-dark.png` | 晶透玻璃（`background_style = crystal`）轻模糊高通透材质展示图 |
 | `39-dock-clear-glass-dark.png` | 清透玻璃（`background_style = clear_glass`）无模糊低浓度透明玻璃展示图 |
 | `40-dock-transparent-dark.png` | 纯透明（`background_style = transparent`）无背景桌面悬浮展示图 |
-| `41-dock-liquid-glass-dark.png` | 深色液态玻璃（`background_style = liquid_glass`）轻模糊高饱和度、顶部内高光渐变与镜面折射描边展示图 |
-| `42-dock-liquid-glass-light.png` | 浅色液态玻璃（`background_style = liquid_glass`）Win11 Light Bloom 壁纸通透折射高光展示图 |
 
 评审重点：
 

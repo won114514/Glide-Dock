@@ -86,7 +86,7 @@ pub struct StageGlassSpec {
     pub height: u32,
     /// Rounded capsule radius in physical pixels.
     pub radius: f32,
-    /// Active native backdrop material style (`Frosted`, `LiquidGlass`, or `Crystal`).
+    /// Active native backdrop material style (`Frosted` or `Crystal`).
     pub style: BackgroundStyle,
     /// Active dark/light theme flag.
     pub dark: bool,

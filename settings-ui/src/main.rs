@@ -1743,7 +1743,7 @@ mod update_view_tests {
         click(&msw, &mut buffer, 100.0, 189.0, 360);
         drain();
         click(&msw, &mut buffer, 824.0, 294.0, 0);
-        click(&msw, &mut buffer, 824.0, 400.0, 0);
+        click(&msw, &mut buffer, 824.0, 371.0, 0);
         let sent = drain();
         assert!(
             sent.iter().any(|command| matches!(

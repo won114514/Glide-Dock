@@ -3,13 +3,13 @@
 use std::sync::Arc;
 
 use dock_core::layout::tooltip_rect;
-use dock_core::models::{BackgroundStyle, DockConfig};
-use dock_core::theme::{Color as ThemeColor, Palette, ResolvedTheme};
+use dock_core::models::DockConfig;
+use dock_core::theme::{Color as ThemeColor, Palette};
 use dock_core::{DockGeometry, DockItem, DockState, FrameLayout, IconMotion, Metrics, Point, Rect};
 use tiny_skia::{Pixmap, Transform};
 
 use crate::cache::{RasterKey, RenderCaches};
-use crate::frame::{DockFrame, GradientStop};
+use crate::frame::DockFrame;
 use crate::icons::{self, IconSource};
 use crate::painter;
 use crate::text_backend::{TextBackend, Weight};
@@ -92,16 +92,6 @@ pub(crate) fn prepare_dock_frame(
     let opacity = scene.config.appearance.opacity.clamp(0.0, 1.0);
     if scene.native_glass {
         frame.interactive_dock_backdrop = Some((dock, radius));
-        if configured_style == BackgroundStyle::LiquidGlass {
-            draw_liquid_glass_overlays(
-                &mut frame,
-                dock,
-                radius,
-                scene.palette.theme,
-                scene.metrics.scale,
-                opacity,
-            );
-        }
     } else {
         let effective_style = configured_style.fallback_without_native_backdrop();
         let tint = scene.palette.dock_background(effective_style, opacity);
@@ -109,16 +99,6 @@ pub(crate) fn prepare_dock_frame(
             frame.fill_rounded(dock, radius, tint);
         } else {
             frame.interactive_dock_backdrop = Some((dock, radius));
-        }
-        if effective_style == BackgroundStyle::LiquidGlass {
-            draw_liquid_glass_overlays(
-                &mut frame,
-                dock,
-                radius,
-                scene.palette.theme,
-                scene.metrics.scale,
-                opacity,
-            );
         }
     }
 
@@ -131,75 +111,6 @@ pub(crate) fn prepare_dock_frame(
         draw_error(text, caches, &mut frame, scene);
     }
     frame
-}
-
-fn draw_liquid_glass_overlays(
-    frame: &mut DockFrame,
-    dock: Rect,
-    radius: f32,
-    theme: ResolvedTheme,
-    scale: f32,
-    opacity: f32,
-) {
-    let opacity = opacity.clamp(0.0, 1.0);
-    if opacity <= 0.001 || dock.width <= 1.0 || dock.height <= 1.0 {
-        return;
-    }
-    let scale_alpha = |color: ThemeColor| color.scale_alpha(opacity);
-
-    // Sculpted inner lens gloss: crisp overhead sheen fading rapidly through a
-    // clear glass interior with a soft refractive bounce along the bottom arc.
-    let sheen_stops = match theme {
-        ResolvedTheme::Dark => [
-            GradientStop::new(0.0, scale_alpha(ThemeColor::rgba(255, 255, 255, 52))),
-            GradientStop::new(0.22, scale_alpha(ThemeColor::rgba(255, 255, 255, 12))),
-            GradientStop::new(0.62, ThemeColor::TRANSPARENT),
-            GradientStop::new(1.0, scale_alpha(ThemeColor::rgba(205, 228, 255, 20))),
-        ],
-        ResolvedTheme::Light => [
-            GradientStop::new(0.0, scale_alpha(ThemeColor::rgba(255, 255, 255, 118))),
-            GradientStop::new(0.24, scale_alpha(ThemeColor::rgba(255, 255, 255, 34))),
-            GradientStop::new(0.62, scale_alpha(ThemeColor::rgba(255, 255, 255, 6))),
-            GradientStop::new(1.0, scale_alpha(ThemeColor::rgba(255, 255, 255, 58))),
-        ],
-    };
-    frame.fill_rounded_vertical_gradient(dock, radius, sheen_stops);
-
-    // Subtle edge definition under bright light-theme highlights so the glass
-    // boundary stays crisp over pale wallpapers without casting a heavy border.
-    if theme == ResolvedTheme::Light {
-        let hair_width = (1.0 * scale).clamp(1.0, 2.0);
-        frame.stroke_rounded(
-            dock.inset(hair_width * 0.5),
-            (radius - hair_width * 0.5).max(0.0),
-            hair_width,
-            scale_alpha(ThemeColor::rgba(15, 23, 42, 24)),
-        );
-    }
-
-    // Specular refractive rim inset within the capsule so no highlight stroke
-    // spills outside the underlying DWM HostBackdrop clip.
-    let rim_width = (1.35 * scale).clamp(1.0, 2.8);
-    let rim_stops = match theme {
-        ResolvedTheme::Dark => [
-            GradientStop::new(0.0, scale_alpha(ThemeColor::rgba(255, 255, 255, 158))),
-            GradientStop::new(0.28, scale_alpha(ThemeColor::rgba(225, 236, 255, 48))),
-            GradientStop::new(0.72, scale_alpha(ThemeColor::rgba(190, 215, 255, 28))),
-            GradientStop::new(1.0, scale_alpha(ThemeColor::rgba(232, 242, 255, 86))),
-        ],
-        ResolvedTheme::Light => [
-            GradientStop::new(0.0, scale_alpha(ThemeColor::rgba(255, 255, 255, 232))),
-            GradientStop::new(0.28, scale_alpha(ThemeColor::rgba(255, 255, 255, 98))),
-            GradientStop::new(0.72, scale_alpha(ThemeColor::rgba(220, 232, 248, 72))),
-            GradientStop::new(1.0, scale_alpha(ThemeColor::rgba(255, 255, 255, 178))),
-        ],
-    };
-    frame.stroke_rounded_vertical_gradient(
-        dock.inset(rim_width * 0.5),
-        (radius - rim_width * 0.5).max(0.0),
-        rim_width,
-        rim_stops,
-    );
 }
 
 fn animated_icon_rect(base: Rect, animation: IconMotion) -> Rect {

@@ -41,20 +41,18 @@ export component AppearancePage inherits VerticalLayout {
                 width: SettingsStyle.control-width;
                 model: [
                     "毛玻璃 · 亚克力模糊",
-                    "液态玻璃 · 高光通透折射",
                     "晶透玻璃 · 轻柔微模糊",
                     "清透玻璃 · 无模糊透明",
                     "极简半透 · 柔和着色",
                     "纯透明 · 无背景悬浮",
                 ];
                 current-index:
-                    root.background-style == "liquid_glass" ? 1 :
-                    root.background-style == "crystal" ? 2 :
-                    root.background-style == "clear_glass" ? 3 :
-                    root.background-style == "translucent" ? 4 :
-                    root.background-style == "transparent" ? 5 : 0;
+                    root.background-style == "crystal" ? 1 :
+                    root.background-style == "clear_glass" ? 2 :
+                    root.background-style == "translucent" ? 3 :
+                    root.background-style == "transparent" ? 4 : 0;
                 selected(idx) => {
-                    root.background-style = ["frosted", "liquid_glass", "crystal", "clear_glass", "translucent", "transparent"][idx];
+                    root.background-style = ["frosted", "crystal", "clear_glass", "translucent", "transparent"][idx];
                     root.settings-changed();
                 }
             }

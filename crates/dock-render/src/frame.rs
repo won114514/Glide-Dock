@@ -161,40 +161,12 @@ impl DockFrame {
         });
     }
 
-    pub(crate) fn fill_rounded_vertical_gradient(
-        &mut self,
-        rect: Rect,
-        radius: f32,
-        stops: [GradientStop; 4],
-    ) {
-        self.commands.push(DrawCommand::FillVerticalGradient {
-            rect,
-            radius,
-            stops,
-        });
-    }
-
     pub(crate) fn stroke_rounded(&mut self, rect: Rect, radius: f32, width: f32, color: Color) {
         self.commands.push(DrawCommand::Stroke {
             rect,
             radius,
             width,
             color,
-        });
-    }
-
-    pub(crate) fn stroke_rounded_vertical_gradient(
-        &mut self,
-        rect: Rect,
-        radius: f32,
-        width: f32,
-        stops: [GradientStop; 4],
-    ) {
-        self.commands.push(DrawCommand::StrokeVerticalGradient {
-            rect,
-            radius,
-            width,
-            stops,
         });
     }
 
