@@ -8,7 +8,6 @@ use tiny_skia::{ColorU8, Pixmap, PixmapRef};
 use super::GlassOptics;
 use super::profile::{self, Lut};
 use super::sdf;
-use super::specular;
 use crate::blur;
 
 fn sample(img: PixmapRef<'_>, x: f32, y: f32) -> [f32; 3] {
@@ -71,14 +70,6 @@ pub(crate) fn refract(
     let saturation = optics.saturation;
 
     let mut out = Pixmap::new(width, height)?;
-    let shading = specular::Shading {
-        dock,
-        radius,
-        optics: *optics,
-        scale,
-        theme,
-        opacity,
-    };
     for oy in 0..height {
         for ox in 0..width {
             let px = dock.x + ox as f32 + 0.5;
@@ -114,14 +105,6 @@ pub(crate) fn refract(
             for channel in 0..3 {
                 color[channel] =
                     color[channel] * (1.0 - tint_alpha) + tint_rgb[channel] * tint_alpha;
-            }
-
-            if let Some(shade) = specular::shade(px, py, &shading) {
-                let over = f32::from(shade.a) / 255.0;
-                let shade_rgb = [f32::from(shade.r), f32::from(shade.g), f32::from(shade.b)];
-                for channel in 0..3 {
-                    color[channel] = color[channel] * (1.0 - over) + shade_rgb[channel] * over;
-                }
             }
 
             let alpha = (aa * 255.0).round().clamp(0.0, 255.0) as u8;

@@ -115,8 +115,17 @@ pub(crate) fn prepare_dock_frame(
             Transform::from_translate(dock.x.round(), dock.y.round()),
             1.0,
         );
-        // The specular rim is already baked into the refracted bitmap.
-        draw_glass_sheen(&mut frame, dock, radius, scene.palette.theme, opacity);
+        // The angular rim comes from the same cached overlay as every other path,
+        // so it is not baked into the per-frame refraction.
+        draw_liquid_glass_overlays(
+            &mut frame,
+            caches,
+            dock,
+            radius,
+            scene.palette.theme,
+            scene.metrics.scale,
+            opacity,
+        );
         refracted = true;
     }
 

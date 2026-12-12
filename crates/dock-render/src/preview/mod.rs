@@ -74,17 +74,39 @@ pub fn compose_frosted_dock_over(
 ) -> (Pixmap, FrostedDockPlacement) {
     let placement =
         placement_for_dock_base(desktop.width(), desktop.height(), bottom_margin, dock_base);
-    draw_frosted_backdrop(
-        &mut desktop,
-        placement.dock_rect,
-        radius,
-        FrostedGlassSpec {
-            theme,
-            style,
-            opacity,
+    if style.uses_refractive_backdrop() {
+        // Same optics as the live dock: the wallpaper stands in for the screen grab,
+        // so the reference images exercise the real refraction rather than an
+        // acrylic approximation. The foreground supplies sheen and rim.
+        if let Some(refracted) = crate::glass::refract_backdrop(
+            desktop.as_ref(),
+            placement.dock_rect,
+            radius,
+            &crate::glass::GlassOptics::default(),
             scale,
-        },
-    );
+            theme,
+            opacity,
+        ) {
+            overlay(
+                &mut desktop,
+                &refracted,
+                placement.dock_rect.x.round() as i32,
+                placement.dock_rect.y.round() as i32,
+            );
+        }
+    } else {
+        draw_frosted_backdrop(
+            &mut desktop,
+            placement.dock_rect,
+            radius,
+            FrostedGlassSpec {
+                theme,
+                style,
+                opacity,
+                scale,
+            },
+        );
+    }
     overlay(
         &mut desktop,
         dock_foreground,

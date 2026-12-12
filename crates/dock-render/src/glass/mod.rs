@@ -105,7 +105,7 @@ mod tests {
     }
 
     #[test]
-    fn overlay_and_refraction_share_the_same_shading() {
+    fn refraction_and_overlay_are_separate_layers() {
         let width = 160;
         let height = 48;
         let radius = 20.0;
@@ -137,10 +137,9 @@ mod tests {
             1.0,
         )
         .expect("refracted");
-        // The overlay is transparent-only while the refracted slab is opaque, so
-        // their alphas mean different things. What must agree is *where* the
-        // highlight lands: the brightest overlay pixel has to be the brightest
-        // slab pixel, and the dimmest the dimmest.
+        // Refraction and the specular rim are separate layers: the slab carries only
+        // the bent, frosted, tinted backdrop, and the cached overlay owns the
+        // highlight. Baking it in would draw the rim twice on the preview path.
         let mut peak = (0u32, 0u32);
         let mut trough = (0u32, 0u32);
         let mut best = 0u8;
@@ -165,17 +164,16 @@ mod tests {
         }
         assert!(
             best > worst,
-            "the highlight must vary across the capsule: best={best} worst={worst} opaque={opaque}"
+            "the overlay must vary across the capsule: best={best} worst={worst} opaque={opaque}"
         );
         let brightness = |p: (u32, u32)| {
             let px = refracted.pixel(p.0, p.1).expect("pixel");
             u32::from(px.red()) + u32::from(px.green()) + u32::from(px.blue())
         };
-        assert!(
-            brightness(peak) > brightness(trough) + 12,
-            "overlay peak {peak:?} must beat trough {trough:?}: {} vs {}",
+        assert_eq!(
             brightness(peak),
-            brightness(trough)
+            brightness(trough),
+            "a uniform backdrop must stay uniform under refraction"
         );
     }
 }
