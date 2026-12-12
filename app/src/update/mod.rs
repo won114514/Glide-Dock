@@ -180,13 +180,15 @@ impl UpdateService {
         notify_popup: bool,
         route_mode: ReleaseRouteMode,
     ) {
-        let normalized_hours = normalize_interval_hours(check_interval_hours);
         {
             let mut state = self.snapshot.lock_recover();
-            state.check_on_startup = check_on_startup;
-            state.check_interval_hours = normalized_hours;
-            state.notify_popup = notify_popup;
-            state.route_mode = route_mode;
+            apply_update_config(
+                &mut state,
+                check_on_startup,
+                check_interval_hours,
+                notify_popup,
+                route_mode,
+            );
             if let Some(path) = state_path() {
                 save_snapshot(&path, &state);
             }
@@ -220,6 +222,21 @@ impl UpdateService {
         copy.last_check_text = format_last_checked(copy.last_checked, unix_now());
         Some(copy)
     }
+}
+
+/// Writes update preferences into a snapshot, leaving persistence and the worker reload
+/// to the caller so the preference mapping stays testable without a service instance.
+fn apply_update_config(
+    state: &mut UpdateSnapshot,
+    check_on_startup: bool,
+    check_interval_hours: u32,
+    notify_popup: bool,
+    route_mode: ReleaseRouteMode,
+) {
+    state.check_on_startup = check_on_startup;
+    state.check_interval_hours = normalize_interval_hours(check_interval_hours);
+    state.notify_popup = notify_popup;
+    state.route_mode = route_mode;
 }
 
 fn update_worker(
@@ -1208,5 +1225,38 @@ mod tests {
         );
         assert!(split_https_url("http://github.com/evil.exe").is_err());
         assert!(split_https_url("https://attacker.invalid/file.exe").is_err());
+    }
+
+    #[test]
+    fn update_config_write_normalizes_the_interval_and_keeps_unrelated_state() {
+        let mut state = UpdateSnapshot {
+            latest_version: "0.6.3".into(),
+            progress: 42,
+            ..Default::default()
+        };
+
+        apply_update_config(&mut state, false, 7, false, ReleaseRouteMode::Cnb);
+
+        assert!(!state.check_on_startup);
+        assert_eq!(
+            state.check_interval_hours, 6,
+            "7 hours snaps to the offered 6 hour slot"
+        );
+        assert!(!state.notify_popup);
+        assert_eq!(state.route_mode, ReleaseRouteMode::Cnb);
+        assert_eq!(state.latest_version, "0.6.3");
+        assert_eq!(state.progress, 42);
+    }
+
+    #[test]
+    fn update_config_keeps_every_offered_interval() {
+        for hours in [0u32, 1, 6, 12, 24] {
+            let mut state = UpdateSnapshot::default();
+            apply_update_config(&mut state, true, hours, true, ReleaseRouteMode::Smart);
+            assert_eq!(state.check_interval_hours, hours);
+            assert!(state.check_on_startup);
+            assert!(state.notify_popup);
+            assert_eq!(state.route_mode, ReleaseRouteMode::Smart);
+        }
     }
 }

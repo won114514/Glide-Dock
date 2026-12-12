@@ -106,9 +106,9 @@ pub(super) fn update_view_from_snapshot(snapshot: &UpdateSnapshot) -> SettingsUp
 
 /// What the platform layer has to redo after a settings write.
 ///
-/// The configuration itself is updated by [`apply_values`]; anything needing a window,
-/// timer, hotkey or mouse handle is reported here instead, which keeps the mapping from
-/// settings to consequences testable without an HWND.
+/// The configuration itself is updated by [`apply_settings_command`]; anything needing a
+/// window, timer, hotkey or mouse handle is reported here instead, which keeps the mapping
+/// from settings to consequences testable without an HWND.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct SettingsEffect {
     /// The dock became locked, so a live drag must be released.
@@ -119,6 +119,14 @@ struct SettingsEffect {
     refresh_glass: bool,
     /// Icon metrics or the monitor offset moved, so the window needs a new geometry.
     relayout: bool,
+    /// A configuration section changed, so the file must be rewritten.
+    save: bool,
+    /// The toggle hotkey may have changed, so registrations must be re-synced.
+    sync_hotkeys: bool,
+    /// Push the editable sections back to the panel so it shows the restored defaults.
+    push_values: bool,
+    /// Rebuild the diagnostics report after the write.
+    push_diagnostics: bool,
 }
 
 /// Writes a settings panel snapshot into the configuration and reports the consequences.
@@ -154,6 +162,42 @@ fn apply_values(
             dpi_scale,
         ) != previous_metrics
             || (config.monitor.offset - previous_offset).abs() > f32::EPSILON,
+        save: true,
+        sync_hotkeys: true,
+        push_values: false,
+        push_diagnostics: false,
+    }
+}
+
+/// Pure command dispatch: the only place a settings command may mutate `DockConfig`.
+///
+/// Commands that persist nothing (`SetStartup`, update checks, font jobs, …) return the
+/// default effect and their platform work stays in the shell; `Apply`/`Reset` report every
+/// consequence so the shell never has to re-derive them from the configuration.
+fn apply_settings_command(
+    config: &mut DockConfig,
+    command: &SettingsCommand,
+    previous_metrics: Metrics,
+    dpi_scale: f32,
+) -> SettingsEffect {
+    match command {
+        SettingsCommand::Apply(values) => {
+            apply_values(config, (**values).clone(), previous_metrics, dpi_scale)
+        }
+        SettingsCommand::Reset => {
+            // Items, update and font settings live outside `SettingsValues`, so the
+            // defaults only restore the four editable sections.
+            let mut effect = apply_values(
+                config,
+                SettingsValues::default(),
+                previous_metrics,
+                dpi_scale,
+            );
+            effect.push_values = true;
+            effect.push_diagnostics = true;
+            effect
+        }
+        _ => SettingsEffect::default(),
     }
 }
 
@@ -170,6 +214,27 @@ fn touches_updates(command: &SettingsCommand) -> bool {
             | SettingsCommand::CancelUpdateDownload
             | SettingsCommand::SetUpdateConfig { .. }
             | SettingsCommand::InstallUpdate
+    )
+}
+
+/// Maps a registration attempt plus the freshly queried state onto the startup row.
+///
+/// The query wins over the request: a failed or only partially applied registration must
+/// not leave the switch showing a state the system does not actually have.
+fn startup_outcome(
+    result: std::io::Result<Option<String>>,
+    state: std::io::Result<StartupState>,
+    requested: StartupMode,
+) -> (Option<String>, bool, StartupMode) {
+    let error = match result {
+        Ok(Some(warning)) => Some(warning),
+        Ok(None) => None,
+        Err(error) => Some(format!("开机启动设置失败：{error}")),
+    };
+    (
+        error,
+        state.as_ref().is_ok_and(|state| state.enabled),
+        state.map_or(requested, |state| state.preferred),
     )
 }
 
@@ -628,14 +693,29 @@ impl DockApp {
     }
 
     fn handle_settings_command(&mut self, command: SettingsCommand) {
+        if self.read_only && matches!(command, SettingsCommand::Apply(_) | SettingsCommand::Reset) {
+            let msg = "配置为只读，设置不会保存".to_string();
+            self.set_error(msg.clone());
+            self.settings.update(SettingsUpdate {
+                error: Some(msg),
+                ..Default::default()
+            });
+            return;
+        }
+        let fonts_before = (
+            self.active_dock_font.clone(),
+            self.active_dock_font_en.clone(),
+        );
+        let effect = apply_settings_command(
+            &mut self.config,
+            &command,
+            self.metrics,
+            self.monitor.dpi_scale,
+        );
         match command {
             SettingsCommand::RegisterUiWindow(_) => {}
-            SettingsCommand::Apply(values) => {
-                let fonts_before = (
-                    self.active_dock_font.clone(),
-                    self.active_dock_font_en.clone(),
-                );
-                self.apply_settings(*values);
+            SettingsCommand::Apply(_) => {
+                self.apply_config_effect(&effect);
                 // Diagnostics query the registry, Task Scheduler and the token;
                 // only rebuild them when something they display changed.
                 let fonts_after = (
@@ -670,13 +750,15 @@ impl DockApp {
                 }
             }
             SettingsCommand::Reset => {
-                // Items, update and font settings live outside `SettingsValues`, so the
-                // defaults only restore the four editable sections.
-                self.apply_settings(SettingsValues::default());
-                let diagnostics_view = self.settings_diagnostics_view();
+                self.apply_config_effect(&effect);
+                let diagnostics_view = effect
+                    .push_diagnostics
+                    .then(|| self.settings_diagnostics_view());
                 self.settings.update(SettingsUpdate {
-                    values: Some(SettingsValues::from_config(&self.config)),
-                    diagnostics_view: Some(diagnostics_view),
+                    values: effect
+                        .push_values
+                        .then(|| SettingsValues::from_config(&self.config)),
+                    diagnostics_view,
                     ..Default::default()
                 });
             }
@@ -880,22 +962,7 @@ impl DockApp {
         }
     }
 
-    fn apply_settings(&mut self, values: SettingsValues) {
-        if self.read_only {
-            let msg = "配置为只读，设置不会保存".to_string();
-            self.set_error(msg.clone());
-            self.settings.update(SettingsUpdate {
-                error: Some(msg),
-                ..Default::default()
-            });
-            return;
-        }
-        let effect = apply_values(
-            &mut self.config,
-            values,
-            self.metrics,
-            self.monitor.dpi_scale,
-        );
+    fn apply_config_effect(&mut self, effect: &SettingsEffect) {
         if effect.release_drag
             && let Some(drag) = self.state.drag.take()
         {
@@ -919,7 +986,9 @@ impl DockApp {
         self.refresh_fullscreen_state();
         self.sync_window_activatable();
         self.apply_dock_layer_with_force(true);
-        self.sync_hotkeys(true);
+        if effect.sync_hotkeys {
+            self.sync_hotkeys(true);
+        }
         self.sync_auto_hide_state();
         self.sync_edge_poll_timer();
         self.sync_dock_font();
@@ -927,7 +996,9 @@ impl DockApp {
             self.relayout_window(self.window_visible);
         }
         self.animate();
-        self.mark_dirty();
+        if effect.save {
+            self.mark_dirty();
+        }
     }
 
     fn set_startup(&mut self, enabled: bool, mode: StartupMode) {
@@ -938,23 +1009,7 @@ impl DockApp {
             startup::disable().map(|()| None)
         };
         let state = startup::query(directory);
-        let (error, enabled, mode) = match result {
-            Ok(Some(warning)) => (
-                Some(warning),
-                state.as_ref().is_ok_and(|s| s.enabled),
-                state.map_or(mode, |s| s.preferred),
-            ),
-            Ok(None) => (
-                None,
-                state.as_ref().is_ok_and(|s| s.enabled),
-                state.map_or(mode, |s| s.preferred),
-            ),
-            Err(error) => (
-                Some(format!("开机启动设置失败：{error}")),
-                state.as_ref().is_ok_and(|s| s.enabled),
-                state.map_or(mode, |s| s.preferred),
-            ),
-        };
+        let (error, enabled, mode) = startup_outcome(result, state, mode);
         let diagnostics_view = self.settings_diagnostics_view();
         self.settings.update(SettingsUpdate {
             error,
@@ -1053,6 +1108,8 @@ mod tests {
             effect,
             SettingsEffect {
                 reset_manual_hidden: !same.behavior.auto_hide,
+                save: true,
+                sync_hotkeys: true,
                 ..Default::default()
             }
         );
@@ -1125,5 +1182,122 @@ mod tests {
         ] {
             assert!(!touches_updates(&command), "{command:?}");
         }
+    }
+
+    #[test]
+    fn command_dispatch_mutates_config_only_for_apply_and_reset() {
+        let mut config = DockConfig::default();
+        config.appearance.icon_size = 96.0;
+        let before = metrics_of(&config, 1.0);
+
+        let mut values = SettingsValues::default();
+        values.appearance.icon_size = 48.0;
+        let effect = apply_settings_command(
+            &mut config,
+            &SettingsCommand::Apply(Box::new(values)),
+            before,
+            1.0,
+        );
+        assert_eq!(config.appearance.icon_size, 48.0);
+        assert!(effect.save, "an apply must persist");
+        assert!(effect.sync_hotkeys);
+        assert!(effect.relayout, "icon size moves the metrics");
+        assert!(!effect.push_values, "apply must not echo values back");
+
+        let effect = apply_settings_command(&mut config, &SettingsCommand::Reset, before, 1.0);
+        assert_eq!(config.appearance, Appearance::default());
+        assert!(effect.save);
+        assert!(effect.push_values, "reset must show the restored defaults");
+        assert!(effect.push_diagnostics);
+    }
+
+    #[test]
+    fn platform_commands_leave_the_configuration_untouched() {
+        let mut config = DockConfig::default();
+        config.appearance.icon_size = 96.0;
+        let snapshot = config.clone();
+        let before = metrics_of(&config, 1.0);
+        for command in [
+            SettingsCommand::SetStartup {
+                enabled: true,
+                mode: StartupChoice::Task,
+            },
+            SettingsCommand::SetStartupMode(StartupChoice::Run),
+            SettingsCommand::SetUpdateConfig {
+                check_on_startup: false,
+                check_interval_hours: 7,
+                notify_popup: false,
+                route_mode: ReleaseRouteMode::Cnb,
+            },
+            SettingsCommand::CheckForUpdates,
+            SettingsCommand::SuspendHotkeys(true),
+            SettingsCommand::QuitDock,
+        ] {
+            let effect = apply_settings_command(&mut config, &command, before, 1.0);
+            assert_eq!(effect, SettingsEffect::default(), "{command:?}");
+            assert_eq!(config, snapshot, "{command:?} must not write config");
+        }
+    }
+
+    fn startup_state(enabled: bool, preferred: StartupMode) -> StartupState {
+        StartupState {
+            enabled,
+            preferred,
+            executable: None,
+        }
+    }
+
+    #[test]
+    fn startup_row_reports_the_queried_state_not_the_request() {
+        let (error, enabled, mode) = startup_outcome(
+            Ok(None),
+            Ok(startup_state(false, StartupMode::Run)),
+            StartupMode::Task,
+        );
+        assert!(error.is_none());
+        assert!(
+            !enabled,
+            "a registration that did not take must not look enabled"
+        );
+        assert_eq!(mode, StartupMode::Run);
+    }
+
+    #[test]
+    fn startup_failure_reports_the_error_and_keeps_the_real_state() {
+        let (error, enabled, mode) = startup_outcome(
+            Err(std::io::Error::other("拒绝访问")),
+            Ok(startup_state(true, StartupMode::Run)),
+            StartupMode::Task,
+        );
+        assert!(error.is_some_and(|msg| msg.contains("拒绝访问")));
+        assert!(enabled);
+        assert_eq!(mode, StartupMode::Run);
+    }
+
+    #[test]
+    fn startup_warning_survives_a_successful_registration() {
+        let (error, enabled, mode) = startup_outcome(
+            Ok(Some("已回退到 Run 注册".into())),
+            Ok(startup_state(true, StartupMode::Run)),
+            StartupMode::Task,
+        );
+        assert_eq!(error.as_deref(), Some("已回退到 Run 注册"));
+        assert!(enabled);
+        assert_eq!(mode, StartupMode::Run);
+    }
+
+    #[test]
+    fn startup_query_failure_falls_back_to_the_requested_mode() {
+        let (error, enabled, mode) = startup_outcome(
+            Ok(None),
+            Err(std::io::Error::other("注册表不可读")),
+            StartupMode::Task,
+        );
+        assert!(
+            error.is_none(),
+            "an unreadable query is not a failed registration"
+        );
+        assert!(!enabled);
+        assert_eq!(mode, StartupMode::Task);
     }
 }
