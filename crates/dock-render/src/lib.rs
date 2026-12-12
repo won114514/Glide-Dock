@@ -20,7 +20,7 @@ use std::sync::Arc;
 
 pub use frame::{DockFrame, DrawCommand, GradientStop, HitShape};
 pub use menu::{MenuFrame, MenuLayout, MenuRow, MenuScene, menu_layout};
-pub use scene::{DockScene, DragVisual, StartMenuStyle};
+pub use scene::{DockScene, DragVisual, RefractiveBackdrop, StartMenuStyle};
 pub use text_backend::{NoText, TextBackend, Weight};
 
 use dock_core::state::MenuEntry;
@@ -49,6 +49,7 @@ pub struct Renderer {
     caches: RenderCaches,
     start_style: StartMenuStyle,
     canvas: Option<Pixmap>,
+    backdrop: Option<scene::RefractiveBackdrop>,
 }
 
 impl Renderer {
@@ -61,7 +62,15 @@ impl Renderer {
             caches: RenderCaches::default(),
             start_style: StartMenuStyle::Windows11,
             canvas: None,
+            backdrop: None,
         }
+    }
+
+    /// Supplies the pixels captured behind the dock for refractive glass.
+    ///
+    /// Pass `None` to leave the material on the `HostBackdropBrush` path.
+    pub fn set_backdrop(&mut self, backdrop: Option<scene::RefractiveBackdrop>) {
+        self.backdrop = backdrop;
     }
 
     /// Selects the Windows 10/11 Start artwork style.
@@ -108,7 +117,13 @@ impl Renderer {
         self.caches
             .raster
             .set_capacity(scene.config.items.len().saturating_mul(2));
-        scene::prepare_dock_frame(&*self.text, &mut self.caches, self.start_style, scene)
+        scene::prepare_dock_frame(
+            &*self.text,
+            &mut self.caches,
+            self.start_style,
+            scene,
+            self.backdrop.as_ref(),
+        )
     }
 
     /// Executes the prepared frame with tiny-skia into a fresh pixmap.
@@ -883,5 +898,86 @@ mod tests {
             cmd,
             DrawCommand::FillVerticalGradient { .. } | DrawCommand::StrokeVerticalGradient { .. }
         )));
+    }
+
+    #[test]
+    fn refractive_backdrop_paints_an_opaque_capsule_and_memoizes() {
+        use tiny_skia::PremultipliedColorU8;
+
+        let mut config = scene_config();
+        config.appearance.background_style = dock_core::BackgroundStyle::LiquidGlass;
+        config.appearance.opacity = 0.78;
+        let metrics = Metrics::new(&config.appearance, &config.behavior, &config.motion, 1.0);
+        let geometry = DockGeometry::new(config.items.len(), &metrics);
+        let layout = FrameLayout::compute(&geometry, &metrics, &[1.0; 5]);
+        let state = DockState::default();
+        let mut renderer = test_renderer();
+
+        let pad = 12.0;
+        let dock = layout.dock;
+        let width = (dock.width + pad * 2.0).ceil() as u32;
+        let height = (dock.height + pad * 2.0).ceil() as u32;
+        let mut capture = Pixmap::new(width, height).expect("capture");
+        for y in 0..height {
+            for x in 0..width {
+                let on = ((x / 3) + (y / 3)) % 2 == 0;
+                let value = if on { 230 } else { 25 };
+                capture.pixels_mut()[(y * width + x) as usize] =
+                    PremultipliedColorU8::from_rgba(value, value, value, 255).expect("pixel");
+            }
+        }
+        renderer.set_backdrop(Some(RefractiveBackdrop {
+            pixels: Arc::new(capture),
+            dock: Rect::new(pad, pad, dock.width, dock.height),
+        }));
+
+        let scene = DockScene {
+            config: &config,
+            metrics: &metrics,
+            geometry: &geometry,
+            layout: &layout,
+            animations: &[],
+            state: &state,
+            palette: Palette::dark(),
+            icons: &NoIcons,
+            native_glass: false,
+            tooltip_progress: 0.0,
+            hover_progress: 0.0,
+            error: None,
+            error_progress: 0.0,
+            drag: None,
+        };
+        let frame = renderer.prepare_frame(&scene);
+        let bitmap_of = |frame: &DockFrame| {
+            frame.commands.iter().find_map(|cmd| match cmd {
+                DrawCommand::Bitmap { pixels, .. } => Some(Arc::clone(pixels)),
+                _ => None,
+            })
+        };
+        let first = bitmap_of(&frame).expect("refracted bitmap");
+        let pixmap = renderer.render_frame(&frame).expect("render refractive");
+        let center = pixmap
+            .pixel(
+                dock.center().x.round() as u32,
+                dock.center().y.round() as u32,
+            )
+            .expect("capsule centre");
+        assert_eq!(center.alpha(), 255, "the refracted slab must be opaque");
+
+        // Nothing changed behind the dock, so the same bitmap is reused and the
+        // Direct2D texture cache keeps its hit instead of re-uploading.
+        let again = renderer.prepare_frame(&scene);
+        let second = bitmap_of(&again).expect("refracted bitmap again");
+        assert!(Arc::ptr_eq(&first, &second));
+
+        // Without a capture the material falls back to the flat tint + overlay path.
+        renderer.set_backdrop(None);
+        let fallback = renderer.prepare_frame(&scene);
+        assert!(
+            fallback
+                .commands
+                .iter()
+                .any(|cmd| matches!(cmd, DrawCommand::Fill { .. }))
+        );
     }
 }

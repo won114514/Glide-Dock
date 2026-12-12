@@ -536,6 +536,13 @@ impl BackgroundStyle {
         matches!(self, Self::Frosted | Self::LiquidGlass | Self::Crystal)
     }
 
+    /// Returns `true` when this style refracts a self-captured backdrop instead of
+    /// relying on the composition `HostBackdropBrush`.
+    #[must_use]
+    pub const fn uses_refractive_backdrop(self) -> bool {
+        matches!(self, Self::LiquidGlass)
+    }
+
     /// Nominal backdrop blur radius in DIP before DPI scaling.
     #[must_use]
     pub const fn blur_radius_dip(self) -> f32 {
