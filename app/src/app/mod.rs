@@ -15,10 +15,11 @@ use dock_core::theme::{Palette, ResolvedTheme, ThemeMode};
 use dock_core::{DockState, FontCatalogEntry, MotionEngine, MotionTuning};
 use dock_platform_windows::{
     DockZPlacement, GlassBackdrop, HotkeyRegistration, IconCache, IconImage, IconService,
-    MonitorMetrics, PlatformError, ResolveService, StoreAppService, TrayIcon, WindowTracker,
-    WorkArea, accept_files, animations_enabled, is_foreground_fullscreen_on, is_low_integrity,
-    is_remote_path, load_font_catalog, metrics_for_window, prefers_light_theme, release_mouse,
-    set_window_activatable, set_window_visible, windows_build,
+    MonitorMetrics, PlatformError, RecycleService, ResolveService, StoreAppService,
+    SystemItemService, TrayIcon, WindowTracker, WorkArea, accept_files, animations_enabled,
+    is_foreground_fullscreen_on, is_low_integrity, is_remote_path, load_font_catalog,
+    metrics_for_window, prefers_light_theme, release_mouse, set_window_activatable,
+    set_window_visible, windows_build,
 };
 use dock_render::icons::IconMap;
 use dock_render::{HitShape, Renderer, StartMenuStyle};
@@ -60,6 +61,9 @@ const TIMER_CACHE_TRIM: usize = 10;
 const TIMER_AUTO_HIDE: usize = 11;
 const TIMER_EDGE_POLL: usize = 12;
 const TIMER_DISPLAY_SYNC: usize = 13;
+const TIMER_RECYCLE_POLL: usize = 14;
+/// Interval for re-reading Recycle Bin contents while a bin entry is pinned.
+const RECYCLE_POLL_MS: u32 = 5_000;
 const CACHE_TRIM_DELAY_MS: u32 = 5_000;
 const IDLE_TRIM_DELAY_MS: u32 = 15_000;
 const EDGE_POLL_MS: u32 = 100;
@@ -177,6 +181,11 @@ pub struct DockApp {
     store_apps: StoreAppService,
     store_scan_pending: bool,
     pending_store_insert_at: Option<usize>,
+    system_items: SystemItemService,
+    system_scan_pending: bool,
+    pending_system_insert_at: Option<usize>,
+    recycle: RecycleService,
+    recycle_poll_timer: bool,
     read_only: bool,
     read_only_warned: bool,
     persist: bool,
@@ -221,6 +230,8 @@ impl DockApp {
         ));
         let launcher = crate::launcher::LauncherService::new(hwnd);
         let store_apps = StoreAppService::spawn(hwnd);
+        let system_items = SystemItemService::spawn(hwnd);
+        let recycle = RecycleService::spawn(hwnd);
         let presenter = crate::presenter::DockPresenter::new(hwnd)?;
         let icon_cache = persist.then(|| IconCache::new(dock_storage::icon_cache_dir()));
         let icon_service = IconService::with_cache_dir(
@@ -328,6 +339,11 @@ impl DockApp {
             store_apps,
             store_scan_pending: false,
             pending_store_insert_at: None,
+            system_items,
+            system_scan_pending: false,
+            pending_system_insert_at: None,
+            recycle,
+            recycle_poll_timer: false,
             read_only: outcome.read_only,
             read_only_warned: false,
             persist,
@@ -357,6 +373,7 @@ impl DockApp {
 
         if outcome.migrated && !outcome.read_only {
             app.save_now();
+            app.upgrade_legacy_shortcuts();
         }
         Ok(app)
     }
@@ -617,6 +634,7 @@ pub(super) fn compute_unresolved(config: &DockConfig) -> BTreeSet<u32> {
             item.kind != ItemKind::Separator
                 && item.kind != ItemKind::Widget
                 && item.launch_type != LaunchType::PackagedApp
+                && item.launch_type != LaunchType::ShellItem
                 && (item.target_path.trim().is_empty()
                     || (!is_remote_path(&item.target_path)
                         && !Path::new(&item.target_path).exists()))

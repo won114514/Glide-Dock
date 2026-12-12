@@ -34,7 +34,7 @@ flowchart LR
 
     subgraph Libs["工作区核心库"]
         Core["dock-core\n模型 / 布局 / 动效 / IPC\n(forbid unsafe)"]
-        Storage["dock-storage\n原子落盘 / Schema v0→v4"]
+        Storage["dock-storage\n原子落盘 / Schema v0→v5"]
         Render["dock-render\nDockFrame / tiny-skia / 有界缓存"]
         Win["dock-platform-windows\nWin32 / COM / DWrite / WUC / WinHTTP"]
     end

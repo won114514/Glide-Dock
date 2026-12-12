@@ -90,6 +90,7 @@ struct UiAppState {
     diagnostics_view: SettingsDiagnosticsView,
     toggle_hotkey_status: HotkeyStatusView,
     app_version: String,
+    config_dir: String,
     startup_enabled: bool,
     startup_mode: StartupChoice,
     live_timer: slint::Timer,
@@ -168,6 +169,7 @@ impl UiAppState {
             latest_values: &self.latest_values,
             initial,
             app_version: &self.app_version,
+            config_dir: &self.config_dir,
             startup_enabled: self.startup_enabled,
             startup_mode: self.startup_mode,
             font_family: &self.font_family,
@@ -320,7 +322,11 @@ pub(crate) fn open_font_manager() {
                 Ok(window) => state.font_manager_window = Some(window),
                 Err(error) => {
                     if let Some(settings) = state.settings.as_ref() {
-                        settings.set_error_toast(format!("无法打开字体资源管理器：{error}").into());
+                        crate::settings_window::show_toast(
+                            settings,
+                            format!("无法打开字体资源管理器：{error}"),
+                            false,
+                        );
                     }
                     return;
                 }
@@ -430,7 +436,11 @@ pub(crate) fn open_update_window() {
                 Ok(window) => state.update_window = Some(window),
                 Err(error) => {
                     if let Some(settings) = state.settings.as_ref() {
-                        settings.set_error_toast(format!("无法打开软件更新窗口：{error}").into());
+                        crate::settings_window::show_toast(
+                            settings,
+                            format!("无法打开软件更新窗口：{error}"),
+                            false,
+                        );
                     }
                     return;
                 }
@@ -587,7 +597,7 @@ pub(crate) fn on_hotkey_recording_changed(active: bool) {
                             );
                         }
                         HotkeyPollOutcome::Rejected(msg) => {
-                            window.set_error_toast(msg.into());
+                            crate::settings_window::show_toast(window, msg, false);
                         }
                         HotkeyPollOutcome::Cancelled => {
                             state.hotkey_timer.stop();
@@ -790,6 +800,7 @@ fn main() -> ExitCode {
         diagnostics_view: boot.diagnostics_view.clone(),
         toggle_hotkey_status: boot.toggle_hotkey_status.clone(),
         app_version: boot.app_version.clone(),
+        config_dir: boot.config_dir.clone(),
         startup_enabled: boot.startup_enabled,
         startup_mode: boot.startup_mode,
         live_timer: slint::Timer::default(),
@@ -1682,6 +1693,7 @@ mod update_view_tests {
             latest_values: &live,
             initial: &initial,
             app_version: env!("CARGO_PKG_VERSION"),
+            config_dir: "",
             startup_enabled: false,
             startup_mode: StartupChoice::Task,
             font_family: "system",

@@ -31,7 +31,7 @@ Glide-Dock **完全取消账号体系、设备硬件指纹（HWID）计算、启
 
 | 处理场景 | 数据类别 | 处理目的 | 传输规则 |
 |---|---|---|---|
-| Dock 图标栏条目 | 应用/文件夹/系统命令路径、显示名称、自定义图标路径 | 维持启动栏布局、生成快捷键与启动图标预览 | 仅保留于本机 `config.json`，不上传 |
+| Dock 图标栏条目 | 应用/文件夹/系统命令路径、显示名称、自定义图标位置（`icon_location`） | 维持启动栏布局、生成快捷键与启动图标预览 | 仅保留于本机 `config.json`，不上传 |
 | 个性化与动效设置 | 主题、强调色、模糊/GPU 开关、缩放/弹簧参数、字体 ID | 即时驱动渲染与设置中心同步 | 仅保留于本机 `config.json`，不上传 |
 | 本地设备与运行态诊断 | 操作系统、CPU/内存、显卡、显示器、渲染引擎与进程状态 | 在「诊断与维护」页展示或由用户手动复制排障 | **零上报**；仅在本地展示或经用户手动点击复制 |
 | 会话运行日志 | `tracing` 运行日志（单次会话上限 `2 MiB`） | 本地排障、追踪图标解析或 GPU 降级原因 | 本机最多保留最近 **5 次**会话，永不自动上传 |
@@ -45,7 +45,8 @@ Glide-Dock **完全取消账号体系、设备硬件指纹（HWID）计算、启
 
 | 存储项 | 本地路径 / 注册表位置 | 保留与清理策略 |
 |---|---|---|
-| 用户配置文件 | `%APPDATA%\Glide-Dock\config.json`（及异常配置备份 `config.json.corrupt-*.json`） | 常驻保存；卸载时默认保留，勾选“清除用户数据”后永久删除 |
+| 用户配置文件 | `%APPDATA%\Glide-Dock\config.json`（及异常配置备份 `config.json.corrupt-*.json`、导入前备份 `config.json.import-*.json`，各保留最近 3 份） | 常驻保存；卸载时默认保留，勾选“清除用户数据”后永久删除 |
+| 用户主动导出的配置 | 用户在保存对话框中自选路径的 `glide-dock-full.json` / `glide-dock-settings.json` | 仅在用户点击导出时写入；完整档含 Dock 条目路径，设置档只含外观/行为/动画/显示器。请自行妥善保管，其中可能包含本机文件路径 |
 | 会话运行日志 | `%LOCALAPPDATA%\Glide-Dock\logs\glide-dock-YYYYMMDD-HHMMSS-<pid>.log` | 按启动会话分文件记录，单文件上限 `2 MiB`；自动轮转仅保留最近 **5 次** |
 | 图标缓存与字体目录缓存 | `%LOCALAPPDATA%\Glide-Dock\icon-cache\*.gdi`、`fonts-catalog-cache.json` | 缓存满 `256` 项自动裁剪至 `192` 项；随卸载清理 |
 | 更新与字体暂存 | `%LOCALAPPDATA%\Glide-Dock\updates\` 与安装包 `.download` 断点文件 | 更新完成或安装成功后自动清理过期目录 |

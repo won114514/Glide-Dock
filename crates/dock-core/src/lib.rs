@@ -8,6 +8,7 @@
 #![warn(missing_docs)]
 
 pub mod animation;
+pub mod config_export;
 pub mod events;
 pub mod fonts;
 pub mod geometry;
@@ -21,6 +22,7 @@ pub mod sync;
 pub mod theme;
 
 pub use animation::{ScalarSpring, Spring};
+pub use config_export::{ConfigExport, ConfigExportKind, EXPORT_FORMAT};
 pub use events::DockCommand;
 pub use fonts::{
     CloudFontCatalog, DEFAULT_BUNDLED_FONT_ID, FOLLOW_ZH_FONT_ID, FontCatalogEntry, FontLanguage,
@@ -35,7 +37,8 @@ pub use layout::{
 pub use models::{
     Appearance, AutoHideMode, BackgroundStyle, Behavior, CONFIG_VERSION, DockConfig, DockFont,
     DockItem, DockLayer, DockPosition, HotkeyBinding, HotkeyModifiers, HoverPreset, ItemKind,
-    LaunchPreset, LaunchType, MAX_HOVER_SCALE, MonitorConfig, MotionConfig,
+    LaunchPreset, LaunchType, MAX_HOVER_SCALE, MonitorConfig, MotionConfig, RECYCLE_BIN_TARGET,
+    canonical_shell_target, infer_launch_type, is_recycle_bin_target, is_shell_item_target,
 };
 pub use motion::{
     IconMotion, MotionEngine, MotionSnapshot, MotionTuning, RippleMotion, waiting_opacity,

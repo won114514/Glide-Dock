@@ -257,11 +257,28 @@ fn cache_entry_path(dir: &Path, paths: &[String], requested_size: u32) -> Option
     Some(dir.join(name))
 }
 
-fn is_virtual_shell_path(path: &str) -> bool {
+pub(crate) fn is_virtual_shell_path(path: &str) -> bool {
     path.len() >= 6
         && path
             .get(..6)
             .is_some_and(|prefix| prefix.eq_ignore_ascii_case("shell:"))
+}
+
+/// Splits an `icon_location` value into its container file and resource index.
+///
+/// Only splits when the whole string is not an existing path and the suffix
+/// looks like `,[-]digits`, so a real path containing a comma is never mangled.
+pub(crate) fn split_icon_location(path: &str) -> Option<(&str, i32)> {
+    let (file, index) = path.rsplit_once(',')?;
+    let index = index.trim();
+    let digits = index.strip_prefix('-').unwrap_or(index);
+    if file.is_empty() || digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    if Path::new(path).exists() {
+        return None;
+    }
+    index.parse::<i32>().ok().map(|index| (file, index))
 }
 
 fn compute_path_stamps(paths: &[String]) -> (u64, u32) {
@@ -280,13 +297,17 @@ fn compute_path_stamps(paths: &[String]) -> (u64, u32) {
             fnv_feed(&mut hash, b"V");
             continue;
         }
-        match fs::metadata(trimmed) {
+        // An `icon_location` names a container plus an index; only the container
+        // exists on disk, so stat that. The full string stays in the hash above
+        // so different indices remain distinct cache keys.
+        let stat_path = split_icon_location(trimmed).map_or(trimmed, |(file, _)| file);
+        match fs::metadata(stat_path) {
             Ok(meta) if meta.is_dir() => {
                 // Directory mtime changes whenever child files change (e.g.
                 // pinned Downloads), which rarely changes the folder icon. Only
                 // custom `desktop.ini` stamps need to trigger invalidation.
                 fnv_feed(&mut hash, b"D");
-                let desktop_ini = Path::new(trimmed).join("desktop.ini");
+                let desktop_ini = Path::new(stat_path).join("desktop.ini");
                 if let Ok(ini) = fs::metadata(desktop_ini) {
                     fnv_feed(&mut hash, b"I");
                     feed_file_metadata(&mut hash, &ini);
@@ -472,6 +493,52 @@ mod tests {
         assert_eq!(cache.load(&paths, 96), None);
 
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn icon_location_stats_the_container_not_the_indexed_string() {
+        let dir = test_dir("icon-location");
+        let container = dir.join("icons.dll");
+        fs::write(&container, b"icons-v1").expect("write container");
+        let cache = IconCache::new(dir.join("cache"));
+        let indexed = format!("{},3", container.to_string_lossy());
+        let paths = vec![indexed.clone()];
+        let image = sample_image(4, 21);
+
+        cache.save(&paths, 96, &image);
+        assert_eq!(
+            cache.load(&paths, 96),
+            Some(image.clone()),
+            "an existing container must not be treated as a missing path"
+        );
+
+        // Updating the container must invalidate, which only happens when the
+        // `,3` suffix is stripped before stat.
+        fs::write(&container, b"icons-v2-longer").expect("update container");
+        assert_eq!(cache.load(&paths, 96), None);
+
+        // A different index is a distinct cache key.
+        let other = vec![format!("{},4", container.to_string_lossy())];
+        cache.save(&paths, 96, &image);
+        assert_eq!(cache.load(&other, 96), None);
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn splits_icon_location_only_when_it_looks_like_one() {
+        assert_eq!(
+            split_icon_location("C:\\icons\\app.ico,0"),
+            Some(("C:\\icons\\app.ico", 0))
+        );
+        assert_eq!(
+            split_icon_location("C:\\icons\\app.dll,-21764"),
+            Some(("C:\\icons\\app.dll", -21764))
+        );
+        assert_eq!(split_icon_location("C:\\icons\\app.ico"), None);
+        assert_eq!(split_icon_location("C:\\icons\\app.ico,x"), None);
+        assert_eq!(split_icon_location("C:\\icons\\app.ico,"), None);
+        assert_eq!(split_icon_location(",3"), None);
     }
 
     #[test]

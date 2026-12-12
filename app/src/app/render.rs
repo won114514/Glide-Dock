@@ -20,8 +20,8 @@ use windows::Win32::UI::WindowsAndMessaging::{KillTimer, SetTimer};
 use super::{
     CACHE_TRIM_DELAY_MS, DockApp, EDGE_POLL_MS, EDGE_WAKE_GRACE_SECS, ERROR_LIFETIME_MS,
     IDLE_TRIM_DELAY_MS, TIMER_AUTO_HIDE, TIMER_CACHE_TRIM, TIMER_DISPLAY_SYNC, TIMER_EDGE_POLL,
-    TIMER_ERROR, TIMER_IDLE_TRIM, TIMER_MENU, TIMER_RUNNING, TIMER_SAVE, TIMER_TOOLTIP,
-    TIMER_TRAY_RETRY, TOOLTIP_DELAY_MS, icon_to_pixmap, palette_for, resolve_theme,
+    TIMER_ERROR, TIMER_IDLE_TRIM, TIMER_MENU, TIMER_RECYCLE_POLL, TIMER_RUNNING, TIMER_SAVE,
+    TIMER_TOOLTIP, TIMER_TRAY_RETRY, TOOLTIP_DELAY_MS, icon_to_pixmap, palette_for, resolve_theme,
 };
 use crate::presenter::Submission;
 use crate::render_loop::TIMER_FRAME;
@@ -497,7 +497,7 @@ impl DockApp {
 
     /// Triggers a single static dock repaint for background state updates
     /// without resetting an already-armed idle trim countdown.
-    fn animate_background(&mut self) {
+    pub(super) fn animate_background(&mut self) {
         self.dock_dirty = true;
         self.frames.start();
     }
@@ -720,6 +720,9 @@ impl DockApp {
                 self.display_sync_timer = false;
                 self.refresh_display_mode_state(false);
             }
+            TIMER_RECYCLE_POLL => {
+                self.poll_recycle_bin();
+            }
             TIMER_TRAY_RETRY => self.on_tray_retry(),
             TIMER_CACHE_TRIM => {
                 self.kill_timer(TIMER_CACHE_TRIM);
@@ -818,29 +821,38 @@ impl DockApp {
                 (!paths.is_empty()).then_some((item.id, paths))
             })
             .collect();
-        self.dispatch_icon_requests(requests)
+        self.dispatch_icon_requests(requests, false)
     }
 
     pub(super) fn request_icons_by_ids(&mut self, ids: &[u32]) {
-        let requests: Vec<(u32, Vec<String>)> = ids
-            .iter()
+        self.dispatch_icon_requests(self.icon_requests_for(ids), false);
+    }
+
+    /// Re-extracts icons ignoring the disk cache, for state-driven entries such
+    /// as the Recycle Bin switching between full and empty.
+    pub(super) fn request_icons_by_ids_forced(&mut self, ids: &[u32]) {
+        self.dispatch_icon_requests(self.icon_requests_for(ids), true);
+    }
+
+    fn icon_requests_for(&self, ids: &[u32]) -> Vec<(u32, Vec<String>)> {
+        ids.iter()
             .filter_map(|id| {
                 let item = self.config.items.iter().find(|item| item.id == *id)?;
                 let paths = item_icon_paths(item);
                 (!paths.is_empty()).then_some((item.id, paths))
             })
-            .collect();
-        self.dispatch_icon_requests(requests);
+            .collect()
     }
 
-    fn dispatch_icon_requests(&mut self, requests: Vec<(u32, Vec<String>)>) -> bool {
+    fn dispatch_icon_requests(&mut self, requests: Vec<(u32, Vec<String>)>, force: bool) -> bool {
         let mut loaded = false;
         for (item_id, paths) in requests {
             // cache.load stats every candidate path; a disconnected network
             // path can stall the message loop for seconds. Remote items go
             // straight to the worker, which re-checks the cache off-thread.
             let remote = paths.iter().any(|path| is_remote_path(path));
-            if !remote
+            if !force
+                && !remote
                 && let Some(cache) = &self.icon_cache
                 && let Some(image) = cache.load(&paths, self.requested_icon_size)
                 && let Some(pixmap) = icon_to_pixmap(image)
@@ -849,12 +861,21 @@ impl DockApp {
                 loaded = true;
                 continue;
             }
-            self.icon_service.request(
-                item_id,
-                paths,
-                self.requested_icon_size,
-                self.icon_generation,
-            );
+            if force {
+                self.icon_service.request_fresh(
+                    item_id,
+                    paths,
+                    self.requested_icon_size,
+                    self.icon_generation,
+                );
+            } else {
+                self.icon_service.request(
+                    item_id,
+                    paths,
+                    self.requested_icon_size,
+                    self.icon_generation,
+                );
+            }
         }
         loaded
     }
@@ -1013,10 +1034,10 @@ fn item_icon_paths(item: &DockItem) -> Vec<String> {
             paths.push(format!("shell:AppsFolder\\{aumid}"));
         }
     } else {
-        if let Some(shortcut) = &item.shortcut_path
-            && !shortcut.trim().is_empty()
+        if let Some(location) = &item.icon_location
+            && !location.trim().is_empty()
         {
-            paths.push(shortcut.clone());
+            paths.push(location.clone());
         }
         if !item.target_path.trim().is_empty() {
             paths.push(item.target_path.clone());

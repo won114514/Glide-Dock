@@ -1,5 +1,6 @@
 //! SettingsWindow construction, bidirectional Slint state mapping, and action callbacks.
 
+use std::path::PathBuf;
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 
@@ -12,14 +13,16 @@ use dock_core::settings_ipc::{
     SettingsUpdateView, SettingsValues, StartupChoice,
 };
 use dock_core::theme::{AccentColor, ThemeMode};
-use dock_core::{FontCatalogEntry, LockRecover};
+use dock_core::{ConfigExportKind, FontCatalogEntry, LockRecover};
 use dock_platform_windows::{
     HotkeyKeyboardSample, animations_enabled, apply_dwm_window_chrome, metrics_for_window,
-    prefers_light_theme,
+    pick_open_path, pick_save_path, prefers_light_theme,
 };
 use slint::ComponentHandle;
 use slint::winit_030::WinitWindowAccessor;
 use windows::Win32::Foundation::HWND;
+use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
+use windows::core::w;
 
 use crate::SettingsWindow;
 use crate::fonts::{
@@ -32,6 +35,7 @@ pub(crate) struct SettingsWindowInit<'a> {
     pub(crate) latest_values: &'a Arc<Mutex<SettingsValues>>,
     pub(crate) initial: &'a SettingsValues,
     pub(crate) app_version: &'a str,
+    pub(crate) config_dir: &'a str,
     pub(crate) startup_enabled: bool,
     pub(crate) startup_mode: StartupChoice,
     pub(crate) font_family: &'a str,
@@ -221,6 +225,7 @@ pub(crate) fn create_settings_window(
 
     let weak = window.as_weak();
     let actions = init.commands.clone();
+    let config_dir = init.config_dir.to_string();
     window.on_action(move |action| {
         if action == "window-minimize" {
             if let Some(window) = weak.upgrade() {
@@ -236,6 +241,66 @@ pub(crate) fn create_settings_window(
                 let _ = window.hide();
             }
             crate::on_settings_closed();
+            return;
+        }
+        // Export/import open a modal dialog first, so they cannot go through the
+        // plain string -> command table below. The dialog must run here rather
+        // than in the Dock process, whose IPC send times out after 1500 ms.
+        if action == "export-full" || action == "export-settings" {
+            let scope = if action == "export-full" {
+                ConfigExportKind::Full
+            } else {
+                ConfigExportKind::Settings
+            };
+            let (default_name, title) = match scope {
+                ConfigExportKind::Full => ("glide-dock-full.json", "导出完整配置（含 Dock 应用）"),
+                ConfigExportKind::Settings => (
+                    "glide-dock-settings.json",
+                    "导出设置（外观/行为/动画/显示器）",
+                ),
+            };
+            let owner = weak.upgrade().map(|w| native_hwnd(&w)).unwrap_or_default();
+            let initial = initial_dir(&config_dir);
+            let filters = [COMDLG_FILTERSPEC {
+                pszName: w!("Glide-Dock 配置 (*.json)"),
+                pszSpec: w!("*.json"),
+            }];
+            match pick_save_path(owner, title, default_name, &filters, initial.as_deref()) {
+                Ok(Some(path)) => {
+                    let _ = actions.send(SettingsCommand::ExportConfig {
+                        path: path.to_string_lossy().into_owned(),
+                        scope,
+                    });
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    if let Some(window) = weak.upgrade() {
+                        show_toast(&window, error, false);
+                    }
+                }
+            }
+            return;
+        }
+        if action == "import-config" {
+            let owner = weak.upgrade().map(|w| native_hwnd(&w)).unwrap_or_default();
+            let initial = initial_dir(&config_dir);
+            let filters = [COMDLG_FILTERSPEC {
+                pszName: w!("配置文件 (*.json; *.bak)"),
+                pszSpec: w!("*.json;*.bak"),
+            }];
+            match pick_open_path(owner, "导入配置", &filters, initial.as_deref()) {
+                Ok(Some(path)) => {
+                    let _ = actions.send(SettingsCommand::ImportConfig {
+                        path: path.to_string_lossy().into_owned(),
+                    });
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    if let Some(window) = weak.upgrade() {
+                        show_toast(&window, error, false);
+                    }
+                }
+            }
             return;
         }
 
@@ -271,6 +336,39 @@ pub(crate) fn create_settings_window(
         let _ = actions.send(command);
     });
     Ok(window)
+}
+
+/// Shows a transient toast with an explicit tone.
+///
+/// Every settings-window message must go through here (or set the tone itself)
+/// so a previous success tone cannot leak into a later error.
+pub(crate) fn show_toast(
+    window: &SettingsWindow,
+    message: impl Into<slint::SharedString>,
+    success: bool,
+) {
+    window.set_error_toast(message.into());
+    window.set_toast_tone(if success { "success" } else { "error" }.into());
+}
+
+/// Native owner HWND for modal dialogs, or a null handle when unavailable.
+fn native_hwnd(window: &SettingsWindow) -> HWND {
+    let mut hwnd = HWND::default();
+    window.window().with_winit_window(|native| {
+        use slint::winit_030::winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        if let Ok(handle) = native.window_handle()
+            && let RawWindowHandle::Win32(win32) = handle.as_raw()
+        {
+            hwnd = HWND(win32.hwnd.get() as *mut _);
+        }
+    });
+    hwnd
+}
+
+/// Initial dialog folder, or `None` when the Dock sent no usable directory.
+fn initial_dir(config_dir: &str) -> Option<PathBuf> {
+    let trimmed = config_dir.trim();
+    (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
 }
 
 pub(crate) fn is_dark_mode(theme: ThemeMode, system_dark: bool) -> bool {
@@ -337,7 +435,7 @@ pub(crate) fn apply_settings_update(
     if let Some(err) = update.error
         && !err.is_empty()
     {
-        window.set_error_toast(err.into());
+        show_toast(window, err, update.tone.as_deref() == Some("success"));
     }
     if let Some(diagnostics_view) = update.diagnostics_view {
         apply_diagnostics_view(window, &diagnostics_view);

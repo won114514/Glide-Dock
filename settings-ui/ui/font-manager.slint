@@ -1,6 +1,6 @@
 import { ScrollView } from "std-widgets.slint";
 import {
-    AccentProgressBar, DockButton, ErrorToast, FontCatalogItem, StatusBadge,
+    AccentProgressBar, DockButton, FontCatalogItem, StatusBadge, Toast,
 } from "components.slint";
 import { SettingsStyle } from "styles.slint";
 import { CaptionButton } from "window-controls.slint";
@@ -461,11 +461,12 @@ export component FontManagerWindow inherits Window {
                     }
                 }
 
-                if root.error-toast != "" : ErrorToast {
+                if root.error-toast != "" : Toast {
                     x: (parent.width - self.width) / 2;
                     y: parent.height - self.height - 16px;
-                    width: min(480px, parent.width - 32px);
+                    width: min(self.preferred-width, 480px, parent.width - 32px);
                     message: root.error-toast;
+                    tone: "error";
                     dismissed => { root.error-toast = ""; }
                 }
             }

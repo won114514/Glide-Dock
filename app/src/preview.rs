@@ -1353,7 +1353,7 @@ fn push_resolved_slot(
                         }
                         if let Some(pixmap) = extract_usable_icon_for_entry(
                             &entry.target_path,
-                            entry.shortcut_path.as_deref(),
+                            entry.icon_location.as_deref(),
                             entry.launch_type,
                         ) {
                             used_targets.insert(dedup_key);
@@ -1410,7 +1410,7 @@ fn push_resolved_slot(
                     }
                     if let Some(pixmap) = extract_usable_icon_for_entry(
                         &entry.target_path,
-                        entry.shortcut_path.as_deref(),
+                        entry.icon_location.as_deref(),
                         entry.launch_type,
                     ) {
                         used_targets.insert(dedup_key);
@@ -1464,7 +1464,7 @@ fn find_shortcut<'a>(
 
 fn extract_usable_icon_for_entry(
     target_path: &str,
-    shortcut_path: Option<&str>,
+    icon_location: Option<&str>,
     launch_type: LaunchType,
 ) -> Option<Pixmap> {
     let mut candidates = Vec::new();
@@ -1474,10 +1474,10 @@ fn extract_usable_icon_for_entry(
             candidates.push(format!("shell:AppsFolder\\{aumid}"));
         }
     } else {
-        if let Some(shortcut) = shortcut_path
-            && !shortcut.trim().is_empty()
+        if let Some(location) = icon_location
+            && !location.trim().is_empty()
         {
-            candidates.push(shortcut.to_string());
+            candidates.push(location.to_string());
         }
         if !target_path.trim().is_empty() {
             candidates.push(target_path.to_string());
@@ -1594,10 +1594,10 @@ fn load_system_icons(config: &DockConfig) -> IconMap {
                 candidates.push(format!("shell:AppsFolder\\{aumid}"));
             }
         } else {
-            if let Some(shortcut) = &item.shortcut_path
-                && !shortcut.trim().is_empty()
+            if let Some(location) = &item.icon_location
+                && !location.trim().is_empty()
             {
-                candidates.push(shortcut.clone());
+                candidates.push(location.clone());
             }
             if !item.target_path.trim().is_empty() {
                 candidates.push(item.target_path.clone());

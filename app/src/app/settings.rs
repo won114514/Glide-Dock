@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+use dock_core::ConfigExportKind;
 use dock_core::FontCatalogEntry;
 use dock_core::layout::Metrics;
 use dock_core::models::{DockConfig, DockFont};
@@ -21,6 +22,7 @@ use dock_platform_windows::{
     startup::{self, StartupMode, StartupState},
     window_process_id,
 };
+use dock_storage::LoadOutcome;
 use windows::Win32::Foundation::HWND;
 
 use super::diagnostics::{BUILTIN_ADMIN_COMMAND_TEXT, copy_diagnostics, set_clipboard_text};
@@ -201,6 +203,24 @@ fn apply_settings_command(
     }
 }
 
+/// User-facing name of an export scope.
+fn scope_label(scope: ConfigExportKind) -> &'static str {
+    match scope {
+        ConfigExportKind::Full => "完整配置",
+        ConfigExportKind::Settings => "设置",
+    }
+}
+
+/// Whether a command must be refused while the configuration is read-only.
+///
+/// Export is deliberately absent: a read-only file can still be backed up.
+fn blocked_in_read_only(command: &SettingsCommand) -> bool {
+    matches!(
+        command,
+        SettingsCommand::Apply(_) | SettingsCommand::Reset | SettingsCommand::ImportConfig { .. }
+    )
+}
+
 /// Whether a command can change what the update panel shows.
 ///
 /// Slider drags send an `Apply` per move, and pushing an unchanged update view costs a
@@ -345,6 +365,7 @@ impl SettingsHost {
             diagnostics_view: ctx.diagnostics_view.clone(),
             toggle_hotkey_status: ctx.toggle_hotkey_status.clone(),
             session_token: session_token.clone(),
+            config_dir: config_directory.to_string_lossy().into_owned(),
         };
         let payload = serde_json::to_vec(&boot).map_err(std::io::Error::other)?;
         let mut child = Command::new(&helper)
@@ -579,8 +600,9 @@ impl DockApp {
     /// Opens the settings center UI window.
     pub(super) fn open_settings(&mut self) {
         if self.read_only {
-            self.set_error("配置为只读，暂时无法打开设置".to_string());
-            return;
+            // Still open: exporting a backup must stay reachable, and the window
+            // is the only place that explains why edits will not be saved.
+            self.set_error("配置为只读：可导出备份，修改与导入将被拒绝".to_string());
         }
         self.font_catalog = load_font_catalog();
         self.font_service.refresh_catalog(false);
@@ -693,8 +715,8 @@ impl DockApp {
     }
 
     fn handle_settings_command(&mut self, command: SettingsCommand) {
-        if self.read_only && matches!(command, SettingsCommand::Apply(_) | SettingsCommand::Reset) {
-            let msg = "配置为只读，设置不会保存".to_string();
+        if self.read_only && blocked_in_read_only(&command) {
+            let msg = "配置为只读，导入与修改不会保存".to_string();
             self.set_error(msg.clone());
             self.settings.update(SettingsUpdate {
                 error: Some(msg),
@@ -731,6 +753,8 @@ impl DockApp {
                 }
             }
             SettingsCommand::OpenConfigDirectory => self.open_config_dir(),
+            SettingsCommand::ExportConfig { path, scope } => self.export_config(&path, scope),
+            SettingsCommand::ImportConfig { path } => self.import_config(&path),
             SettingsCommand::OpenLogDirectory => {
                 let directory = dock_storage::log_dir();
                 if let Err(error) = std::fs::create_dir_all(&directory) {
@@ -759,6 +783,8 @@ impl DockApp {
                         .push_values
                         .then(|| SettingsValues::from_config(&self.config)),
                     diagnostics_view,
+                    error: Some("已恢复默认设置".to_string()),
+                    tone: Some("success".to_string()),
                     ..Default::default()
                 });
             }
@@ -768,6 +794,8 @@ impl DockApp {
                     self.settings.update(SettingsUpdate {
                         values: Some(SettingsValues::from_config(&self.config)),
                         diagnostics_view: Some(diagnostics_view),
+                        error: Some("已重新加载配置".to_string()),
+                        tone: Some("success".to_string()),
                         ..Default::default()
                     });
                 } else {
@@ -863,6 +891,8 @@ impl DockApp {
                 match copy_diagnostics(self.hwnd, &diagnostics_view.report) {
                     Ok(()) => self.settings.update(SettingsUpdate {
                         diagnostics_view: Some(diagnostics_view),
+                        error: Some("诊断报告已复制到剪贴板".to_string()),
+                        tone: Some("success".to_string()),
                         ..Default::default()
                     }),
                     Err(error) => self.settings.update(SettingsUpdate {
@@ -880,6 +910,8 @@ impl DockApp {
                         error: Some(format!("复制动画配置失败：{error}")),
                         ..Default::default()
                     });
+                } else {
+                    self.notify_settings("动画参数已复制到剪贴板".to_string(), true);
                 }
             }
             SettingsCommand::CheckForUpdates => {
@@ -962,6 +994,101 @@ impl DockApp {
         }
     }
 
+    /// Writes an export file the user already picked in the settings process.
+    fn export_config(&mut self, path: &str, scope: ConfigExportKind) {
+        let destination = Path::new(path);
+        match dock_storage::export_config(
+            &self.config,
+            scope,
+            env!("CARGO_PKG_VERSION"),
+            destination,
+        ) {
+            Ok(()) => self.notify_settings(
+                format!("已导出{}到 {}", scope_label(scope), destination.display()),
+                true,
+            ),
+            Err(error) => {
+                let msg = format!("导出失败：{error}");
+                self.set_error(msg.clone());
+                self.notify_settings(msg, false);
+            }
+        }
+    }
+
+    /// Replaces the configuration from a user-picked export file.
+    fn import_config(&mut self, path: &str) {
+        // Flush pending edits first: the backup must capture the current state,
+        // and the debounce timer must not write the old config back afterwards.
+        self.save_now();
+        if let Err(error) = self.store.backup_for_import() {
+            let msg = format!("无法备份当前配置，已取消导入：{error}");
+            self.set_error(msg.clone());
+            self.notify_settings(msg, false);
+            return;
+        }
+        let imported = match dock_storage::read_import(Path::new(path)) {
+            Ok(imported) => imported,
+            Err(error) => {
+                let msg = format!("导入失败：{error}");
+                self.set_error(msg.clone());
+                self.notify_settings(msg, false);
+                return;
+            }
+        };
+        let kind = imported.kind;
+        match imported.kind {
+            ConfigExportKind::Full => {
+                self.apply_loaded_outcome(LoadOutcome {
+                    config: imported.config,
+                    warnings: Vec::new(),
+                    backup: None,
+                    read_only: false,
+                    migrated: false,
+                });
+                self.save_now();
+            }
+            ConfigExportKind::Settings => {
+                // The Apply path writes only the four editable sections, so the
+                // dock entries and their ids survive untouched.
+                let Some(values) = imported.values else {
+                    return;
+                };
+                let command = SettingsCommand::Apply(Box::new(values));
+                let effect = apply_settings_command(
+                    &mut self.config,
+                    &command,
+                    self.metrics,
+                    self.monitor.dpi_scale,
+                );
+                self.apply_config_effect(&effect);
+            }
+        }
+        let mut message = format!("已导入{}", scope_label(kind));
+        let unresolved = self.state.unresolved.len();
+        if unresolved > 0 {
+            message.push_str(&format!("；{unresolved} 个条目在本机不存在，已标记为失效"));
+        }
+        let diagnostics_view = self.settings_diagnostics_view();
+        self.settings.update(SettingsUpdate {
+            values: Some(SettingsValues::from_config(&self.config)),
+            diagnostics_view: Some(diagnostics_view),
+            error: Some(message),
+            tone: Some("success".to_string()),
+            ..Default::default()
+        });
+    }
+
+    /// Pushes a transient message to the settings window only.
+    ///
+    /// Success must not raise the Dock's red error bubble.
+    fn notify_settings(&mut self, message: String, success: bool) {
+        self.settings.update(SettingsUpdate {
+            error: Some(message),
+            tone: Some(if success { "success" } else { "error" }.to_string()),
+            ..Default::default()
+        });
+    }
+
     fn apply_config_effect(&mut self, effect: &SettingsEffect) {
         if effect.release_drag
             && let Some(drag) = self.state.drag.take()
@@ -1011,8 +1138,16 @@ impl DockApp {
         let state = startup::query(directory);
         let (error, enabled, mode) = startup_outcome(result, state, mode);
         let diagnostics_view = self.settings_diagnostics_view();
+        let message = error.clone().unwrap_or_else(|| {
+            if enabled {
+                "开机自启动已开启".to_string()
+            } else {
+                "开机自启动已关闭".to_string()
+            }
+        });
         self.settings.update(SettingsUpdate {
-            error,
+            error: Some(message),
+            tone: Some(if error.is_some() { "error" } else { "success" }.to_string()),
             startup: Some((enabled, startup_choice(mode))),
             diagnostics_view: Some(diagnostics_view),
             ..Default::default()
@@ -1029,8 +1164,18 @@ impl DockApp {
         // not make the switch look disabled.
         let enabled = startup::query(directory).is_ok_and(|state| state.enabled);
         let diagnostics_view = self.settings_diagnostics_view();
+        let message = error.clone().unwrap_or_else(|| {
+            format!(
+                "启动方式已切换为{}",
+                match mode {
+                    StartupMode::Task => "计划任务",
+                    StartupMode::Run => "注册表",
+                }
+            )
+        });
         self.settings.update(SettingsUpdate {
-            error,
+            error: Some(message),
+            tone: Some(if error.is_some() { "error" } else { "success" }.to_string()),
             startup: Some((enabled, startup_choice(mode))),
             diagnostics_view: Some(diagnostics_view),
             ..Default::default()
@@ -1085,6 +1230,56 @@ mod tests {
         assert_eq!(config.items, items, "a settings write owns no items");
         assert_eq!(config.version, version);
         assert!(effect.relayout);
+    }
+
+    #[test]
+    fn settings_import_keeps_the_dock_list() {
+        let mut config = DockConfig::default();
+        config
+            .items
+            .push(DockItem::application(1, "A", "C:\\Apps\\a.exe"));
+        config
+            .items
+            .push(DockItem::application(2, "B", "C:\\Apps\\b.exe"));
+        let items = config.items.clone();
+        let next_id = config.next_item_id;
+        let previous_metrics = metrics_of(&config, 1.0);
+
+        let mut imported = SettingsValues::default();
+        imported.appearance.icon_size = 72.0;
+        imported.behavior.auto_hide = true;
+        let command = SettingsCommand::Apply(Box::new(imported));
+        let effect = apply_settings_command(&mut config, &command, previous_metrics, 1.0);
+
+        assert_eq!(
+            config.items, items,
+            "a settings import must not touch the dock"
+        );
+        assert_eq!(config.next_item_id, next_id);
+        assert_eq!(config.appearance.icon_size, 72.0);
+        assert!(config.behavior.auto_hide);
+        assert!(effect.save);
+    }
+
+    #[test]
+    fn read_only_blocks_import_but_not_export() {
+        assert!(blocked_in_read_only(&SettingsCommand::ImportConfig {
+            path: "x.json".into(),
+        }));
+        assert!(blocked_in_read_only(&SettingsCommand::Reset));
+        assert!(blocked_in_read_only(
+            &SettingsCommand::Apply(Box::default())
+        ));
+        for scope in [ConfigExportKind::Full, ConfigExportKind::Settings] {
+            assert!(
+                !blocked_in_read_only(&SettingsCommand::ExportConfig {
+                    path: "x.json".into(),
+                    scope,
+                }),
+                "a read-only config must still be exportable"
+            );
+        }
+        assert!(!blocked_in_read_only(&SettingsCommand::Reload));
     }
 
     #[test]

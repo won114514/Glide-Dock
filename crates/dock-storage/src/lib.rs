@@ -14,7 +14,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use dock_core::{CONFIG_VERSION, DockConfig};
+use dock_core::settings_ipc::SettingsValues;
+use dock_core::{CONFIG_VERSION, ConfigExport, ConfigExportKind, DockConfig, EXPORT_FORMAT};
 use serde_json::Value;
 
 /// Distinguishes concurrent/temporal save temp files within one process.
@@ -22,6 +23,9 @@ static SAVE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Maximum number of `config.json.corrupt-*.json` recovery backups retained.
 const MAX_CORRUPT_BACKUPS: usize = 3;
+
+/// Maximum number of `config.json.import-*.json` pre-import backups retained.
+const MAX_IMPORT_BACKUPS: usize = 3;
 
 /// Whether a failed rename is worth another attempt rather than a guaranteed repeat.
 ///
@@ -54,6 +58,9 @@ pub enum StorageError {
     /// A newer version cannot be migrated.
     #[error("configuration version {0} is newer than this build")]
     UnsupportedVersion(u32),
+    /// An export file is not a recognizable Glide-Dock configuration.
+    #[error("invalid export file: {0}")]
+    InvalidExport(String),
 }
 
 /// Result of loading the configuration.
@@ -271,68 +278,14 @@ impl ConfigStore {
     /// The temporary file lives in the same directory as the target so the
     /// rename stays on one volume and is atomic.
     pub fn save(&self, config: &DockConfig) -> Result<(), StorageError> {
-        let directory = self.directory();
-        fs::create_dir_all(&directory).map_err(|error| StorageError::Io {
-            path: directory.clone(),
-            source: error,
-        })?;
-
-        let mut bytes = serde_json::to_vec_pretty(config)
-            .map_err(|error| StorageError::Serialize(error.to_string()))?;
-        bytes.push(b'\n');
-
-        let seq = SAVE_SEQ.fetch_add(1, Ordering::Relaxed);
-        let temp_path = self
-            .path
-            .with_extension(format!("json.{}-{seq}.tmp", std::process::id()));
-        {
-            let mut file = fs::File::create(&temp_path).map_err(|error| StorageError::Io {
-                path: temp_path.clone(),
-                source: error,
-            })?;
-            file.write_all(&bytes).map_err(|error| StorageError::Io {
-                path: temp_path.clone(),
-                source: error,
-            })?;
-            file.sync_all().map_err(|error| StorageError::Io {
-                path: temp_path.clone(),
-                source: error,
-            })?;
-        }
+        let bytes = serialize_config(config)?;
 
         // Keep a single rolling backup of the last good config for manual rollback.
         if self.path.is_file() {
             let _ = fs::copy(&self.path, self.path.with_extension("json.bak"));
         }
 
-        // Windows rename can transiently fail while AV/editors/OneDrive hold the
-        // target; retry briefly. On final failure keep the temp file so the bytes
-        // already written stay recoverable instead of being deleted.
-        let mut last_error = None;
-        for attempt in 0..3u64 {
-            match fs::rename(&temp_path, &self.path) {
-                Ok(()) => {
-                    last_error = None;
-                    break;
-                }
-                Err(error) => {
-                    let retryable = is_transient_rename_failure(&error);
-                    last_error = Some(error);
-                    if !retryable {
-                        break;
-                    }
-                    if attempt < 2 {
-                        std::thread::sleep(Duration::from_millis(20 * (attempt + 1)));
-                    }
-                }
-            }
-        }
-        if let Some(source) = last_error {
-            return Err(StorageError::Io {
-                path: self.path.clone(),
-                source,
-            });
-        }
+        atomic_write(&self.path, &bytes)?;
 
         tracing::info!(
             path = %self.path.display(),
@@ -344,47 +297,277 @@ impl ConfigStore {
         Ok(())
     }
 
-    /// Copies the current file to `config.json.corrupt-<unix_ms>.json` and prunes
-    /// older recovery backups beyond [`MAX_CORRUPT_BACKUPS`].
-    fn backup_corrupt(&self) -> Result<PathBuf, StorageError> {
-        let stamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|duration| duration.as_millis())
-            .unwrap_or(0);
-        let file_name = self
-            .path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("config.json");
-        let directory = self.directory();
-        let backup = directory.join(format!("{file_name}.corrupt-{stamp}.json"));
+    /// Copies the current file to `config.json.import-<unix_ms>.json` before an
+    /// import overwrites it, pruning beyond [`MAX_IMPORT_BACKUPS`].
+    ///
+    /// The rolling `.bak` written by [`Self::save`] is deliberately not reused:
+    /// the next debounced save would overwrite it and destroy the pre-import
+    /// state. Returns `Ok(None)` when there is no file to back up yet.
+    pub fn backup_for_import(&self) -> Result<Option<PathBuf>, StorageError> {
+        if !self.path.is_file() {
+            return Ok(None);
+        }
+        let backup = self.directory().join(format!(
+            "{}.import-{}.json",
+            self.file_name(),
+            unix_millis()
+        ));
         fs::copy(&self.path, &backup).map_err(|error| StorageError::Io {
             path: backup.clone(),
             source: error,
         })?;
+        prune_backups(
+            &self.directory(),
+            &self.file_name(),
+            "import-",
+            MAX_IMPORT_BACKUPS,
+        );
+        Ok(Some(backup))
+    }
 
-        let prefix = format!("{file_name}.corrupt-");
-        let mut backups: Vec<PathBuf> = fs::read_dir(&directory)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|entry| entry.path())
-            .filter(|path| {
-                path.file_name()
-                    .and_then(|name| name.to_str())
-                    .is_some_and(|name| name.starts_with(&prefix) && name.ends_with(".json"))
-            })
-            .collect();
-        // Names embed a millisecond stamp, so lexical order is chronological.
-        backups.sort();
-        for old in backups
-            .iter()
-            .take(backups.len().saturating_sub(MAX_CORRUPT_BACKUPS))
-        {
-            let _ = fs::remove_file(old);
-        }
+    /// File name of the configured path, falling back to `config.json`.
+    fn file_name(&self) -> String {
+        self.path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("config.json")
+            .to_string()
+    }
+
+    /// Copies the current file to `config.json.corrupt-<unix_ms>.json` and prunes
+    /// older recovery backups beyond [`MAX_CORRUPT_BACKUPS`].
+    fn backup_corrupt(&self) -> Result<PathBuf, StorageError> {
+        let file_name = self.file_name();
+        let directory = self.directory();
+        let backup = directory.join(format!("{file_name}.corrupt-{}.json", unix_millis()));
+        fs::copy(&self.path, &backup).map_err(|error| StorageError::Io {
+            path: backup.clone(),
+            source: error,
+        })?;
+        prune_backups(&directory, &file_name, "corrupt-", MAX_CORRUPT_BACKUPS);
         Ok(backup)
     }
+}
+
+/// Serializes a configuration the way `config.json` is written on disk.
+fn serialize_config(config: &DockConfig) -> Result<Vec<u8>, StorageError> {
+    let mut bytes = serde_json::to_vec_pretty(config)
+        .map_err(|error| StorageError::Serialize(error.to_string()))?;
+    bytes.push(b'\n');
+    Ok(bytes)
+}
+
+/// Writes `bytes` to `path` via a same-directory temp file, `sync_all` and an
+/// atomic rename, retrying transient Windows rename failures.
+fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), StorageError> {
+    let directory = path
+        .parent()
+        .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
+    fs::create_dir_all(&directory).map_err(|error| StorageError::Io {
+        path: directory.clone(),
+        source: error,
+    })?;
+
+    let seq = SAVE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let temp_path = path.with_extension(format!("json.{}-{seq}.tmp", std::process::id()));
+    {
+        let mut file = fs::File::create(&temp_path).map_err(|error| StorageError::Io {
+            path: temp_path.clone(),
+            source: error,
+        })?;
+        file.write_all(bytes).map_err(|error| StorageError::Io {
+            path: temp_path.clone(),
+            source: error,
+        })?;
+        file.sync_all().map_err(|error| StorageError::Io {
+            path: temp_path.clone(),
+            source: error,
+        })?;
+    }
+
+    // Windows rename can transiently fail while AV/editors/OneDrive hold the
+    // target; retry briefly. On final failure keep the temp file so the bytes
+    // already written stay recoverable instead of being deleted.
+    let mut last_error = None;
+    for attempt in 0..3u64 {
+        match fs::rename(&temp_path, path) {
+            Ok(()) => {
+                last_error = None;
+                break;
+            }
+            Err(error) => {
+                let retryable = is_transient_rename_failure(&error);
+                last_error = Some(error);
+                if !retryable {
+                    break;
+                }
+                if attempt < 2 {
+                    std::thread::sleep(Duration::from_millis(20 * (attempt + 1)));
+                }
+            }
+        }
+    }
+    if let Some(source) = last_error {
+        return Err(StorageError::Io {
+            path: path.to_path_buf(),
+            source,
+        });
+    }
+    Ok(())
+}
+
+fn unix_millis() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis())
+        .unwrap_or(0)
+}
+
+/// Keeps only the newest `limit` backups matching `<file_name>.<infix>*.json`.
+fn prune_backups(directory: &Path, file_name: &str, infix: &str, limit: usize) {
+    let prefix = format!("{file_name}.{infix}");
+    let mut backups: Vec<PathBuf> = fs::read_dir(directory)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with(&prefix) && name.ends_with(".json"))
+        })
+        .collect();
+    // Names embed a millisecond stamp, so lexical order is chronological.
+    backups.sort();
+    for old in backups.iter().take(backups.len().saturating_sub(limit)) {
+        let _ = fs::remove_file(old);
+    }
+}
+
+/// A validated import payload.
+#[derive(Debug, Clone)]
+pub struct ImportedConfig {
+    /// Which scope the file covers.
+    pub kind: ConfigExportKind,
+    /// Parsed and normalized configuration. For a settings import only the four
+    /// editable sections are meaningful; `items` is empty and must be ignored.
+    pub config: DockConfig,
+    /// Editable sections, present only for a settings import.
+    pub values: Option<SettingsValues>,
+}
+
+/// Writes a full or settings-only export file to `path`.
+///
+/// The envelope carries an explicit `kind` so a settings file can never be
+/// mistaken for a full backup on import.
+pub fn export_config(
+    config: &DockConfig,
+    kind: ConfigExportKind,
+    app_version: &str,
+    path: &Path,
+) -> Result<(), StorageError> {
+    let envelope = ConfigExport {
+        format: EXPORT_FORMAT.to_string(),
+        kind,
+        schema_version: CONFIG_VERSION,
+        app_version: app_version.to_string(),
+        exported_at_unix: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_secs())
+            .unwrap_or(0),
+        config: (kind == ConfigExportKind::Full).then(|| config.clone()),
+        settings: (kind == ConfigExportKind::Settings).then(|| SettingsValues::from_config(config)),
+    };
+    let mut bytes = serde_json::to_vec_pretty(&envelope)
+        .map_err(|error| StorageError::Serialize(error.to_string()))?;
+    bytes.push(b'\n');
+    atomic_write(path, &bytes)?;
+    tracing::info!(path = %path.display(), ?kind, "configuration exported");
+    Ok(())
+}
+
+/// Reads and validates an export file without touching `config.json`.
+///
+/// Unlike [`ConfigStore::load`], a bad file is rejected outright instead of being
+/// replaced by defaults: a failed import must never cost the user their current
+/// configuration. A bare `config.json` (or its `.bak`) is accepted as a full
+/// backup, but only when it actually carries an `items` array.
+pub fn read_import(path: &Path) -> Result<ImportedConfig, StorageError> {
+    let bytes = fs::read(path).map_err(|error| StorageError::Io {
+        path: path.to_path_buf(),
+        source: error,
+    })?;
+    let root: Value = serde_json::from_slice(&bytes)
+        .map_err(|error| StorageError::InvalidExport(format!("不是有效的 JSON：{error}")))?;
+    if !root.is_object() {
+        return Err(StorageError::InvalidExport(
+            "配置根节点必须是 JSON 对象".to_string(),
+        ));
+    }
+
+    let (kind, payload, version) = if root.get("format").is_some() {
+        let envelope: ConfigExport = serde_json::from_value(root)
+            .map_err(|error| StorageError::InvalidExport(format!("导出文件结构无效：{error}")))?;
+        envelope.validate().map_err(StorageError::InvalidExport)?;
+        if envelope.schema_version > CONFIG_VERSION {
+            return Err(StorageError::UnsupportedVersion(envelope.schema_version));
+        }
+        match envelope.kind {
+            ConfigExportKind::Full => {
+                let config = envelope
+                    .config
+                    .ok_or_else(|| StorageError::InvalidExport("缺少配置内容".to_string()))?;
+                let version = config.version;
+                let payload = serde_json::to_value(config)
+                    .map_err(|error| StorageError::Serialize(error.to_string()))?;
+                (ConfigExportKind::Full, payload, version)
+            }
+            ConfigExportKind::Settings => {
+                let values = envelope
+                    .settings
+                    .ok_or_else(|| StorageError::InvalidExport("缺少设置内容".to_string()))?;
+                // Present the four sections in DockConfig shape so the entire
+                // historical migration chain applies without being rewritten.
+                let mut object = serde_json::to_value(&values)
+                    .map_err(|error| StorageError::Serialize(error.to_string()))?
+                    .as_object()
+                    .cloned()
+                    .unwrap_or_default();
+                object.insert("version".to_string(), Value::from(envelope.schema_version));
+                (
+                    ConfigExportKind::Settings,
+                    Value::Object(object),
+                    envelope.schema_version,
+                )
+            }
+        }
+    } else {
+        if !root.get("items").is_some_and(Value::is_array) {
+            return Err(StorageError::InvalidExport(
+                "不是 Glide-Dock 配置文件（既无导出标记也无 items）".to_string(),
+            ));
+        }
+        let version = root.get("version").and_then(Value::as_u64).unwrap_or(0) as u32;
+        (ConfigExportKind::Full, root, version)
+    };
+
+    if version > CONFIG_VERSION {
+        return Err(StorageError::UnsupportedVersion(version));
+    }
+    let payload = if version < CONFIG_VERSION {
+        migrate_value(payload, version)?
+    } else {
+        payload
+    };
+    let mut config: DockConfig = serde_json::from_value(payload)
+        .map_err(|error| StorageError::InvalidExport(format!("配置结构无效：{error}")))?;
+    config.normalize();
+    let values = (kind == ConfigExportKind::Settings).then(|| SettingsValues::from_config(&config));
+    Ok(ImportedConfig {
+        kind,
+        config,
+        values,
+    })
 }
 
 /// Returns `%APPDATA%\Glide-Dock`, falling back to the current directory.
@@ -507,6 +690,7 @@ fn migrate_value(mut value: Value, from: u32) -> Result<Value, StorageError> {
             1 => migrate_v1_to_v2(object),
             2 => migrate_v2_to_v3(object),
             3 => migrate_v3_to_v4(object),
+            4 => migrate_v4_to_v5(object),
             other => return Err(StorageError::UnsupportedVersion(other)),
         }
         version += 1;
@@ -613,6 +797,51 @@ fn migrate_v3_to_v4(object: &mut serde_json::Map<String, Value>) {
             Some(true) | None => "frosted",
         };
         appearance.insert("background_style".to_string(), Value::from(style));
+    }
+}
+
+/// v4 → v5 drops `items[].shortcut_path` so a persisted config no longer depends
+/// on the original `.lnk` still existing.
+///
+/// Resolution needs COM, which this crate must never touch, so the migration
+/// only rearranges what is already on disk: an entry whose target was resolved
+/// when it was added keeps that target, and an entry that only ever had a
+/// shortcut path promotes it to `target_path`. The app re-resolves leftover
+/// `.lnk` targets in the background afterwards.
+fn migrate_v4_to_v5(object: &mut serde_json::Map<String, Value>) {
+    let Some(items) = object.get_mut("items").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for item in items {
+        let Some(entry) = item.as_object_mut() else {
+            continue;
+        };
+        let Some(shortcut) = entry.remove("shortcut_path") else {
+            continue;
+        };
+        let shortcut = shortcut.as_str().unwrap_or("").trim().to_string();
+        let target = entry
+            .get("target_path")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if shortcut.is_empty() {
+            continue;
+        }
+        if target.is_empty() || target.eq_ignore_ascii_case(&shortcut) {
+            entry.insert("target_path".to_string(), Value::from(shortcut));
+            // Let `normalize` re-derive the strategy from the promoted target.
+            entry.insert("launch_type".to_string(), Value::from("auto"));
+            continue;
+        }
+        let stale_shortcut_type = matches!(
+            entry.get("launch_type").and_then(Value::as_str),
+            Some("shortcut" | "lnk")
+        );
+        if stale_shortcut_type && !target.to_ascii_lowercase().ends_with(".lnk") {
+            entry.insert("launch_type".to_string(), Value::from("auto"));
+        }
     }
 }
 
@@ -795,7 +1024,7 @@ mod tests {
         let (store, dir) = temp_store("pretty");
         store.save(&DockConfig::default()).expect("save");
         let text = fs::read_to_string(store.path()).expect("read");
-        assert!(text.contains("\"version\": 4"));
+        assert!(text.contains(&format!("\"version\": {CONFIG_VERSION}")));
         assert!(text.ends_with('\n'));
         let _ = fs::remove_dir_all(dir);
     }
@@ -900,7 +1129,7 @@ mod tests {
             3,
         )
         .expect("migrate_value");
-        assert_eq!(migrated["version"], 4);
+        assert_eq!(migrated["version"], CONFIG_VERSION);
         assert_eq!(migrated["appearance"]["background_style"], "translucent");
         assert!(migrated["appearance"].get("frosted_glass").is_none());
         assert_eq!(migrated["appearance"]["custom_appearance"], 42);
@@ -917,6 +1146,242 @@ mod tests {
         assert_eq!(kept_explicit["appearance"]["background_style"], "crystal");
         assert!(kept_explicit["appearance"].get("frosted_glass").is_none());
 
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn v4_resolved_shortcut_drops_shortcut_path() {
+        let migrated = migrate_value(
+            serde_json::json!({
+                "version": 4,
+                "items": [{
+                    "id": 1,
+                    "kind": "application",
+                    "launch_type": "shortcut",
+                    "display_name": "Notepad",
+                    "target_path": "C:\\Windows\\notepad.exe",
+                    "shortcut_path": "C:\\Users\\me\\Desktop\\Notepad.lnk",
+                    "arguments": "--flag",
+                    "custom_field": 7
+                }]
+            }),
+            4,
+        )
+        .expect("migrate");
+        let item = &migrated["items"][0];
+        assert!(item.get("shortcut_path").is_none());
+        assert_eq!(item["target_path"], "C:\\Windows\\notepad.exe");
+        assert_eq!(item["arguments"], "--flag");
+        assert_eq!(item["custom_field"], 7, "unknown fields survive");
+        assert_eq!(
+            item["launch_type"], "auto",
+            "stale shortcut type is re-derived"
+        );
+
+        let mut config: DockConfig = serde_json::from_value(migrated).expect("parse");
+        config.normalize();
+        assert_eq!(config.items[0].launch_type, LaunchType::Exe);
+    }
+
+    #[test]
+    fn v4_targetless_shortcut_promotes_lnk_to_target() {
+        for target in ["", "C:\\Links\\This PC.lnk"] {
+            let migrated = migrate_value(
+                serde_json::json!({
+                    "version": 4,
+                    "items": [{
+                        "id": 1,
+                        "kind": "application",
+                        "display_name": "This PC",
+                        "target_path": target,
+                        "shortcut_path": "C:\\Links\\This PC.lnk"
+                    }]
+                }),
+                4,
+            )
+            .expect("migrate");
+            let item = &migrated["items"][0];
+            assert!(item.get("shortcut_path").is_none());
+            assert_eq!(item["target_path"], "C:\\Links\\This PC.lnk");
+
+            let mut config: DockConfig = serde_json::from_value(migrated).expect("parse");
+            config.normalize();
+            assert_eq!(config.items.len(), 1, "the entry must not be dropped");
+            assert_eq!(config.items[0].launch_type, LaunchType::Shortcut);
+        }
+    }
+
+    #[test]
+    fn v4_keeps_explicit_exe_launch_type() {
+        let migrated = migrate_value(
+            serde_json::json!({
+                "version": 4,
+                "items": [{
+                    "id": 1,
+                    "launch_type": "exe",
+                    "target_path": "C:\\Windows\\notepad.exe",
+                    "shortcut_path": "C:\\Links\\Notepad.lnk"
+                }]
+            }),
+            4,
+        )
+        .expect("migrate");
+        assert_eq!(migrated["items"][0]["launch_type"], "exe");
+    }
+
+    #[test]
+    fn version_zero_migrates_through_v5() {
+        let (store, dir) = temp_store("migrate-v0-v5");
+        fs::create_dir_all(&dir).expect("mkdir");
+        fs::write(
+            store.path(),
+            br#"{
+                "items": [{
+                    "id": 1,
+                    "KIND": "Application",
+                    "display_name": "Notepad",
+                    "target_path": "C:\\Windows\\notepad.exe",
+                    "shortcut_path": "C:\\Links\\Notepad.lnk"
+                }]
+            }"#,
+        )
+        .expect("write");
+        let outcome = store.load().expect("load");
+        assert!(outcome.migrated);
+        assert_eq!(outcome.config.version, CONFIG_VERSION);
+        assert_eq!(outcome.config.items.len(), 1);
+        assert_eq!(outcome.config.items[0].launch_type, LaunchType::Exe);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn full_export_round_trips_through_read_import() {
+        let (_store, dir) = temp_store("export-full");
+        let mut config = DockConfig::default();
+        config.items.push(DockItem::application(
+            1,
+            "Notepad",
+            "C:\\Windows\\notepad.exe",
+        ));
+        config.appearance.icon_size = 64.0;
+        let path = dir.join("glide-dock-full.json");
+        export_config(&config, ConfigExportKind::Full, "0.6.3", &path).expect("export");
+
+        let text = fs::read_to_string(&path).expect("read");
+        assert!(text.contains("\"kind\": \"full\""));
+        assert!(text.contains("\"items\""));
+        assert!(text.ends_with('\n'));
+
+        let imported = read_import(&path).expect("import");
+        assert_eq!(imported.kind, ConfigExportKind::Full);
+        assert!(imported.values.is_none());
+        assert_eq!(imported.config.items.len(), 1);
+        assert_eq!(imported.config.appearance.icon_size, 64.0);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn settings_export_carries_no_dock_items() {
+        let (_store, dir) = temp_store("export-settings");
+        let mut config = DockConfig::default();
+        config.items.push(DockItem::application(
+            1,
+            "Notepad",
+            "C:\\Windows\\notepad.exe",
+        ));
+        config.behavior.auto_hide = true;
+        let path = dir.join("glide-dock-settings.json");
+        export_config(&config, ConfigExportKind::Settings, "0.6.3", &path).expect("export");
+
+        let text = fs::read_to_string(&path).expect("read");
+        assert!(text.contains("\"kind\": \"settings\""));
+        assert!(!text.contains("\"items\""));
+        assert!(!text.contains("notepad"));
+
+        let imported = read_import(&path).expect("import");
+        assert_eq!(imported.kind, ConfigExportKind::Settings);
+        let values = imported.values.expect("settings payload");
+        assert!(values.behavior.auto_hide);
+        assert!(imported.config.items.is_empty());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn read_import_accepts_bare_config_json() {
+        let (store, dir) = temp_store("import-bare");
+        let mut config = DockConfig::default();
+        config.items.push(DockItem::application(
+            1,
+            "Notepad",
+            "C:\\Windows\\notepad.exe",
+        ));
+        store.save(&config).expect("save");
+        let imported = read_import(store.path()).expect("import bare config");
+        assert_eq!(imported.kind, ConfigExportKind::Full);
+        assert_eq!(imported.config.items.len(), 1);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn read_import_rejects_bad_files_without_touching_them() {
+        let (_store, dir) = temp_store("import-reject");
+        fs::create_dir_all(&dir).expect("mkdir");
+        let cases: [(&str, &[u8]); 5] = [
+            ("foreign.json", br#"{ "hello": "world" }"#),
+            ("broken.json", b"{ not json"),
+            ("array.json", b"[1, 2, 3]"),
+            (
+                "future.json",
+                br#"{ "format": "glide-dock-config", "kind": "full", "schema_version": 99,
+                      "app_version": "9.0.0", "exported_at_unix": 0,
+                      "config": { "version": 99, "items": [] } }"#,
+            ),
+            (
+                "mismatch.json",
+                br#"{ "format": "glide-dock-config", "kind": "full", "schema_version": 5,
+                      "app_version": "0.6.3", "exported_at_unix": 0 }"#,
+            ),
+        ];
+        for (name, bytes) in cases {
+            let path = dir.join(name);
+            fs::write(&path, bytes).expect("write");
+            assert!(read_import(&path).is_err(), "{name} must be rejected");
+            assert_eq!(
+                fs::read(&path).expect("read"),
+                bytes,
+                "{name} must be untouched"
+            );
+        }
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn backup_for_import_prunes_to_three() {
+        let (store, dir) = temp_store("import-backup");
+        store.save(&DockConfig::default()).expect("save");
+        for _ in 0..4 {
+            store.backup_for_import().expect("backup");
+            // Millisecond stamps must differ for the pruning order to be meaningful.
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let backups: Vec<PathBuf> = fs::read_dir(&dir)
+            .expect("read dir")
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with("config.json.import-"))
+            })
+            .collect();
+        assert_eq!(backups.len(), MAX_IMPORT_BACKUPS);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn backup_for_import_is_none_without_a_config_file() {
+        let (store, dir) = temp_store("import-backup-empty");
+        assert!(store.backup_for_import().expect("backup").is_none());
         let _ = fs::remove_dir_all(dir);
     }
 

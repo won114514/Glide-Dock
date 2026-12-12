@@ -5,7 +5,7 @@ use std::sync::Arc;
 use dock_core::events::DockCommand;
 use dock_core::geometry::Point;
 use dock_core::layout::insertion_index;
-use dock_core::models::{DockLayer, ItemKind, LaunchType};
+use dock_core::models::{DockLayer, ItemKind, LaunchType, is_recycle_bin_target};
 use dock_core::state::{MenuAction, MenuEntry, MenuIcon, MenuTarget};
 use dock_core::theme::ThemeMode;
 use dock_platform_windows::{
@@ -157,6 +157,18 @@ impl DockApp {
                     MenuEntry::danger("从 Dock 移除", MenuAction::Remove(id), MenuIcon::Trash)
                 };
                 let item = self.config.items.iter().find(|item| item.id == id);
+                if item.is_some_and(|item| is_recycle_bin_target(&item.target_path)) {
+                    return vec![
+                        MenuEntry::action("打开", MenuAction::Activate(id), MenuIcon::Open),
+                        MenuEntry::action(
+                            "清空回收站",
+                            MenuAction::EmptyRecycleBin,
+                            MenuIcon::Trash,
+                        ),
+                        MenuEntry::Separator,
+                        remove_entry,
+                    ];
+                }
                 let is_app = item.is_some_and(|item| item.kind == ItemKind::Application);
                 let is_packaged =
                     item.is_some_and(|item| item.launch_type == LaunchType::PackagedApp);
@@ -217,6 +229,7 @@ impl DockApp {
                         MenuAction::AddStoreApp,
                         MenuIcon::StoreApp,
                     ),
+                    MenuEntry::action("添加系统项...", MenuAction::AddSystemItem, MenuIcon::Folder),
                     MenuEntry::Separator,
                     MenuEntry::danger("退出 Glide-Dock", MenuAction::Quit, MenuIcon::Power),
                 ]
@@ -525,6 +538,8 @@ impl DockApp {
             MenuAction::AddStartWidget => self.add_start_widget(insert_at),
             MenuAction::AddSeparator => self.add_separator(insert_at),
             MenuAction::AddStoreApp => self.begin_store_scan(insert_at),
+            MenuAction::AddSystemItem => self.begin_system_scan(insert_at),
+            MenuAction::EmptyRecycleBin => self.empty_recycle_bin(),
             MenuAction::ThemeSystem => self.set_theme(ThemeMode::System),
             MenuAction::ThemeLight => self.set_theme(ThemeMode::Light),
             MenuAction::ThemeDark => self.set_theme(ThemeMode::Dark),

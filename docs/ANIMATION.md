@@ -7,7 +7,7 @@
 - 五层动效引擎：`crates/dock-core/src/motion/{mod,tuning,hover,press,launch,status,compose}.rs`
 - 连续放大场：`crates/dock-core/src/magnification/{mod,anchors,controller,influence,settings,smoothing}.rs`
 - 布局与分隔线分组重排：`crates/dock-core/src/layout.rs`、`crates/dock-core/src/animation.rs`
-- 配置模型与 Schema v4：`crates/dock-core/src/models.rs`、`crates/dock-storage/src/lib.rs`
+- 配置模型与 Schema v5：`crates/dock-core/src/models.rs`、`crates/dock-storage/src/lib.rs`
 - 共享绘制命令与命中几何：`crates/dock-render/src/{frame,scene,painter,shadow,cache}.rs`
 - GPU/CPU 呈现、输入掩码与回退：`app/src/presenter/{mod,gpu,d2d,mask}.rs`
 - 帧调度与刷新率查询：`app/src/render_loop.rs`、`crates/dock-platform-windows/src/monitor.rs`
@@ -17,7 +17,7 @@
 
 ## 1. 配置模型与默认参数
 
-`config.json` 当前 Schema 版本为 `CONFIG_VERSION = 4`，与动效和渲染直接相关的配置项如下（数值经 `DockConfig::normalize()` 做 `is_finite()` + 区间截断）：
+`config.json` 当前 Schema 版本为 `CONFIG_VERSION = 5`，与动效和渲染直接相关的配置项如下（数值经 `DockConfig::normalize()` 做 `is_finite()` + 区间截断）：
 
 ```json
 {

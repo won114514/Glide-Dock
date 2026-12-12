@@ -32,7 +32,7 @@ flowchart TD
     subgraph Platform["平台与基础设施层"]
         Win["crates/dock-platform-windows\nWin32 / COM / DirectWrite / WUC / WinHTTP / IconCache"]
         Render["crates/dock-render\nDockFrame / DrawCommand / tiny-skia / 有界缓存 (0 unsafe)"]
-        Storage["crates/dock-storage\nconfig.json 原子落盘 / Schema v0→v3 / 损坏备份 (0 unsafe)"]
+        Storage["crates/dock-storage\nconfig.json 原子落盘 / Schema v0→v5 / 损坏备份 / 导出导入 (0 unsafe)"]
     end
 
     subgraph Domain["纯领域内核"]
@@ -66,7 +66,7 @@ flowchart TD
 | 成员 | 产物名 | `unsafe` 策略 | 关键职责与子模块 |
 | --- | --- | --- | --- |
 | `crates/dock-core` | library | `#![forbid(unsafe_code)]` | `models`、`state`、`layout`、`geometry`、`animation`、`events`、`fonts`、`settings_ipc`、`sync`、`theme`、`motion/*`、`magnification/*` |
-| `crates/dock-storage` | library | 0 `unsafe` | `ConfigStore` 原子写入、Schema `v0→v1→v2→v3→v4` 迁移、只读高版本保护、损坏备份、`config_dir`/`log_dir`/`icon_cache_dir` |
+| `crates/dock-storage` | library | 0 `unsafe` | `ConfigStore` 原子写入、Schema `v0→v1→v2→v3→v4→v5` 迁移、只读高版本保护、损坏备份、配置导出/导入校验、`config_dir`/`log_dir`/`icon_cache_dir` |
 | `crates/dock-render` | library | 0 `unsafe` | `scene`、`frame`（`DockFrame`/`DrawCommand`/`HitShape`）、`painter`、`cache`、`icons`、`menu`、`shadow`、`text`、`text_backend`、`glyphs`、`preview` |
 | `crates/dock-platform-windows` | library | Win32/COM/WUC/WinHTTP 封装层 | `window`、`surface`、`glass`、`monitor`、`text`、`icons`、`icon_cache`、`resolver`、`shell`、`store`、`tracker`、`tray`、`dragdrop`、`startup`、`http`、`release`、`font_release`、`fonts`、`registry`、`process`、`system`、`com`、`error` |
 | `app` | `glide-dock.exe` | 系统胶水 + D3D11/D2D/DComp 边界 | `main`、`wndproc`、`render_loop`、`guard`、`launcher`、`font_manager`、`text`、`preview`、`presenter/{mod,gpu,d2d,mask}`、`update/{mod,provider,storage}`、`app/{mod,input,items,menu,tray_menu,render,settings,diagnostics,frame_stats}` |
@@ -282,7 +282,7 @@ flowchart LR
 
     Parse -->|"语法损坏 / 非对象 / 结构无法反序列化"| Corrupt["复制备份为\nconfig.json.corrupt-ms.json\n重建默认配置"]
     Parse -->|"version > 4 或非整数版本"| ReadOnly["尽最大努力解析 + normalize()\n标记 read_only = true\n禁止静默覆盖新版配置"]
-    Parse -->|"0 <= version <= 4"| Migrate["Value 层顺序迁移\nv0 → v1 → v2 → v3 → v4\n保留未知字段"]
+    Parse -->|"0 <= version <= 5"| Migrate["Value 层顺序迁移\nv0 → v1 → v2 → v3 → v4 → v5\n保留未知字段"]
 
     Migrate --> Norm["DockConfig::normalize()\n校验 finite/clamp / 推断 launch_type\n去重路径 / 分配唯一 ID"]
     Norm --> Save["主进程防抖 300ms 原子写入\nconfig.json.tmp → sync_all() → rename()"]

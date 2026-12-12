@@ -23,6 +23,8 @@ pub struct ResolveRequest {
     pub paths: Vec<String>,
     /// Insertion index captured at drop time.
     pub at: Option<usize>,
+    /// Existing item ids paired with a `.lnk` path to re-resolve in place.
+    pub replacements: Vec<(u32, String)>,
 }
 
 /// Resolved batch produced by the worker.
@@ -33,6 +35,9 @@ pub struct ResolveResult {
     /// Resolved entries in drop order. Unresolvable paths still produce an
     /// entry whose target falls back to the original path.
     pub entries: Vec<ResolvedEntry>,
+    /// Upgraded entries keyed by their existing item id, so the caller keeps
+    /// both the id and the slot position.
+    pub replacements: Vec<(u32, ResolvedEntry)>,
 }
 
 /// Handle to the background resolver thread.
@@ -60,12 +65,25 @@ impl ResolveService {
                         .map(|path| resolve(path))
                         .filter(|entry| !entry.target_path.trim().is_empty())
                         .collect::<Vec<_>>();
-                    if entries.is_empty() {
+                    let replacements = request
+                        .replacements
+                        .iter()
+                        .filter_map(|(id, path)| {
+                            let entry = resolve(path);
+                            // A failed resolution falls back to the `.lnk` itself;
+                            // accepting that would discard the stored arguments.
+                            let upgraded = !entry.target_path.trim().is_empty()
+                                && !entry.target_path.trim().eq_ignore_ascii_case(path.trim());
+                            upgraded.then_some((*id, entry))
+                        })
+                        .collect::<Vec<_>>();
+                    if entries.is_empty() && replacements.is_empty() {
                         continue;
                     }
                     let _ = result_sender.send(ResolveResult {
                         at: request.at,
                         entries,
+                        replacements,
                     });
                     unsafe {
                         let _ = PostMessageW(
@@ -88,7 +106,23 @@ impl ResolveService {
 
     /// Queues a batch of dropped paths.
     pub fn request(&self, paths: Vec<String>, at: Option<usize>) {
-        let _ = self.sender.send(ResolveRequest { paths, at });
+        let _ = self.sender.send(ResolveRequest {
+            paths,
+            at,
+            replacements: Vec::new(),
+        });
+    }
+
+    /// Queues existing items for in-place re-resolution, keyed by item id.
+    pub fn request_replace(&self, jobs: Vec<(u32, String)>) {
+        if jobs.is_empty() {
+            return;
+        }
+        let _ = self.sender.send(ResolveRequest {
+            paths: Vec::new(),
+            at: None,
+            replacements: jobs,
+        });
     }
 
     /// Drains all batches that have finished resolving.

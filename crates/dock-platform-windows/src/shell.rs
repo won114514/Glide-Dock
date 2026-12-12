@@ -3,13 +3,14 @@
 use std::path::Path;
 
 use dock_core::models::{
-    DockItem, ItemKind, LaunchType, file_extension, file_stem, is_packaged_target, is_url,
+    DockItem, ItemKind, LaunchType, canonical_shell_target, file_stem, infer_launch_type,
+    is_packaged_target, is_shell_item_target,
 };
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Security::{TOKEN_DUPLICATE, TOKEN_QUERY};
 use windows::Win32::Storage::FileSystem::GetDriveTypeW;
 use windows::Win32::System::Com::{
-    CLSCTX_ALL, CLSCTX_INPROC_SERVER, CoCreateInstance, IPersistFile, STGM_READ,
+    CLSCTX_ALL, CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree, IPersistFile, STGM_READ,
 };
 use windows::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
 use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
@@ -18,9 +19,11 @@ use windows::Win32::System::Threading::{
     PROCESS_INFORMATION, STARTF_USESHOWWINDOW, STARTUPINFOW,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{KEYEVENTF_KEYUP, VK_LWIN, keybd_event};
+use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
-    AO_NONE, IApplicationActivationManager, IShellLinkW, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC,
-    SHELLEXECUTEINFOW, ShellExecuteExW, ShellExecuteW,
+    AO_NONE, IApplicationActivationManager, IShellItem, IShellLinkW, SEE_MASK_FLAG_NO_UI,
+    SEE_MASK_NOASYNC, SHCreateItemFromIDList, SHELLEXECUTEINFOW, SIGDN,
+    SIGDN_DESKTOPABSOLUTEPARSING, SIGDN_NORMALDISPLAY, ShellExecuteExW, ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{SW_SHOW, SW_SHOWNORMAL};
 use windows::core::{GUID, Interface, PCWSTR};
@@ -42,11 +45,11 @@ pub struct ResolvedEntry {
     pub launch_type: LaunchType,
     /// Display label.
     pub display_name: String,
-    /// Resolved target path. Falls back to the dropped path when resolution
+    /// Resolved launch target. Falls back to the dropped path when resolution
     /// fails so the entry is never lost.
     pub target_path: String,
-    /// Original `.lnk` path.
-    pub shortcut_path: Option<String>,
+    /// Custom icon location (`path,index`) carried by the original shortcut.
+    pub icon_location: Option<String>,
     /// Shortcut arguments.
     pub arguments: Option<String>,
     /// Shortcut working directory.
@@ -63,7 +66,7 @@ impl ResolvedEntry {
             launch_type: self.launch_type,
             display_name: self.display_name,
             target_path: self.target_path,
-            shortcut_path: self.shortcut_path,
+            icon_location: self.icon_location,
             arguments: self.arguments,
             working_directory: self.working_directory,
         }
@@ -77,7 +80,23 @@ impl ResolvedEntry {
             launch_type: LaunchType::PackagedApp,
             display_name: name.into(),
             target_path: aumid.into(),
-            shortcut_path: None,
+            icon_location: None,
+            arguments: None,
+            working_directory: None,
+        }
+    }
+
+    /// Creates a shell namespace entry (This PC, Recycle Bin) from a scan result.
+    #[must_use]
+    pub fn system_item(name: impl Into<String>, parsing_name: impl Into<String>) -> Self {
+        let target_path = canonical_shell_target(&parsing_name.into());
+        let kind = classify(&target_path);
+        Self {
+            kind,
+            launch_type: infer_launch_type(&target_path, kind),
+            display_name: name.into(),
+            target_path,
+            icon_location: None,
             arguments: None,
             working_directory: None,
         }
@@ -95,7 +114,7 @@ pub fn resolve(path: &str) -> ResolvedEntry {
             launch_type: LaunchType::File,
             display_name: "Unknown".to_string(),
             target_path: String::new(),
-            shortcut_path: None,
+            icon_location: None,
             arguments: None,
             working_directory: None,
         };
@@ -114,37 +133,41 @@ pub fn resolve(path: &str) -> ResolvedEntry {
         } else {
             expand_environment(&shortcut.target)
         };
-        let target = strip_apps_folder(&raw_target);
+        let target = canonical_shell_target(&strip_apps_folder(&raw_target));
         let kind = if is_packaged_target(&target) {
             ItemKind::Application
         } else {
             classify(&target)
         };
-        let launch_type = infer_launch_type(&target, kind, Some(&path));
+        let launch_type = infer_launch_type(&target, kind);
+        let display_name = shortcut
+            .virtual_name
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or_else(|| display_name(&path, true));
         return ResolvedEntry {
             kind,
             launch_type,
-            display_name: display_name(&path, true),
+            display_name,
             target_path: target,
-            shortcut_path: Some(path),
+            icon_location: shortcut.icon_location,
             arguments: shortcut.arguments,
             working_directory: shortcut.working_directory,
         };
     }
 
-    let target = strip_apps_folder(&path);
+    let target = canonical_shell_target(&strip_apps_folder(&path));
     let kind = if is_packaged_target(&target) {
         ItemKind::Application
     } else {
         classify(&target)
     };
-    let launch_type = infer_launch_type(&target, kind, None);
+    let launch_type = infer_launch_type(&target, kind);
     ResolvedEntry {
         kind,
         launch_type,
         display_name: display_name(&path, false),
-        target_path: target.clone(),
-        shortcut_path: if extension == "lnk" { Some(path) } else { None },
+        target_path: target,
+        icon_location: None,
         arguments: None,
         working_directory: None,
     }
@@ -154,6 +177,20 @@ struct ShortcutTarget {
     target: String,
     arguments: Option<String>,
     working_directory: Option<String>,
+    icon_location: Option<String>,
+    virtual_name: Option<String>,
+}
+
+/// Owns an absolute PIDL allocated by the shell so every early return frees it
+/// exactly once.
+struct OwnedPidl(*mut ITEMIDLIST);
+
+impl Drop for OwnedPidl {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { CoTaskMemFree(Some(self.0.cast::<std::ffi::c_void>().cast_const())) };
+        }
+    }
 }
 
 fn resolve_shortcut(path: &str) -> Option<ShortcutTarget> {
@@ -183,7 +220,7 @@ fn resolve_shortcut(path: &str) -> Option<ShortcutTarget> {
         }
 
         let mut buffer = [0u16; 1024];
-        let target = match link.GetPath(&mut buffer, std::ptr::null_mut(), 0) {
+        let mut target = match link.GetPath(&mut buffer, std::ptr::null_mut(), 0) {
             Ok(()) => from_wide(&buffer),
             Err(error) => {
                 tracing::debug!(%error, path, "shortcut GetPath failed");
@@ -213,44 +250,92 @@ fn resolve_shortcut(path: &str) -> Option<ShortcutTarget> {
             }
         };
 
+        let mut icon_buffer = [0u16; 1024];
+        let mut icon_index = 0i32;
+        let icon_location = match link.GetIconLocation(&mut icon_buffer, &mut icon_index) {
+            Ok(()) => {
+                let text = from_wide(&icon_buffer);
+                let text = text.trim();
+                (!text.is_empty()).then(|| format!("{},{}", expand_environment(text), icon_index))
+            }
+            Err(error) => {
+                tracing::debug!(%error, path, "shortcut GetIconLocation failed");
+                None
+            }
+        };
+
+        // A shortcut to a shell namespace item (This PC, Recycle Bin) has no
+        // filesystem path at all; its identity lives in the IDList. Resolving it
+        // to a `shell:::{GUID}` parsing name keeps the entry portable.
+        let mut virtual_name = None;
+        if target.is_empty() {
+            match link.GetIDList() {
+                Ok(pidl) => {
+                    let _guard = OwnedPidl(pidl);
+                    if let Some((parsing, name)) = shell_item_names(pidl) {
+                        target = parsing;
+                        virtual_name = Some(name);
+                    }
+                }
+                Err(error) => {
+                    tracing::debug!(%error, path, "shortcut GetIDList failed");
+                }
+            }
+        }
+
         Some(ShortcutTarget {
             target,
             arguments,
             working_directory,
+            icon_location,
+            virtual_name,
         })
     }
 }
 
+/// Reads the canonical parsing name and localized label of a namespace PIDL.
+/// Returns `None` when the target is not a `::{GUID}` namespace item.
+fn shell_item_names(pidl: *const ITEMIDLIST) -> Option<(String, String)> {
+    let item: IShellItem = unsafe { SHCreateItemFromIDList(pidl) }.ok()?;
+    let parsing = item_display_name(&item, SIGDN_DESKTOPABSOLUTEPARSING)?;
+    if !parsing.trim().starts_with("::{") {
+        return None;
+    }
+    let name = item_display_name(&item, SIGDN_NORMALDISPLAY)
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or_else(|| parsing.clone());
+    Some((parsing, name))
+}
+
+fn item_display_name(item: &IShellItem, kind: SIGDN) -> Option<String> {
+    let text = unsafe { item.GetDisplayName(kind) }.ok()?;
+    let result = unsafe { text.to_string() }.ok();
+    unsafe { CoTaskMemFree(Some(text.0.cast::<std::ffi::c_void>().cast_const())) };
+    result
+}
+
 /// Launches an item with administrator elevation (`"runas"`).
 pub fn launch_as_admin(item: &DockItem) -> std::result::Result<(), String> {
-    let target = match item.infer_launch_type() {
-        LaunchType::Exe => {
+    let launch_type = item.infer_launch_type();
+    let target = match launch_type {
+        LaunchType::Exe | LaunchType::Shortcut | LaunchType::File | LaunchType::Auto => {
             let expanded = expand_environment(item.target_path.trim());
             if expanded.is_empty() {
                 return Err("目标路径为空".to_string());
             }
             expanded
         }
-        LaunchType::Shortcut => item
-            .shortcut()
-            .filter(|path| Path::new(path).is_file())
-            .map(str::to_string)
-            .unwrap_or_else(|| expand_environment(item.target_path.trim())),
-        LaunchType::PackagedApp | LaunchType::Url | LaunchType::Folder => {
+        LaunchType::PackagedApp | LaunchType::Url | LaunchType::Folder | LaunchType::ShellItem => {
             return Err("该条目类型不支持管理员启动".to_string());
         }
-        LaunchType::File | LaunchType::Auto => item
-            .shortcut()
-            .filter(|path| Path::new(path).is_file())
-            .map(str::to_string)
-            .unwrap_or_else(|| expand_environment(item.target_path.trim())),
     };
     if target.trim().is_empty() {
         return Err("目标路径为空".to_string());
     }
     let operation = wide("runas");
     let file = wide(&target);
-    let use_shortcut = item.shortcut().is_some_and(|s| s == target);
+    // A `.lnk` already carries its own arguments; passing them again duplicates them.
+    let use_shortcut = launch_type == LaunchType::Shortcut && Path::new(&target).is_file();
     let arguments = wide(if use_shortcut {
         ""
     } else {
@@ -288,6 +373,7 @@ pub fn launch(item: &DockItem) -> std::result::Result<(), String> {
     match item.infer_launch_type() {
         LaunchType::Exe => launch_exe(item),
         LaunchType::Shortcut => launch_shortcut(item),
+        LaunchType::ShellItem => launch_shell_item(item),
         LaunchType::File | LaunchType::Folder | LaunchType::Url => launch_shell(item),
         LaunchType::PackagedApp => launch_packaged(item),
         LaunchType::Auto => launch_shell(item),
@@ -310,35 +396,49 @@ fn launch_exe(item: &DockItem) -> std::result::Result<(), String> {
 }
 
 fn launch_shortcut(item: &DockItem) -> std::result::Result<(), String> {
-    if let Some(shortcut) = item.shortcut().filter(|path| Path::new(path).is_file()) {
+    let target = item.target_path.trim();
+    if Path::new(target).is_file() {
         let operation = wide("open");
-        let file = wide(shortcut);
+        let file = wide(target);
         return shell_execute(&operation, &file, &[], None);
     }
     launch_shell(item)
 }
 
+/// Opens a shell namespace item (This PC, Recycle Bin, Control Panel).
+///
+/// These have no filesystem path, so arguments and a working directory are
+/// meaningless. `ShellExecuteExW` understands the `shell:::{GUID}` parsing name
+/// directly; Explorer is the fallback for shells that reject it.
+fn launch_shell_item(item: &DockItem) -> std::result::Result<(), String> {
+    let target = item.target_path.trim();
+    if target.is_empty() {
+        return Err("目标路径为空".to_string());
+    }
+    let operation = wide("open");
+    let file = wide(target);
+    match shell_execute(&operation, &file, &[], None) {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            tracing::warn!(%error, %target, "shell item launch failed; falling back to explorer");
+            open_in_explorer(target).map_err(|fallback| format!("{error}; {fallback}"))
+        }
+    }
+}
+
 fn launch_shell(item: &DockItem) -> std::result::Result<(), String> {
-    let file_text = item
-        .shortcut()
-        .filter(|path| Path::new(path).is_file())
-        .unwrap_or_else(|| item.target_path.trim());
+    let file_text = item.target_path.trim();
     if file_text.is_empty() {
         return Err("目标路径为空".to_string());
     }
     let operation = wide("open");
     let file = wide(file_text);
     let arguments = wide(item.arguments.as_deref().unwrap_or(""));
-    let directory = launch_directory(item, item.shortcut().is_some());
+    let directory = launch_directory(item, false);
     shell_execute(&operation, &file, &arguments, directory.as_deref())
 }
 
 fn launch_fallback(item: &DockItem) -> std::result::Result<(), String> {
-    if let Some(shortcut) = item.shortcut().filter(|path| Path::new(path).is_file()) {
-        let operation = wide("open");
-        let file = wide(shortcut);
-        return shell_execute(&operation, &file, &[], None);
-    }
     launch_shell(item)
 }
 
@@ -355,7 +455,7 @@ fn launch_packaged(item: &DockItem) -> std::result::Result<(), String> {
         )
     } {
         Ok(manager) => manager,
-        Err(error) => return launch_packaged_fallback(item, &aumid, &error.to_string()),
+        Err(error) => return launch_packaged_fallback(&aumid, &error.to_string()),
     };
     let aumid_wide = wide(&aumid);
     let arguments = wide(item.arguments.as_deref().unwrap_or(""));
@@ -368,16 +468,7 @@ fn launch_packaged(item: &DockItem) -> std::result::Result<(), String> {
     };
     match activated {
         Ok(_pid) => Ok(()),
-        Err(error) => {
-            if let Some(shortcut) = item.shortcut().filter(|path| Path::new(path).is_file()) {
-                tracing::warn!(%error, "packaged activation failed; falling back to shortcut");
-                let operation = wide("open");
-                let file = wide(shortcut);
-                shell_execute(&operation, &file, &[], None)
-            } else {
-                launch_packaged_fallback(item, &aumid, &error.to_string())
-            }
-        }
+        Err(error) => launch_packaged_fallback(&aumid, &error.to_string()),
     }
 }
 
@@ -385,15 +476,9 @@ fn launch_packaged(item: &DockItem) -> std::result::Result<(), String> {
 /// workspace) cannot activate `ApplicationActivationManager`. The shell's
 /// virtual Apps folder still starts the same packaged app for them.
 fn launch_packaged_fallback(
-    item: &DockItem,
     aumid: &str,
     activation_error: &str,
 ) -> std::result::Result<(), String> {
-    if let Some(shortcut) = item.shortcut().filter(|path| Path::new(path).is_file()) {
-        let operation = wide("open");
-        let file = wide(shortcut);
-        return shell_execute(&operation, &file, &[], None);
-    }
     let operation = wide("open");
     let path = wide(&format!("shell:AppsFolder\\{aumid}"));
     shell_execute(&operation, &path, &[], None).map_err(|fallback| {
@@ -533,10 +618,13 @@ fn launch_directory(item: &DockItem, use_shortcut: bool) -> Option<Vec<u16>> {
 
 /// Opens an item's location in Explorer. Files are selected, folders opened.
 pub fn reveal(item: &DockItem) -> std::result::Result<(), String> {
-    if item.infer_launch_type() == LaunchType::PackagedApp {
+    match item.infer_launch_type() {
         // Packaged apps have no stable file-system folder to select; open the
         // virtual Apps folder instead.
-        return open_path("shell:AppsFolder");
+        LaunchType::PackagedApp => return open_path("shell:AppsFolder"),
+        // A namespace item is its own location.
+        LaunchType::ShellItem => return open_path(item.target_path.trim()),
+        _ => {}
     }
     let path = item.target_path.trim();
     if path.is_empty() {
@@ -555,10 +643,13 @@ pub fn reveal(item: &DockItem) -> std::result::Result<(), String> {
     }
     // A trailing separator would escape the closing quote of `/select,"..."`.
     let select_path = path.trim_end_matches(['\\', '/']);
-    let parameters = wide(&format!("/select,\"{select_path}\""));
-    let operation = wide("open");
-    // Resolve explorer.exe from the system directory so a planted copy in the
-    // process CWD/PATH cannot be launched instead, and anchor the child's CWD.
+    open_in_explorer(&format!("/select,\"{select_path}\""))
+}
+
+/// Runs Explorer with `parameters`, resolving the executable from the system
+/// directory so a planted copy in the process CWD/PATH cannot be launched
+/// instead, and anchoring the child's CWD.
+fn open_in_explorer(parameters: &str) -> std::result::Result<(), String> {
     let mut system_dir = [0u16; 260];
     let len = unsafe { GetSystemDirectoryW(Some(&mut system_dir)) } as usize;
     let (explorer, directory) = if len > 0 && len < system_dir.len() {
@@ -567,6 +658,8 @@ pub fn reveal(item: &DockItem) -> std::result::Result<(), String> {
     } else {
         (wide("explorer.exe"), None)
     };
+    let operation = wide("open");
+    let parameters = wide(parameters);
     let result = unsafe {
         ShellExecuteW(
             None,
@@ -682,7 +775,7 @@ fn drive_is_remote(path: &str) -> bool {
 }
 
 fn classify(path: &str) -> ItemKind {
-    if Path::new(path).is_dir() {
+    if is_shell_item_target(path) || Path::new(path).is_dir() {
         return ItemKind::Folder;
     }
     let extension = extension(path);
@@ -720,35 +813,6 @@ fn extension(path: &str) -> String {
         .and_then(|extension| extension.to_str())
         .unwrap_or("")
         .to_ascii_lowercase()
-}
-
-/// Resolves a target into the native launch strategy.
-#[must_use]
-fn infer_launch_type(target: &str, kind: ItemKind, shortcut: Option<&str>) -> LaunchType {
-    let target = target.trim();
-    if is_packaged_target(target) {
-        return LaunchType::PackagedApp;
-    }
-    if is_url(target) {
-        return LaunchType::Url;
-    }
-    let extension = file_extension(target);
-    if extension == "exe" || extension == "com" {
-        return LaunchType::Exe;
-    }
-    if extension == "lnk" {
-        return LaunchType::Shortcut;
-    }
-    if kind == ItemKind::Folder {
-        return LaunchType::Folder;
-    }
-    if shortcut.is_some() && target.is_empty() {
-        return LaunchType::Shortcut;
-    }
-    if kind == ItemKind::Application && extension.is_empty() {
-        return LaunchType::Shortcut;
-    }
-    LaunchType::File
 }
 
 /// Stores packaged entries as bare AUMIDs so activation and de-duplication do
@@ -849,7 +913,7 @@ mod tests {
         let entry = resolve("C:\\Windows\\notepad.exe");
         assert_eq!(entry.kind, ItemKind::Application);
         assert_eq!(entry.launch_type, LaunchType::Exe);
-        assert!(entry.shortcut_path.is_none());
+        assert!(entry.icon_location.is_none());
         assert_eq!(entry.target_path, "C:\\Windows\\notepad.exe");
         assert_eq!(entry.display_name, "notepad");
     }
@@ -898,8 +962,85 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         assert_eq!(entry.launch_type, LaunchType::Exe);
         assert_eq!(entry.kind, ItemKind::Application);
-        assert!(entry.shortcut_path.is_some());
+        assert_eq!(entry.target_path, "C:\\Windows\\System32\\notepad.exe");
         assert_eq!(entry.arguments.as_deref(), Some("--glide-dock-test"));
+        assert_eq!(
+            entry.working_directory.as_deref(),
+            Some("C:\\Windows\\System32")
+        );
+    }
+
+    #[test]
+    fn resolved_lnk_captures_custom_icon_location() {
+        let _com = ComGuard::sta();
+        let test_dir = crate::test_data_dir();
+        let path = test_dir.join(format!("glide-dock-icon-{}.lnk", std::process::id()));
+        let link: IShellLinkW =
+            unsafe { CoCreateInstance(&CLSID_SHELL_LINK, None, CLSCTX_INPROC_SERVER) }
+                .expect("shell link");
+        let target = wide("C:\\Windows\\System32\\notepad.exe");
+        let icon = wide("C:\\Windows\\System32\\shell32.dll");
+        let path_wide = wide(path.to_string_lossy().as_ref());
+        unsafe {
+            link.SetPath(PCWSTR::from_raw(target.as_ptr()))
+                .expect("target");
+            link.SetIconLocation(PCWSTR::from_raw(icon.as_ptr()), -21764)
+                .expect("icon location");
+            let file: IPersistFile = link.cast().expect("IPersistFile");
+            file.Save(PCWSTR::from_raw(path_wide.as_ptr()), true)
+                .expect("save shortcut");
+        }
+        let entry = resolve(path.to_string_lossy().as_ref());
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(
+            entry.icon_location.as_deref(),
+            Some("C:\\Windows\\System32\\shell32.dll,-21764"),
+            "a negative resource index must survive verbatim"
+        );
+    }
+
+    #[test]
+    fn resolved_virtual_lnk_yields_shell_item() {
+        use windows::Win32::UI::Shell::{
+            FOLDERID_ComputerFolder, KF_FLAG_DEFAULT, SHGetIDListFromObject, SHGetKnownFolderItem,
+        };
+
+        let _com = ComGuard::sta();
+        let folder: IShellItem =
+            unsafe { SHGetKnownFolderItem(&FOLDERID_ComputerFolder, KF_FLAG_DEFAULT, None) }
+                .expect("This PC known folder");
+        let pidl = unsafe { SHGetIDListFromObject(&folder) }.expect("This PC IDList");
+        let test_dir = crate::test_data_dir();
+        let path = test_dir.join(format!("glide-dock-virtual-{}.lnk", std::process::id()));
+        let path_wide = wide(path.to_string_lossy().as_ref());
+        let link: IShellLinkW =
+            unsafe { CoCreateInstance(&CLSID_SHELL_LINK, None, CLSCTX_INPROC_SERVER) }
+                .expect("shell link");
+        unsafe {
+            link.SetIDList(pidl).expect("SetIDList");
+            let file: IPersistFile = link.cast().expect("IPersistFile");
+            file.Save(PCWSTR::from_raw(path_wide.as_ptr()), true)
+                .expect("save shortcut");
+            CoTaskMemFree(Some(pidl.cast::<std::ffi::c_void>().cast_const()));
+        }
+        let entry = resolve(path.to_string_lossy().as_ref());
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(entry.launch_type, LaunchType::ShellItem);
+        assert_eq!(entry.kind, ItemKind::Folder);
+        assert!(
+            entry.target_path.starts_with("shell:::{"),
+            "unexpected target: {}",
+            entry.target_path
+        );
+        assert!(
+            !entry.display_name.trim().is_empty(),
+            "the localized namespace name must be captured"
+        );
+        assert_ne!(
+            entry.target_path,
+            path.to_string_lossy(),
+            "must not fall back to the .lnk itself"
+        );
     }
 
     #[test]

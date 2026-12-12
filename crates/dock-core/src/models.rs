@@ -9,7 +9,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use crate::theme::{AccentColor, ThemeMode};
 
 /// Current configuration schema version.
-pub const CONFIG_VERSION: u32 = 4;
+pub const CONFIG_VERSION: u32 = 5;
 
 /// Largest supported hover magnification.
 pub const MAX_HOVER_SCALE: f32 = 3.5;
@@ -42,9 +42,14 @@ pub enum LaunchType {
     Auto,
     /// A regular Win32 executable, started with `CreateProcessW`.
     Exe,
-    /// A `.lnk` that must be handed to the shell.
+    /// An unresolved `.lnk`: `target_path` is the shortcut file itself and is
+    /// handed to the shell so its native semantics survive.
     #[serde(alias = "lnk")]
     Shortcut,
+    /// A shell namespace item (`shell:::{GUID}`) such as This PC or the Recycle
+    /// Bin, which has no filesystem path at all.
+    #[serde(alias = "shell", alias = "virtual")]
+    ShellItem,
     /// A file opened through `ShellExecuteExW`.
     File,
     /// A folder opened through `ShellExecuteExW`.
@@ -62,6 +67,7 @@ impl LaunchType {
             "auto" => Self::Auto,
             "exe" => Self::Exe,
             "shortcut" | "lnk" => Self::Shortcut,
+            "shell_item" | "shell" | "virtual" => Self::ShellItem,
             "file" => Self::File,
             "folder" => Self::Folder,
             "url" => Self::Url,
@@ -115,9 +121,10 @@ impl<'de> Deserialize<'de> for ItemKind {
 
 /// A single dock entry.
 ///
-/// Both `target_path` and `shortcut_path` are kept: the former is used for
-/// display and de-duplication, the latter preserves the full launch semantics of
-/// the original `.lnk` file.
+/// `target_path` is the single source of truth for launching: shortcuts are
+/// fully resolved into it (plus `arguments` / `working_directory`) when the
+/// entry is added, so a persisted config never depends on the original `.lnk`
+/// still existing on disk.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DockItem {
@@ -130,11 +137,16 @@ pub struct DockItem {
     pub launch_type: LaunchType,
     /// Label rendered in tooltips and menus.
     pub display_name: String,
-    /// Resolved target path (`.exe`, folder or file).
+    /// Resolved launch target: `.exe`, file, folder, URL, bare AUMID,
+    /// `shell:::{GUID}` namespace name, or an unresolved `.lnk` path.
     pub target_path: String,
-    /// Original `.lnk` path, when the entry came from a shortcut.
+    /// Custom icon carried by the original shortcut, as `path,index`.
+    ///
+    /// The index may be negative (a resource ID, e.g. `shell32.dll,-21764`) and
+    /// is always written explicitly, including `,0`. `None` means "use the
+    /// target's own icon".
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub shortcut_path: Option<String>,
+    pub icon_location: Option<String>,
     /// Arguments carried by the original shortcut.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub arguments: Option<String>,
@@ -195,7 +207,7 @@ impl DockItem {
         }
     }
 
-    /// Resolves an [`LaunchType::Auto`] entry from its target/shortcut.
+    /// Resolves an [`LaunchType::Auto`] entry from its target.
     #[must_use]
     pub fn infer_launch_type(&self) -> LaunchType {
         if self.launch_type != LaunchType::Auto {
@@ -204,44 +216,28 @@ impl DockItem {
         if self.kind == ItemKind::Separator || self.kind == ItemKind::Widget {
             return LaunchType::File;
         }
-        let target = self.target_path.trim();
-        if is_packaged_target(target) {
-            return LaunchType::PackagedApp;
-        }
-        if is_url(target) {
-            return LaunchType::Url;
-        }
-        let extension = file_extension(target);
-        if extension == "lnk" {
-            return LaunchType::Shortcut;
-        }
-        if self.shortcut_path.is_some() && target.is_empty() {
-            return LaunchType::Shortcut;
-        }
-        if extension == "exe" || extension == "com" {
-            return LaunchType::Exe;
-        }
-        if self.kind == ItemKind::Folder {
-            return LaunchType::Folder;
-        }
-        if self.kind == ItemKind::Application && extension.is_empty() {
-            // A shell-namespace shortcut with no target path.
-            return LaunchType::Shortcut;
-        }
-        LaunchType::File
+        infer_launch_type(&self.target_path, self.kind)
     }
 
     /// Normalizes fields that can be inferred.
     pub fn normalize(&mut self) {
+        self.target_path = canonical_shell_target(&self.target_path);
         self.launch_type = self.infer_launch_type();
+        if self.kind == ItemKind::Separator || self.kind == ItemKind::Widget {
+            self.icon_location = None;
+        } else if let Some(location) = &self.icon_location {
+            let trimmed = location.trim();
+            self.icon_location = (!trimmed.is_empty()).then(|| trimmed.to_string());
+        }
     }
 
     /// Case-insensitive identity used to de-duplicate entries.
     ///
-    /// Returns `None` for separators and for entries without a target path
-    /// (shell-namespace shortcuts), which must never be merged into one
-    /// another. Entries sharing a target but differing in shortcut, arguments
-    /// or working directory are distinct and both kept.
+    /// Returns `None` for separators and for entries without a target path,
+    /// which must never be merged into one another. Entries sharing a target but
+    /// differing in arguments or working directory are distinct and both kept.
+    /// `icon_location` is deliberately excluded: identity is *what gets
+    /// launched*, not which icon it wears.
     #[must_use]
     pub fn dedup_key(&self) -> Option<String> {
         if self.kind == ItemKind::Separator {
@@ -252,15 +248,6 @@ impl DockItem {
             return None;
         }
         let mut key = target.to_ascii_lowercase();
-        key.push('\u{0}');
-        key.push_str(
-            self.shortcut_path
-                .as_deref()
-                .unwrap_or("")
-                .trim()
-                .to_ascii_lowercase()
-                .as_str(),
-        );
         key.push('\u{0}');
         key.push_str(self.arguments.as_deref().unwrap_or("").trim());
         key.push('\u{0}');
@@ -275,29 +262,10 @@ impl DockItem {
         Some(key)
     }
 
-    /// The original `.lnk` path, when present.
-    #[must_use]
-    pub fn shortcut(&self) -> Option<&str> {
-        self.shortcut_path
-            .as_deref()
-            .filter(|path| !path.trim().is_empty())
-    }
-
-    /// The path that should be handed to the shell when launching.
-    #[must_use]
-    pub fn launch_path(&self) -> &str {
-        match &self.shortcut_path {
-            Some(path) if !path.is_empty() => path,
-            _ => &self.target_path,
-        }
-    }
-
     /// Returns `true` when this item has a usable path.
     #[must_use]
     pub fn has_path(&self) -> bool {
-        self.kind == ItemKind::Separator
-            || !self.target_path.trim().is_empty()
-            || !self.launch_path().trim().is_empty()
+        self.kind == ItemKind::Separator || !self.target_path.trim().is_empty()
     }
 
     /// Human readable name, falling back to the file name.
@@ -1233,7 +1201,7 @@ impl DockConfig {
             if item.kind == ItemKind::Separator {
                 item.display_name = "分隔线".to_string();
                 item.target_path.clear();
-                item.shortcut_path = None;
+                item.icon_location = None;
                 item.arguments = None;
                 item.working_directory = None;
                 continue;
@@ -1383,6 +1351,68 @@ pub fn is_url(target: &str) -> bool {
     lower.starts_with("http://") || lower.starts_with("https://")
 }
 
+/// Returns `true` when the target is a shell namespace parsing name such as
+/// `shell:::{GUID}` (This PC, Recycle Bin, Control Panel) rather than a
+/// filesystem path. `shell:AppsFolder\…` is a packaged app, not a namespace item.
+#[must_use]
+pub fn is_shell_item_target(target: &str) -> bool {
+    let trimmed = target.trim();
+    trimmed.to_ascii_lowercase().starts_with("shell:::") || trimmed.starts_with("::{")
+}
+
+/// Canonical parsing name of the Recycle Bin namespace folder.
+pub const RECYCLE_BIN_TARGET: &str = "shell:::{645FF040-5081-101B-9F08-00AA002F954E}";
+
+/// Returns `true` when the target is the Recycle Bin namespace folder.
+#[must_use]
+pub fn is_recycle_bin_target(target: &str) -> bool {
+    target.trim().eq_ignore_ascii_case(RECYCLE_BIN_TARGET)
+}
+
+/// Rewrites a bare `::{GUID}` namespace name into the canonical `shell:::{GUID}`
+/// form the shell accepts. Every other target is returned unchanged.
+#[must_use]
+pub fn canonical_shell_target(target: &str) -> String {
+    let trimmed = target.trim();
+    if trimmed.starts_with("::{") {
+        format!("shell:{trimmed}")
+    } else {
+        target.to_string()
+    }
+}
+
+/// Maps a launch target onto its native strategy.
+///
+/// This is the single source of truth shared by [`DockItem::infer_launch_type`]
+/// and the platform resolver, so the two can never drift apart.
+#[must_use]
+pub fn infer_launch_type(target: &str, kind: ItemKind) -> LaunchType {
+    let target = target.trim();
+    if is_shell_item_target(target) {
+        return LaunchType::ShellItem;
+    }
+    if is_packaged_target(target) {
+        return LaunchType::PackagedApp;
+    }
+    if is_url(target) {
+        return LaunchType::Url;
+    }
+    let extension = file_extension(target);
+    if extension == "lnk" {
+        return LaunchType::Shortcut;
+    }
+    if extension == "exe" || extension == "com" {
+        return LaunchType::Exe;
+    }
+    if kind == ItemKind::Folder {
+        return LaunchType::Folder;
+    }
+    if kind == ItemKind::Application && extension.is_empty() {
+        return LaunchType::Shortcut;
+    }
+    LaunchType::File
+}
+
 fn clamp_finite(value: f32, min: f32, max: f32, fallback: f32) -> f32 {
     if value.is_finite() {
         value.clamp(min, max)
@@ -1469,10 +1499,16 @@ mod tests {
 
         let shortcut = DockItem {
             target_path: "C:\\Users\\me\\Desktop\\App.lnk".into(),
-            shortcut_path: Some("C:\\Users\\me\\Desktop\\App.lnk".into()),
             ..DockItem::default()
         };
         assert_eq!(shortcut.infer_launch_type(), LaunchType::Shortcut);
+
+        let shell_item = DockItem {
+            kind: ItemKind::Folder,
+            target_path: "shell:::{20D04FE0-3AEA-1069-A2D8-08002B30309D}".into(),
+            ..DockItem::default()
+        };
+        assert_eq!(shell_item.infer_launch_type(), LaunchType::ShellItem);
 
         let packaged = DockItem::packaged_app(
             2,
@@ -1484,6 +1520,19 @@ mod tests {
         let mut explicit = exe;
         explicit.launch_type = LaunchType::File;
         assert_eq!(explicit.infer_launch_type(), LaunchType::File);
+    }
+
+    #[test]
+    fn recycle_bin_target_is_recognized_case_insensitively() {
+        assert!(is_recycle_bin_target(RECYCLE_BIN_TARGET));
+        assert!(is_recycle_bin_target(
+            "shell:::{645ff040-5081-101b-9f08-00aa002f954e}"
+        ));
+        assert!(is_recycle_bin_target(&format!("  {RECYCLE_BIN_TARGET}  ")));
+        assert!(!is_recycle_bin_target(
+            "shell:::{20D04FE0-3AEA-1069-A2D8-08002B30309D}"
+        ));
+        assert!(!is_recycle_bin_target("C:\\Windows\\notepad.exe"));
     }
 
     #[test]
@@ -1515,7 +1564,7 @@ mod tests {
             launch_type: LaunchType::Folder,
             display_name: "Projects".into(),
             target_path: "D:\\Projects".into(),
-            shortcut_path: Some("C:\\Users\\me\\Desktop\\Projects.lnk".into()),
+            icon_location: Some("C:\\Icons\\projects.ico,0".into()),
             arguments: Some("--flag".into()),
             working_directory: Some("D:\\Projects".into()),
         });
@@ -1814,7 +1863,7 @@ mod tests {
     }
 
     #[test]
-    fn dedup_keeps_distinct_arguments_and_targetless_shortcuts() {
+    fn dedup_keeps_distinct_arguments_and_drops_targetless_entries() {
         let mut config = DockConfig::default();
         let mut a = sample_item(1, "A", "C:\\App\\tool.exe");
         a.arguments = Some("--profile one".into());
@@ -1822,15 +1871,48 @@ mod tests {
         b.arguments = Some("--profile two".into());
         config.items.push(a);
         config.items.push(b);
-        // Two shell-namespace shortcuts with empty targets but different .lnk paths.
-        let mut s1 = sample_item(3, "S1", "");
-        s1.shortcut_path = Some("C:\\Links\\one.lnk".into());
-        let mut s2 = sample_item(4, "S2", "");
-        s2.shortcut_path = Some("C:\\Links\\two.lnk".into());
-        config.items.push(s1);
-        config.items.push(s2);
+        // Without `shortcut_path` there is no second path to fall back on, so an
+        // entry with no target at all is unusable and must be dropped.
+        config.items.push(sample_item(3, "S1", ""));
+        config.items.push(sample_item(4, "S2", "   "));
         config.normalize();
-        assert_eq!(config.items.len(), 4, "distinct entries must survive");
+        assert_eq!(config.items.len(), 2, "distinct arguments survive");
+        assert!(config.items.iter().all(|item| item.has_path()));
+    }
+
+    #[test]
+    fn dedup_ignores_icon_location() {
+        let mut config = DockConfig::default();
+        let mut a = sample_item(1, "A", "C:\\App\\tool.exe");
+        a.icon_location = Some("C:\\Icons\\one.ico,0".into());
+        let mut b = sample_item(2, "B", "C:\\App\\tool.exe");
+        b.icon_location = Some("C:\\Icons\\two.ico,3".into());
+        config.items.push(a);
+        config.items.push(b);
+        config.normalize();
+        assert_eq!(config.items.len(), 1, "identity is the launch target");
+        assert_eq!(
+            config.items[0].icon_location.as_deref(),
+            Some("C:\\Icons\\one.ico,0"),
+            "the first occurrence wins"
+        );
+    }
+
+    #[test]
+    fn normalize_canonicalizes_shell_namespace_targets() {
+        let mut item = DockItem {
+            kind: ItemKind::Folder,
+            target_path: "::{645FF040-5081-101B-9F08-00AA002F954E}".into(),
+            icon_location: Some("   ".into()),
+            ..DockItem::default()
+        };
+        item.normalize();
+        assert_eq!(
+            item.target_path,
+            "shell:::{645FF040-5081-101B-9F08-00AA002F954E}"
+        );
+        assert_eq!(item.launch_type, LaunchType::ShellItem);
+        assert_eq!(item.icon_location, None, "blank icon location clears");
     }
 
     #[test]

@@ -498,6 +498,20 @@ fn draw_drag(
     }
 }
 
+/// Tooltip text, augmenting a pinned Recycle Bin with its live item count.
+fn tooltip_label(item: &DockItem, bin_count: Option<u64>) -> String {
+    if dock_core::is_recycle_bin_target(&item.target_path)
+        && let Some(count) = bin_count
+    {
+        return if count == 0 {
+            format!("{}（空）", item.label())
+        } else {
+            format!("{}（{count} 项）", item.label())
+        };
+    }
+    item.label().to_string()
+}
+
 fn draw_tooltip(
     text: &dyn TextBackend,
     caches: &mut RenderCaches,
@@ -523,10 +537,11 @@ fn draw_tooltip(
     };
     let font_size = 13.5 * scale;
     let max_text = 260.0 * scale;
+    let label = tooltip_label(item, scene.state.recycle_bin_count);
     let (label, measured_width) =
         caches
             .layout
-            .get_or_measure(text, item.label(), max_text, font_size, Weight::Regular);
+            .get_or_measure(text, &label, max_text, font_size, Weight::Regular);
     let text_width = measured_width.max(1.0);
     let mut bubble = tooltip_rect(icon, text_width, scene.geometry, scene.metrics);
     // Sit above the dock instead of overlapping its top edge by the
@@ -814,5 +829,34 @@ fn draw_cached_text_with_width(
         let transform =
             Transform::from_translate(x.round() - pad as f32, baseline.round() - (2 * pad) as f32);
         frame.bitmap(pixels, transform, f32::from(color.a) / 255.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bin_item() -> DockItem {
+        DockItem {
+            kind: dock_core::ItemKind::Folder,
+            display_name: "回收站".into(),
+            target_path: dock_core::RECYCLE_BIN_TARGET.into(),
+            ..DockItem::default()
+        }
+    }
+
+    #[test]
+    fn tooltip_shows_bin_state_only_when_known() {
+        let bin = bin_item();
+        assert_eq!(tooltip_label(&bin, None), "回收站");
+        assert_eq!(tooltip_label(&bin, Some(0)), "回收站（空）");
+        assert_eq!(tooltip_label(&bin, Some(3)), "回收站（3 项）");
+
+        let other = DockItem {
+            display_name: "Notepad".into(),
+            target_path: "C:\\Windows\\notepad.exe".into(),
+            ..DockItem::default()
+        };
+        assert_eq!(tooltip_label(&other, Some(3)), "Notepad");
     }
 }

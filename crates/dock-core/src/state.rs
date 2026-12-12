@@ -74,6 +74,10 @@ pub enum MenuAction {
     AddSeparator,
     /// Scan installed Store / packaged apps and add one.
     AddStoreApp,
+    /// Offer built-in shell namespace folders (This PC, Recycle Bin) and add one.
+    AddSystemItem,
+    /// Empty the Recycle Bin (shell shows its own confirmation).
+    EmptyRecycleBin,
     /// Quit Glide-Dock.
     Quit,
     /// Follow the Windows app theme.
@@ -257,6 +261,9 @@ pub struct DockState {
     pub keyboard_selected: Option<usize>,
     /// True while the dock window owns foreground focus for keyboard navigation.
     pub keyboard_focused: bool,
+    /// Live Recycle Bin item count, when a bin entry is pinned and has been
+    /// queried. Runtime only: never persisted, so exports stay clean.
+    pub recycle_bin_count: Option<u64>,
 }
 
 impl DockState {

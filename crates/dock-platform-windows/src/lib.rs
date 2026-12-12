@@ -9,6 +9,7 @@ pub mod com;
 pub mod device;
 pub mod dragdrop;
 pub mod error;
+pub mod file_dialog;
 pub mod font_release;
 pub mod fonts;
 pub mod glass;
@@ -19,6 +20,7 @@ pub mod monitor;
 #[cfg(any(debug_assertions, feature = "preview"))]
 pub mod preview;
 pub mod process;
+pub mod recycle;
 pub mod registry;
 pub mod release;
 pub mod resolver;
@@ -27,6 +29,7 @@ pub mod startup;
 pub mod store;
 pub mod surface;
 pub mod system;
+pub mod system_items;
 pub mod text;
 pub mod tracker;
 pub mod tray;
@@ -36,6 +39,7 @@ pub use com::ComGuard;
 pub use device::{DeviceProfile, DisplaySnapshot, collect_device_profile};
 pub use dragdrop::{DropPayload, accept_files, parse_drop};
 pub use error::{PlatformError, Result};
+pub use file_dialog::{pick_files, pick_open_path, pick_save_path};
 pub use fonts::{
     CachedCloudFontCatalog, find_catalog_entry, find_font_by_id, font_catalog_cache_path,
     font_download_cache_dir, fonts_dir_writable, fonts_root, load_cached_cloud_catalog,
@@ -55,6 +59,10 @@ pub use preview::{
     StageMenuOverlay, enumerate_shortcut_candidates, load_image_cover, load_theme_wallpaper,
     system_wallpaper_path, theme_wallpaper_candidates,
 };
+pub use recycle::{
+    RecycleAction, RecycleBinState, RecycleJob, RecycleReport, RecycleService,
+    WM_APP_RECYCLE_RESULT, empty_recycle_bin, query_recycle_bin, send_to_recycle_bin,
+};
 pub use resolver::{ResolveResult, ResolveService, WM_PATHS_RESOLVED};
 pub use shell::{
     ResolvedEntry, expand_environment, is_remote_path, launch, launch_as_admin, open_path,
@@ -69,6 +77,9 @@ pub use system::{
     is_builtin_administrator, is_dock_occluded, is_elevated, is_foreground_fullscreen_on,
     is_low_integrity, paths_match, prefers_light_theme, secure_random_hex, show_message,
     trim_working_set, visible_window_paths, wait_for_desktop, windows_build,
+};
+pub use system_items::{
+    SystemItem, SystemItemService, WM_APP_SYSTEM_ITEMS, known_system_items, pick_system_item,
 };
 pub use text::{
     LocalFontMetadata, TextBitmap, TextRenderer, TextWeight, centered_baseline, inspect_font_file,

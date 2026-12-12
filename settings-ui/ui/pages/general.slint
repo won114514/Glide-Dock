@@ -1,6 +1,6 @@
 import {
-    AccentSwitch, ActionBar, ContentCard, DockButton, DockSelect, FontPairCard, NavLinkRow,
-    SectionLabel, SettingRow, SettingsGroup,
+    AccentSwitch, ActionBar, BodyText, ContentCard, DockButton, DockSelect, FontPairCard,
+    NavLinkRow, SectionLabel, SettingRow, SettingsGroup,
 } from "../components.slint";
 import { SettingsStyle } from "../styles.slint";
 
@@ -84,6 +84,15 @@ export component GeneralPage inherits VerticalLayout {
             DockButton { text: "打开配置目录"; clicked => { root.action("open-config"); } }
             DockButton { text: "重新加载"; clicked => { root.action("reload"); } }
             DockButton { text: "恢复默认"; clicked => { root.action("reset"); } }
+        }
+        Rectangle { height: 1px; background: SettingsStyle.line-subtle; }
+        ActionBar {
+            DockButton { text: "导出完整配置"; clicked => { root.action("export-full"); } }
+            DockButton { text: "导出设置"; clicked => { root.action("export-settings"); } }
+            DockButton { text: "导入配置"; clicked => { root.action("import-config"); } }
+        }
+        BodyText {
+            text: "完整导出含 Dock 应用，可备份与换机迁移；设置导出仅外观/行为/动画/显示器。导入自动识别类型并先备份当前配置。";
         }
     }
 }

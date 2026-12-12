@@ -6,16 +6,16 @@ use std::time::Instant;
 use dock_core::events::DockCommand;
 use dock_core::geometry::Point;
 use dock_core::layout::{insertion_index, insertion_index_excluding};
-use dock_core::models::{AutoHideMode, DockLayer, ItemKind};
+use dock_core::models::{AutoHideMode, DockLayer, ItemKind, is_recycle_bin_target};
 use dock_core::settings_ipc::{COPYDATA_UI_MAGIC, MAX_COPYDATA_BYTES};
 use dock_core::state::{DragSession, MenuTarget};
 use dock_platform_windows::{
     DockZPlacement, DropPayload, GlassBackdrop, WM_APP_DISPLAY_STATE, WM_APP_FOREGROUND_CHANGED,
-    WM_APP_LAUNCH_RESULT, WM_APP_STORE_APPS, WM_APP_WINDOW_EVENT, WM_ICON_READY, WM_PATHS_RESOLVED,
-    WorkArea, animations_enabled, capture_mouse, copydata_payload, cursor_position,
-    focus_dock_window, foreground_window, has_window_overlapping_rect,
-    is_desktop_or_taskbar_window, is_dock_occluded, parse_drop, place_dock_stack, release_mouse,
-    restore_foreground_window, screen_to_client,
+    WM_APP_LAUNCH_RESULT, WM_APP_RECYCLE_RESULT, WM_APP_STORE_APPS, WM_APP_SYSTEM_ITEMS,
+    WM_APP_WINDOW_EVENT, WM_ICON_READY, WM_PATHS_RESOLVED, WorkArea, animations_enabled,
+    capture_mouse, copydata_payload, cursor_position, focus_dock_window, foreground_window,
+    has_window_overlapping_rect, is_desktop_or_taskbar_window, is_dock_occluded, parse_drop,
+    place_dock_stack, release_mouse, restore_foreground_window, screen_to_client,
 };
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, PAINTSTRUCT};
@@ -166,6 +166,14 @@ impl DockApp {
             }
             WM_APP_STORE_APPS => {
                 self.on_store_apps();
+                LRESULT(0)
+            }
+            WM_APP_SYSTEM_ITEMS => {
+                self.on_system_items();
+                LRESULT(0)
+            }
+            WM_APP_RECYCLE_RESULT => {
+                self.on_recycle_result();
                 LRESULT(0)
             }
             WM_TIMER => {
@@ -1066,6 +1074,16 @@ impl DockApp {
         }
         if self.config.behavior.locked {
             self.set_error("Dock 已锁定，请在设置中解锁后再拖入".to_string());
+            return;
+        }
+        // Dropping onto the pinned Recycle Bin deletes (recycles) the files
+        // instead of pinning them.
+        if let Some(point) = payload.client_point
+            && let Some(index) = self.hit_icon(point)
+            && let Some(item) = self.config.items.get(index)
+            && is_recycle_bin_target(&item.target_path)
+        {
+            self.recycle_dropped_paths(payload.paths);
             return;
         }
         let at = payload

@@ -9,16 +9,10 @@ use dock_core::{
 };
 use serde::{Deserialize, Serialize};
 use windows::Win32::Foundation::HWND;
-use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
-use windows::Win32::UI::Shell::{
-    FOS_ALLOWMULTISELECT, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR, FileOpenDialog,
-    IFileOpenDialog, SIGDN_FILESYSPATH,
-};
-use windows::core::{PCWSTR, w};
+use windows::core::w;
 
 use crate::release::ReleaseSource;
-use crate::window::wide;
 
 /// Persistent cache of the latest fetched cloud `catalog.json` stored under `%LOCALAPPDATA%\Glide-Dock`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -165,65 +159,7 @@ pub fn pick_local_font_files(owner: HWND) -> Result<Vec<PathBuf>, String> {
         pszName: w!("字体文件 (*.ttf; *.otf)"),
         pszSpec: w!("*.ttf;*.otf"),
     }];
-    pick_files_with_filters(owner, "选择本地字体文件", &filters)
-}
-
-fn pick_files_with_filters(
-    owner: HWND,
-    title_text: &str,
-    filters: &[COMDLG_FILTERSPEC],
-) -> Result<Vec<PathBuf>, String> {
-    const ERROR_CANCELLED_HRESULT: i32 = 0x8007_04C7u32 as i32;
-    let dialog: IFileOpenDialog =
-        unsafe { CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER) }
-            .map_err(|error| format!("无法打开系统文件选择对话框：{error}"))?;
-    let title = wide(title_text);
-    unsafe { dialog.SetTitle(PCWSTR(title.as_ptr())) }
-        .map_err(|error| format!("设置文件对话框标题失败：{error}"))?;
-
-    unsafe { dialog.SetFileTypes(filters) }
-        .map_err(|error| format!("设置文件筛选器失败：{error}"))?;
-
-    let options = unsafe { dialog.GetOptions() }
-        .map_err(|error| format!("读取文件对话框选项失败：{error}"))?;
-    unsafe {
-        dialog.SetOptions(
-            options
-                | FOS_ALLOWMULTISELECT
-                | FOS_FILEMUSTEXIST
-                | FOS_FORCEFILESYSTEM
-                | FOS_NOCHANGEDIR,
-        )
-    }
-    .map_err(|error| format!("配置文件对话框选项失败：{error}"))?;
-
-    let show_owner = (!owner.0.is_null()).then_some(owner);
-    if let Err(error) = unsafe { dialog.Show(show_owner) } {
-        if error.code().0 == ERROR_CANCELLED_HRESULT {
-            return Ok(Vec::new());
-        }
-        return Err(format!("文件选择失败：{error}"));
-    }
-
-    let results =
-        unsafe { dialog.GetResults() }.map_err(|error| format!("读取选中文件列表失败：{error}"))?;
-    let count =
-        unsafe { results.GetCount() }.map_err(|error| format!("读取选中文件数量失败：{error}"))?;
-    let mut picked = Vec::with_capacity(count as usize);
-    for idx in 0..count {
-        let item = unsafe { results.GetItemAt(idx) }
-            .map_err(|error| format!("读取选中文件路径失败：{error}"))?;
-        let raw_ptr = unsafe { item.GetDisplayName(SIGDN_FILESYSPATH) }
-            .map_err(|error| format!("解析文件路径失败：{error}"))?;
-        let path_string = unsafe { raw_ptr.to_string() }.unwrap_or_default();
-        unsafe {
-            CoTaskMemFree(Some(raw_ptr.0.cast()));
-        }
-        if !path_string.is_empty() {
-            picked.push(PathBuf::from(path_string));
-        }
-    }
-    Ok(picked)
+    crate::file_dialog::pick_files(owner, "选择本地字体文件", &filters, true, None)
 }
 
 /// Loads local installed fonts merged with cached cloud metadata without blocking on network.

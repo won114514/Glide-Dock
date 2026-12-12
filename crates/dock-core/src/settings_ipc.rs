@@ -5,8 +5,8 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    AccentColor, Appearance, Behavior, DockConfig, FontCatalogEntry, MonitorConfig, MotionConfig,
-    ThemeMode,
+    AccentColor, Appearance, Behavior, ConfigExportKind, DockConfig, FontCatalogEntry,
+    MonitorConfig, MotionConfig, ThemeMode,
 };
 
 /// Magic `COPYDATASTRUCT.dwData` tag identifying Glide-Dock UI JSON frames.
@@ -348,6 +348,10 @@ pub struct SettingsUpdate {
     /// Optional error/warning message surfaced as a transient toast in the settings UI.
     #[serde(default)]
     pub error: Option<String>,
+    /// Toast tone for `error`: `"success"` for positive confirmations, anything
+    /// else (or absent) renders as an error.
+    #[serde(default)]
+    pub tone: Option<String>,
     /// Optional structured diagnostics view.
     #[serde(default)]
     pub diagnostics_view: Option<SettingsDiagnosticsView>,
@@ -440,6 +444,9 @@ pub struct UiBootstrap {
     /// naming a valid HWND in `wparam`.
     #[serde(default)]
     pub session_token: String,
+    /// Configuration directory, used as the initial folder for export/import dialogs.
+    #[serde(default)]
+    pub config_dir: String,
 }
 
 /// Authenticating envelope for `glide-settings.exe` -> `glide-dock.exe` frames.
@@ -500,6 +507,22 @@ pub enum SettingsCommand {
     CancelFontManage,
     /// Imports one or more local `.ttf` / `.otf` font files into `assets/fonts/`.
     ImportLocalFonts(Vec<String>),
+    /// Writes a full or settings-only export to a path the user already picked.
+    ///
+    /// The file dialog runs in the settings process: a modal dialog on the Dock
+    /// thread would outlive the 1500 ms `WM_COPYDATA` send timeout.
+    ExportConfig {
+        /// Destination file chosen in the save dialog.
+        path: String,
+        /// Which scope to write.
+        scope: ConfigExportKind,
+    },
+    /// Imports a configuration file the user already picked. The file's own
+    /// `kind` decides whether dock entries are replaced.
+    ImportConfig {
+        /// Source file chosen in the open dialog.
+        path: String,
+    },
     /// Opens `<exe_dir>/assets/fonts` in Windows Explorer.
     OpenFontsDirectory,
     /// Requests a fresh runtime diagnostics report.

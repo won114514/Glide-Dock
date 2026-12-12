@@ -14,16 +14,18 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, LPARAM, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BITMAP, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, DeleteObject, GetDC, GetDIBits,
-    GetObjectW, HBITMAP, HGDIOBJ, ReleaseDC,
+    BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS,
+    DeleteDC, DeleteObject, GetDC, GetDIBits, GetObjectW, HBITMAP, HGDIOBJ, ReleaseDC,
+    SelectObject,
 };
 use windows::Win32::System::Com::{CoFreeUnusedLibrariesEx, IBindCtx};
 use windows::Win32::UI::Shell::{
-    IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF, SIIGBF_BIGGERSIZEOK,
-    SIIGBF_ICONONLY, SIIGBF_RESIZETOFIT,
+    IShellItemImageFactory, SHCreateItemFromParsingName, SHDefExtractIconW, SIIGBF,
+    SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY, SIIGBF_RESIZETOFIT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, PostMessageW, TranslateMessage, WM_APP,
+    DI_IMAGE, DI_MASK, DestroyIcon, DispatchMessageW, DrawIconEx, HICON, MSG, PM_REMOVE,
+    PeekMessageW, PostMessageW, TranslateMessage, WM_APP,
 };
 use windows::core::PCWSTR;
 
@@ -72,6 +74,9 @@ pub struct IconRequest {
     pub size: u32,
     /// Configuration generation; stale results are discarded by the caller.
     pub generation: u64,
+    /// Bypass the disk cache so a changed shell state (full/empty Recycle Bin)
+    /// is re-extracted instead of served from the virtual-path TTL entry.
+    pub force: bool,
 }
 
 /// The worker's answer.
@@ -192,6 +197,18 @@ impl IconService {
             paths,
             size,
             generation,
+            force: false,
+        });
+    }
+
+    /// Queues an extraction that ignores the disk cache, for state-driven icons.
+    pub fn request_fresh(&self, item_id: u32, paths: Vec<String>, size: u32, generation: u64) {
+        let _ = self.sender.send(IconRequest {
+            item_id,
+            paths,
+            size,
+            generation,
+            force: true,
         });
     }
 
@@ -220,6 +237,7 @@ fn process_request(
     com: &mut Option<ComGuard>,
 ) -> (IconResult, bool) {
     if let Some(cache) = cache
+        && !request.force
         && let Some(image) = cache.load(&request.paths, request.size)
     {
         return (
@@ -278,8 +296,11 @@ fn process_request(
     )
 }
 
-/// Extracts a single icon through `IShellItemImageFactory`.
+/// Extracts a single icon, honouring an `icon_location` resource index.
 pub fn extract_icon(path: &str, size: u32) -> Result<IconImage> {
+    if let Some((file, index)) = crate::icon_cache::split_icon_location(path) {
+        return extract_icon_at(file, index, size);
+    }
     let wide_path = wide(path);
     let item: IShellItemImageFactory = unsafe {
         SHCreateItemFromParsingName(PCWSTR::from_raw(wide_path.as_ptr()), None::<&IBindCtx>)
@@ -289,9 +310,12 @@ pub fn extract_icon(path: &str, size: u32) -> Result<IconImage> {
     let mut flags = SIIGBF_RESIZETOFIT.0 | SIIGBF_BIGGERSIZEOK.0;
     // For directories the default GetImage may return a folder *thumbnail*
     // rendered on an opaque black tile (and cache it), so force the
-    // transparent shell icon instead. Skip the stat for remote paths: a
-    // disconnected network drive would otherwise block this worker for seconds.
-    if !crate::shell::is_remote_path(path) && Path::new(path).is_dir() {
+    // transparent shell icon instead. Namespace items (`shell:::{GUID}`) have no
+    // thumbnail at all and must take the same path. Skip the stat for remote
+    // paths: a disconnected network drive would block this worker for seconds.
+    if crate::icon_cache::is_virtual_shell_path(path)
+        || (!crate::shell::is_remote_path(path) && Path::new(path).is_dir())
+    {
         flags |= SIIGBF_ICONONLY.0;
     }
     let hbitmap = unsafe {
@@ -308,6 +332,104 @@ pub fn extract_icon(path: &str, size: u32) -> Result<IconImage> {
     let image = hbitmap_to_image(hbitmap);
     unsafe {
         let _ = DeleteObject(HGDIOBJ(hbitmap.0));
+    }
+    image
+}
+
+/// Extracts a specific icon resource from a container (`.ico`, `.exe`, `.dll`).
+///
+/// `IShellItemImageFactory` cannot address an index, so this goes through
+/// `SHDefExtractIconW` and draws the result into a 32bpp DIB section: reading an
+/// icon's colour bitmap directly loses its alpha channel.
+fn extract_icon_at(file: &str, index: i32, size: u32) -> Result<IconImage> {
+    let wide_file = wide(file);
+    let mut large = HICON::default();
+    let mut small = HICON::default();
+    // MAKELONG(large, small): request both sizes so either handle is usable.
+    let packed_size = (size << 16) | size;
+    unsafe {
+        SHDefExtractIconW(
+            PCWSTR::from_raw(wide_file.as_ptr()),
+            index,
+            0,
+            Some(&mut large),
+            Some(&mut small),
+            packed_size,
+        )
+    }
+    .ok()
+    .map_err(|error| PlatformError::icon(&error))?;
+
+    let icon = if !large.is_invalid() { large } else { small };
+    if icon.is_invalid() {
+        unsafe {
+            let _ = DestroyIcon(large);
+            let _ = DestroyIcon(small);
+        }
+        return Err(PlatformError::Icon(format!(
+            "no icon resource {index} in {file}"
+        )));
+    }
+
+    let info = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: size as i32,
+            biHeight: -(size as i32),
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: 0, // BI_RGB
+            biSizeImage: size * size * 4,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut bits: *mut c_void = std::ptr::null_mut();
+    let screen_dc = unsafe { GetDC(None) };
+    let dib =
+        unsafe { CreateDIBSection(Some(screen_dc), &info, DIB_RGB_COLORS, &mut bits, None, 0) };
+    let image = match dib {
+        Ok(dib) if !bits.is_null() => {
+            let memory_dc = unsafe { CreateCompatibleDC(Some(screen_dc)) };
+            let previous = unsafe { SelectObject(memory_dc, HGDIOBJ(dib.0)) };
+            let drawn = unsafe {
+                DrawIconEx(
+                    memory_dc,
+                    0,
+                    0,
+                    icon,
+                    size as i32,
+                    size as i32,
+                    0,
+                    None,
+                    DI_MASK | DI_IMAGE,
+                )
+            };
+            let result = if drawn.is_ok() {
+                let buffer = unsafe {
+                    std::slice::from_raw_parts(bits.cast::<u8>(), (size * size * 4) as usize)
+                };
+                Ok(normalize_bgra_in_place(buffer.to_vec(), size, size))
+            } else {
+                Err(PlatformError::Icon(format!(
+                    "DrawIconEx failed for {file},{index}"
+                )))
+            };
+            unsafe {
+                SelectObject(memory_dc, previous);
+                let _ = DeleteDC(memory_dc);
+                let _ = DeleteObject(HGDIOBJ(dib.0));
+            }
+            result
+        }
+        _ => Err(PlatformError::Icon(format!(
+            "CreateDIBSection failed for {file},{index}"
+        ))),
+    };
+    unsafe {
+        let _ = ReleaseDC(None, screen_dc);
+        let _ = DestroyIcon(large);
+        let _ = DestroyIcon(small);
     }
     image
 }
@@ -729,6 +851,43 @@ mod tests {
     }
 
     #[test]
+    fn extracts_indexed_icon_and_honours_the_index() {
+        let _com = ComGuard::sta();
+        let container = "C:\\Windows\\System32\\shell32.dll";
+        if !Path::new(container).is_file() {
+            return;
+        }
+        let first = extract_icon(&format!("{container},0"), 64).expect("icon index 0");
+        let second = extract_icon(&format!("{container},1"), 64).expect("icon index 1");
+        assert!(first.width > 0 && second.width > 0);
+        assert!(first.rgba.iter().any(|value| *value > 0));
+        assert_ne!(
+            first.rgba, second.rgba,
+            "the resource index must select a different icon"
+        );
+    }
+
+    #[test]
+    fn extracts_shell_namespace_icon_with_transparency() {
+        let _com = ComGuard::sta();
+        let items = crate::system_items::known_system_items();
+        let Some(item) = items.first() else {
+            return;
+        };
+        let icon = extract_icon(&item.parsing_name, 64).expect("namespace icon");
+        assert!(icon.width > 0);
+        assert!(icon.rgba.iter().any(|value| *value > 0));
+        assert!(
+            icon.rgba
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|pixel| pixel[3] < 255),
+            "SIIGBF_ICONONLY must yield a transparent icon, not an opaque thumbnail tile"
+        );
+    }
+
+    #[test]
     fn encodes_png_data_url_with_valid_signature() {
         let image = IconImage {
             width: 2,
@@ -758,6 +917,7 @@ mod tests {
             paths: vec![virtual_path.clone()],
             size: 96,
             generation: 1,
+            force: false,
         };
         cache.save(&req.paths, req.size, &cached_image);
 
@@ -774,6 +934,7 @@ mod tests {
                 paths: vec![real_exe.to_string()],
                 size: 64,
                 generation: 1,
+                force: false,
             };
             let (miss_res, miss_used_com) = process_request(&miss_req, Some(&cache), &mut com);
             assert!(miss_used_com);
@@ -782,6 +943,44 @@ mod tests {
                 assert_eq!(cache.load(&miss_req.paths, 64), Some(extracted));
             }
         }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn force_request_re_extracts_despite_a_warm_virtual_cache() {
+        let dir = crate::test_data_dir().join(format!("icons-force-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cache = IconCache::new(dir.clone());
+        let stale = IconImage {
+            width: 2,
+            height: 2,
+            rgba: vec![1; 16],
+        };
+        let paths = vec!["shell:::{645FF040-5081-101B-9F08-00AA002F954E}".to_string()];
+        cache.save(&paths, 64, &stale);
+
+        let mut com = None;
+        let warm = IconRequest {
+            item_id: 1,
+            paths: paths.clone(),
+            size: 64,
+            generation: 1,
+            force: false,
+        };
+        let (warm_result, warm_com) = process_request(&warm, Some(&cache), &mut com);
+        assert!(!warm_com, "a normal request is served from the cache");
+        assert_eq!(warm_result.image, Some(stale.clone()));
+
+        let forced = IconRequest {
+            force: true,
+            ..warm
+        };
+        let (forced_result, forced_com) = process_request(&forced, Some(&cache), &mut com);
+        assert!(
+            forced_com,
+            "a forced request must re-extract, not reuse the TTL entry"
+        );
+        assert_ne!(forced_result.image, Some(stale));
         let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -1,5 +1,5 @@
 import { Palette, ScrollView } from "std-widgets.slint";
-import { ErrorToast, FontCatalogItem, PageTitle, SidebarNavItem } from "components.slint";
+import { FontCatalogItem, PageTitle, SidebarNavItem, Toast } from "components.slint";
 import { AboutPage } from "pages/about.slint";
 import { AppearancePage } from "pages/appearance.slint";
 import { BehaviorPage } from "pages/behavior.slint";
@@ -113,6 +113,7 @@ export component SettingsWindow inherits Window {
     in-out property <bool> startup-enabled: false;
     in-out property <string> startup-mode: "task";
     in-out property <string> error-toast: "";
+    in-out property <string> toast-tone: "error";
     in-out property <string> diag-version: "";
     in-out property <string> diag-pid: "";
     in-out property <string> diag-memory: "";
@@ -615,11 +616,12 @@ export component SettingsWindow inherits Window {
                                 }
                             }
 
-                            if root.error-toast != "" : ErrorToast {
+                            if root.error-toast != "" : Toast {
                                 x: (parent.width - self.width) / 2;
                                 y: parent.height - self.height - 16px;
-                                width: min(520px, root.column-width);
+                                width: min(self.preferred-width, 480px, root.column-width);
                                 message: root.error-toast;
+                                tone: root.toast-tone;
                                 dismissed => { root.error-toast = ""; }
                             }
                         }

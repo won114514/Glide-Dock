@@ -5,18 +5,19 @@ use std::sync::Arc;
 
 use dock_core::DockState;
 use dock_core::events::DockCommand;
-use dock_core::models::{DockItem, ItemKind, LaunchType};
+use dock_core::models::{DockItem, ItemKind, LaunchType, is_recycle_bin_target};
 use dock_platform_windows::{
-    ResolvedEntry, RunningWindowAction, WindowTracker, cursor_position,
-    focus_or_toggle_running_app, is_remote_path, load_font_catalog, open_path, open_start_menu,
-    pick_store_app, release_mouse, reveal, trim_working_set,
+    RecycleAction, RecycleBinState, RecycleJob, ResolvedEntry, RunningWindowAction, WindowTracker,
+    cursor_position, focus_or_toggle_running_app, is_remote_path, load_font_catalog, open_path,
+    open_start_menu, pick_store_app, pick_system_item, release_mouse, reveal, trim_working_set,
 };
 use dock_render::icons::IconMap;
+use dock_storage::LoadOutcome;
 use windows::Win32::UI::WindowsAndMessaging::{KillTimer, SetTimer};
 
 use super::{
-    DockApp, RUNNING_DEBOUNCE_MS, SAVE_DEBOUNCE_MS, TIMER_RUNNING, TIMER_SAVE, compute_unresolved,
-    palette_for, resolve_theme,
+    DockApp, RECYCLE_POLL_MS, RUNNING_DEBOUNCE_MS, SAVE_DEBOUNCE_MS, TIMER_RECYCLE_POLL,
+    TIMER_RUNNING, TIMER_SAVE, compute_unresolved, palette_for, resolve_theme,
 };
 
 pub(super) fn insert_item_at(
@@ -60,8 +61,62 @@ impl DockApp {
             return;
         }
         for batch in batches {
+            self.apply_replacements(batch.replacements);
             self.add_resolved(batch.at, batch.entries);
         }
+    }
+
+    /// Upgrades migrated `.lnk` entries in place, keeping their id and slot.
+    fn apply_replacements(&mut self, replacements: Vec<(u32, ResolvedEntry)>) {
+        let mut upgraded: Vec<u32> = Vec::new();
+        for (id, resolved) in replacements {
+            let Some(item) = self.config.items.iter_mut().find(|item| item.id == id) else {
+                continue;
+            };
+            let mut replacement = resolved.into_item(id);
+            // A hand-set label outranks whatever the resolver derived.
+            if !item.display_name.trim().is_empty() {
+                replacement.display_name = item.display_name.clone();
+            }
+            *item = replacement;
+            upgraded.push(id);
+        }
+        if upgraded.is_empty() {
+            return;
+        }
+        // The upgraded target may itself be absent on this machine.
+        self.state.unresolved = compute_unresolved(&self.config);
+        self.request_icons_by_ids(&upgraded);
+        self.mark_dirty();
+        self.animate();
+        tracing::info!(count = upgraded.len(), "shortcut entries re-resolved");
+    }
+
+    /// Re-resolves `.lnk` targets left behind by the v4 → v5 migration so an
+    /// exported config stops depending on shortcut files unique to this machine.
+    pub(super) fn upgrade_legacy_shortcuts(&mut self) {
+        const MAX_UPGRADES: usize = 32;
+        let jobs: Vec<(u32, String)> = self
+            .config
+            .items
+            .iter()
+            .filter(|item| {
+                item.launch_type == LaunchType::Shortcut
+                    && item
+                        .target_path
+                        .trim()
+                        .to_ascii_lowercase()
+                        .ends_with(".lnk")
+                    && Path::new(item.target_path.trim()).is_file()
+            })
+            .take(MAX_UPGRADES)
+            .map(|item| (item.id, item.target_path.trim().to_string()))
+            .collect();
+        if jobs.is_empty() {
+            return;
+        }
+        tracing::info!(count = jobs.len(), "re-resolving migrated shortcuts");
+        self.resolve_service.request_replace(jobs);
     }
 
     pub(super) fn begin_store_scan(&mut self, at: Option<usize>) {
@@ -102,6 +157,116 @@ impl DockApp {
         }
         let entry = ResolvedEntry::packaged_app(app.display_name.clone(), app.aumid.clone());
         self.add_resolved(insert_at, vec![entry]);
+    }
+
+    pub(super) fn begin_system_scan(&mut self, at: Option<usize>) {
+        if self.system_scan_pending {
+            return;
+        }
+        self.system_scan_pending = true;
+        self.pending_system_insert_at = at;
+        self.system_items.request();
+    }
+
+    pub(super) fn on_system_items(&mut self) {
+        self.system_scan_pending = false;
+        let insert_at = self.pending_system_insert_at.take();
+        let Some(items) = self.system_items.drain().into_iter().last() else {
+            return;
+        };
+        if items.is_empty() {
+            self.set_error("未找到可添加的系统项".to_string());
+            return;
+        }
+        let Some(at) = cursor_position() else {
+            return;
+        };
+        let Some(index) = pick_system_item(self.hwnd, &items, at) else {
+            return;
+        };
+        let item = &items[index];
+        if self.config.items.iter().any(|existing| {
+            existing
+                .target_path
+                .eq_ignore_ascii_case(&item.parsing_name)
+        }) {
+            self.set_error(format!("「{}」已经在 Dock 中", item.display_name));
+            return;
+        }
+        let entry =
+            ResolvedEntry::system_item(item.display_name.clone(), item.parsing_name.clone());
+        self.add_resolved(insert_at, vec![entry]);
+    }
+
+    /// Sends dropped paths to the Recycle Bin instead of pinning them.
+    pub(super) fn recycle_dropped_paths(&mut self, paths: Vec<String>) {
+        self.recycle.request(RecycleJob::Delete(paths));
+    }
+
+    /// Empties the bin; the shell shows its own confirmation on the worker.
+    pub(super) fn empty_recycle_bin(&mut self) {
+        self.recycle.request(RecycleJob::Empty);
+    }
+
+    pub(super) fn on_recycle_result(&mut self) {
+        for report in self.recycle.drain() {
+            if let Some(error) = &report.error {
+                self.set_error(error.clone());
+            }
+            let force = matches!(
+                report.action,
+                RecycleAction::Deleted | RecycleAction::Emptied
+            ) && report.error.is_none();
+            self.apply_recycle_state(report.state, force);
+        }
+    }
+
+    /// Id of the pinned Recycle Bin entry, when present.
+    pub(super) fn recycle_bin_item_id(&self) -> Option<u32> {
+        self.config
+            .items
+            .iter()
+            .find(|item| is_recycle_bin_target(&item.target_path))
+            .map(|item| item.id)
+    }
+
+    /// Periodic poll so deletes/empties performed outside the Dock still refresh
+    /// the pinned bin icon and tooltip.
+    pub(super) fn poll_recycle_bin(&mut self) {
+        if self.recycle_bin_item_id().is_some() {
+            self.recycle.request(RecycleJob::Query);
+        }
+    }
+
+    fn apply_recycle_state(&mut self, state: Option<RecycleBinState>, force: bool) {
+        let Some(state) = state else {
+            return;
+        };
+        let changed = self.state.recycle_bin_count != Some(state.item_count);
+        self.state.recycle_bin_count = Some(state.item_count);
+        if (changed || force)
+            && let Some(id) = self.recycle_bin_item_id()
+        {
+            self.request_icons_by_ids_forced(&[id]);
+            self.animate_background();
+        }
+    }
+
+    /// Keeps the recycle poll timer alive only while a bin entry is pinned.
+    pub(super) fn sync_recycle_poll_timer(&mut self) {
+        let wanted = self.recycle_bin_item_id().is_some();
+        if wanted == self.recycle_poll_timer {
+            return;
+        }
+        if wanted {
+            let created =
+                unsafe { SetTimer(Some(self.hwnd), TIMER_RECYCLE_POLL, RECYCLE_POLL_MS, None) };
+            self.recycle_poll_timer = created != 0;
+        } else {
+            self.kill_timer(TIMER_RECYCLE_POLL);
+            self.recycle_poll_timer = false;
+            self.state.recycle_bin_count = None;
+        }
     }
 
     pub(super) fn add_start_widget(&mut self, at: Option<usize>) {
@@ -162,6 +327,7 @@ impl DockApp {
             let id = self.config.allocate_id();
             item.id = id;
             if item.launch_type != LaunchType::PackagedApp
+                && item.launch_type != LaunchType::ShellItem
                 && !is_remote_path(&item.target_path)
                 && !Path::new(&item.target_path).exists()
             {
@@ -372,6 +538,7 @@ impl DockApp {
     }
 
     pub(super) fn mark_dirty(&mut self) {
+        self.sync_recycle_poll_timer();
         if !self.persist {
             return;
         }
@@ -409,35 +576,7 @@ impl DockApp {
     pub(super) fn reload_config(&mut self) -> bool {
         match self.store.load() {
             Ok(outcome) => {
-                for warning in &outcome.warnings {
-                    tracing::warn!("{warning}");
-                }
-                self.read_only = outcome.read_only;
-                self.config = outcome.config;
-                self.state = DockState::default();
-                self.state.unresolved = compute_unresolved(&self.config);
-                self.motion.reset_items();
-                self.apply_motion_config();
-                self.icon_generation = self.icon_generation.wrapping_add(1);
-                self.icon_service.set_generation(self.icon_generation);
-                self.icons = IconMap::new();
-                self.close_menu_immediately();
-                self.sync_dock_font();
-                self.theme = resolve_theme(self.config.appearance.theme);
-                self.palette = palette_for(&self.config, self.theme);
-                self.manual_hidden = false;
-                self.hotkeys_suspended = false;
-                self.refresh_glass_state();
-                self.relayout_window(self.window_visible);
-                self.refresh_fullscreen_state();
-                self.sync_window_activatable();
-                self.apply_dock_layer_with_force(true);
-                self.sync_hotkeys(true);
-                self.sync_auto_hide_state();
-                self.sync_edge_poll_timer();
-                self.request_all_icons();
-                self.animate();
-                tracing::info!("configuration reloaded");
+                self.apply_loaded_outcome(outcome);
                 true
             }
             Err(error) => {
@@ -445,6 +584,43 @@ impl DockApp {
                 false
             }
         }
+    }
+
+    /// Rebuilds every runtime surface from a loaded configuration.
+    ///
+    /// Shared by reload and full import so an import never has to write the file
+    /// and read it back just to reuse this sequence.
+    pub(super) fn apply_loaded_outcome(&mut self, outcome: LoadOutcome) {
+        for warning in &outcome.warnings {
+            tracing::warn!("{warning}");
+        }
+        self.read_only = outcome.read_only;
+        self.config = outcome.config;
+        self.state = DockState::default();
+        self.state.unresolved = compute_unresolved(&self.config);
+        self.motion.reset_items();
+        self.apply_motion_config();
+        self.icon_generation = self.icon_generation.wrapping_add(1);
+        self.icon_service.set_generation(self.icon_generation);
+        self.icons = IconMap::new();
+        self.close_menu_immediately();
+        self.sync_dock_font();
+        self.theme = resolve_theme(self.config.appearance.theme);
+        self.palette = palette_for(&self.config, self.theme);
+        self.manual_hidden = false;
+        self.hotkeys_suspended = false;
+        self.refresh_glass_state();
+        self.relayout_window(self.window_visible);
+        self.refresh_fullscreen_state();
+        self.sync_window_activatable();
+        self.apply_dock_layer_with_force(true);
+        self.sync_hotkeys(true);
+        self.sync_auto_hide_state();
+        self.sync_edge_poll_timer();
+        self.request_all_icons();
+        self.sync_recycle_poll_timer();
+        self.animate();
+        tracing::info!("configuration reloaded");
     }
 
     pub(super) fn sync_dock_font(&mut self) {
