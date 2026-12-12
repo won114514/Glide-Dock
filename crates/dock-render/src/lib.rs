@@ -2,8 +2,10 @@
 
 #![warn(missing_docs)]
 
+mod blur;
 mod cache;
 mod frame;
+pub mod glass;
 pub mod glyphs;
 pub mod icons;
 mod menu;

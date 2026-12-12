@@ -7,6 +7,7 @@ use tiny_skia::{
     BlendMode, FillRule, FilterQuality, Mask, Pixmap, PixmapPaint, PremultipliedColorU8, Transform,
 };
 
+use crate::blur::{box_blur_horizontal, box_blur_vertical};
 use crate::painter;
 
 /// Parameters controlling the offscreen HostBackdrop acrylic synthesis.
@@ -238,49 +239,6 @@ fn apply_mask_premultiplied(pixmap: &mut Pixmap, mask: &Mask) {
         let b = ((u16::from(pixel.blue()) * a + 127) / 255).min(a) as u8;
         *pixel = PremultipliedColorU8::from_rgba(r, g, b, alpha)
             .unwrap_or(PremultipliedColorU8::TRANSPARENT);
-    }
-}
-
-fn box_blur_horizontal(src: &[u8], dst: &mut [u8], width: usize, height: usize, radius: usize) {
-    if width == 0 || height == 0 || radius == 0 {
-        dst.copy_from_slice(src);
-        return;
-    }
-    let diameter = (2 * radius + 1) as u32;
-    for y in 0..height {
-        let row = y * width;
-        let first = u32::from(src[row]);
-        let mut sum = first * (radius as u32 + 1);
-        for offset in 1..=radius {
-            sum += u32::from(src[row + offset.min(width - 1)]);
-        }
-        for x in 0..width {
-            dst[row + x] = (sum / diameter).min(255) as u8;
-            let incoming = src[row + (x + radius + 1).min(width - 1)];
-            let outgoing = src[row + x.saturating_sub(radius)];
-            sum = sum + u32::from(incoming) - u32::from(outgoing);
-        }
-    }
-}
-
-fn box_blur_vertical(src: &[u8], dst: &mut [u8], width: usize, height: usize, radius: usize) {
-    if width == 0 || height == 0 || radius == 0 {
-        dst.copy_from_slice(src);
-        return;
-    }
-    let diameter = (2 * radius + 1) as u32;
-    for x in 0..width {
-        let first = u32::from(src[x]);
-        let mut sum = first * (radius as u32 + 1);
-        for offset in 1..=radius {
-            sum += u32::from(src[offset.min(height - 1) * width + x]);
-        }
-        for y in 0..height {
-            dst[y * width + x] = (sum / diameter).min(255) as u8;
-            let incoming = src[(y + radius + 1).min(height - 1) * width + x];
-            let outgoing = src[y.saturating_sub(radius) * width + x];
-            sum = sum + u32::from(incoming) - u32::from(outgoing);
-        }
     }
 }
 
