@@ -150,7 +150,7 @@ pub fn ease_in_out_cubic(t: f32) -> f32 {
 /// the segment instead of extrapolating into the next one.
 #[must_use]
 pub fn lerp_clamped(a: f32, b: f32, t: f32) -> f32 {
-    crate::geometry::lerp(a, b, crate::geometry::clamp01(t))
+    crate::geometry::lerp_unclamped(a, b, crate::geometry::clamp01(t))
 }
 
 #[cfg(test)]
@@ -211,7 +211,7 @@ mod tests {
         assert!((lerp_clamped(0.0, 10.0, 2.0) - 10.0).abs() < f32::EPSILON);
         assert!(lerp_clamped(0.0, 10.0, -1.0).abs() < f32::EPSILON);
         assert!(
-            (crate::geometry::lerp(0.0, 10.0, 2.0) - 20.0).abs() < f32::EPSILON,
+            (crate::geometry::lerp_unclamped(0.0, 10.0, 2.0) - 20.0).abs() < f32::EPSILON,
             "the geometry helper extrapolates on purpose"
         );
     }

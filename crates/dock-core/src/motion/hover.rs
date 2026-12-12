@@ -4,7 +4,7 @@
 //! The engine owns the springs; this module only computes targets and pure
 //! envelopes so every preset can be tested without a window.
 
-use crate::geometry::{Point, clamp01, lerp, smoothstep};
+use crate::geometry::{Point, clamp01, lerp_unclamped, smoothstep};
 use crate::layout::{DockGeometry, Metrics};
 use crate::motion::tuning::{ease_in_out_cubic, ease_out_cubic};
 
@@ -56,7 +56,7 @@ impl TimedEnvelope {
             return self.target;
         }
         let t = ((now - self.started) / self.duration).clamp(0.0, 1.0);
-        lerp(self.from, self.target, ease_out_cubic(t))
+        lerp_unclamped(self.from, self.target, ease_out_cubic(t))
     }
 
     /// Whether frames are still required.

@@ -22,10 +22,13 @@ impl Point {
         Self { x, y }
     }
 
-    /// Linear interpolation between two points.
+    /// Linear interpolation between two points; `t` outside `0..=1` extrapolates.
     #[must_use]
     pub fn lerp(self, other: Self, t: f32) -> Self {
-        Self::new(lerp(self.x, other.x, t), lerp(self.y, other.y, t))
+        Self::new(
+            lerp_unclamped(self.x, other.x, t),
+            lerp_unclamped(self.y, other.y, t),
+        )
     }
 
     /// Euclidian distance.
@@ -237,12 +240,12 @@ pub fn clamp01(t: f32) -> f32 {
     t.clamp(0.0, 1.0)
 }
 
-/// Linear interpolation; `t` is passed through unclamped so extrapolation works.
+/// Linear interpolation that extrapolates: `t` outside `0..=1` keeps going.
 ///
 /// Motion timelines that must not overshoot their endpoints use
 /// [`crate::motion::tuning::lerp_clamped`] instead.
 #[must_use]
-pub fn lerp(a: f32, b: f32, t: f32) -> f32 {
+pub fn lerp_unclamped(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t
 }
 
