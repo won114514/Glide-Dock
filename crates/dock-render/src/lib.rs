@@ -766,7 +766,8 @@ mod tests {
         });
         assert!(zero_opacity_frame.interactive_dock_backdrop.is_some());
 
-        // LiquidGlass: emits sculpted sheen + gradient specular rim on both native and fallback paths.
+        // LiquidGlass: emits sculpted sheen + an angular specular rim bitmap on both
+        // native and fallback paths.
         config.appearance.background_style = dock_core::BackgroundStyle::LiquidGlass;
         config.appearance.opacity = 0.78;
         let liquid_native = renderer.prepare_frame(&DockScene {
@@ -796,7 +797,7 @@ mod tests {
             liquid_native
                 .commands
                 .iter()
-                .any(|cmd| matches!(cmd, DrawCommand::StrokeVerticalGradient { .. }))
+                .any(|cmd| matches!(cmd, DrawCommand::Bitmap { .. }))
         );
         assert!(
             !liquid_native
@@ -831,7 +832,7 @@ mod tests {
             liquid_fallback
                 .commands
                 .iter()
-                .any(|cmd| matches!(cmd, DrawCommand::StrokeVerticalGradient { .. }))
+                .any(|cmd| matches!(cmd, DrawCommand::Bitmap { .. }))
         );
         let liquid_pixmap = renderer
             .render_frame(&liquid_native)
@@ -843,6 +844,21 @@ mod tests {
             )
             .expect("rim top");
         assert!(rim_top.alpha() > 40);
+        // The rim is lit by direction, not by height: at the same vertical position
+        // the lit side must outshine the opposite side, which a vertical gradient
+        // could never do.
+        let mid_y = layout.dock.center().y.round() as u32;
+        let left_rim = liquid_pixmap
+            .pixel(layout.dock.left().round() as u32 + 1, mid_y)
+            .expect("left rim");
+        let right_rim = liquid_pixmap
+            .pixel(layout.dock.right().round() as u32 - 2, mid_y)
+            .expect("right rim");
+        assert_ne!(
+            left_rim.alpha(),
+            right_rim.alpha(),
+            "specular rim must vary with direction"
+        );
 
         // Zero opacity on LiquidGlass suppresses specular overlays while keeping interactive hit zone.
         config.appearance.opacity = 0.0;

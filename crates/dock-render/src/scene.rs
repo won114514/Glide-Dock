@@ -95,6 +95,7 @@ pub(crate) fn prepare_dock_frame(
         if configured_style == BackgroundStyle::LiquidGlass {
             draw_liquid_glass_overlays(
                 &mut frame,
+                caches,
                 dock,
                 radius,
                 scene.palette.theme,
@@ -113,6 +114,7 @@ pub(crate) fn prepare_dock_frame(
         if effective_style == BackgroundStyle::LiquidGlass {
             draw_liquid_glass_overlays(
                 &mut frame,
+                caches,
                 dock,
                 radius,
                 scene.palette.theme,
@@ -135,6 +137,7 @@ pub(crate) fn prepare_dock_frame(
 
 fn draw_liquid_glass_overlays(
     frame: &mut DockFrame,
+    caches: &mut RenderCaches,
     dock: Rect,
     radius: f32,
     theme: ResolvedTheme,
@@ -165,41 +168,39 @@ fn draw_liquid_glass_overlays(
     };
     frame.fill_rounded_vertical_gradient(dock, radius, sheen_stops);
 
-    // Subtle edge definition under bright light-theme highlights so the glass
-    // boundary stays crisp over pale wallpapers without casting a heavy border.
-    if theme == ResolvedTheme::Light {
-        let hair_width = (1.0 * scale).clamp(1.0, 2.0);
-        frame.stroke_rounded(
-            dock.inset(hair_width * 0.5),
-            (radius - hair_width * 0.5).max(0.0),
-            hair_width,
-            scale_alpha(ThemeColor::rgba(15, 23, 42, 24)),
+    // Angular specular rim derived from the bezel normal, replacing the vertical
+    // gradient stroke that lit the whole capsule uniformly. Cached by ceil'd size:
+    // magnification crosses pixel boundaries in steps, so this is not rebuilt every
+    // frame. The translate is rounded because the D2D backend picks nearest-neighbour
+    // for integer offsets and would otherwise resample the hairline.
+    let width = dock.width.ceil().max(1.0) as u32;
+    let height = dock.height.ceil().max(1.0) as u32;
+    let key = RasterKey::Glass {
+        width,
+        height,
+        radius: radius.to_bits(),
+        theme: theme as u8,
+        opacity: opacity.to_bits(),
+        scale: scale.to_bits(),
+    };
+    let overlay = caches.raster.get_or_render(key, || {
+        crate::glass::specular_overlay(
+            width,
+            height,
+            radius,
+            &crate::glass::GlassOptics::default(),
+            scale,
+            theme,
+            opacity,
+        )
+    });
+    if let Some(pixels) = overlay {
+        frame.bitmap(
+            pixels,
+            Transform::from_translate(dock.x.round(), dock.y.round()),
+            1.0,
         );
     }
-
-    // Specular refractive rim inset within the capsule so no highlight stroke
-    // spills outside the underlying DWM HostBackdrop clip.
-    let rim_width = (1.35 * scale).clamp(1.0, 2.8);
-    let rim_stops = match theme {
-        ResolvedTheme::Dark => [
-            GradientStop::new(0.0, scale_alpha(ThemeColor::rgba(255, 255, 255, 158))),
-            GradientStop::new(0.28, scale_alpha(ThemeColor::rgba(225, 236, 255, 48))),
-            GradientStop::new(0.72, scale_alpha(ThemeColor::rgba(190, 215, 255, 28))),
-            GradientStop::new(1.0, scale_alpha(ThemeColor::rgba(232, 242, 255, 86))),
-        ],
-        ResolvedTheme::Light => [
-            GradientStop::new(0.0, scale_alpha(ThemeColor::rgba(255, 255, 255, 232))),
-            GradientStop::new(0.28, scale_alpha(ThemeColor::rgba(255, 255, 255, 98))),
-            GradientStop::new(0.72, scale_alpha(ThemeColor::rgba(220, 232, 248, 72))),
-            GradientStop::new(1.0, scale_alpha(ThemeColor::rgba(255, 255, 255, 178))),
-        ],
-    };
-    frame.stroke_rounded_vertical_gradient(
-        dock.inset(rim_width * 0.5),
-        (radius - rim_width * 0.5).max(0.0),
-        rim_width,
-        rim_stops,
-    );
 }
 
 fn animated_icon_rect(base: Rect, animation: IconMotion) -> Rect {

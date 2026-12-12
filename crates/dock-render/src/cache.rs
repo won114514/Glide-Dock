@@ -170,6 +170,14 @@ pub(crate) enum RasterKey {
         path: String,
         unresolved: bool,
     },
+    Glass {
+        width: u32,
+        height: u32,
+        radius: u32,
+        theme: u8,
+        opacity: u32,
+        scale: u32,
+    },
 }
 
 pub(crate) struct RasterCache {

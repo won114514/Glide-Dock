@@ -1821,9 +1821,11 @@ mod tests {
             })
         );
         assert!(
-            liquid.frame.commands.iter().any(|cmd| {
-                matches!(cmd, dock_render::DrawCommand::StrokeVerticalGradient { .. })
-            })
+            liquid
+                .frame
+                .commands
+                .iter()
+                .any(|cmd| { matches!(cmd, dock_render::DrawCommand::Bitmap { .. }) })
         );
     }
 }
