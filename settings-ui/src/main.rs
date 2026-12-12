@@ -698,6 +698,23 @@ pub(crate) fn sync_ui_fonts_from_ids(zh_id: &str, en_id: &str) {
     });
 }
 
+/// Debug-only cross-process smoke: trigger the production settings callback so the command
+/// travels the real coalescing sender and `WM_COPYDATA` to a live dock, without synthetic
+/// input. The dock side is exercised end to end; the caller asserts its persisted config.
+#[cfg(debug_assertions)]
+fn run_ipc_smoke(state: &UiAppState) {
+    let Some(window) = state.settings.as_ref() else {
+        return;
+    };
+    window.set_background_style("crystal".into());
+    window.set_gpu_acceleration(true);
+    window.set_auto_hide(true);
+    window.invoke_settings_changed();
+    // The sender thread coalesces and transmits off-thread; give it time to flush before
+    // this process exits and kills it.
+    std::thread::sleep(std::time::Duration::from_millis(800));
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     #[cfg(any(debug_assertions, feature = "preview"))]
@@ -792,6 +809,11 @@ fn main() -> ExitCode {
             }
             state.settings = Some(window);
             state.sync_live_timer();
+            #[cfg(debug_assertions)]
+            if std::env::var_os("GLIDE_DOCK_UI_SMOKE").is_some() {
+                run_ipc_smoke(&state);
+                return ExitCode::SUCCESS;
+            }
         }
         UiLaunchMode::Update => {
             let theme_str = theme_id(boot.values.appearance.theme);
@@ -1627,6 +1649,171 @@ mod update_view_tests {
             position: pos,
             button: PointerEventButton::Left,
         });
+    }
+
+    #[test]
+    fn settings_panel_clicks_emit_the_expected_commands() {
+        use std::sync::mpsc;
+        use std::sync::{Arc, Mutex};
+
+        use dock_core::models::BackgroundStyle;
+        use dock_core::settings_ipc::{
+            HotkeyStatusView, SettingsCommand, SettingsDiagnosticsView, SettingsUpdateView,
+            SettingsValues, StartupChoice,
+        };
+        use dock_core::theme::ThemeMode;
+        use slint::platform::WindowEvent;
+        use slint::{PhysicalSize, Rgb8Pixel, SharedPixelBuffer};
+
+        use crate::fonts::FontCatalogLists;
+        use crate::settings_window::{SettingsWindowInit, create_settings_window};
+
+        ensure_test_platform();
+        let (tx, rx) = mpsc::channel();
+        let live = Arc::new(Mutex::new(SettingsValues::default()));
+        let initial = SettingsValues::default();
+        let lists = Arc::new(FontCatalogLists::from_catalog(&[]));
+        let update_view = SettingsUpdateView::default();
+        let diagnostics = SettingsDiagnosticsView::default();
+        let hotkeys = HotkeyStatusView::default();
+        let init = SettingsWindowInit {
+            dock_hwnd: 0,
+            commands: &tx,
+            latest_values: &live,
+            initial: &initial,
+            app_version: env!("CARGO_PKG_VERSION"),
+            startup_enabled: false,
+            startup_mode: StartupChoice::Task,
+            font_family: "system",
+            font_catalog: &[],
+            font_lists: &lists,
+            system_dark: true,
+            update_view: &update_view,
+            diagnostics_view: &diagnostics,
+            toggle_hotkey_status: &hotkeys,
+        };
+        let window = create_settings_window(&init).expect("settings window should initialize");
+        let msw = LAST_TEST_WINDOW
+            .with(|slot| slot.borrow().clone())
+            .expect("software window adapter should be captured");
+        window.set_available_width(1920.0);
+        window.set_available_height(1080.0);
+        window.set_subpage("".into());
+        msw.window()
+            .dispatch_event(WindowEvent::ScaleFactorChanged { scale_factor: 1.0 });
+        msw.set_size(PhysicalSize::new(980, 720));
+        window.show().expect("show test window");
+        let mut buffer = SharedPixelBuffer::<Rgb8Pixel>::new(980, 720);
+        pump_software_window(&msw, &mut buffer);
+
+        let drain = || {
+            let mut sent = Vec::new();
+            while let Ok(command) = rx.try_recv() {
+                sent.push(command);
+            }
+            sent
+        };
+        // Page switches slide the content over 220ms; clicking mid-transition misses.
+        let click = |msw: &Rc<slint::platform::software_renderer::MinimalSoftwareWindow>,
+                     buffer: &mut SharedPixelBuffer<Rgb8Pixel>,
+                     x: f32,
+                     y: f32,
+                     settle_ms: u64| {
+            click_logical(msw, x, y);
+            pump_software_window(msw, buffer);
+            for _ in 0..(settle_ms / 30) {
+                std::thread::sleep(std::time::Duration::from_millis(30));
+                pump_software_window(msw, buffer);
+            }
+        };
+
+        // 常规: open the theme DockSelect and pick 深色.
+        click(&msw, &mut buffer, 824.0, 182.0, 0);
+        click(&msw, &mut buffer, 824.0, 284.0, 0);
+        let sent = drain();
+        assert!(
+            sent.iter().any(|command| matches!(
+                command,
+                SettingsCommand::Apply(values) if values.appearance.theme == ThemeMode::Dark
+            )),
+            "theme click must apply dark, got {sent:?}"
+        );
+
+        // 外观: pick 晶透玻璃 from the material DockSelect, then enable GPU acceleration.
+        click(&msw, &mut buffer, 100.0, 189.0, 360);
+        drain();
+        click(&msw, &mut buffer, 824.0, 294.0, 0);
+        click(&msw, &mut buffer, 824.0, 400.0, 0);
+        let sent = drain();
+        assert!(
+            sent.iter().any(|command| matches!(
+                command,
+                SettingsCommand::Apply(values)
+                    if values.appearance.background_style == BackgroundStyle::Crystal
+            )),
+            "material click must apply crystal, got {sent:?}"
+        );
+        click(&msw, &mut buffer, 910.0, 433.0, 0);
+        let sent = drain();
+        assert!(
+            sent.iter().any(|command| matches!(
+                command,
+                SettingsCommand::Apply(values) if values.appearance.gpu_acceleration
+            )),
+            "GPU switch must apply gpu_acceleration, got {sent:?}"
+        );
+
+        // 行为: auto-hide.
+        click(&msw, &mut buffer, 100.0, 236.0, 360);
+        drain();
+        click(&msw, &mut buffer, 910.0, 233.0, 0);
+        let sent = drain();
+        assert!(
+            sent.iter().any(|command| matches!(
+                command,
+                SettingsCommand::Apply(values) if values.behavior.auto_hide
+            )),
+            "auto-hide switch must apply auto_hide, got {sent:?}"
+        );
+
+        // 动画: the master motion switch turns animation off.
+        click(&msw, &mut buffer, 100.0, 282.0, 360);
+        drain();
+        click(&msw, &mut buffer, 910.0, 178.0, 0);
+        let sent = drain();
+        assert!(
+            sent.iter().any(|command| matches!(
+                command,
+                SettingsCommand::Apply(values) if !values.motion.enabled
+            )),
+            "motion switch must disable animation, got {sent:?}"
+        );
+
+        // 常规: 恢复默认 asks the dock to reset the four editable sections.
+        click(&msw, &mut buffer, 100.0, 144.0, 360);
+        drain();
+        click(&msw, &mut buffer, 503.0, 673.0, 0);
+        let sent = drain();
+        assert!(
+            sent.iter()
+                .any(|command| matches!(command, SettingsCommand::Reset)),
+            "reset button must send Reset, got {sent:?}"
+        );
+
+        // 常规: the startup switch requests a Task Scheduler registration. Kept last
+        // because enabling it grows the 启动 card and pushes the 配置 buttons out of view.
+        click(&msw, &mut buffer, 910.0, 561.0, 0);
+        let sent = drain();
+        assert!(
+            sent.iter().any(|command| matches!(
+                command,
+                SettingsCommand::SetStartup {
+                    enabled: true,
+                    mode: StartupChoice::Task
+                }
+            )),
+            "startup switch must request task registration, got {sent:?}"
+        );
     }
 
     #[test]
