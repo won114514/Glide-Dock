@@ -196,8 +196,7 @@ flowchart LR
         CPU["CPU 路径 (默认)\ntiny-skia 光栅化复用 Canvas\n→ LayeredSurface::present()\n(UpdateLayeredWindow)"]
         GPU["GPU 路径 (可选)\nD3D11 + Direct2D (D2dPainter)\n→ DXGI Flip-Sequential SwapChain\n→ DirectComposition Visual"]
         Mask["InputMask 增量扫描行差分\n→ UpdateLayeredWindowIndirect\n写入 alpha=1 命中区 / alpha=0 穿透区"]
-        Glass["GlassBackdrop (底层独立 HWND)\nWUC HostBackdropBrush + D2D1GaussianBlur + Saturation\nfrosted(18·DPI) / crystal(6·DPI)，其余走无边框半透或纯透明热区"]
-        Refract["liquid_glass 折射路径\nScreenCapture 逐帧抓屏 + WDA_EXCLUDEFROMCAPTURE 排除自身\ndock_render::glass 纯 Rust 折射（CPU/GPU 共用）\n→ DrawCommand::Bitmap 入主 Dock 帧"]
+        Glass["GlassBackdrop (底层独立 HWND)\nWUC HostBackdropBrush + D2D1GaussianBlur + Saturation\nfrosted(18·DPI) / liquid_glass(4·DPI+高光折射层) / crystal(6·DPI)，其余走无边框半透或纯透明热区"]
     end
 
     Cmds --> Gate
@@ -208,16 +207,7 @@ flowchart LR
     GPU -.->|"初始化 / Present / 附着 / WM_PAINT 设备丢失失败\n置 gpu_blocked = true 并立即 CPU 重绘"| CPU
     Glass -.->|"Z 序紧贴主 Dock 下方"| GPU
     Glass -.->|"Z 序紧贴主 Dock 下方"| CPU
-    Refract -->|"折射结果作为 Bitmap 命令"| Prepare
-    Refract -.->|"启用时隐藏 GlassBackdrop，失败时恢复"| Glass
 ```
-
-`liquid_glass` 不走 `HostBackdropBrush`：DWM 合成效果白名单拒绝位移类效果（Win2D 标记 `[NoComposition]`），
-无法在合成链路里做逐像素 UV 位移。改为自捕获屏幕后在 `dock_render::glass` 以纯 Rust 折射，
-结果作为 `Bitmap` 命令进入主 Dock 帧，因此 CPU/GPU 两条呈现路径与单向回退完全不变。
-角度镜面高光由同一份缓存 overlay 提供，既叠加在折射图上，也用于 `HostBackdropBrush` 与所有降级路径。
-捕获区域固定为整个 Dock 窗口加模糊 padding（不随放大动画移动），逐帧执行以保证零背景延迟；
-隐藏 / 自动隐藏 / 切材质即停止。开销与空闲门槛例外见 `ANIMATION.md` §7.4。
 
 ### GPU/CPU 回退与两阶段空闲回收状态机
 

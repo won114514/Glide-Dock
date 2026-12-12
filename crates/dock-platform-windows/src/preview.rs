@@ -39,7 +39,6 @@ use windows::core::{BOOL, PCWSTR};
 
 use dock_core::models::BackgroundStyle;
 
-use crate::capture::{DecodedImage, capture_screen_region};
 use crate::com::ComGuard;
 use crate::error::{PlatformError, Result};
 use crate::glass::{GlassBackdrop, GlassSpec};
@@ -53,6 +52,17 @@ const DOCK_PREVIEW_CLASS: &str = "Glide-Dock.PreviewDock";
 const MENU_PREVIEW_CLASS: &str = "Glide-Dock.PreviewMenu";
 
 static CLASSES_REGISTERED: OnceLock<std::result::Result<isize, String>> = OnceLock::new();
+
+/// Raw RGBA pixel buffer (`width * height * 4` bytes, top-down).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodedImage {
+    /// Image width in pixels.
+    pub width: u32,
+    /// Image height in pixels.
+    pub height: u32,
+    /// Top-down RGBA bytes (`[r, g, b, a]`).
+    pub rgba: Vec<u8>,
+}
 
 /// Discovered desktop/Start Menu/Taskbar shortcut candidate.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -878,6 +888,112 @@ impl Drop for BackdropPaintState {
             }
         }
     }
+}
+
+fn capture_screen_region(x: i32, y: i32, width: u32, height: u32) -> Result<DecodedImage> {
+    let screen_dc = unsafe { GetDC(None) };
+    if screen_dc.is_invalid() {
+        return Err(PlatformError::Win32(
+            "GetDC(None) failed during screen capture".to_string(),
+        ));
+    }
+    let result = capture_from_dc(screen_dc, x, y, width, height);
+    unsafe {
+        let _ = ReleaseDC(None, screen_dc);
+    }
+    result
+}
+
+fn capture_from_dc(
+    source_dc: HDC,
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+) -> Result<DecodedImage> {
+    let mem_dc = unsafe { CreateCompatibleDC(Some(source_dc)) };
+    if mem_dc.is_invalid() {
+        return Err(PlatformError::Win32(
+            "CreateCompatibleDC failed during screen capture".to_string(),
+        ));
+    }
+    let byte_len = (width as usize) * (height as usize) * 4;
+    let info = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: width as i32,
+            biHeight: -(height as i32),
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            biSizeImage: byte_len as u32,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut bits: *mut c_void = ptr::null_mut();
+    let bitmap =
+        unsafe { CreateDIBSection(Some(mem_dc), &info, DIB_RGB_COLORS, &mut bits, None, 0) };
+    let Ok(bitmap) = bitmap else {
+        unsafe {
+            let _ = DeleteDC(mem_dc);
+        }
+        return Err(PlatformError::Win32(
+            "CreateDIBSection failed during screen capture".to_string(),
+        ));
+    };
+    if bits.is_null() {
+        unsafe {
+            let _ = DeleteObject(HGDIOBJ(bitmap.0));
+            let _ = DeleteDC(mem_dc);
+        }
+        return Err(PlatformError::Win32(
+            "capture DIBSection returned null bits".to_string(),
+        ));
+    }
+
+    let previous = unsafe { SelectObject(mem_dc, HGDIOBJ(bitmap.0)) };
+    let blt = unsafe {
+        BitBlt(
+            mem_dc,
+            0,
+            0,
+            width as i32,
+            height as i32,
+            Some(source_dc),
+            x,
+            y,
+            SRCCOPY,
+        )
+    };
+    let mut rgba = Vec::new();
+    if blt.is_ok() {
+        let src = unsafe { std::slice::from_raw_parts(bits.cast::<u8>(), byte_len) };
+        rgba = vec![0u8; byte_len];
+        let (dst_chunks, _) = rgba.as_chunks_mut::<4>();
+        let (src_chunks, _) = src.as_chunks::<4>();
+        for (dst_px, src_px) in dst_chunks.iter_mut().zip(src_chunks.iter()) {
+            dst_px[0] = src_px[2];
+            dst_px[1] = src_px[1];
+            dst_px[2] = src_px[0];
+            dst_px[3] = 255;
+        }
+    }
+
+    unsafe {
+        if !previous.is_invalid() {
+            let _ = SelectObject(mem_dc, previous);
+        }
+        let _ = DeleteObject(HGDIOBJ(bitmap.0));
+        let _ = DeleteDC(mem_dc);
+    }
+
+    blt.map_err(|error| PlatformError::win32(&error))?;
+    Ok(DecodedImage {
+        width,
+        height,
+        rgba,
+    })
 }
 
 fn decode_shell_image(path: &Path, max_dim: u32) -> Option<DecodedImage> {

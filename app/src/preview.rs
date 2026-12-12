@@ -703,24 +703,10 @@ impl PreviewStageHost {
         sample: DockSample<'_>,
         menu_kind: Option<MenuKind>,
     ) -> Result<(Pixmap, FrostedDockPlacement), Box<dyn std::error::Error>> {
-        let style = config.appearance.background_style;
-        let backdrop = self.wallpaper_for(width, height, theme);
-        let mut prepared = prepare_dock_sample(renderer, config, icons, theme, sample)
+        let prepared = prepare_dock_sample(renderer, config, icons, theme, sample)
             .ok_or("failed to prepare dock frame")?;
         let placement =
             placement_for_dock_base(width, height, bottom_margin, prepared.geometry.dock_base);
-        if style.uses_refractive_backdrop() {
-            // The wallpaper stands in for the screen grab, so the reference frame
-            // carries the same refraction the live dock produces.
-            renderer.set_backdrop(Some(dock_render::RefractiveBackdrop {
-                pixels: std::sync::Arc::new(backdrop.clone()),
-                dock: placement.dock_rect,
-            }));
-            prepared = prepare_dock_sample(renderer, config, icons, theme, sample)
-                .ok_or("failed to prepare refractive dock frame")?;
-        } else {
-            renderer.set_backdrop(None);
-        }
 
         let prepared_menu = menu_kind.and_then(|kind| {
             build_menu_overlay(
@@ -728,21 +714,21 @@ impl PreviewStageHost {
             )
         });
 
+        let backdrop = self.wallpaper_for(width, height, theme);
+
+        let style = config.appearance.background_style;
         if let Some(live) = &mut self.live {
-            let glass =
-                (style.uses_native_backdrop() && !style.uses_refractive_backdrop()).then(|| {
-                    StageGlassSpec {
-                        x: placement.dock_rect.x.round() as i32,
-                        y: placement.dock_rect.y.round() as i32,
-                        width: placement.dock_rect.width.round().max(1.0) as u32,
-                        height: placement.dock_rect.height.round().max(1.0) as u32,
-                        radius: prepared.geometry.radius,
-                        style,
-                        dark: theme == ResolvedTheme::Dark,
-                        opacity: config.appearance.opacity,
-                        scale: PREVIEW_SCALE,
-                    }
-                });
+            let glass = style.uses_native_backdrop().then(|| StageGlassSpec {
+                x: placement.dock_rect.x.round() as i32,
+                y: placement.dock_rect.y.round() as i32,
+                width: placement.dock_rect.width.round().max(1.0) as u32,
+                height: placement.dock_rect.height.round().max(1.0) as u32,
+                radius: prepared.geometry.radius,
+                style,
+                dark: theme == ResolvedTheme::Dark,
+                opacity: config.appearance.opacity,
+                scale: PREVIEW_SCALE,
+            });
             let menu_overlay = prepared_menu.as_ref().map(|menu| StageMenuOverlay {
                 x: menu.origin_x,
                 y: menu.origin_y,
@@ -815,27 +801,26 @@ impl PreviewStageHost {
             .render_frame_reusing(&prepared.frame)
             .ok_or("failed to render offscreen dock frame")?
             .clone();
-        let (mut desktop, placement) =
-            if style.uses_native_backdrop() && !style.uses_refractive_backdrop() {
-                compose_frosted_dock_over(
-                    backdrop,
-                    bottom_margin,
-                    theme,
-                    style,
-                    config.appearance.opacity,
-                    PREVIEW_SCALE,
-                    prepared.geometry.dock_base,
-                    prepared.geometry.radius,
-                    &dock_pixmap,
-                )
-            } else {
-                compose_fallback_dock_over(
-                    backdrop,
-                    bottom_margin,
-                    prepared.geometry.dock_base,
-                    &dock_pixmap,
-                )
-            };
+        let (mut desktop, placement) = if style.uses_native_backdrop() {
+            compose_frosted_dock_over(
+                backdrop,
+                bottom_margin,
+                theme,
+                style,
+                config.appearance.opacity,
+                PREVIEW_SCALE,
+                prepared.geometry.dock_base,
+                prepared.geometry.radius,
+                &dock_pixmap,
+            )
+        } else {
+            compose_fallback_dock_over(
+                backdrop,
+                bottom_margin,
+                prepared.geometry.dock_base,
+                &dock_pixmap,
+            )
+        };
         if let Some(menu) = prepared_menu {
             dock_render::preview::overlay(
                 &mut desktop,
@@ -967,7 +952,6 @@ enum MotionSample {
     Launch(f32),
 }
 
-#[derive(Clone, Copy)]
 struct DockSample<'a> {
     hover_index: Option<usize>,
     cursor_offset: Point,
@@ -1837,11 +1821,9 @@ mod tests {
             })
         );
         assert!(
-            liquid
-                .frame
-                .commands
-                .iter()
-                .any(|cmd| { matches!(cmd, dock_render::DrawCommand::Bitmap { .. }) })
+            liquid.frame.commands.iter().any(|cmd| {
+                matches!(cmd, dock_render::DrawCommand::StrokeVerticalGradient { .. })
+            })
         );
     }
 }

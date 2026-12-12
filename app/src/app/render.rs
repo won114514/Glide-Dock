@@ -8,12 +8,12 @@ use dock_core::layout::{DockGeometry, FrameLayout, Metrics, drag_preview_slot_ce
 use dock_core::models::{DockItem, ItemKind, LaunchType};
 use dock_core::theme::ResolvedTheme;
 use dock_platform_windows::{
-    DisplayAffinity, DockZPlacement, GlassBackdrop, GlassSpec, MonitorMetrics, ScreenCapture,
-    cursor_position, foreground_window, is_remote_path, metrics_for_window, move_dock_and_glass,
-    paths_match, place_dock, release_mouse, restore_foreground_window, set_bounds,
-    set_window_visible, trim_working_set, virtual_screen_bounds, visible_window_paths,
+    DockZPlacement, GlassBackdrop, GlassSpec, MonitorMetrics, cursor_position, foreground_window,
+    is_remote_path, metrics_for_window, move_dock_and_glass, paths_match, place_dock,
+    release_mouse, restore_foreground_window, set_bounds, set_window_visible, trim_working_set,
+    visible_window_paths,
 };
-use dock_render::{DockFrame, DockScene, DragVisual, RefractiveBackdrop};
+use dock_render::{DockFrame, DockScene, DragVisual};
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::UI::WindowsAndMessaging::{KillTimer, SetTimer};
 
@@ -212,12 +212,6 @@ impl DockApp {
                 .appearance
                 .background_style
                 .uses_native_backdrop()
-            || (self
-                .config
-                .appearance
-                .background_style
-                .uses_refractive_backdrop()
-                && !self.refractive_failed)
         {
             return;
         }
@@ -262,147 +256,23 @@ impl DockApp {
     }
 
     pub(super) fn refresh_glass_state(&mut self) {
-        let style = self.config.appearance.background_style;
-        let refractive = style.uses_refractive_backdrop() && !self.refractive_failed;
-        self.sync_display_affinity();
-        if !style.uses_native_backdrop() || refractive {
+        if !self
+            .config
+            .appearance
+            .background_style
+            .uses_native_backdrop()
+        {
             if let Some(glass) = &self.glass {
                 glass.set_visible(false);
             }
             self.native_glass = false;
             self.glass_failed = false;
-            if !refractive {
-                self.renderer.set_backdrop(None);
-            }
             return;
         }
-        // Native path, including LiquidGlass after refraction became unavailable.
         self.glass_failed = false;
-        self.renderer.set_backdrop(None);
         if self.window_visible {
             self.ensure_native_glass();
         }
-    }
-
-    /// Whether the dock is currently refracting a self-captured backdrop.
-    pub(super) fn refractive_active(&self) -> bool {
-        self.config
-            .appearance
-            .background_style
-            .uses_refractive_backdrop()
-            && !self.refractive_failed
-            && self.window_visible
-            && !self.dock_hidden
-    }
-
-    /// Excludes the dock from capture so it never grabs its own output.
-    ///
-    /// The OS refuses below Windows 10 2004; that latches the material back to the
-    /// composition path for the rest of the run rather than retrying every frame.
-    fn sync_display_affinity(&mut self) {
-        let want = self
-            .config
-            .appearance
-            .background_style
-            .uses_refractive_backdrop()
-            && !self.refractive_failed;
-        if want {
-            if self.affinity.is_none() {
-                if !DisplayAffinity::exclude(self.hwnd) {
-                    self.refractive_failed = true;
-                    self.renderer.set_backdrop(None);
-                    return;
-                }
-                self.affinity = Some(DisplayAffinity::new(self.hwnd, true));
-                if self.native_glass {
-                    if let Some(glass) = &self.glass {
-                        glass.set_visible(false);
-                    }
-                    self.native_glass = false;
-                }
-            }
-        } else if let Some(mut affinity) = self.affinity.take() {
-            affinity.restore();
-        }
-    }
-
-    fn fail_refraction(&mut self, reason: &str) {
-        tracing::warn!(
-            reason,
-            "refractive glass unavailable; using HostBackdropBrush"
-        );
-        self.refractive_failed = true;
-        self.capture = None;
-        self.renderer.set_backdrop(None);
-        if let Some(mut affinity) = self.affinity.take() {
-            affinity.restore();
-        }
-        self.refresh_glass_state();
-    }
-
-    /// Grabs the pixels behind the dock and hands them to the renderer.
-    ///
-    /// The region is the whole dock window plus blur padding, clamped to the virtual
-    /// screen. It does not follow the magnified capsule: that rect animates every
-    /// frame, and re-grabbing a moving region would defeat the backdrop memo.
-    fn capture_backdrop(&mut self, layout: &FrameLayout) {
-        // Must precede the grab regardless of init order, or the dock captures
-        // itself and feeds its own output back in.
-        self.sync_display_affinity();
-        if !self.refractive_active() {
-            self.renderer.set_backdrop(None);
-            return;
-        }
-        let pad = (4.0 * self.metrics.scale).round() as i32 * 2 + 4;
-        let slide_y = self.current_slide_offset_px();
-        let window = self.geometry.window;
-        let raw_x = self.window_origin.0 - pad;
-        let raw_y = self.window_origin.1 + slide_y - pad;
-        let raw_w = window.width.ceil() as i32 + pad * 2;
-        let raw_h = window.height.ceil() as i32 + pad * 2;
-        let (vx, vy, vw, vh) = virtual_screen_bounds();
-        let x0 = raw_x.max(vx);
-        let y0 = raw_y.max(vy);
-        let width = ((raw_x + raw_w).min(vx + vw) - x0).max(1) as u32;
-        let height = ((raw_y + raw_h).min(vy + vh) - y0).max(1) as u32;
-
-        if self.capture.is_none() {
-            match ScreenCapture::new() {
-                Ok(capture) => self.capture = Some(capture),
-                Err(error) => {
-                    self.fail_refraction(&format!("capture init: {error}"));
-                    return;
-                }
-            }
-        }
-        let Some(capture) = self.capture.as_mut() else {
-            return;
-        };
-        let grabbed = match capture.grab(x0, y0, width, height) {
-            Ok(grabbed) => grabbed,
-            Err(error) => {
-                self.fail_refraction(&format!("screen grab: {error}"));
-                return;
-            }
-        };
-        let Some(size) = tiny_skia::IntSize::from_wh(width, height) else {
-            self.fail_refraction("capture size out of range");
-            return;
-        };
-        let Some(pixmap) = tiny_skia::Pixmap::from_vec(grabbed.rgba.to_vec(), size) else {
-            self.fail_refraction("capture buffer allocation");
-            return;
-        };
-        let dock = dock_core::Rect::new(
-            self.window_origin.0 as f32 + layout.dock.x - x0 as f32,
-            (self.window_origin.1 + slide_y) as f32 + layout.dock.y - y0 as f32,
-            layout.dock.width,
-            layout.dock.height,
-        );
-        self.renderer.set_backdrop(Some(RefractiveBackdrop {
-            pixels: std::sync::Arc::new(pixmap),
-            dock,
-        }));
     }
 
     fn update_motion_layout(&mut self, dt: f32) -> (MotionSnapshot, FrameLayout) {
@@ -445,7 +315,6 @@ impl DockApp {
     }
 
     fn prepare_frame(&mut self, snapshot: &MotionSnapshot, layout: &FrameLayout) -> DockFrame {
-        self.capture_backdrop(layout);
         let drag = self.drag_visual();
         let scene = DockScene {
             config: &self.config,
@@ -569,8 +438,7 @@ impl DockApp {
             || error_moving
             || reveal_changed
             || self.state.tooltip.index != prev_tooltip
-            || self.error_message.is_some() != prev_error
-            || self.refractive_active();
+            || self.error_message.is_some() != prev_error;
         let submission = if !self.window_visible {
             self.dock_dirty = false;
             Submission::Presented
@@ -586,7 +454,7 @@ impl DockApp {
         if let Some(stats) = &mut self.frame_stats {
             stats.record(submission);
         }
-        if animating || submission == Submission::Busy || self.refractive_active() {
+        if animating || submission == Submission::Busy {
             self.frames.continue_frames();
         } else {
             self.stop_frames();

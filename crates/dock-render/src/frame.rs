@@ -183,6 +183,21 @@ impl DockFrame {
         });
     }
 
+    pub(crate) fn stroke_rounded_vertical_gradient(
+        &mut self,
+        rect: Rect,
+        radius: f32,
+        width: f32,
+        stops: [GradientStop; 4],
+    ) {
+        self.commands.push(DrawCommand::StrokeVerticalGradient {
+            rect,
+            radius,
+            width,
+            stops,
+        });
+    }
+
     pub(crate) fn line(&mut self, from: (f32, f32), to: (f32, f32), width: f32, color: Color) {
         self.commands.push(DrawCommand::Line {
             from,

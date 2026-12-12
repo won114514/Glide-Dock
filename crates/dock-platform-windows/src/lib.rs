@@ -5,7 +5,6 @@
 
 #![warn(missing_docs)]
 
-pub mod capture;
 pub mod com;
 pub mod device;
 pub mod dragdrop;
@@ -33,10 +32,6 @@ pub mod tracker;
 pub mod tray;
 pub mod window;
 
-pub use capture::{
-    DecodedImage, DisplayAffinity, RgbaFrame, ScreenCapture, capture_screen_region,
-    virtual_screen_bounds,
-};
 pub use com::ComGuard;
 pub use device::{DeviceProfile, DisplaySnapshot, collect_device_profile};
 pub use dragdrop::{DropPayload, accept_files, parse_drop};
@@ -56,9 +51,9 @@ pub use monitor::{
 };
 #[cfg(any(debug_assertions, feature = "preview"))]
 pub use preview::{
-    LivePreviewStage, ShortcutCandidate, StageArrangeSpec, StageGlassSpec, StageMenuOverlay,
-    enumerate_shortcut_candidates, load_image_cover, load_theme_wallpaper, system_wallpaper_path,
-    theme_wallpaper_candidates,
+    DecodedImage, LivePreviewStage, ShortcutCandidate, StageArrangeSpec, StageGlassSpec,
+    StageMenuOverlay, enumerate_shortcut_candidates, load_image_cover, load_theme_wallpaper,
+    system_wallpaper_path, theme_wallpaper_candidates,
 };
 pub use resolver::{ResolveResult, ResolveService, WM_PATHS_RESOLVED};
 pub use shell::{

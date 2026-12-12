@@ -515,7 +515,7 @@ impl BackgroundStyle {
     pub const fn label(self) -> &'static str {
         match self {
             Self::Frosted => "毛玻璃",
-            Self::LiquidGlass => "液态玻璃（高开销）",
+            Self::LiquidGlass => "液态玻璃",
             Self::Crystal => "晶透玻璃",
             Self::ClearGlass => "清透玻璃",
             Self::Translucent => "极简半透",
@@ -534,13 +534,6 @@ impl BackgroundStyle {
     #[must_use]
     pub const fn uses_native_backdrop(self) -> bool {
         matches!(self, Self::Frosted | Self::LiquidGlass | Self::Crystal)
-    }
-
-    /// Returns `true` when this style refracts a self-captured backdrop instead of
-    /// relying on the composition `HostBackdropBrush`.
-    #[must_use]
-    pub const fn uses_refractive_backdrop(self) -> bool {
-        matches!(self, Self::LiquidGlass)
     }
 
     /// Nominal backdrop blur radius in DIP before DPI scaling.

@@ -170,14 +170,6 @@ pub(crate) enum RasterKey {
         path: String,
         unresolved: bool,
     },
-    Glass {
-        width: u32,
-        height: u32,
-        radius: u32,
-        theme: u8,
-        opacity: u32,
-        scale: u32,
-    },
 }
 
 pub(crate) struct RasterCache {
@@ -233,22 +225,12 @@ impl RasterCache {
     }
 }
 
-/// Single-entry memo for the refracted backdrop.
-///
-/// One entry is enough: only the current capsule is live, and an LRU would keep
-/// stale captures of a backdrop that changes every frame.
-pub(crate) struct GlassMemo {
-    pub(crate) key: u64,
-    pub(crate) pixels: Arc<Pixmap>,
-}
-
 #[derive(Default)]
 pub(crate) struct RenderCaches {
     pub menu_backdrops: Vec<MenuBackdropCache>,
     pub raster: RasterCache,
     pub layout: TextLayoutCache,
     pub shadows: ShadowCache,
-    pub glass: Option<GlassMemo>,
 }
 
 impl RenderCaches {
@@ -257,7 +239,6 @@ impl RenderCaches {
         self.raster.clear();
         self.layout.clear();
         self.shadows.clear();
-        self.glass = None;
     }
 
     pub(crate) fn clear_text(&mut self) {

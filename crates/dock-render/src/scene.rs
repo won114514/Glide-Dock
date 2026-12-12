@@ -8,7 +8,7 @@ use dock_core::theme::{Color as ThemeColor, Palette, ResolvedTheme};
 use dock_core::{DockGeometry, DockItem, DockState, FrameLayout, IconMotion, Metrics, Point, Rect};
 use tiny_skia::{Pixmap, Transform};
 
-use crate::cache::{GlassMemo, RasterKey, RenderCaches};
+use crate::cache::{RasterKey, RenderCaches};
 use crate::frame::{DockFrame, GradientStop};
 use crate::icons::{self, IconSource};
 use crate::painter;
@@ -75,23 +75,11 @@ pub enum StartMenuStyle {
     Windows11,
 }
 
-/// Captured pixels behind the dock, plus the capsule rect in their coordinate space.
-///
-/// The capture region is padded around the capsule so the blur kernel has real
-/// neighbours instead of clamped edges.
-pub struct RefractiveBackdrop {
-    /// Opaque top-down capture, padded around the capsule.
-    pub pixels: Arc<Pixmap>,
-    /// Capsule rect in `pixels` coordinates.
-    pub dock: Rect,
-}
-
 pub(crate) fn prepare_dock_frame(
     text: &dyn TextBackend,
     caches: &mut RenderCaches,
     start_style: StartMenuStyle,
     scene: &DockScene<'_>,
-    backdrop: Option<&RefractiveBackdrop>,
 ) -> DockFrame {
     let width = scene.geometry.window.width.ceil().max(1.0) as u32;
     let height = scene.geometry.window.height.ceil().max(1.0) as u32;
@@ -102,66 +90,35 @@ pub(crate) fn prepare_dock_frame(
     frame.hit_shape(dock.inset(-margin), radius + margin);
     let configured_style = scene.config.appearance.background_style;
     let opacity = scene.config.appearance.opacity.clamp(0.0, 1.0);
-
-    let mut refracted = false;
-    if configured_style == BackgroundStyle::LiquidGlass
-        && opacity > 0.001
-        && let Some(backdrop) = backdrop
-        && let Some(pixels) = refracted_glass(caches, backdrop, radius, scene, opacity)
-    {
+    if scene.native_glass {
         frame.interactive_dock_backdrop = Some((dock, radius));
-        frame.bitmap(
-            pixels,
-            Transform::from_translate(dock.x.round(), dock.y.round()),
-            1.0,
-        );
-        // The angular rim comes from the same cached overlay as every other path,
-        // so it is not baked into the per-frame refraction.
-        draw_liquid_glass_overlays(
-            &mut frame,
-            caches,
-            dock,
-            radius,
-            scene.palette.theme,
-            scene.metrics.scale,
-            opacity,
-        );
-        refracted = true;
-    }
-
-    if !refracted {
-        if scene.native_glass {
-            frame.interactive_dock_backdrop = Some((dock, radius));
-            if configured_style == BackgroundStyle::LiquidGlass {
-                draw_liquid_glass_overlays(
-                    &mut frame,
-                    caches,
-                    dock,
-                    radius,
-                    scene.palette.theme,
-                    scene.metrics.scale,
-                    opacity,
-                );
-            }
+        if configured_style == BackgroundStyle::LiquidGlass {
+            draw_liquid_glass_overlays(
+                &mut frame,
+                dock,
+                radius,
+                scene.palette.theme,
+                scene.metrics.scale,
+                opacity,
+            );
+        }
+    } else {
+        let effective_style = configured_style.fallback_without_native_backdrop();
+        let tint = scene.palette.dock_background(effective_style, opacity);
+        if tint.a > 0 {
+            frame.fill_rounded(dock, radius, tint);
         } else {
-            let effective_style = configured_style.fallback_without_native_backdrop();
-            let tint = scene.palette.dock_background(effective_style, opacity);
-            if tint.a > 0 {
-                frame.fill_rounded(dock, radius, tint);
-            } else {
-                frame.interactive_dock_backdrop = Some((dock, radius));
-            }
-            if effective_style == BackgroundStyle::LiquidGlass {
-                draw_liquid_glass_overlays(
-                    &mut frame,
-                    caches,
-                    dock,
-                    radius,
-                    scene.palette.theme,
-                    scene.metrics.scale,
-                    opacity,
-                );
-            }
+            frame.interactive_dock_backdrop = Some((dock, radius));
+        }
+        if effective_style == BackgroundStyle::LiquidGlass {
+            draw_liquid_glass_overlays(
+                &mut frame,
+                dock,
+                radius,
+                scene.palette.theme,
+                scene.metrics.scale,
+                opacity,
+            );
         }
     }
 
@@ -176,64 +133,8 @@ pub(crate) fn prepare_dock_frame(
     frame
 }
 
-/// Refracts the captured backdrop, memoized on content plus geometry.
-///
-/// The dock captures every frame, so without this the bitmap would be rebuilt and
-/// re-uploaded to Direct2D even when nothing behind the dock moved. The key hashes
-/// the whole capture: a sampled hash could miss a small change and leave the glass
-/// showing stale content.
-fn refracted_glass(
-    caches: &mut RenderCaches,
-    backdrop: &RefractiveBackdrop,
-    radius: f32,
-    scene: &DockScene<'_>,
-    opacity: f32,
-) -> Option<Arc<Pixmap>> {
-    let theme = scene.palette.theme;
-    let scale = scene.metrics.scale;
-    let mut key = 0xcbf2_9ce4_8422_2325u64;
-    for byte in backdrop.pixels.data() {
-        key ^= u64::from(*byte);
-        key = key.wrapping_mul(0x0100_0000_01b3);
-    }
-    let source = backdrop.dock;
-    for bits in [
-        u64::from(source.x.to_bits()),
-        u64::from(source.y.to_bits()),
-        u64::from(source.width.to_bits()),
-        u64::from(source.height.to_bits()),
-        u64::from(radius.to_bits()),
-        u64::from(scale.to_bits()),
-        u64::from(opacity.to_bits()),
-        u64::from(theme as u8),
-    ] {
-        key ^= bits;
-        key = key.wrapping_mul(0x0100_0000_01b3);
-    }
-    if let Some(memo) = &caches.glass
-        && memo.key == key
-    {
-        return Some(Arc::clone(&memo.pixels));
-    }
-    let pixels = Arc::new(crate::glass::refract_backdrop(
-        (*backdrop.pixels).as_ref(),
-        source,
-        radius,
-        &crate::glass::GlassOptics::default(),
-        scale,
-        theme,
-        opacity,
-    )?);
-    caches.glass = Some(GlassMemo {
-        key,
-        pixels: Arc::clone(&pixels),
-    });
-    Some(pixels)
-}
-
 fn draw_liquid_glass_overlays(
     frame: &mut DockFrame,
-    caches: &mut RenderCaches,
     dock: Rect,
     radius: f32,
     theme: ResolvedTheme,
@@ -244,17 +145,6 @@ fn draw_liquid_glass_overlays(
     if opacity <= 0.001 || dock.width <= 1.0 || dock.height <= 1.0 {
         return;
     }
-    draw_glass_sheen(frame, dock, radius, theme, opacity);
-    draw_glass_rim(frame, caches, dock, radius, theme, scale, opacity);
-}
-
-fn draw_glass_sheen(
-    frame: &mut DockFrame,
-    dock: Rect,
-    radius: f32,
-    theme: ResolvedTheme,
-    opacity: f32,
-) {
     let scale_alpha = |color: ThemeColor| color.scale_alpha(opacity);
 
     // Sculpted inner lens gloss: crisp overhead sheen fading rapidly through a
@@ -274,50 +164,42 @@ fn draw_glass_sheen(
         ],
     };
     frame.fill_rounded_vertical_gradient(dock, radius, sheen_stops);
-}
 
-fn draw_glass_rim(
-    frame: &mut DockFrame,
-    caches: &mut RenderCaches,
-    dock: Rect,
-    radius: f32,
-    theme: ResolvedTheme,
-    scale: f32,
-    opacity: f32,
-) {
-    // Angular specular rim derived from the bezel normal, replacing the vertical
-    // gradient stroke that lit the whole capsule uniformly. Cached by ceil'd size:
-    // magnification crosses pixel boundaries in steps, so this is not rebuilt every
-    // frame. The translate is rounded because the D2D backend picks nearest-neighbour
-    // for integer offsets and would otherwise resample the hairline.
-    let width = dock.width.ceil().max(1.0) as u32;
-    let height = dock.height.ceil().max(1.0) as u32;
-    let key = RasterKey::Glass {
-        width,
-        height,
-        radius: radius.to_bits(),
-        theme: theme as u8,
-        opacity: opacity.to_bits(),
-        scale: scale.to_bits(),
-    };
-    let overlay = caches.raster.get_or_render(key, || {
-        crate::glass::specular_overlay(
-            width,
-            height,
-            radius,
-            &crate::glass::GlassOptics::default(),
-            scale,
-            theme,
-            opacity,
-        )
-    });
-    if let Some(pixels) = overlay {
-        frame.bitmap(
-            pixels,
-            Transform::from_translate(dock.x.round(), dock.y.round()),
-            1.0,
+    // Subtle edge definition under bright light-theme highlights so the glass
+    // boundary stays crisp over pale wallpapers without casting a heavy border.
+    if theme == ResolvedTheme::Light {
+        let hair_width = (1.0 * scale).clamp(1.0, 2.0);
+        frame.stroke_rounded(
+            dock.inset(hair_width * 0.5),
+            (radius - hair_width * 0.5).max(0.0),
+            hair_width,
+            scale_alpha(ThemeColor::rgba(15, 23, 42, 24)),
         );
     }
+
+    // Specular refractive rim inset within the capsule so no highlight stroke
+    // spills outside the underlying DWM HostBackdrop clip.
+    let rim_width = (1.35 * scale).clamp(1.0, 2.8);
+    let rim_stops = match theme {
+        ResolvedTheme::Dark => [
+            GradientStop::new(0.0, scale_alpha(ThemeColor::rgba(255, 255, 255, 158))),
+            GradientStop::new(0.28, scale_alpha(ThemeColor::rgba(225, 236, 255, 48))),
+            GradientStop::new(0.72, scale_alpha(ThemeColor::rgba(190, 215, 255, 28))),
+            GradientStop::new(1.0, scale_alpha(ThemeColor::rgba(232, 242, 255, 86))),
+        ],
+        ResolvedTheme::Light => [
+            GradientStop::new(0.0, scale_alpha(ThemeColor::rgba(255, 255, 255, 232))),
+            GradientStop::new(0.28, scale_alpha(ThemeColor::rgba(255, 255, 255, 98))),
+            GradientStop::new(0.72, scale_alpha(ThemeColor::rgba(220, 232, 248, 72))),
+            GradientStop::new(1.0, scale_alpha(ThemeColor::rgba(255, 255, 255, 178))),
+        ],
+    };
+    frame.stroke_rounded_vertical_gradient(
+        dock.inset(rim_width * 0.5),
+        (radius - rim_width * 0.5).max(0.0),
+        rim_width,
+        rim_stops,
+    );
 }
 
 fn animated_icon_rect(base: Rect, animation: IconMotion) -> Rect {

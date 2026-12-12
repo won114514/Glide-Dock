@@ -59,11 +59,6 @@ export component AppearancePage inherits VerticalLayout {
                 }
             }
         }
-        if root.background-style == "liquid_glass": SettingRow {
-            title: "液态玻璃开销较高";
-            description: "为实时折射需持续捕获屏幕，低配设备可能不流畅；启用后 Dock 不会出现在截图与录屏中；需要 Windows 10 2004 及以上，旧系统会自动降级为毛玻璃。";
-            divider: true;
-        }
         SliderRow {
             title: "背景透明度";
             minimum: 0;
