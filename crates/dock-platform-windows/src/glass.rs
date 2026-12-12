@@ -811,6 +811,50 @@ mod tests {
     }
 
     #[test]
+    fn repeated_backdrops_cycle_every_material_on_one_apartment() {
+        let base = GlassSpec {
+            x: 0,
+            y: 0,
+            width: 240,
+            height: 64,
+            radius: 24.0,
+            style: BackgroundStyle::Frosted,
+            dark: true,
+            opacity: 0.78,
+            dpi_scale: 1.0,
+            clip_bottom_px: None,
+        };
+        let mut created = 0;
+        for round in 0..3u32 {
+            let dark = round % 2 == 0;
+            let Some(mut backdrop) = GlassBackdrop::create_hidden(GlassSpec { dark, ..base })
+            else {
+                continue;
+            };
+            created += 1;
+            for style in BackgroundStyle::ALL {
+                backdrop.update(GlassSpec {
+                    style,
+                    dark,
+                    ..base
+                });
+                backdrop.flush();
+            }
+            assert!(
+                ensure_winrt_apartment(),
+                "cycling materials must not lose the apartment"
+            );
+        }
+        if created == 0 {
+            eprintln!("skipped: composition backdrop unavailable on this host");
+        }
+        assert!(
+            WINRT_APARTMENT.with(|held| held.get()),
+            "repeated backdrop creation must still hold exactly one apartment reference"
+        );
+    }
+
+    #[test]
     fn blur_sigma_scales_with_dpi() {
         let s1 = blur_sigma_for_style(BackgroundStyle::Frosted, 1.0);
         let s15 = blur_sigma_for_style(BackgroundStyle::Frosted, 1.5);
