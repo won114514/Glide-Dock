@@ -965,6 +965,16 @@ impl DockApp {
                 .presenter
                 .present(&mut self.renderer, &frame, gpu_requested);
         }
+        // The injected present fault only fires once a frame was already submitted, so
+        // without a second submission the fault hook is unreachable from this gate.
+        #[cfg(debug_assertions)]
+        if submitted == Submission::Presented
+            && std::env::var_os("GLIDE_DOCK_GPU_TEST_FAULT").is_some()
+        {
+            submitted = self
+                .presenter
+                .present(&mut self.renderer, &frame, gpu_requested);
+        }
         let ok = timers_idle
             && submitted == Submission::Presented
             && !snapshot.active
