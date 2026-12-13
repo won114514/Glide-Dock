@@ -184,5 +184,5 @@ Add-AppxPackage .\dist\msix\Glide-Dock-v<version>-x64.msix
 - **不做商店自动提交**：本地打包后人工上传 Partner Center（商店会重签名，提交包无需签名；本地侧载测试才用 `-SignThumbprint`）。
 - **赞助定位（sponsorware）**：商店付费购买定位为对开源项目的赞助，功能与免费开源版完全一致，购买不解锁额外功能。商店一览描述与认证备注中明确：软件开源（MIT OR Apache-2.0），商店收入用于支持开发。应用内赞助页（微信/支付宝）在商店版**保留**：纯捐赠不换取数字商品，符合 Store 政策 10.8.2 的第三方捐赠条款；提交时在 Partner Center 注明使用第三方支付/捐赠渠道。一览与描述**不得引导外部免费下载**（付费应用政策风险）。
 - **更新仅经商店**：MSIX 商店包由商店服务机制更新（后台差量、免 UAC）；下载执行外部安装器的自更新违反政策 10.2.2（动态引入代码）且会在商店版旁装出第二份副本，禁止恢复。关于页「检查更新 / 下载并安装」走 Windows.Services.Store（查询可用更新并触发商店下载安装），是合规的应用内更新入口；仅商店安装版可用，侧载或未上架时返回错误提示文案。
-- 提交要点：隐私政策 URL `https://dock.xiaowon.cn/privacy`（Win32 应用必需）；受限功能说明 `runFullTrust`（Win32/COM shell 集成，无注入/钩子/驱动）；商店一览与描述**不得包含 GitHub/CNB 下载链接或外部支付引导**；认证通常需数天。
+- 提交要点：隐私政策 URL `https://dock.xiaowon.cn/privacy`（Win32 应用必需）；受限功能说明 `runFullTrust`（上传包时会出现受限功能批准提示警告，属于正常现象，在提交表单中填写 Win32/COM shell 集成用途，无注入/钩子/驱动即可）；清单禁止使用 `AppListEntry="none"`（否则触发 `HeadlessAppBypass` 拦截），辅助进程 `glide-settings.exe` 通过启动时绑定主应用 AUMID（`<FamilyName>!GlideDock`）复用无底板任务栏图标；商店一览与描述**不得包含 GitHub/CNB 下载链接或外部支付引导**；认证通常需数天。
 - 后续商店更新：递增 Cargo 版本 → 本地重新打包 → Partner Center 新建提交（版本如 `0.6.5.0`）。

@@ -727,6 +727,30 @@ fn run_ipc_smoke(state: &UiAppState) {
     std::thread::sleep(std::time::Duration::from_millis(800));
 }
 
+/// Bind packaged settings windows to the primary `GlideDock` AUMID before any
+/// HWND is created so the taskbar resolves the unplated `Square44x44Logo`
+/// without needing a separate `AppListEntry="none"` manifest entry.
+fn bind_packaged_aumid() {
+    use windows::ApplicationModel::Package;
+    use windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
+    use windows::core::HSTRING;
+
+    let Ok(package) = Package::Current() else {
+        return;
+    };
+    let Ok(id) = package.Id() else {
+        return;
+    };
+    let Ok(family) = id.FamilyName() else {
+        return;
+    };
+    let aumid = HSTRING::from(format!("{family}!GlideDock"));
+    // SAFETY: `aumid` is a valid null-terminated HSTRING kept alive across the call.
+    unsafe {
+        let _ = SetCurrentProcessExplicitAppUserModelID(&aumid);
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     #[cfg(any(debug_assertions, feature = "preview"))]
@@ -746,6 +770,7 @@ fn main() -> ExitCode {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
+    bind_packaged_aumid();
     let _com = ComGuard::sta();
 
     let mut boot_bytes = Vec::new();
