@@ -374,10 +374,22 @@ impl FrameLayout {
     /// Computes the layout for the given spring values.
     #[must_use]
     pub fn compute(geometry: &DockGeometry, metrics: &Metrics, scales: &[f32]) -> Self {
+        Self::compute_reusing(geometry, metrics, scales, Vec::new())
+    }
+
+    /// Computes a fresh layout in a recycled buffer of icon rectangles.
+    #[must_use]
+    pub fn compute_reusing(
+        geometry: &DockGeometry,
+        metrics: &Metrics,
+        scales: &[f32],
+        mut icons: Vec<Rect>,
+    ) -> Self {
+        icons.clear();
         let count = scales.len().min(geometry.item_count);
         if count == 0 {
             return Self {
-                icons: Vec::new(),
+                icons,
                 dock: geometry.dock_base,
                 content: geometry.content_base,
             };
@@ -385,18 +397,16 @@ impl FrameLayout {
 
         let centers = geometry.slot_centers_slice();
         let bottom = geometry.dock_base.bottom() - metrics.padding;
-        let mut icons: Vec<Rect> = (0..count)
-            .map(|index| {
-                let base = geometry.slot_widths[index];
-                let height = if base < geometry.icon {
-                    metrics.icon
-                } else {
-                    base * scales[index].clamp(1.0, MAX_HOVER_SCALE)
-                };
-                let width = if base < geometry.icon { base } else { height };
-                Rect::new(centers[index] - width / 2.0, bottom - height, width, height)
-            })
-            .collect();
+        icons.extend((0..count).map(|index| {
+            let base = geometry.slot_widths[index];
+            let height = if base < geometry.icon {
+                metrics.icon
+            } else {
+                base * scales[index].clamp(1.0, MAX_HOVER_SCALE)
+            };
+            let width = if base < geometry.icon { base } else { height };
+            Rect::new(centers[index] - width / 2.0, bottom - height, width, height)
+        }));
 
         // Separators are immovable boundaries. The outside groups can use the
         // window's slack, while each inside group uses the gaps at its edges.

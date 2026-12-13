@@ -257,7 +257,9 @@ impl LayeredSurface {
         result
     }
 
-    fn release_bitmap(&mut self) {
+    /// Drops an idle window's backing DIB. The next submission rebuilds
+    /// both the bitmap and any per-pixel input mask.
+    pub fn release_bitmap(&mut self) {
         if let Some(bitmap) = self.bitmap.take() {
             if !self.previous_bitmap.is_invalid() {
                 unsafe {

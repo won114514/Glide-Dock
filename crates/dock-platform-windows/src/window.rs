@@ -255,7 +255,8 @@ pub fn place_dock_stack(
     let glass = glass.filter(|&g| g != dock && is_window(g));
     let menu = menu.filter(|&m| m != dock && Some(m) != glass && is_window(m));
 
-    if !show && !force_z && stack_matches(dock, glass, menu, placement) {
+    let matches = !show && stack_matches(dock, glass, menu, placement);
+    if matches && !force_z {
         return;
     }
 
@@ -280,6 +281,9 @@ pub fn place_dock_stack(
             Vec::new()
         };
         let top_win = menu.unwrap_or(dock);
+        if matches && !any_anchor_below(top_win, &anchors) {
+            return;
+        }
         let mut anchored = false;
         for anchor in anchors {
             if anchor == top_win || anchor == dock || Some(anchor) == glass {
@@ -510,7 +514,7 @@ fn stack_matches(
         }
     }
     if let Some(m) = menu
-        && !is_topmost(m)
+        && (!is_topmost(m) || (topmost && unsafe { GetWindow(m, GW_HWNDNEXT) }.ok() != Some(dock)))
     {
         return false;
     }
@@ -714,7 +718,7 @@ fn find_desktop_candidates(excluded: &[HWND]) -> Vec<HWND> {
     candidates
 }
 
-fn find_desktop_shell_view_host() -> Option<HWND> {
+pub(crate) fn find_desktop_shell_view_host() -> Option<HWND> {
     let progman_class = wide("Progman");
     let def_view_class = wide("SHELLDLL_DefView");
     if let Ok(progman) =
@@ -765,10 +769,6 @@ fn find_desktop_shell_view_host() -> Option<HWND> {
         );
     }
     search.found
-}
-
-pub(crate) fn has_desktop_view() -> bool {
-    find_desktop_shell_view_host().is_some()
 }
 
 fn find_desktop_host() -> Option<HWND> {
@@ -863,6 +863,31 @@ fn topmost_shell_surfaces() -> Vec<HWND> {
     }
     scan.surfaces.reverse();
     scan.surfaces
+}
+
+fn any_anchor_below(top_win: HWND, anchors: &[HWND]) -> bool {
+    if anchors.is_empty() {
+        return false;
+    }
+    let mut current = unsafe { GetWindow(top_win, GW_HWNDNEXT) }.ok();
+    for _ in 0..64 {
+        let Some(hwnd) = current else {
+            break;
+        };
+        if !is_topmost(hwnd) {
+            break;
+        }
+        if anchors.contains(&hwnd) {
+            return true;
+        }
+        current = unsafe { GetWindow(hwnd, GW_HWNDNEXT) }.ok();
+    }
+    false
+}
+
+#[cfg(test)]
+fn needs_topmost_reanchor(below_top_win: &[HWND], anchors: &[HWND]) -> bool {
+    anchors.iter().any(|anchor| below_top_win.contains(anchor))
 }
 
 /// Restricts `hwnd` to `rect` (client pixels) so the system skips it entirely
@@ -1653,5 +1678,28 @@ mod tests {
                 "frame with {case} must be rejected"
             );
         }
+    }
+
+    #[test]
+    fn topmost_reanchor_only_fires_when_a_shell_surface_sits_below_dock() {
+        let taskbar = HWND(10 as _);
+        let flyout = HWND(11 as _);
+        let glass = HWND(20 as _);
+        let other_topmost = HWND(30 as _);
+
+        // Already below both taskbar and flyout (only glass/other windows below dock): no move needed.
+        assert!(!needs_topmost_reanchor(
+            &[glass, other_topmost],
+            &[taskbar, flyout]
+        ));
+        assert!(!needs_topmost_reanchor(&[], &[taskbar]));
+        assert!(!needs_topmost_reanchor(&[glass], &[]));
+
+        // Taskbar or flyout slipped underneath dock: must re-anchor below shell surfaces.
+        assert!(needs_topmost_reanchor(
+            &[glass, taskbar],
+            &[taskbar, flyout]
+        ));
+        assert!(needs_topmost_reanchor(&[glass, flyout], &[taskbar, flyout]));
     }
 }

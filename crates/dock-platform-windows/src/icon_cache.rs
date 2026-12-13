@@ -502,7 +502,7 @@ mod tests {
         fs::write(&container, b"icons-v1").expect("write container");
         let cache = IconCache::new(dir.join("cache"));
         let indexed = format!("{},3", container.to_string_lossy());
-        let paths = vec![indexed.clone()];
+        let paths = vec![indexed];
         let image = sample_image(4, 21);
 
         cache.save(&paths, 96, &image);

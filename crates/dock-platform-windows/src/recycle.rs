@@ -4,6 +4,7 @@
 //! All shell calls run on a dedicated STA worker so the Dock message loop never
 //! blocks on a delete of many files or on the empty confirmation dialog.
 
+use std::cell::Cell;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 
@@ -69,6 +70,7 @@ pub struct RecycleReport {
 pub struct RecycleService {
     sender: Sender<RecycleJob>,
     receiver: Receiver<RecycleReport>,
+    query_pending: Cell<bool>,
 }
 
 impl RecycleService {
@@ -102,18 +104,29 @@ impl RecycleService {
         Self {
             sender: request_sender,
             receiver: result_receiver,
+            query_pending: Cell::new(false),
         }
     }
 
     /// Queues a job. Results arrive through [`WM_APP_RECYCLE_RESULT`].
     pub fn request(&self, job: RecycleJob) {
-        let _ = self.sender.send(job);
+        let query = matches!(job, RecycleJob::Query);
+        if query && self.query_pending.get() {
+            return;
+        }
+        if self.sender.send(job).is_ok() && query {
+            self.query_pending.set(true);
+        }
     }
 
     /// Drains completed jobs.
     #[must_use]
     pub fn drain(&self) -> Vec<RecycleReport> {
-        self.receiver.try_iter().collect()
+        let reports: Vec<_> = self.receiver.try_iter().collect();
+        if reports.iter().any(|r| r.action == RecycleAction::Queried) {
+            self.query_pending.set(false);
+        }
+        reports
     }
 }
 
@@ -223,4 +236,32 @@ mod tests {
             0
         );
     }
+}
+
+#[test]
+fn poll_coalesces_only_queries_until_the_result_is_drained() {
+    let (sender, jobs) = mpsc::channel();
+    let (results, receiver) = mpsc::channel();
+    let service = RecycleService {
+        sender,
+        receiver,
+        query_pending: Cell::new(false),
+    };
+    service.request(RecycleJob::Query);
+    service.request(RecycleJob::Query);
+    service.request(RecycleJob::Empty);
+    assert!(matches!(jobs.try_recv(), Ok(RecycleJob::Query)));
+    assert!(matches!(jobs.try_recv(), Ok(RecycleJob::Empty)));
+    assert!(jobs.try_recv().is_err());
+    results
+        .send(RecycleReport {
+            action: RecycleAction::Queried,
+            affected: 0,
+            error: None,
+            state: None,
+        })
+        .expect("deliver");
+    assert_eq!(service.drain().len(), 1);
+    service.request(RecycleJob::Query);
+    assert!(matches!(jobs.try_recv(), Ok(RecycleJob::Query)));
 }

@@ -75,23 +75,25 @@ impl UpdateService {
         let snapshot = Arc::new(Mutex::new(initial));
         let cancel_flag = Arc::new(AtomicBool::new(false));
         let (commands, receiver) = mpsc::channel();
-        let worker_snapshot = Arc::clone(&snapshot);
-        let worker_cancel = Arc::clone(&cancel_flag);
-        if let Err(error) = thread::Builder::new()
-            .name("glide-update-worker".into())
-            .spawn(move || {
-                update_worker(
-                    receiver,
-                    worker_snapshot,
-                    state_path,
-                    managed,
-                    owner,
-                    worker_cancel,
-                )
-            })
-        {
-            // Updates are optional; the dock must keep running without them.
-            tracing::error!(%error, "could not start the update worker");
+        if managed || cfg!(feature = "store") {
+            let worker_snapshot = Arc::clone(&snapshot);
+            let worker_cancel = Arc::clone(&cancel_flag);
+            if let Err(error) = thread::Builder::new()
+                .name("glide-update-worker".into())
+                .spawn(move || {
+                    update_worker(
+                        receiver,
+                        worker_snapshot,
+                        state_path,
+                        managed,
+                        owner,
+                        worker_cancel,
+                    )
+                })
+            {
+                // Updates are optional; the dock must keep running without them.
+                tracing::error!(%error, "could not start the update worker");
+            }
         }
         Self {
             snapshot,

@@ -191,20 +191,7 @@ impl DockApp {
                 self.schedule_tray_retry();
             }
         }
-        if self.window_visible {
-            if self
-                .config
-                .appearance
-                .background_style
-                .uses_native_backdrop()
-                && !self.native_glass
-            {
-                self.glass_failed = false;
-                self.reset_glass_retry();
-                self.ensure_native_glass();
-            }
-            self.apply_dock_layer_with_force(true);
-        }
+        self.on_shell_changed();
     }
 
     pub(super) fn schedule_tray_retry(&mut self) {

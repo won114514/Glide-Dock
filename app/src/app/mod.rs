@@ -1,5 +1,6 @@
 //! Dock application state machine: input → commands → state → pixels → config.
 
+use std::cell::OnceCell;
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
@@ -36,6 +37,7 @@ mod items;
 mod menu;
 mod render;
 mod settings;
+mod startup;
 mod tray_menu;
 
 use frame_stats::FrameStats;
@@ -63,6 +65,7 @@ const TIMER_EDGE_POLL: usize = 12;
 const TIMER_DISPLAY_SYNC: usize = 13;
 const TIMER_RECYCLE_POLL: usize = 14;
 const TIMER_GLASS_RETRY: usize = 15;
+const TIMER_STARTUP: usize = 16;
 /// Interval for re-reading Recycle Bin contents while a bin entry is pinned.
 const RECYCLE_POLL_MS: u32 = 5_000;
 const CACHE_TRIM_DELAY_MS: u32 = 5_000;
@@ -112,6 +115,9 @@ pub struct DockApp {
     metrics: Metrics,
     geometry: DockGeometry,
     layout: FrameLayout,
+    layout_buffer: Vec<dock_core::Rect>,
+    snapshot: dock_core::MotionSnapshot,
+    drag_insertion_x: Option<f32>,
     motion: MotionEngine,
     animation_epoch: Instant,
     system_animations: bool,
@@ -126,10 +132,11 @@ pub struct DockApp {
     font_catalog: Vec<FontCatalogEntry>,
     icons: IconMap,
     icon_cache: Option<IconCache>,
-    icon_service: IconService,
+    icon_service: OnceCell<IconService>,
     icon_generation: u64,
     requested_icon_size: u32,
-    resolve_service: ResolveService,
+    resolve_service: OnceCell<ResolveService>,
+    device_profile: OnceCell<dock_platform_windows::DeviceProfile>,
     monitor: MonitorMetrics,
     frames: crate::render_loop::FrameScheduler,
     frame_stats: Option<FrameStats>,
@@ -143,6 +150,11 @@ pub struct DockApp {
     auto_hide_timer: bool,
     edge_poll_timer: bool,
     display_sync_timer: bool,
+    startup: startup::Startup,
+    shell_changed: bool,
+    monitor_changed: bool,
+    shell_z_pending: bool,
+    last_stack_check: Option<Instant>,
     dock_dirty: bool,
     tray_retry_index: usize,
     error_message: Option<String>,
@@ -181,18 +193,18 @@ pub struct DockApp {
     last_glass_z_repair: Option<Instant>,
     settings: SettingsHost,
     updater: crate::update::UpdateService,
-    font_service: crate::font_manager::FontManageService,
+    font_service: OnceCell<crate::font_manager::FontManageService>,
     tray: Option<TrayIcon>,
     tray_menu: Option<TrayMenuView>,
     _window_tracker: Option<WindowTracker>,
-    launcher: crate::launcher::LauncherService,
-    store_apps: StoreAppService,
+    launcher: OnceCell<crate::launcher::LauncherService>,
+    store_apps: OnceCell<StoreAppService>,
     store_scan_pending: bool,
     pending_store_insert_at: Option<usize>,
-    system_items: SystemItemService,
+    system_items: OnceCell<SystemItemService>,
     system_scan_pending: bool,
     pending_system_insert_at: Option<usize>,
-    recycle: RecycleService,
+    recycle: OnceCell<RecycleService>,
     recycle_poll_timer: bool,
     read_only: bool,
     read_only_warned: bool,
@@ -236,24 +248,19 @@ impl DockApp {
             &config.motion,
             system_animations,
         ));
-        let launcher = crate::launcher::LauncherService::new(hwnd);
-        let store_apps = StoreAppService::spawn(hwnd);
-        let system_items = SystemItemService::spawn(hwnd);
-        let recycle = RecycleService::spawn(hwnd);
         let presenter = crate::presenter::DockPresenter::new(hwnd)?;
         let icon_cache = persist.then(|| IconCache::new(dock_storage::icon_cache_dir()));
-        let icon_service = IconService::with_cache_dir(
-            hwnd,
-            icon_cache.as_ref().map(|cache| cache.dir().to_path_buf()),
-        );
-        let resolve_service = ResolveService::spawn(hwnd);
         let window_tracker = WindowTracker::install(hwnd);
         let updater = crate::update::UpdateService::new(persist, hwnd.0 as isize);
-        let font_route = updater.snapshot().route_mode;
-        let font_service = crate::font_manager::FontManageService::new(hwnd.0 as isize, font_route);
-        let font_catalog = load_font_catalog();
         let dock_font = config.appearance.dock_font.clone();
         let dock_font_en = config.appearance.dock_font_en.clone();
+        let needs_font_catalog =
+            !dock_font.is_system() || (!dock_font_en.is_system() && !dock_font_en.is_follow_zh());
+        let font_catalog = if needs_font_catalog {
+            load_font_catalog()
+        } else {
+            Vec::new()
+        };
         let mut renderer = Renderer::with_text_backend(Arc::new(
             crate::text::NativeText::for_dock_fonts(&dock_font, &dock_font_en, &font_catalog),
         ));
@@ -276,6 +283,9 @@ impl DockApp {
             metrics,
             geometry,
             layout,
+            layout_buffer: Vec::new(),
+            snapshot: Default::default(),
+            drag_insertion_x: None,
             motion,
             animation_epoch: Instant::now(),
             system_animations,
@@ -290,10 +300,11 @@ impl DockApp {
             font_catalog,
             icons: IconMap::new(),
             icon_cache,
-            icon_service,
+            icon_service: OnceCell::new(),
             icon_generation: 0,
             requested_icon_size: Self::desired_icon_size(&metrics),
-            resolve_service,
+            resolve_service: OnceCell::new(),
+            device_profile: OnceCell::new(),
             monitor,
             frames: crate::render_loop::FrameScheduler::new(hwnd, monitor.refresh_hz),
             frame_stats: FrameStats::from_env(),
@@ -307,6 +318,11 @@ impl DockApp {
             auto_hide_timer: false,
             edge_poll_timer: false,
             display_sync_timer: false,
+            startup: startup::Startup::default(),
+            shell_changed: false,
+            monitor_changed: false,
+            shell_z_pending: false,
+            last_stack_check: None,
             dock_dirty: true,
             tray_retry_index: 0,
             error_message: None,
@@ -345,18 +361,18 @@ impl DockApp {
             last_glass_z_repair: None,
             settings: SettingsHost::default(),
             updater,
-            font_service,
+            font_service: OnceCell::new(),
             tray: None,
             tray_menu: None,
             _window_tracker: window_tracker,
-            launcher,
-            store_apps,
+            launcher: OnceCell::new(),
+            store_apps: OnceCell::new(),
             store_scan_pending: false,
             pending_store_insert_at: None,
-            system_items,
+            system_items: OnceCell::new(),
             system_scan_pending: false,
             pending_system_insert_at: None,
-            recycle,
+            recycle: OnceCell::new(),
             recycle_poll_timer: false,
             read_only: outcome.read_only,
             read_only_warned: false,
@@ -366,7 +382,9 @@ impl DockApp {
 
         app.state.unresolved = compute_unresolved(&app.config);
         app.relayout_window(false);
-        app.request_all_icons();
+        if app.icon_generation == 0 {
+            app.request_all_icons();
+        }
         app.refresh_running();
         if is_low_integrity() {
             tracing::warn!(
@@ -392,47 +410,14 @@ impl DockApp {
         Ok(app)
     }
 
-    /// Renders Frame 1 offscreen (plus optional frosted glass backdrop),
-    /// flushes DWM, and atomically positions and reveals the Dock stack so the
-    /// first painted frame never flashes at startup.
-    pub fn present_and_show_initial(&mut self) {
+    /// At logon the tray is available while a smart-hide decision settles.
+    pub fn present_and_show_initial(&mut self, logon: bool) {
         if self.window_visible || !self.persist {
             return;
         }
-        if self
-            .config
-            .appearance
-            .background_style
-            .uses_native_backdrop()
-            && !self.glass_failed
-            && self.glass.is_none()
-        {
-            let spec = self.glass_spec();
-            if let Some(glass) = GlassBackdrop::create_hidden_for_dock(self.hwnd, spec) {
-                self.reset_glass_retry();
-                self.glass = Some(glass);
-                self.native_glass = true;
-                tracing::info!(
-                    style = self.config.appearance.background_style.id(),
-                    width = spec.width,
-                    height = spec.height,
-                    dpi = spec.dpi_scale,
-                    "Windows.UI.Composition glass backdrop enabled"
-                );
-            } else {
-                self.schedule_glass_retry();
-            }
-        }
-        self.window_visible = true;
         self.sync_window_activatable();
-        self.dock_dirty = true;
-        self.on_frame();
-        if let Some(glass) = &self.glass {
-            glass.flush();
-        }
-        self.apply_dock_stack(true, true);
-        self.sync_auto_hide_state();
-        self.sync_edge_poll_timer();
+        self.sync_recycle_poll_timer();
+        self.start_initial_display(logon);
 
         let tray = TrayIcon::install(self.hwnd);
         let installed = tray.is_installed();
@@ -441,6 +426,31 @@ impl DockApp {
             self.schedule_tray_retry();
         }
         self.check_startup_privilege_notice();
+    }
+
+    pub(super) fn icon_service(&self) -> &IconService {
+        self.icon_service.get_or_init(|| {
+            let service = IconService::with_cache_dir(
+                self.hwnd,
+                self.icon_cache
+                    .as_ref()
+                    .map(|cache| cache.dir().to_path_buf()),
+            );
+            service.set_generation(self.icon_generation);
+            service
+        })
+    }
+
+    pub(super) fn font_service(&self) -> &crate::font_manager::FontManageService {
+        self.font_service.get_or_init(|| {
+            let route = self.updater.snapshot().route_mode;
+            crate::font_manager::FontManageService::new(self.hwnd.0 as isize, route)
+        })
+    }
+
+    pub(super) fn uses_custom_dock_fonts(&self) -> bool {
+        !self.active_dock_font.is_system()
+            || (!self.active_dock_font_en.is_system() && !self.active_dock_font_en.is_follow_zh())
     }
 
     fn now(&self) -> f32 {

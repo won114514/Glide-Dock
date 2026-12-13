@@ -370,7 +370,7 @@ fn create_frosted_brush(
     let blur: IGraphicsEffect = GaussianBlurEffect {
         name: HSTRING::from("Blur"),
         blur_sigma,
-        source: source.clone(),
+        source,
     }
     .into();
     let blur_as_source: IGraphicsEffectSource = blur.cast().ok()?;
@@ -684,7 +684,21 @@ impl GlassBackdrop {
             last_spec: None,
         };
         glass.update_visuals_only(spec);
+        glass.last_spec = Some(spec);
         Some(glass)
+    }
+
+    /// Probes the HWND, DWM and attached composition tree on shell changes.
+    /// Does not depend on visibility, so a parked backdrop can be checked too.
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
+        crate::window::is_window(self.hwnd)
+            && unsafe { windows::Win32::Graphics::Dwm::DwmIsCompositionEnabled() }
+                .is_ok_and(|enabled| enabled.as_bool())
+            && self._target.Root().is_ok()
+            && self._root.Opacity().is_ok()
+            && self.backdrop.Brush().is_ok()
+            && self.tint.Color().is_ok()
     }
 
     /// Window handle, for diagnostics.
@@ -1004,7 +1018,7 @@ mod tests {
         let blur_interop: IGraphicsEffectD2D1Interop = GaussianBlurEffect {
             name: HSTRING::from("Blur"),
             blur_sigma: 18.5,
-            source: dummy_source.clone(),
+            source: dummy_source,
         }
         .into();
 

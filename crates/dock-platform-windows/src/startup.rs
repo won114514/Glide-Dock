@@ -863,7 +863,7 @@ mod tests {
             },
             LogonTaskDefinition {
                 arguments: String::new(),
-                ..target.clone()
+                ..target
             },
         ] {
             assert!(!changed.matches_target(Path::new(r"C:\Apps\Glide-Dock\glide-dock.exe")));

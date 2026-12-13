@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 use std::time::Instant;
 
 use dock_core::MotionSnapshot;
-use dock_core::layout::{DockGeometry, FrameLayout, Metrics, drag_preview_slot_centers};
+use dock_core::layout::{DockGeometry, FrameLayout, Metrics};
 use dock_core::models::{DockItem, ItemKind, LaunchType};
 use dock_core::theme::ResolvedTheme;
 use dock_platform_windows::{
@@ -21,8 +21,8 @@ use super::{
     CACHE_TRIM_DELAY_MS, DockApp, EDGE_POLL_MS, EDGE_WAKE_GRACE_SECS, ERROR_LIFETIME_MS,
     IDLE_TRIM_DELAY_MS, TIMER_AUTO_HIDE, TIMER_CACHE_TRIM, TIMER_DISPLAY_SYNC, TIMER_EDGE_POLL,
     TIMER_ERROR, TIMER_GLASS_RETRY, TIMER_IDLE_TRIM, TIMER_MENU, TIMER_RECYCLE_POLL, TIMER_RUNNING,
-    TIMER_SAVE, TIMER_TOOLTIP, TIMER_TRAY_RETRY, TOOLTIP_DELAY_MS, icon_to_pixmap, palette_for,
-    resolve_theme,
+    TIMER_SAVE, TIMER_STARTUP, TIMER_TOOLTIP, TIMER_TRAY_RETRY, TOOLTIP_DELAY_MS, icon_to_pixmap,
+    palette_for, resolve_theme,
 };
 
 pub(super) const GLASS_RETRY_DELAYS_MS: [u32; 5] = [1_000, 2_000, 4_000, 8_000, 15_000];
@@ -30,11 +30,17 @@ pub(super) const GLASS_RETRY_DELAYS_MS: [u32; 5] = [1_000, 2_000, 4_000, 8_000, 
 pub(super) fn glass_retry_delay(index: usize) -> Option<u32> {
     GLASS_RETRY_DELAYS_MS.get(index).copied()
 }
+use super::frame_stats::FrameOutcome;
 use crate::presenter::Submission;
 use crate::render_loop::TIMER_FRAME;
 
 impl DockApp {
     pub(crate) fn on_display_changed(&mut self) {
+        self.monitor_changed = true;
+        self.on_display_state_event();
+    }
+
+    pub(super) fn update_monitor(&mut self) {
         let monitor = metrics_for_window(self.hwnd);
         if monitor.work == self.monitor.work && monitor.dpi_scale == self.monitor.dpi_scale {
             self.monitor = monitor;
@@ -44,6 +50,7 @@ impl DockApp {
 
         // Input state stores client pixels relative to the old geometry.
         if self.state.drag.take().is_some() {
+            self.drag_insertion_x = None;
             release_mouse();
         }
         self.on_mouse_leave();
@@ -52,6 +59,7 @@ impl DockApp {
         }
         self.tray_menu = None;
         self.relayout_for_monitor(monitor, self.window_visible);
+        self.animate_background();
     }
 
     pub(super) fn relayout_window(&mut self, show: bool) {
@@ -78,6 +86,14 @@ impl DockApp {
         }
         self.metrics = metrics;
         self.geometry = DockGeometry::with_items(&self.config.items, &self.metrics);
+        if let Some(drag) = self.state.drag.as_ref().filter(|drag| drag.active) {
+            self.drag_insertion_x = self.motion.set_drag_preview(
+                &self.config.items,
+                &self.geometry,
+                &self.metrics,
+                Some((drag.from, drag.insertion, drag.removing)),
+            );
+        }
         let width = self.geometry.window.width.ceil().max(1.0) as u32;
         let height = self.geometry.window.height.ceil().max(1.0) as u32;
         let margin = self.config.appearance.edge_margin * self.monitor.dpi_scale;
@@ -131,7 +147,9 @@ impl DockApp {
         if needed_icon_size > self.requested_icon_size {
             self.requested_icon_size = needed_icon_size;
             self.icon_generation = self.icon_generation.wrapping_add(1);
-            self.icon_service.set_generation(self.icon_generation);
+            if let Some(service) = self.icon_service.get() {
+                service.set_generation(self.icon_generation);
+            }
             if self.request_all_icons() {
                 self.dock_dirty = true;
             }
@@ -214,57 +232,62 @@ impl DockApp {
         }
     }
 
+    // Build offscreen. An existing backdrop stays attached until the new
+    // frame (native glass or painted fallback) and its input region are ready.
     pub(super) fn ensure_native_glass(&mut self) {
-        if self.native_glass
-            || self.glass_failed
-            || !self
+        if !self.native_glass
+            && !self.glass_failed
+            && !self.glass_retry_timer
+            && self
                 .config
                 .appearance
                 .background_style
                 .uses_native_backdrop()
         {
-            return;
+            self.rebuild_glass(false);
         }
-        if self.glass.is_some() {
-            self.reset_glass_retry();
-            self.native_glass = true;
-            self.update_native_glass();
-            if self.window_visible {
-                self.dock_dirty = true;
-                self.on_frame();
-                if let Some(glass) = &self.glass {
-                    glass.flush();
-                }
-                self.apply_dock_stack(true, true);
-            }
-            return;
-        }
+    }
+
+    pub(super) fn rebuild_glass(&mut self, invalidate: bool) {
         let spec = self.glass_spec();
-        match GlassBackdrop::create_hidden_for_dock(self.hwnd, spec) {
-            Some(glass) => {
-                self.reset_glass_retry();
-                self.glass = Some(glass);
-                self.native_glass = true;
-                if self.window_visible {
-                    self.dock_dirty = true;
-                    self.on_frame();
-                    if let Some(glass) = &self.glass {
-                        glass.flush();
-                    }
-                    self.apply_dock_stack(true, true);
-                }
-                tracing::info!(
-                    style = self.config.appearance.background_style.id(),
-                    width = spec.width,
-                    height = spec.height,
-                    dpi = spec.dpi_scale,
-                    "Windows.UI.Composition glass backdrop enabled"
+        let old = if invalidate || self.glass.as_ref().is_some_and(|g| !g.is_valid()) {
+            self.glass.take()
+        } else {
+            None
+        };
+        if self.glass.is_none() {
+            self.glass = GlassBackdrop::create_hidden_for_dock(self.hwnd, spec)
+                .filter(GlassBackdrop::is_valid);
+        }
+        self.native_glass = self.glass.is_some();
+        if self.native_glass {
+            self.reset_glass_retry();
+            self.update_native_glass();
+        } else {
+            self.schedule_glass_retry();
+        }
+        if self.window_visible && (self.native_glass || old.is_some()) {
+            if self.stage_frame() {
+                self.apply_dock_stack_excluding(
+                    true,
+                    self.native_glass,
+                    old.as_ref().map(GlassBackdrop::hwnd),
                 );
-            }
-            None => {
-                self.schedule_glass_retry();
+            } else {
+                self.glass = old;
+                self.native_glass = self.glass.as_ref().is_some_and(GlassBackdrop::is_valid);
+                if !self.native_glass {
+                    self.schedule_glass_retry();
+                }
+                self.animate_background();
             }
         }
+        tracing::info!(
+            invalidate,
+            native = self.native_glass,
+            retry = self.glass_retry_index,
+            "glass backdrop prepared"
+        );
     }
 
     pub(super) fn schedule_glass_retry(&mut self) {
@@ -341,7 +364,7 @@ impl DockApp {
             .background_style
             .uses_native_backdrop()
         {
-            if let Some(glass) = &self.glass {
+            if let Some(glass) = self.glass.take() {
                 glass.set_visible(false);
             }
             self.native_glass = false;
@@ -356,16 +379,21 @@ impl DockApp {
 
     fn update_motion_layout(&mut self, dt: f32) -> (MotionSnapshot, FrameLayout) {
         let now = self.now();
-        let snapshot = self.motion.update(
+        let snapshot = self.motion.update_reusing(
             now,
             dt,
             &self.config.items,
             &self.geometry,
             &self.metrics,
             &self.state.running,
+            std::mem::take(&mut self.snapshot),
         );
-        let mut layout =
-            FrameLayout::compute(&self.geometry, &self.metrics, &snapshot.layout_scales);
+        let mut layout = FrameLayout::compute_reusing(
+            &self.geometry,
+            &self.metrics,
+            &snapshot.layout_scales,
+            std::mem::take(&mut self.layout_buffer),
+        );
         layout.dock = self.geometry.dock_base;
         (snapshot, layout)
     }
@@ -375,19 +403,11 @@ impl DockApp {
         if !drag.active {
             return None;
         }
-        let (_, insertion_x) = drag_preview_slot_centers(
-            &self.config.items,
-            &self.geometry,
-            &self.metrics,
-            drag.from,
-            drag.insertion,
-            drag.removing,
-        );
         Some(DragVisual {
             index: drag.from,
             cursor: drag.cursor,
             grab_dx: drag.grab_dx,
-            insertion_x,
+            insertion_x: self.drag_insertion_x,
             active: true,
             removing: drag.removing,
         })
@@ -416,18 +436,67 @@ impl DockApp {
         frame
     }
 
-    fn present(&mut self, snapshot: &MotionSnapshot, layout: FrameLayout) -> Submission {
-        let frame = self.prepare_frame(snapshot, &layout);
-        let result = self.presenter.present(
-            &mut self.renderer,
-            &frame,
-            self.config.appearance.gpu_acceleration,
-        );
-        if result == Submission::Presented {
-            self.apply_input_region(&frame);
-            self.layout = layout;
-            self.hit_shapes = frame.hit_shapes;
+    /// This path is used only for a new HWND or a change of material.
+    /// Do not expose a blank or unclickable window on a partial submission.
+    pub(super) fn stage_frame(&mut self) -> bool {
+        let start = Instant::now();
+        let (snapshot, layout) = self.update_motion_layout(0.0);
+        let result = self.present(&snapshot, layout, true);
+        self.snapshot = snapshot;
+        let ready = result == Submission::Presented;
+        if ready
+            && self.native_glass
+            && let Some(glass) = &self.glass
+        {
+            glass.flush();
         }
+        if !self.window_visible && (self.startup.diagnosing() || !self.startup.displayed || !ready)
+        {
+            tracing::info!(
+                ?result,
+                gpu = self.presenter.gpu_active(),
+                glass = self.native_glass,
+                elapsed_ms = start.elapsed().as_millis(),
+                "first frame before reveal"
+            );
+        }
+        if ready && self.snapshot.active {
+            self.frames.start();
+        }
+        ready
+    }
+
+    fn present(
+        &mut self,
+        snapshot: &MotionSnapshot,
+        layout: FrameLayout,
+        staging: bool,
+    ) -> Submission {
+        let mut frame = self.prepare_frame(snapshot, &layout);
+        let gpu = self.config.appearance.gpu_acceleration;
+        let mut result = if staging {
+            self.presenter.present_before_show(
+                &mut self.renderer,
+                &frame,
+                gpu,
+                self.monitor.refresh_hz,
+            )
+        } else {
+            self.presenter.present(&mut self.renderer, &frame, gpu)
+        };
+        if result == Submission::Presented {
+            if self.apply_input_region(&frame) {
+                std::mem::swap(&mut self.hit_shapes, &mut frame.hit_shapes);
+            } else {
+                result = Submission::Failed;
+            }
+        }
+        self.layout_buffer = if result == Submission::Presented {
+            std::mem::replace(&mut self.layout, layout).icons
+        } else {
+            layout.icons
+        };
+        self.renderer.recycle_frame(frame);
         self.present_menu();
         result
     }
@@ -438,9 +507,9 @@ impl DockApp {
     /// capsule for magnified icons and tooltips. A click landing in that slack
     /// reaches the dock window instead of the window underneath, and neither
     /// the layered mask nor `HTTRANSPARENT` forwards it to another process.
-    fn apply_input_region(&mut self, frame: &DockFrame) {
+    fn apply_input_region(&mut self, frame: &DockFrame) -> bool {
         let Some(bounds) = frame.painted_bounds() else {
-            return;
+            return self.set_input_region(RECT::default());
         };
         let clip_bottom = frame
             .clip_bottom
@@ -457,13 +526,25 @@ impl DockApp {
                 .min(clip_bottom)
                 .min(frame.height as f32) as i32,
         };
+        // A fully clipped reveal starts with an empty region. Inverting
+        // top/bottom here would give the invisible window a clickable strip.
+        self.set_input_region(if rect.top >= rect.bottom || rect.left >= rect.right {
+            RECT::default()
+        } else {
+            rect
+        })
+    }
+
+    fn set_input_region(&mut self, rect: RECT) -> bool {
         let next = [rect.left, rect.top, rect.right, rect.bottom];
         if self.input_region == Some(next) {
-            return;
+            return true;
         }
         if set_window_input_region(self.hwnd, rect) {
             self.input_region = Some(next);
+            return true;
         }
+        false
     }
 
     pub fn frame_wait_handle(&self) -> Option<HANDLE> {
@@ -496,6 +577,10 @@ impl DockApp {
         if let Some(stats) = &mut self.frame_stats {
             stats.begin_frame();
         }
+        if !self.window_visible {
+            self.stop_hidden_frame();
+            return;
+        }
         let prev_tooltip = self.state.tooltip.index;
         let prev_error = self.error_message.is_some();
         let prev_reveal = self.reveal_spring.value();
@@ -515,7 +600,10 @@ impl DockApp {
             && self.reveal_spring.value() <= 0.02
         {
             self.reveal_spring.settle();
+            self.layout_buffer = layout.icons;
+            self.snapshot = snapshot;
             self.finish_hide();
+            return;
         }
         let animating = snapshot.active
             || tooltip_moving
@@ -553,29 +641,34 @@ impl DockApp {
             || reveal_changed
             || self.state.tooltip.index != prev_tooltip
             || self.error_message.is_some() != prev_error;
-        let submission = if !self.window_visible {
-            self.dock_dirty = false;
-            Submission::Presented
-        } else if dock_changed {
-            self.present(&snapshot, layout)
+        let outcome = if dock_changed {
+            FrameOutcome::Dock(self.present(&snapshot, layout, false))
         } else {
+            self.layout_buffer = layout.icons;
             self.present_menu();
-            Submission::Presented
+            FrameOutcome::MenuOnly
         };
-        if submission == Submission::Busy {
-            self.dock_dirty = true;
-        }
+        self.snapshot = snapshot;
+        let busy = matches!(outcome, FrameOutcome::Dock(Submission::Busy));
+        self.dock_dirty |= busy;
         if let Some(stats) = &mut self.frame_stats {
-            stats.record(submission);
+            stats.record(outcome);
         }
-        if animating || submission == Submission::Busy {
+        if animating || busy {
             self.frames.continue_frames();
         } else {
             self.stop_frames();
         }
     }
 
-    fn stop_frames(&mut self) {
+    fn stop_hidden_frame(&mut self) {
+        if let Some(stats) = &mut self.frame_stats {
+            stats.record(FrameOutcome::Hidden);
+        }
+        self.stop_frames();
+    }
+
+    pub(super) fn stop_frames(&mut self) {
         self.frames.stop();
         if !self.cache_trim_timer {
             let created =
@@ -605,6 +698,9 @@ impl DockApp {
 
     pub(super) fn animate(&mut self) {
         self.dock_dirty = true;
+        if !self.window_visible {
+            return;
+        }
         self.cancel_idle_trim();
         self.frames.start();
     }
@@ -613,7 +709,9 @@ impl DockApp {
     /// without resetting an already-armed idle trim countdown.
     pub(super) fn animate_background(&mut self) {
         self.dock_dirty = true;
-        self.frames.start();
+        if self.window_visible {
+            self.frames.start();
+        }
     }
 
     pub(super) fn animate_menu(&mut self) {
@@ -645,6 +743,8 @@ impl DockApp {
             TIMER_EDGE_POLL,
             TIMER_DISPLAY_SYNC,
             TIMER_GLASS_RETRY,
+            TIMER_STARTUP,
+            TIMER_RECYCLE_POLL,
         ] {
             self.kill_timer(id);
         }
@@ -659,6 +759,7 @@ impl DockApp {
         self.edge_poll_timer = false;
         self.display_sync_timer = false;
         self.glass_retry_timer = false;
+        self.recycle_poll_timer = false;
         self.edge_dwell_since = None;
         self.tray_retry_index = 0;
         self.glass_retry_index = 0;
@@ -677,35 +778,9 @@ impl DockApp {
             self.reveal_spring.settle();
         }
         if was_hidden && !self.window_visible {
-            self.window_visible = true;
-            if self
-                .config
-                .appearance
-                .background_style
-                .uses_native_backdrop()
-                && !self.glass_failed
-            {
-                if self.glass.is_none() {
-                    let spec = self.glass_spec();
-                    if let Some(glass) = GlassBackdrop::create_hidden_for_dock(self.hwnd, spec) {
-                        self.reset_glass_retry();
-                        self.glass = Some(glass);
-                        self.native_glass = true;
-                    } else {
-                        self.schedule_glass_retry();
-                    }
-                } else {
-                    self.reset_glass_retry();
-                    self.native_glass = true;
-                }
+            if !self.reveal_window() {
+                return;
             }
-            self.apply_window_slide_position();
-            self.dock_dirty = true;
-            self.on_frame();
-            if let Some(glass) = &self.glass {
-                glass.flush();
-            }
-            self.apply_dock_stack(true, true);
         } else {
             self.apply_window_slide_position();
             self.apply_dock_layer();
@@ -736,8 +811,18 @@ impl DockApp {
         if self.dock_hidden && !self.window_visible {
             return;
         }
+        self.reveal_spring.set_target(0.0);
+        self.reveal_spring.settle();
         self.dock_hidden = true;
         self.window_visible = false;
+        self.mouse_tracked = false;
+        if self.state.drag.take().is_some() || self.state.pressed.is_some() {
+            release_mouse();
+        }
+        self.motion.clear_interactions();
+        if self.startup.allow_diag_log() {
+            tracing::info!(hidden = true, "Dock visibility changed");
+        }
         self.hide_cursor_pos = None;
         self.last_hide_at = Some(Instant::now());
         self.kill_auto_hide_timer();
@@ -770,7 +855,7 @@ impl DockApp {
         }
         self.summoned_interacted = false;
         self.sync_edge_poll_timer();
-        self.stop_frames();
+        self.stop_hidden_frame();
     }
 
     pub(super) fn schedule_auto_hide_timer(&mut self) {
@@ -829,29 +914,35 @@ impl DockApp {
                 self.kill_timer(TIMER_ERROR);
                 self.error_timer = false;
                 self.error_spring.set_target(0.0);
-                self.animate();
+                if self.window_visible {
+                    self.animate();
+                } else {
+                    self.error_spring.settle();
+                    self.error_message = None;
+                }
             }
             TIMER_MENU => self.on_menu_timer(),
             TIMER_RUNNING => {
                 self.kill_timer(TIMER_RUNNING);
                 self.running_timer = false;
                 self.refresh_running();
-                self.refresh_display_mode_state(false);
+                self.flush_display_events();
             }
-            TIMER_DISPLAY_SYNC => {
-                self.kill_timer(TIMER_DISPLAY_SYNC);
-                self.display_sync_timer = false;
-                self.refresh_display_mode_state(false);
-            }
+            TIMER_DISPLAY_SYNC => self.flush_display_events(),
             TIMER_RECYCLE_POLL => {
                 self.poll_recycle_bin();
             }
+            TIMER_STARTUP => self.on_startup_tick(),
             TIMER_TRAY_RETRY => self.on_tray_retry(),
             TIMER_GLASS_RETRY => self.on_glass_retry(),
             TIMER_CACHE_TRIM => {
                 self.kill_timer(TIMER_CACHE_TRIM);
                 self.cache_trim_timer = false;
                 if !self.frames.active() && !self.state.menu_open {
+                    self.downgrade_icons();
+                    if let Some(pool) = &mut self.menu_pool {
+                        pool.release_bitmap();
+                    }
                     self.renderer.trim_auxiliary_caches();
                     self.presenter.trim();
                 }
@@ -864,8 +955,17 @@ impl DockApp {
                     self.cache_trim_timer = false;
                 }
                 if !self.frames.active() && !self.state.menu_open {
+                    self.layout_buffer = Vec::new();
+                    self.snapshot = Default::default();
+                    self.menu_pool = None;
+                    if self.tray_menu.as_ref().is_some_and(|menu| !menu.visible) {
+                        self.tray_menu = None;
+                    }
+                    if !self.settings.has_live_child() && !self.uses_custom_dock_fonts() {
+                        self.font_catalog = Vec::new();
+                    }
                     self.renderer.trim_caches();
-                    self.presenter.trim();
+                    self.presenter.trim_idle(!self.window_visible);
                     trim_working_set();
                 }
             }
@@ -896,18 +996,35 @@ impl DockApp {
     }
 
     pub(super) fn on_icons_ready(&mut self) {
-        let results = self.icon_service.drain();
+        let Some(service) = self.icon_service.get() else {
+            return;
+        };
+        let results = service.drain();
+        if results.is_empty() {
+            return;
+        }
+        let ids = (results.len() > 4).then(|| {
+            self.config
+                .items
+                .iter()
+                .map(|item| item.id)
+                .collect::<std::collections::HashSet<_>>()
+        });
         let mut changed = false;
         for result in results {
             if result.generation != self.icon_generation {
                 continue;
             }
-            if !self
-                .config
-                .items
-                .iter()
-                .any(|item| item.id == result.item_id)
-            {
+            let exists = ids.as_ref().map_or_else(
+                || {
+                    self.config
+                        .items
+                        .iter()
+                        .any(|item| item.id == result.item_id)
+                },
+                |ids| ids.contains(&result.item_id),
+            );
+            if !exists {
                 continue;
             }
             if let Some(image) = result.image {
@@ -920,7 +1037,28 @@ impl DockApp {
             }
         }
         if changed {
-            self.animate();
+            self.animate_background();
+        }
+    }
+
+    /// Keep the existing pixels until an asynchronous replacement succeeds.
+    /// An intervening DPI increase invalidates these jobs via the generation.
+    fn downgrade_icons(&mut self) {
+        let size = Self::desired_icon_size(&self.metrics);
+        if size >= self.requested_icon_size {
+            return;
+        }
+        self.requested_icon_size = size;
+        self.icon_generation = self.icon_generation.wrapping_add(1);
+        if let Some(service) = self.icon_service.get() {
+            service.set_generation(self.icon_generation);
+        }
+        for item in &self.config.items {
+            let paths = item_icon_paths(item);
+            if !paths.is_empty() {
+                self.icon_service()
+                    .request(item.id, paths, size, self.icon_generation);
+            }
         }
     }
 
@@ -986,14 +1124,14 @@ impl DockApp {
                 continue;
             }
             if force {
-                self.icon_service.request_fresh(
+                self.icon_service().request_fresh(
                     item_id,
                     paths,
                     self.requested_icon_size,
                     self.icon_generation,
                 );
             } else {
-                self.icon_service.request(
+                self.icon_service().request(
                     item_id,
                     paths,
                     self.requested_icon_size,
@@ -1005,14 +1143,19 @@ impl DockApp {
     }
 
     pub(super) fn refresh_running(&mut self) {
-        let paths = visible_window_paths();
+        let mut paths = None;
         let mut running = BTreeSet::new();
         for item in &self.config.items {
             if item.kind != ItemKind::Application {
                 continue;
             }
             let target = item.target_path.trim();
-            if !target.is_empty() && paths.iter().any(|path| paths_match(target, path)) {
+            if !target.is_empty()
+                && paths
+                    .get_or_insert_with(visible_window_paths)
+                    .iter()
+                    .any(|path| paths_match(target, path))
+            {
                 running.insert(item.id);
             }
         }
@@ -1103,25 +1246,25 @@ impl DockApp {
             && !self.display_sync_timer
             && !self.state.menu_open;
         let gpu_requested = self.config.appearance.gpu_acceleration;
-        let mut submitted = self
-            .presenter
-            .present(&mut self.renderer, &frame, gpu_requested);
-        if submitted == Submission::Busy {
-            submitted = self
-                .presenter
-                .present(&mut self.renderer, &frame, gpu_requested);
-        }
+        let mut submitted = self.presenter.present_before_show(
+            &mut self.renderer,
+            &frame,
+            gpu_requested,
+            self.monitor.refresh_hz,
+        );
+        let region_ready = self.apply_input_region(&frame);
         // The injected present fault only fires once a frame was already submitted, so
         // without a second submission the fault hook is unreachable from this gate.
         #[cfg(debug_assertions)]
         if submitted == Submission::Presented
-            && std::env::var_os("GLIDE_DOCK_GPU_TEST_FAULT").is_some()
+            && std::env::var("GLIDE_DOCK_GPU_TEST_FAULT").is_ok_and(|fault| fault == "present")
         {
             submitted = self
                 .presenter
                 .present(&mut self.renderer, &frame, gpu_requested);
         }
         let ok = timers_idle
+            && region_ready
             && submitted == Submission::Presented
             && !snapshot.active
             && pixmap.width() > 0

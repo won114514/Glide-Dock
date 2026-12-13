@@ -308,7 +308,7 @@ impl DockApp {
             explorer_pid.to_string()
         };
         let log_dir_str = log_directory.display().to_string();
-        let profile = collect_device_profile();
+        let profile = self.device_profile.get_or_init(collect_device_profile);
         let device_model = match (profile.manufacturer.trim(), profile.device_model.trim()) {
             ("", "") => profile.device_name.clone(),
             ("", model) => model.to_string(),

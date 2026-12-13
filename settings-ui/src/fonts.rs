@@ -111,9 +111,8 @@ pub(crate) struct FontManager {
     inner: Mutex<FontManagerState>,
 }
 
-#[derive(Default)]
 struct FontManagerState {
-    catalog: Vec<FontCatalogEntry>,
+    catalog: Arc<[FontCatalogEntry]>,
     collection: Option<slint::fontique_012::fontique::Collection>,
     default_hani_fallbacks: Vec<slint::fontique_012::fontique::FamilyId>,
     registered: HashMap<String, (slint::fontique_012::fontique::FamilyId, String)>,
@@ -121,16 +120,19 @@ struct FontManagerState {
 }
 
 impl FontManager {
-    pub(crate) fn new(catalog: Vec<FontCatalogEntry>) -> Self {
+    pub(crate) fn new(catalog: Arc<[FontCatalogEntry]>) -> Self {
         Self {
             inner: Mutex::new(FontManagerState {
                 catalog,
-                ..FontManagerState::default()
+                collection: None,
+                default_hani_fallbacks: Vec::new(),
+                registered: HashMap::new(),
+                active_fallback_family: None,
             }),
         }
     }
 
-    pub(crate) fn update_catalog(&self, catalog: Vec<FontCatalogEntry>) {
+    pub(crate) fn update_catalog(&self, catalog: Arc<[FontCatalogEntry]>) {
         let mut state = self.inner.lock_recover();
         state.catalog = catalog;
     }

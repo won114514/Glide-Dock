@@ -77,6 +77,12 @@ impl InputMask {
         self.last_shapes.extend_from_slice(&frame.hit_shapes);
         Ok(())
     }
+
+    /// Releases the transient next-frame span buffer while retaining `displayed`
+    /// so incremental diffing keeps working on the next wake.
+    pub(super) fn trim(&mut self) {
+        self.next = Vec::new();
+    }
 }
 
 fn build_rows(

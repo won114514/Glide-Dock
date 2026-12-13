@@ -1677,8 +1677,7 @@ mod tests {
 
     #[test]
     fn demo_config_is_valid_and_non_empty() {
-        let config = demo_config();
-        let mut normalized = config.clone();
+        let mut normalized = demo_config();
         normalized.normalize();
         assert!(!normalized.items.is_empty());
         assert_eq!(normalized.items[0].kind, ItemKind::Widget);

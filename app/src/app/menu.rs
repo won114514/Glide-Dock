@@ -65,6 +65,10 @@ impl MenuWindowPool {
         self.hwnd
     }
 
+    pub(super) fn release_bitmap(&mut self) {
+        self.surface.release_bitmap();
+    }
+
     fn hide(&self) {
         if is_window(self.hwnd) {
             unsafe {

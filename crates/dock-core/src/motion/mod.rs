@@ -33,8 +33,8 @@ pub use tuning::MotionTuning;
 
 use compose::{ComposeInput, compose};
 use hover::{
-    TimedEnvelope, WaveState, bounce_lift, fluid_hover_scale, glow_breathing, perspective_targets,
-    pointer_in_band,
+    TimedEnvelope, WaveState, bounce_lift, fluid_hover_scale, glow_breathing,
+    perspective_target_at, pointer_in_band,
 };
 use launch::{LaunchPhase, LaunchState, nudge_distance};
 use press::{PressAccent, PressFrame, PressState};
@@ -186,10 +186,16 @@ impl MotionEngine {
     /// Forgets every item, used when the configuration is reloaded.
     pub fn reset_items(&mut self) {
         self.items.clear();
+        self.clear_interactions();
+    }
+
+    /// Clears transient input and poses when hiding, retaining launch state.
+    pub fn clear_interactions(&mut self) {
         self.cursor = None;
         self.hovered = None;
         self.envelope = TimedEnvelope::default();
-        self.wave.reset();
+        self.magnification.reset();
+        self.settle_all();
     }
 
     /// Updates pointer state. `hovered` is an index into the current item list.
@@ -298,6 +304,19 @@ impl MotionEngine {
         metrics: &Metrics,
         drag: Option<(usize, usize, bool)>,
     ) {
+        let _ = self.set_drag_preview(items, geometry, metrics, drag);
+    }
+
+    /// Updates displacement targets and returns the marker from the same
+    /// layout calculation so drawing the preview needs no second pass.
+    #[must_use]
+    pub fn set_drag_preview(
+        &mut self,
+        items: &[DockItem],
+        geometry: &DockGeometry,
+        metrics: &Metrics,
+        drag: Option<(usize, usize, bool)>,
+    ) -> Option<f32> {
         self.sync_items(items);
         let Some((from, insertion, removing)) = drag else {
             for item in items {
@@ -308,9 +327,9 @@ impl MotionEngine {
                     }
                 }
             }
-            return;
+            return None;
         };
-        let (targets, _) =
+        let (targets, insertion_x) =
             drag_preview_slot_centers(items, geometry, metrics, from, insertion, removing);
         let rest_centers = geometry.slot_centers_slice();
         for (index, item) in items.iter().enumerate() {
@@ -328,6 +347,7 @@ impl MotionEngine {
                 state.drag_offset_x.settle();
             }
         }
+        insertion_x
     }
 
     /// Preserves each item's visual horizontal position across a `MoveItem`
@@ -342,24 +362,40 @@ impl MotionEngine {
         dragged_id: u32,
         dropped_center_x: Option<f32>,
     ) {
+        self.commit_drag_positions(
+            old_items
+                .iter()
+                .map(|item| item.id)
+                .zip(old_geometry.slot_centers_slice().iter().copied()),
+            new_items,
+            new_geometry,
+            dragged_id,
+            dropped_center_x,
+        );
+    }
+
+    /// Preserves positions using pre-move IDs and slot centers, avoiding a
+    /// full copy of the configuration during an in-place reorder.
+    pub fn commit_drag_positions(
+        &mut self,
+        old_positions: impl IntoIterator<Item = (u32, f32)>,
+        new_items: &[DockItem],
+        new_geometry: &DockGeometry,
+        dragged_id: u32,
+        dropped_center_x: Option<f32>,
+    ) {
         self.sync_items(new_items);
-        let old_centers = old_geometry.slot_centers_slice();
         let new_centers = new_geometry.slot_centers_slice();
-        let mut world_x_by_id: HashMap<u32, f32> = HashMap::with_capacity(old_items.len());
-        for (old_index, item) in old_items.iter().enumerate() {
-            if item.id == dragged_id
-                && let Some(x) = dropped_center_x
-            {
-                world_x_by_id.insert(item.id, x);
-                continue;
-            }
-            if let Some(&old_center) = old_centers.get(old_index) {
-                let dx = self
-                    .items
-                    .get(&item.id)
-                    .map_or(0.0, |state| state.drag_offset_x.value);
-                world_x_by_id.insert(item.id, old_center + dx);
-            }
+        let mut world_x_by_id = HashMap::with_capacity(new_items.len());
+        for (id, old_center) in old_positions {
+            let dx = self
+                .items
+                .get(&id)
+                .map_or(0.0, |state| state.drag_offset_x.value);
+            world_x_by_id.insert(id, old_center + dx);
+        }
+        if let Some(x) = dropped_center_x {
+            world_x_by_id.insert(dragged_id, x);
         }
 
         for (new_index, item) in new_items.iter().enumerate() {
@@ -423,13 +459,43 @@ impl MotionEngine {
         metrics: &Metrics,
         running: &BTreeSet<u32>,
     ) -> MotionSnapshot {
+        self.update_reusing(
+            now,
+            dt,
+            items,
+            geometry,
+            metrics,
+            running,
+            MotionSnapshot::default(),
+        )
+    }
+
+    /// Advances all channels, overwriting a previous snapshot while keeping its allocations.
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_reusing(
+        &mut self,
+        now: f32,
+        dt: f32,
+        items: &[DockItem],
+        geometry: &DockGeometry,
+        metrics: &Metrics,
+        running: &BTreeSet<u32>,
+        mut snapshot: MotionSnapshot,
+    ) -> MotionSnapshot {
+        snapshot.layout_scales.clear();
+        snapshot.layout_scales.resize(items.len(), 1.0);
+        snapshot.icons.clear();
+        snapshot.icons.resize(items.len(), IconMotion::default());
+        snapshot.hover_progress = 0.0;
+        snapshot.active = false;
         self.sync_items(items);
         if self.hovered.is_some_and(|index| index >= items.len()) {
             self.hovered = None;
             self.wave.leave(now);
         }
         if !self.tuning.enabled {
-            return self.neutral_snapshot(now, items, metrics, running);
+            return self.neutral_snapshot(now, items, metrics, running, snapshot);
         }
         let dt = dt.clamp(0.0, MAX_FRAME_DT);
         let count = items.len();
@@ -477,7 +543,7 @@ impl MotionEngine {
         let classic_active = classic && self.magnification.is_active();
 
         let mut active = self.envelope.is_active(now) || classic_active;
-        for (index, item) in items.iter().enumerate() {
+        for item in items {
             let Some(state) = self.items.get_mut(&item.id) else {
                 continue;
             };
@@ -515,21 +581,7 @@ impl MotionEngine {
             if !self.tuning.launch_enabled {
                 state.launch.skip_animation(now);
             }
-            if state.launch.phase() == LaunchPhase::Waiting {
-                active = true;
-            }
-            if state.launch.is_active() {
-                active = true;
-            }
-            if state.press.is_active(now) {
-                active = true;
-            }
-            if self.tuning.hover_preset == HoverPreset::Glow
-                && self.tuning.hover_enabled
-                && hovered == Some(index)
-            {
-                active = true;
-            }
+            active |= state.launch.is_active() || state.press.is_active(now);
         }
         if wave_preset {
             active |= self.wave.is_active(now, self.tuning.time_scale);
@@ -582,12 +634,8 @@ impl MotionEngine {
             );
         }
 
-        let mut snapshot = MotionSnapshot {
-            layout_scales: vec![1.0; count],
-            icons: vec![IconMotion::default(); count],
-            hover_progress: self.envelope.value(now).clamp(0.0, 1.0),
-            active,
-        };
+        snapshot.hover_progress = self.envelope.value(now).clamp(0.0, 1.0);
+        snapshot.active = active;
         let classic_scales = if classic {
             Some(self.magnification.scales())
         } else {
@@ -677,6 +725,7 @@ impl MotionEngine {
         items: &[DockItem],
         metrics: &Metrics,
         running: &BTreeSet<u32>,
+        mut snapshot: MotionSnapshot,
     ) -> MotionSnapshot {
         self.magnification.reset();
         for item in items {
@@ -685,12 +734,6 @@ impl MotionEngine {
                 state.launch.skip_animation(now);
             }
         }
-        let mut snapshot = MotionSnapshot {
-            layout_scales: vec![1.0; items.len()],
-            icons: vec![IconMotion::default(); items.len()],
-            hover_progress: 0.0,
-            active: false,
-        };
         for (index, item) in items.iter().enumerate() {
             let Some(state) = self.items.get(&item.id) else {
                 continue;
@@ -753,15 +796,19 @@ impl MotionEngine {
         }
         let cursor = self.cursor;
         let in_band = cursor.is_some_and(|point| pointer_in_band(point, geometry, metrics));
-        let perspective = if self.tuning.hover_preset == HoverPreset::Perspective
+        let perspective_cursor = if self.tuning.hover_preset == HoverPreset::Perspective
             && self.tuning.hover_enabled
             && hovered.is_some()
             && in_band
         {
-            cursor.map(|point| perspective_targets(point, geometry, metrics))
+            cursor
         } else {
             None
         };
+        let centers = geometry.slot_centers_slice();
+        let perspective_range = metrics.range_slots.max(0.5) * (metrics.icon + metrics.gap);
+        let perspective_center_y = geometry.content_base.center().y;
+        let perspective_extent = (metrics.icon * 0.9).max(1.0);
         let fluid_scale = fluid_hover_scale(self.tuning.max_scale);
         let lift = bounce_lift(metrics, self.tuning.max_scale);
 
@@ -802,11 +849,18 @@ impl MotionEngine {
                 }
                 HoverPreset::Perspective => {
                     state.hover_scale.set_target(1.0);
-                    state.tilt_x.set_target(0.0);
-                    state.tilt_y.set_target(0.0);
-                    if let Some(target) = perspective.as_ref().and_then(|list| list.get(index)) {
-                        state.tilt_x.set_target(target.1);
-                        state.tilt_y.set_target(target.0);
+                    if let Some(point) = perspective_cursor
+                        && let Some(&center_x) = centers.get(index)
+                    {
+                        let (tilt_y, tilt_x) = perspective_target_at(
+                            point,
+                            center_x,
+                            perspective_center_y,
+                            perspective_range,
+                            perspective_extent,
+                        );
+                        state.tilt_x.set_target(tilt_x);
+                        state.tilt_y.set_target(tilt_y);
                     }
                 }
                 HoverPreset::Wave => {

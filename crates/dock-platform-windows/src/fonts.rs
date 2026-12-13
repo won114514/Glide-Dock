@@ -178,7 +178,7 @@ pub fn load_font_catalog() -> Vec<FontCatalogEntry> {
         .map(|item| item.catalog.fonts)
         .unwrap_or_default();
     match fonts_root() {
-        Some(root) => merge_catalog_with_installed(&root, &cached),
+        Some(root) => merge_catalog_owned(&root, cached),
         None => cached,
     }
 }
@@ -193,6 +193,10 @@ pub fn merge_catalog_with_installed(
     root: &Path,
     cloud_fonts: &[FontCatalogEntry],
 ) -> Vec<FontCatalogEntry> {
+    merge_catalog_owned(root, cloud_fonts.to_vec())
+}
+
+fn merge_catalog_owned(root: &Path, cloud_fonts: Vec<FontCatalogEntry>) -> Vec<FontCatalogEntry> {
     let legacy_entries: HashMap<String, FontCatalogEntry> = fs::read(root.join("catalog.json"))
         .ok()
         .and_then(|bytes| parse_cloud_font_catalog(&bytes).ok())
@@ -204,9 +208,10 @@ pub fn merge_catalog_with_installed(
         })
         .unwrap_or_default();
 
-    let cloud_by_dir: HashMap<String, &FontCatalogEntry> = cloud_fonts
+    let cloud_by_dir: HashMap<String, usize> = cloud_fonts
         .iter()
-        .map(|entry| (entry.dir.to_ascii_lowercase(), entry))
+        .enumerate()
+        .map(|(index, entry)| (entry.dir.to_ascii_lowercase(), index))
         .collect();
 
     let mut installed_by_dir: HashMap<String, FontCatalogEntry> = HashMap::new();
@@ -236,7 +241,12 @@ pub fn merge_catalog_with_installed(
             let dir_key = dir_name.to_ascii_lowercase();
             let mut candidate = read_installed_sidecar(&dir_path.join("font.json"))
                 .or_else(|| legacy_entries.get(&dir_key).cloned())
-                .or_else(|| cloud_by_dir.get(&dir_key).cloned().cloned())
+                .or_else(|| {
+                    cloud_by_dir
+                        .get(&dir_key)
+                        .copied()
+                        .map(|i| cloud_fonts[i].clone())
+                })
                 .unwrap_or_else(|| synthesize_dir_entry(&dir_path, dir_name));
 
             candidate.id = normalize_font_id(&candidate.id);
@@ -259,9 +269,8 @@ pub fn merge_catalog_with_installed(
     }
 
     let mut merged = Vec::with_capacity(cloud_fonts.len() + extra_installed.len());
-    let mut seen_ids = HashSet::new();
-    for cloud in cloud_fonts {
-        let mut entry = cloud.clone();
+    let mut seen_ids = HashSet::with_capacity(cloud_fonts.len() + extra_installed.len());
+    for mut entry in cloud_fonts {
         entry.id = normalize_font_id(&entry.id);
         let dir_key = entry.dir.to_ascii_lowercase();
         if let Some(disk) = installed_by_dir.remove(&dir_key) {

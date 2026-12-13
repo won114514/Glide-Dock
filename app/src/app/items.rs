@@ -52,11 +52,17 @@ impl DockApp {
         }
         // `.lnk` resolution runs on a dedicated STA worker; the drop handler
         // must never block the message loop on COM or a slow network path.
-        self.resolve_service.request(paths, at);
+        self.resolve_service
+            .get_or_init(|| super::ResolveService::spawn(self.hwnd))
+            .request(paths, at);
     }
 
     pub(super) fn on_paths_resolved(&mut self) {
-        let batches = self.resolve_service.drain();
+        let batches = self
+            .resolve_service
+            .get()
+            .map(|worker| worker.drain())
+            .unwrap_or_default();
         if batches.is_empty() {
             return;
         }
@@ -116,7 +122,9 @@ impl DockApp {
             return;
         }
         tracing::info!(count = jobs.len(), "re-resolving migrated shortcuts");
-        self.resolve_service.request_replace(jobs);
+        self.resolve_service
+            .get_or_init(|| super::ResolveService::spawn(self.hwnd))
+            .request_replace(jobs);
     }
 
     pub(super) fn begin_store_scan(&mut self, at: Option<usize>) {
@@ -125,14 +133,23 @@ impl DockApp {
         }
         self.store_scan_pending = true;
         self.pending_store_insert_at = at;
-        self.store_apps.request();
+        self.store_apps
+            .get_or_init(|| super::StoreAppService::spawn(self.hwnd))
+            .request();
         tracing::info!("store app scan requested");
     }
 
     pub(super) fn on_store_apps(&mut self) {
         self.store_scan_pending = false;
         let insert_at = self.pending_store_insert_at.take();
-        let Some(apps) = self.store_apps.drain().into_iter().last() else {
+        let Some(apps) = self
+            .store_apps
+            .get()
+            .map(|worker| worker.drain())
+            .unwrap_or_default()
+            .into_iter()
+            .last()
+        else {
             return;
         };
         if apps.is_empty() {
@@ -165,13 +182,22 @@ impl DockApp {
         }
         self.system_scan_pending = true;
         self.pending_system_insert_at = at;
-        self.system_items.request();
+        self.system_items
+            .get_or_init(|| super::SystemItemService::spawn(self.hwnd))
+            .request();
     }
 
     pub(super) fn on_system_items(&mut self) {
         self.system_scan_pending = false;
         let insert_at = self.pending_system_insert_at.take();
-        let Some(items) = self.system_items.drain().into_iter().last() else {
+        let Some(items) = self
+            .system_items
+            .get()
+            .map(|worker| worker.drain())
+            .unwrap_or_default()
+            .into_iter()
+            .last()
+        else {
             return;
         };
         if items.is_empty() {
@@ -200,17 +226,26 @@ impl DockApp {
 
     /// Sends dropped paths to the Recycle Bin instead of pinning them.
     pub(super) fn recycle_dropped_paths(&mut self, paths: Vec<String>) {
-        self.recycle.request(RecycleJob::Delete(paths));
+        self.recycle
+            .get_or_init(|| super::RecycleService::spawn(self.hwnd))
+            .request(RecycleJob::Delete(paths));
     }
 
     /// Empties the bin; the shell shows its own confirmation on the worker.
     pub(super) fn empty_recycle_bin(&mut self) {
-        self.recycle.request(RecycleJob::Empty);
+        self.recycle
+            .get_or_init(|| super::RecycleService::spawn(self.hwnd))
+            .request(RecycleJob::Empty);
     }
 
     pub(super) fn on_recycle_result(&mut self) {
-        for report in self.recycle.drain() {
-            if let Some(error) = &report.error {
+        for report in self
+            .recycle
+            .get()
+            .map(|worker| worker.drain())
+            .unwrap_or_default()
+        {
+            if let Some(error) = report.error.as_ref() {
                 self.set_error(error.clone());
             }
             let force = matches!(
@@ -234,7 +269,9 @@ impl DockApp {
     /// the pinned bin icon and tooltip.
     pub(super) fn poll_recycle_bin(&mut self) {
         if self.recycle_bin_item_id().is_some() {
-            self.recycle.request(RecycleJob::Query);
+            self.recycle
+                .get_or_init(|| super::RecycleService::spawn(self.hwnd))
+                .request(RecycleJob::Query);
         }
     }
 
@@ -254,7 +291,7 @@ impl DockApp {
 
     /// Keeps the recycle poll timer alive only while a bin entry is pinned.
     pub(super) fn sync_recycle_poll_timer(&mut self) {
-        let wanted = self.recycle_bin_item_id().is_some();
+        let wanted = self.persist && self.recycle_bin_item_id().is_some();
         if wanted == self.recycle_poll_timer {
             return;
         }
@@ -262,6 +299,7 @@ impl DockApp {
             let created =
                 unsafe { SetTimer(Some(self.hwnd), TIMER_RECYCLE_POLL, RECYCLE_POLL_MS, None) };
             self.recycle_poll_timer = created != 0;
+            self.poll_recycle_bin();
         } else {
             self.kill_timer(TIMER_RECYCLE_POLL);
             self.recycle_poll_timer = false;
@@ -305,26 +343,46 @@ impl DockApp {
     }
 
     fn add_resolved(&mut self, at: Option<usize>, entries: Vec<ResolvedEntry>) {
+        if entries.is_empty() {
+            return;
+        }
         let start = at
             .unwrap_or(self.config.items.len())
             .min(self.config.items.len());
-        let mut added: Vec<u32> = Vec::new();
-        let mut insert_at = start;
+        let mut seen_keys: std::collections::HashSet<String> = self
+            .config
+            .items
+            .iter()
+            .filter_map(DockItem::dedup_key)
+            .collect();
+        let mut used_ids: Option<std::collections::HashSet<u32>> =
+            (entries.len() > 1).then(|| self.config.items.iter().map(|item| item.id).collect());
+        let mut new_items: Vec<DockItem> = Vec::with_capacity(entries.len());
+        let mut added: Vec<u32> = Vec::with_capacity(entries.len());
         for resolved in entries {
             if resolved.target_path.trim().is_empty() {
                 continue;
             }
             let mut item = resolved.into_item(0);
             if let Some(key) = item.dedup_key()
-                && self
-                    .config
-                    .items
-                    .iter()
-                    .any(|existing| existing.dedup_key().as_deref() == Some(key.as_str()))
+                && !seen_keys.insert(key)
             {
                 continue;
             }
-            let id = self.config.allocate_id();
+            let id = if let Some(ids) = used_ids.as_mut() {
+                let mut candidate = self.config.next_item_id.max(1);
+                while ids.contains(&candidate) {
+                    match candidate.checked_add(1) {
+                        Some(next) => candidate = next,
+                        None => break,
+                    }
+                }
+                ids.insert(candidate);
+                self.config.next_item_id = candidate.saturating_add(1);
+                candidate
+            } else {
+                self.config.allocate_id()
+            };
             item.id = id;
             if item.launch_type != LaunchType::PackagedApp
                 && item.launch_type != LaunchType::ShellItem
@@ -333,15 +391,13 @@ impl DockApp {
             {
                 self.state.unresolved.insert(id);
             }
-            self.config
-                .items
-                .insert(insert_at.min(self.config.items.len()), item);
+            new_items.push(item);
             added.push(id);
-            insert_at += 1;
         }
         if added.is_empty() {
             return;
         }
+        self.config.items.splice(start..start, new_items);
         self.state.hovered = None;
         self.state.tooltip.index = None;
         self.relayout_window(self.window_visible);
@@ -394,19 +450,23 @@ impl DockApp {
         if from == to {
             return;
         }
-        let old_items = self.config.items.clone();
-        let old_geometry = self.geometry.clone();
-        let moved_id = old_items.get(from).map(|item| item.id).unwrap_or(0);
+        let old_positions: Vec<_> = self
+            .config
+            .items
+            .iter()
+            .map(|item| item.id)
+            .zip(self.geometry.slot_centers_slice().iter().copied())
+            .collect();
+        let moved_id = self.config.items[from].id;
         let item = self.config.items.remove(from);
         self.config.items.insert(to, item);
 
         self.state.hovered =
             hovered_id.and_then(|id| self.config.items.iter().position(|item| item.id == id));
         self.relayout_window(self.window_visible);
-        self.motion.commit_drag_reorder(
-            &old_items,
+        self.motion.commit_drag_positions(
+            old_positions,
             &self.config.items,
-            &old_geometry,
             &self.geometry,
             moved_id,
             dropped_center_x,
@@ -452,7 +512,7 @@ impl DockApp {
     }
 
     pub(super) fn launch_new_window(&mut self, id: u32) {
-        let Some(item) = self.config.items.iter().find(|item| item.id == id).cloned() else {
+        let Some(item) = self.config.items.iter().find(|item| item.id == id) else {
             return;
         };
         if item.kind == ItemKind::Separator || item.kind == ItemKind::Widget {
@@ -462,12 +522,14 @@ impl DockApp {
             || self.state.running.contains(&id)
             || WindowTracker::has_visible_window(item.target_path.trim());
         self.motion.begin_launch(self.now(), id, confirmed);
+        self.launcher
+            .get_or_init(|| crate::launcher::LauncherService::new(self.hwnd))
+            .request(item);
         self.animate();
-        self.launcher.request(&item);
     }
 
     pub(super) fn run_as_admin(&mut self, id: u32) {
-        let Some(item) = self.config.items.iter().find(|item| item.id == id).cloned() else {
+        let Some(item) = self.config.items.iter().find(|item| item.id == id) else {
             return;
         };
         if item.kind == ItemKind::Separator || item.kind == ItemKind::Widget {
@@ -476,12 +538,18 @@ impl DockApp {
         let confirmed = self.state.running.contains(&id)
             || WindowTracker::has_visible_window(item.target_path.trim());
         self.motion.begin_launch(self.now(), id, confirmed);
+        self.launcher
+            .get_or_init(|| crate::launcher::LauncherService::new(self.hwnd))
+            .request_admin(item);
         self.animate();
-        self.launcher.request_admin(&item);
     }
 
     pub(super) fn on_launch_results(&mut self) {
-        let results = self.launcher.drain();
+        let results = self
+            .launcher
+            .get()
+            .map(|worker| worker.drain())
+            .unwrap_or_default();
         for (id, result) in results {
             match result {
                 Ok(()) => {
@@ -523,6 +591,7 @@ impl DockApp {
             // Timer creation failed; fall back to a synchronous refresh rather
             // than silently losing the event.
             self.refresh_running();
+            self.flush_display_events();
         } else {
             self.running_timer = true;
         }
@@ -601,7 +670,10 @@ impl DockApp {
         self.motion.reset_items();
         self.apply_motion_config();
         self.icon_generation = self.icon_generation.wrapping_add(1);
-        self.icon_service.set_generation(self.icon_generation);
+        if let Some(service) = self.icon_service.get() {
+            service.set_generation(self.icon_generation);
+        }
+        let generation = self.icon_generation;
         self.icons = IconMap::new();
         self.close_menu_immediately();
         self.sync_dock_font();
@@ -617,7 +689,10 @@ impl DockApp {
         self.sync_hotkeys(true);
         self.sync_auto_hide_state();
         self.sync_edge_poll_timer();
-        self.request_all_icons();
+        if generation == self.icon_generation {
+            self.request_all_icons();
+        }
+        self.refresh_running();
         self.sync_recycle_poll_timer();
         self.animate();
         tracing::info!("configuration reloaded");
@@ -631,7 +706,11 @@ impl DockApp {
         }
         self.close_menu_immediately();
         self.tray_menu = None;
-        self.font_catalog = load_font_catalog();
+        let needs_catalog =
+            !next_zh.is_system() || (!next_en.is_system() && !next_en.is_follow_zh());
+        if needs_catalog {
+            self.font_catalog = load_font_catalog();
+        }
         self.renderer
             .set_text_backend(Arc::new(crate::text::NativeText::for_dock_fonts(
                 &next_zh,

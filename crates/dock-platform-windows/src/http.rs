@@ -65,7 +65,6 @@ struct OpenHttpsStream {
 }
 
 struct TransportError {
-    http_status: Option<u32>,
     retryable: bool,
     message: String,
 }
@@ -73,7 +72,6 @@ struct TransportError {
 impl TransportError {
     fn permanent(message: impl Into<String>) -> Self {
         Self {
-            http_status: None,
             retryable: false,
             message: message.into(),
         }
@@ -81,7 +79,6 @@ impl TransportError {
 
     fn transient(message: impl Into<String>) -> Self {
         Self {
-            http_status: None,
             retryable: true,
             message: message.into(),
         }
@@ -89,7 +86,6 @@ impl TransportError {
 
     fn from_status(status: u32) -> Self {
         Self {
-            http_status: Some(status),
             retryable: is_retryable_status(status),
             message: format!("服务器返回 HTTP {status}"),
         }
@@ -568,7 +564,7 @@ pub fn http_download_resumable(
     if req.expected_bytes > req.maximum_bytes as u64 {
         return Err(DownloadError::Failed("声明的文件体积超过允许上限".into()));
     }
-    if !sha256_matches(req.expected_sha256, req.expected_sha256) {
+    if !is_valid_sha256(req.expected_sha256) {
         return Err(DownloadError::Failed("缺少有效的 SHA-256 校验值".into()));
     }
     if let Some(parent) = req.dest.parent()
@@ -587,14 +583,12 @@ pub fn http_download_resumable(
         }
 
         let mut last_source_error = String::new();
-        for (attempt, backoff_ms) in RETRY_BACKOFF_MS
+        for backoff_ms in RETRY_BACKOFF_MS
             .iter()
             .copied()
             .map(Some)
             .chain(std::iter::once(None))
-            .enumerate()
         {
-            let _ = attempt;
             if is_cancelled(req.cancel) {
                 return Err(DownloadError::Cancelled);
             }
@@ -667,7 +661,6 @@ enum AttemptOutcome {
 
 impl From<TransportError> for AttemptOutcome {
     fn from(value: TransportError) -> Self {
-        let _ = value.http_status;
         Self::Failed {
             retryable: value.retryable,
             message: value.message,
@@ -994,17 +987,7 @@ pub fn is_allowed_host(host: &str) -> bool {
     let host = host.to_ascii_lowercase();
     matches!(
         host.as_str(),
-        "api.github.com"
-            | "github.com"
-            | "api.cnb.cool"
-            | "cnb.cool"
-            | "release-assets.githubusercontent.com"
-            | "objects.githubusercontent.com"
-            | "asset.cnb.cool"
-            | "cdn.cnb.cool"
-            | "assets.cnb.cool"
-            | "download.cnb.cool"
-            | "cnbcdn.com"
+        "api.github.com" | "github.com" | "cnb.cool" | "cnbcdn.com"
     ) || host.ends_with(".cnb.cool")
         || host.ends_with(".cnbcdn.com")
         || host.ends_with(".githubusercontent.com")
@@ -1044,7 +1027,7 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 pub fn file_sha256_hex(path: &Path) -> Result<String, String> {
     let mut file = fs::File::open(path).map_err(|error| error.to_string())?;
     let mut digest = Sha256::new();
-    let mut buffer = [0_u8; 64 * 1024];
+    let mut buffer = vec![0_u8; 64 * 1024];
     loop {
         let read = file.read(&mut buffer).map_err(|error| error.to_string())?;
         if read == 0 {
@@ -1055,14 +1038,14 @@ pub fn file_sha256_hex(path: &Path) -> Result<String, String> {
     Ok(hex_lower(&digest.finalize()))
 }
 
+fn is_valid_sha256(hex: &str) -> bool {
+    hex.len() == 64 && hex.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
 /// Constant-format case-insensitive comparison of two 64-character SHA-256 hex strings.
 #[must_use]
 pub fn sha256_matches(actual: &str, expected: &str) -> bool {
-    actual.len() == 64
-        && expected.len() == 64
-        && actual.bytes().all(|byte| byte.is_ascii_hexdigit())
-        && expected.bytes().all(|byte| byte.is_ascii_hexdigit())
-        && actual.eq_ignore_ascii_case(expected)
+    is_valid_sha256(actual) && is_valid_sha256(expected) && actual.eq_ignore_ascii_case(expected)
 }
 
 fn hex_lower(bytes: &[u8]) -> String {

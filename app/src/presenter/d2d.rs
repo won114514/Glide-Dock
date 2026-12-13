@@ -135,17 +135,38 @@ impl D2dPainter {
                 shadow.SetInput(0, None::<&ID2D1Image>, true);
             }
         }
+        if self.upload.capacity() > 65_536 {
+            self.upload = Vec::new();
+        } else {
+            self.upload.clear();
+        }
         result.and(end)
+    }
+
+    pub(super) fn discard_textures(&mut self) {
+        self.textures = HashMap::new();
+        self.trim_deep();
+    }
+
+    /// Releases auxiliary GPU pipelines/effects on deep idle while keeping live
+    /// icon textures intact when the dock stays visible.
+    pub(super) fn trim_deep(&mut self) {
+        self.trim();
+        self.polygons = Vec::new();
+        self.shadow_context = None;
+        self.shadow = None;
+        self.glow = None;
     }
 
     /// Releases transient scratch buffers and expired texture entries on idle
     /// while preserving live icon bitmaps, polygons, and cached dock shadow.
     pub(super) fn trim(&mut self) {
         self.shadow_source = None;
-        self.linear_gradients.clear();
+        self.linear_gradients = Vec::new();
         self.upload = Vec::new();
         self.textures
             .retain(|_, texture| texture.source.strong_count() != 0);
+        self.textures.shrink_to_fit();
         if let Some(shadow) = &self.shadow {
             unsafe {
                 shadow.SetInput(0, None::<&ID2D1Image>, true);
@@ -582,11 +603,6 @@ impl D2dPainter {
                         bitmap: bitmap.clone(),
                     },
                 );
-                if self.upload.capacity() > 65_536 {
-                    self.upload = Vec::new();
-                } else {
-                    self.upload.clear();
-                }
                 bitmap
             }
         };

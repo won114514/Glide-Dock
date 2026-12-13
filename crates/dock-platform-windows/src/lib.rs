@@ -72,6 +72,8 @@ pub use shell::{
 };
 pub use store::{StoreApp, StoreAppService, WM_APP_STORE_APPS, pick_store_app, scan_store_apps};
 pub use surface::LayeredSurface;
+#[cfg(feature = "store")]
+pub use system::desktop_starting;
 pub use system::{
     GUARD_STOP_EVENT, RunningWindowAction, SETUP_OPERATION_MUTEX, SingleInstance,
     SingleInstanceOutcome, animations_enabled, focus_or_toggle_running_app, has_visible_window,

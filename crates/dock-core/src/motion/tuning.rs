@@ -178,7 +178,7 @@ mod tests {
         assert!(tuning.reduced);
         assert!((tuning.max_scale - 1.0).abs() < f32::EPSILON);
 
-        let mut disabled = motion.clone();
+        let mut disabled = motion;
         disabled.enabled = false;
         let tuning = MotionTuning::new(&behavior, &disabled, true);
         assert!(!tuning.enabled);

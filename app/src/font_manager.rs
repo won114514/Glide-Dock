@@ -35,7 +35,6 @@ enum FontTask {
 
 struct FontManageInner {
     view: SettingsFontManageView,
-    remote_catalog: Option<RemoteFontCatalog>,
     route_mode: ReleaseRouteMode,
     catalog_dirty: bool,
     removed_ids: Vec<String>,
@@ -89,12 +88,6 @@ impl FontManageService {
                 catalog_error: String::new(),
                 error: String::new(),
             },
-            remote_catalog: cached.map(|c| RemoteFontCatalog {
-                source: c.source,
-                tag: c.tag,
-                catalog: c.catalog,
-                elapsed: Duration::ZERO,
-            }),
             route_mode,
             catalog_dirty: false,
             removed_ids: Vec::new(),
@@ -309,7 +302,6 @@ fn handle_refresh_catalog(inner: &Arc<Mutex<FontManageInner>>, owner: isize) {
                     remote.elapsed.as_millis().max(1)
                 );
                 guard.view.catalog_error.clear();
-                guard.remote_catalog = Some(remote);
                 guard.catalog_dirty = true;
             }
             notify_owner(owner);
@@ -343,10 +335,13 @@ fn handle_batch_download(
     cancel_flag: &Arc<AtomicBool>,
     owner: isize,
 ) {
-    let (cached_remote, route_mode) = {
-        let guard = inner.lock_recover();
-        (guard.remote_catalog.clone(), guard.route_mode)
-    };
+    let route_mode = inner.lock_recover().route_mode;
+    let cached_remote = load_cached_cloud_catalog().map(|c| RemoteFontCatalog {
+        source: c.source,
+        tag: c.tag,
+        catalog: c.catalog,
+        elapsed: Duration::ZERO,
+    });
 
     let needs_refresh = cached_remote.as_ref().is_none()
         || entries
@@ -375,7 +370,6 @@ fn handle_batch_download(
                         fresh.elapsed.as_millis().max(1)
                     );
                     guard.view.catalog_error.clear();
-                    guard.remote_catalog = Some(fresh.clone());
                     guard.catalog_dirty = true;
                 }
                 fresh

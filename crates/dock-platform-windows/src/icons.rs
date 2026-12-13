@@ -948,7 +948,7 @@ mod tests {
         let virtual_path = "shell:AppsFolder\\CacheTest.App_1!App".to_string();
         let req = IconRequest {
             item_id: 7,
-            paths: vec![virtual_path.clone()],
+            paths: vec![virtual_path],
             size: 96,
             generation: 1,
             force: false,
@@ -996,7 +996,7 @@ mod tests {
         let mut com = None;
         let warm = IconRequest {
             item_id: 1,
-            paths: paths.clone(),
+            paths,
             size: 64,
             generation: 1,
             force: false,

@@ -131,7 +131,6 @@ impl LauncherService {
             as_admin,
             "launch requested"
         );
-        let item = item.clone();
         if !self.queue.try_push(LaunchJob {
             item: item.clone(),
             as_admin,

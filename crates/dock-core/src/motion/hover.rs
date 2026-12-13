@@ -239,7 +239,27 @@ pub fn glow_breathing(elapsed: f32) -> f32 {
     0.93 + 0.07 * (std::f32::consts::TAU * phase).cos()
 }
 
+/// Per-icon Perspective tilt target in degrees.
+#[inline]
+#[must_use]
+pub(crate) fn perspective_target_at(
+    cursor: Point,
+    center_x: f32,
+    icon_center_y: f32,
+    range: f32,
+    icon_extent: f32,
+) -> (f32, f32) {
+    let weight = smoothstep(clamp01(1.0 - (center_x - cursor.x).abs() / range));
+    if weight <= 0.0 {
+        return (0.0, 0.0);
+    }
+    let dx = ((cursor.x - center_x) / icon_extent).clamp(-1.0, 1.0);
+    let dy = ((cursor.y - icon_center_y) / icon_extent).clamp(-1.0, 1.0);
+    (-dx * MAX_TILT_DEG * weight, dy * MAX_TILT_DEG * weight)
+}
+
 /// Per-icon Perspective tilt targets in degrees.
+#[cfg(test)]
 #[must_use]
 pub fn perspective_targets(
     cursor: Point,
@@ -249,17 +269,10 @@ pub fn perspective_targets(
     let centers = geometry.slot_centers_slice();
     let range = metrics.range_slots.max(0.5) * (metrics.icon + metrics.gap);
     let icon_center_y = geometry.content_base.center().y;
+    let icon_extent = (metrics.icon * 0.9).max(1.0);
     centers
         .iter()
-        .map(|center| {
-            let weight = smoothstep(clamp01(1.0 - (center - cursor.x).abs() / range));
-            if weight <= 0.0 {
-                return (0.0, 0.0);
-            }
-            let dx = ((cursor.x - center) / (metrics.icon * 0.9).max(1.0)).clamp(-1.0, 1.0);
-            let dy = ((cursor.y - icon_center_y) / (metrics.icon * 0.9).max(1.0)).clamp(-1.0, 1.0);
-            (-dx * MAX_TILT_DEG * weight, dy * MAX_TILT_DEG * weight)
-        })
+        .map(|&center| perspective_target_at(cursor, center, icon_center_y, range, icon_extent))
         .collect()
 }
 

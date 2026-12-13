@@ -118,6 +118,7 @@ impl DockApp {
                 // Releasing capture on a normal mouse-up is synchronous. The
                 // drag has already been taken and the click should complete.
                 if self.state.drag.take().is_some() || self.state.pressed.is_some() {
+                    self.drag_insertion_x = None;
                     self.cancel_pressed_interactions();
                     self.state.pressed = None;
                     self.click_prev_foreground = None;
@@ -289,7 +290,7 @@ impl DockApp {
                 LRESULT(0)
             }
             WM_DWMCOMPOSITIONCHANGED => {
-                self.on_dwm_composition_changed();
+                self.on_shell_changed();
                 LRESULT(0)
             }
             WM_QUERYENDSESSION => {
@@ -349,6 +350,15 @@ impl DockApp {
     }
 
     pub(super) fn apply_dock_stack(&mut self, force_z: bool, show: bool) {
+        self.apply_dock_stack_excluding(force_z, show, None);
+    }
+
+    pub(super) fn apply_dock_stack_excluding(
+        &mut self,
+        force_z: bool,
+        show: bool,
+        extra_excluded: Option<HWND>,
+    ) {
         if !self.window_visible {
             return;
         }
@@ -359,7 +369,10 @@ impl DockApp {
             .filter(|_| self.native_glass)
             .map(GlassBackdrop::hwnd);
         let menu = self.menu.as_ref().map(MenuView::hwnd);
-        let excluded = self.own_hwnds();
+        let mut excluded = self.own_hwnds();
+        if let Some(hwnd) = extra_excluded {
+            excluded.push(hwnd);
+        }
         place_dock_stack(self.hwnd, glass, menu, placement, force_z, show, &excluded);
         self.layer_placement = placement;
     }
@@ -396,30 +409,60 @@ impl DockApp {
         }
         self.last_glass_z_repair = Some(now);
         if self.glass_z_repair_streak > GLASS_Z_REPAIR_BURST_LIMIT {
-            tracing::warn!("glass Z-order repair burst limit reached; deferring until next event");
+            if self.glass_z_repair_streak == GLASS_Z_REPAIR_BURST_LIMIT + 1 {
+                tracing::warn!("glass Z-order repair burst limit reached");
+                self.on_display_state_event();
+            }
             return;
+        }
+        if self.glass_z_repair_streak == 1 {
+            tracing::info!("repairing glass Z-order");
         }
         self.apply_dock_stack(false, false);
     }
 
-    fn on_dwm_composition_changed(&mut self) {
-        if !self.window_visible
-            || !self
-                .config
-                .appearance
-                .background_style
-                .uses_native_backdrop()
+    pub(super) fn on_shell_changed(&mut self) {
+        self.shell_changed = true;
+        self.shell_z_pending = true;
+        self.on_display_state_event();
+    }
+
+    pub(super) fn flush_display_events(&mut self) {
+        if self.display_sync_timer {
+            self.kill_timer(TIMER_DISPLAY_SYNC);
+            self.display_sync_timer = false;
+        }
+        let shell = std::mem::take(&mut self.shell_changed);
+        let monitor = std::mem::take(&mut self.monitor_changed);
+        let force = std::mem::take(&mut self.shell_z_pending);
+        if monitor || shell {
+            self.device_profile.take();
+            self.update_monitor();
+            self.check_glass_health(shell);
+        }
+        self.refresh_display_mode_state(force);
+    }
+
+    pub(super) fn check_glass_health(&mut self, invalidate: bool) {
+        if !self
+            .config
+            .appearance
+            .background_style
+            .uses_native_backdrop()
         {
             return;
         }
-        self.glass = None;
-        self.native_glass = false;
+        let failed = self.glass.as_ref().is_some_and(|glass| !glass.is_valid());
+        if !invalidate && !failed {
+            return;
+        }
         self.glass_failed = false;
-        self.glass_z_repair_streak = 0;
         self.reset_glass_retry();
-        self.ensure_native_glass();
-        if !self.native_glass {
-            self.animate();
+        if self.window_visible {
+            self.rebuild_glass(true);
+        } else {
+            self.glass = None;
+            self.native_glass = false;
         }
     }
 
@@ -451,18 +494,24 @@ impl DockApp {
         }
         self.sync_auto_hide_state();
         let next_placement = self.desired_placement();
+        // Only force an anchor scan on shell changes, band changes or a
+        // throttled topmost check. Ordinary calls still repair a split pair.
+        let now = Instant::now();
         let force_z = next_placement != prev_placement
-            || match next_placement {
-                DockZPlacement::Topmost => true,
-                DockZPlacement::Desktop => force_shell_z,
-                DockZPlacement::Normal => false,
-            };
+            || (force_shell_z && next_placement != DockZPlacement::Normal)
+            || (next_placement == DockZPlacement::Topmost
+                && self
+                    .last_stack_check
+                    .is_none_or(|last| now.duration_since(last) >= GLASS_Z_REPAIR_WINDOW));
+        if force_z {
+            self.last_stack_check = Some(now);
+        }
         self.apply_dock_layer_with_force(force_z);
         self.sync_edge_poll_timer();
     }
 
     pub(super) fn on_display_state_event(&mut self) {
-        if self.display_sync_timer {
+        if self.display_sync_timer || self.running_timer {
             return;
         }
         let timer = unsafe {
@@ -474,7 +523,7 @@ impl DockApp {
             )
         };
         if timer == 0 {
-            self.refresh_display_mode_state(false);
+            self.flush_display_events();
         } else {
             self.display_sync_timer = true;
         }
@@ -485,9 +534,8 @@ impl DockApp {
         if !foreground.0.is_null() && own.contains(&foreground) {
             return;
         }
-        self.glass_z_repair_streak = 0;
-        let shell_active = !foreground.0.is_null() && is_desktop_or_taskbar_window(foreground);
-        self.refresh_display_mode_state(shell_active);
+        self.shell_z_pending |= !foreground.0.is_null() && is_desktop_or_taskbar_window(foreground);
+        self.on_display_state_event();
     }
 
     fn on_hotkey(&mut self, id: i32) {
@@ -810,7 +858,7 @@ impl DockApp {
     }
 
     pub(super) fn sync_auto_hide_state(&mut self) {
-        if !self.persist {
+        if !self.persist || self.startup.waiting() {
             return;
         }
         if self.should_auto_hide() {
@@ -895,6 +943,7 @@ impl DockApp {
         }
 
         if let Some(mut drag) = self.state.drag.take() {
+            let previous = (drag.active, drag.insertion, drag.removing);
             drag.cursor = point;
             if !self.config.behavior.locked && !drag.active {
                 let threshold = DRAG_THRESHOLD_DIP * self.monitor.dpi_scale;
@@ -911,12 +960,14 @@ impl DockApp {
                     self.layout.dock.top() - DRAG_REMOVE_GAP_DIP * self.monitor.dpi_scale;
                 drag.removing = point.y < remove_threshold;
                 drag.insertion = insertion_index_excluding(&self.layout.icons, drag.from, point.x);
-                self.motion.set_drag(
-                    &self.config.items,
-                    &self.geometry,
-                    &self.metrics,
-                    Some((drag.from, drag.insertion, drag.removing)),
-                );
+                if previous != (drag.active, drag.insertion, drag.removing) {
+                    self.drag_insertion_x = self.motion.set_drag_preview(
+                        &self.config.items,
+                        &self.geometry,
+                        &self.metrics,
+                        Some((drag.from, drag.insertion, drag.removing)),
+                    );
+                }
                 self.state.drag = Some(drag);
                 self.animate();
                 return;
@@ -1068,6 +1119,7 @@ impl DockApp {
         release_mouse();
 
         if drag.active {
+            self.drag_insertion_x = None;
             self.click_prev_foreground = None;
             self.prev_foreground = None;
             self.motion
@@ -1082,7 +1134,6 @@ impl DockApp {
             }
             let to = insertion_index_excluding(&self.layout.icons, drag.from, point.x);
             if to != drag.from {
-                let scale = self.monitor.dpi_scale;
                 let base_width = self
                     .layout
                     .icons
@@ -1090,7 +1141,6 @@ impl DockApp {
                     .map_or(self.metrics.icon, |rect| rect.width.max(1.0));
                 let floating_size = base_width * 1.06;
                 let floating_x = point.x - drag.grab_dx * (floating_size / base_width);
-                let _ = scale;
                 self.move_item_with_motion(drag.from, to, Some(floating_x + floating_size / 2.0));
             }
             self.state.hovered = None;

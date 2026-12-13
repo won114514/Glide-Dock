@@ -44,6 +44,7 @@ pub(super) enum TestFault {
     Init,
     Present,
     Busy,
+    BusyAlways,
 }
 
 impl GpuSurface {
@@ -177,6 +178,9 @@ impl GpuSurface {
                 self.fault = None;
                 return Ok(false);
             }
+            if self.fault == Some(TestFault::BusyAlways) {
+                return Ok(false);
+            }
         }
         // Queue the newest image for the compositor without blocking the UI
         // thread behind a full present queue or waiting for vertical blank.
@@ -206,6 +210,19 @@ impl GpuSurface {
             }
         }
         Ok(())
+    }
+
+    pub(super) fn discard_textures(&mut self) {
+        self.painter.discard_textures();
+    }
+
+    pub(super) fn trim_deep(&mut self) {
+        self.painter.trim_deep();
+        if let Ok(dxgi3) = self.device.cast::<IDXGIDevice3>() {
+            unsafe {
+                dxgi3.Trim();
+            }
+        }
     }
 
     pub(super) fn trim(&mut self) {

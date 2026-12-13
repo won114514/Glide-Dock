@@ -81,7 +81,7 @@ struct UiAppState {
     font_id: String,
     font_en_id: String,
     font_family: String,
-    font_catalog: Vec<FontCatalogEntry>,
+    font_catalog: Arc<[FontCatalogEntry]>,
     font_lists: Arc<FontCatalogLists>,
     font_manager: Arc<FontManager>,
     font_manage: SettingsFontManageView,
@@ -789,13 +789,13 @@ fn main() -> ExitCode {
     let dock_hwnd_arg = parse_dock_hwnd(&args).unwrap_or(boot.dock_hwnd);
     ipc::init_ipc_globals(dock_hwnd_arg, boot.session_token.clone());
 
-    let font_catalog = if boot.available_fonts.is_empty() {
-        load_font_catalog()
+    let font_catalog: Arc<[FontCatalogEntry]> = if boot.available_fonts.is_empty() {
+        Arc::from(load_font_catalog())
     } else {
-        boot.available_fonts.clone()
+        Arc::from(boot.available_fonts)
     };
     let font_lists = Arc::new(FontCatalogLists::from_catalog(&font_catalog));
-    let font_manager = Arc::new(FontManager::new(font_catalog.clone()));
+    let font_manager = Arc::new(FontManager::new(Arc::clone(&font_catalog)));
     let resolved_fonts = font_manager.apply_pair(
         boot.values.appearance.dock_font.as_id(),
         boot.values.appearance.dock_font_en.as_id(),
@@ -998,13 +998,14 @@ pub(crate) fn handle_dock_event(event: DockToUiEvent) {
                 }
                 let mut catalog_updated = false;
                 if let Some(catalog) = update.available_fonts.take() {
+                    let catalog: Arc<[FontCatalogEntry]> = Arc::from(catalog);
                     catalog_updated = true;
-                    state.font_catalog = catalog.clone();
+                    state.font_catalog = Arc::clone(&catalog);
                     state
                         .selected_font_ids
                         .retain(|id| catalog.iter().any(|entry| &entry.id == id));
                     state.font_lists = Arc::new(FontCatalogLists::from_catalog(&catalog));
-                    state.font_manager.update_catalog(catalog.clone());
+                    state.font_manager.update_catalog(Arc::clone(&catalog));
                     if let Some(window) = state.settings.as_ref() {
                         apply_font_pickers_to_settings_window(window, &catalog, &state.font_lists);
                     }

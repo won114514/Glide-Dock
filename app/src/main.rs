@@ -259,11 +259,18 @@ fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
         }
     };
 
-    // Store StartupTask launches without --autostart, so always wait briefly
-    // for the desktop; the wait returns immediately once it is ready.
-    if options.autostart || cfg!(feature = "store") {
+    #[cfg(feature = "store")]
+    let logon = options.autostart || (!selftest && dock_platform_windows::desktop_starting());
+    #[cfg(not(feature = "store"))]
+    let logon = options.autostart;
+    if logon && !selftest {
+        let start = Instant::now();
         let ready = wait_for_desktop(Duration::from_secs(5));
-        tracing::info!(ready, "autostart desktop readiness");
+        tracing::info!(
+            ready,
+            elapsed_ms = start.elapsed().as_millis(),
+            "autostart desktop readiness"
+        );
     }
 
     #[cfg(any(debug_assertions, feature = "preview"))]
@@ -298,7 +305,7 @@ fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
         );
     }
     if !selftest {
-        window.app.borrow_mut().present_and_show_initial();
+        window.app.borrow_mut().present_and_show_initial(logon);
     }
 
     let result = finish_dock_run(&window, &guard_config, &options);

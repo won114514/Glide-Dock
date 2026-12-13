@@ -79,10 +79,12 @@ impl ShadowCache {
         render: impl FnOnce() -> Option<CroppedShadow>,
     ) -> Option<Arc<CroppedShadow>> {
         if let Some(cached) = self.entries.get(&key).cloned() {
-            if let Some(pos) = self.order.iter().position(|k| k == &key) {
-                self.order.remove(pos);
+            if self.order.back() != Some(&key) {
+                if let Some(pos) = self.order.iter().position(|k| k == &key) {
+                    self.order.remove(pos);
+                }
+                self.order.push_back(key);
             }
-            self.order.push_back(key);
             return Some(cached);
         }
         let shadow = Arc::new(render()?);
@@ -193,6 +195,11 @@ impl RasterCache {
     /// set within a single frame (placeholders are all live during icon load).
     pub(crate) fn set_capacity(&mut self, capacity: usize) {
         self.capacity = capacity.max(32);
+        while self.order.len() > self.capacity
+            && let Some(key) = self.order.pop_front()
+        {
+            self.assets.remove(&key);
+        }
     }
 
     pub(crate) fn get_or_render(
@@ -202,10 +209,12 @@ impl RasterCache {
     ) -> Option<Arc<Pixmap>> {
         if let Some(pixels) = self.assets.get(&key).cloned() {
             // Touch on hit so eviction is LRU, not FIFO.
-            if let Some(pos) = self.order.iter().position(|k| k == &key) {
-                self.order.remove(pos);
+            if self.order.back() != Some(&key) {
+                if let Some(pos) = self.order.iter().position(|k| k == &key) {
+                    self.order.remove(pos);
+                }
+                self.order.push_back(key);
             }
-            self.order.push_back(key);
             return Some(pixels);
         }
         let pixels = Arc::new(render()?);

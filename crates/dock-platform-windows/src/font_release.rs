@@ -322,7 +322,7 @@ fn extract_verified_font_zip_reader<R: io::Read + io::Seek>(
         let target = destination_dir.join(file_name);
         let mut out =
             File::create(&target).map_err(|error| format!("写入字体文件失败：{error}"))?;
-        let mut buffer = [0_u8; 64 * 1024];
+        let mut buffer = vec![0_u8; 64 * 1024];
         let mut copied = 0u64;
         loop {
             let n = io::Read::read(&mut item, &mut buffer)

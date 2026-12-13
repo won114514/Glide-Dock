@@ -48,33 +48,130 @@ pub const GUARD_STOP_EVENT: &str = r"Local\Glide-Dock.Guard.Stop";
 /// Named Win32 mutex acquired exclusively while Setup or Uninstall is mutating an install tree.
 pub const SETUP_OPERATION_MUTEX: &str = r"Local\Glide-Dock.Setup.Operation";
 
-/// Waits until Explorer's desktop view, taskbar shell, and DWM composition are
-/// active, or `timeout` expires.
-///
-/// A Task Scheduler or Store logon launch can start before `SHELLDLL_DefView`,
-/// `Shell_TrayWnd`, or DWM host-backdrop composition finish initializing;
-/// waiting briefly prevents cold-boot Z-order anchors and `GlassBackdrop`
-/// creation from racing the shell. The wait is bounded so a missing/slow shell
-/// can never block the dock forever.
+#[derive(Clone, Copy, PartialEq)]
+struct DesktopSample {
+    desktop: HWND,
+    tray: HWND,
+    work: WorkArea,
+    dpi: u32,
+}
+
+fn desktop_sample() -> Option<DesktopSample> {
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
+    };
+    use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+
+    let desktop = crate::window::find_desktop_shell_view_host()?;
+    let tray = unsafe { FindWindowW(windows::core::w!("Shell_TrayWnd"), PCWSTR::null()) }.ok()?;
+    if !unsafe { DwmIsCompositionEnabled() }.ok()?.as_bool() {
+        return None;
+    }
+    // The ordinary monitor query substitutes defaults on error. During logon
+    // a fallback work area or DPI is not evidence of a stable desktop.
+    let monitor = unsafe { MonitorFromPoint(Default::default(), MONITOR_DEFAULTTOPRIMARY) };
+    let mut info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    unsafe { GetMonitorInfoW(monitor, &mut info) }.ok().ok()?;
+    let RECT {
+        left,
+        top,
+        right,
+        bottom,
+    } = info.rcWork;
+    let mut dpi = 0;
+    let mut dpi_y = 0;
+    unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut dpi_y) }.ok()?;
+    (left < right && top < bottom && dpi > 0 && dpi_y > 0).then_some(DesktopSample {
+        desktop,
+        tray,
+        work: WorkArea {
+            left,
+            top,
+            right,
+            bottom,
+        },
+        dpi,
+    })
+}
+
+#[derive(Default)]
+struct DesktopStability {
+    previous: Option<DesktopSample>,
+    consecutive: u8,
+}
+
+impl DesktopStability {
+    fn observe(&mut self, sample: Option<DesktopSample>) -> bool {
+        self.consecutive = match sample {
+            None => 0,
+            Some(_) if sample == self.previous => self.consecutive.saturating_add(1),
+            Some(_) => 1,
+        };
+        self.previous = sample;
+        self.consecutive >= 3
+    }
+}
+
+/// Waits for three identical valid Explorer, taskbar, DWM, work area and
+/// DPI samples 100 ms apart. A zero timeout requests a single readiness probe.
 #[must_use]
 pub fn wait_for_desktop(timeout: Duration) -> bool {
-    let tray_class = wide("Shell_TrayWnd");
-    let deadline = Instant::now() + timeout;
+    if timeout.is_zero() {
+        return desktop_sample().is_some();
+    }
+    let mut stability = DesktopStability::default();
+    let start = Instant::now();
+    let period = Duration::from_millis(100);
     loop {
-        let desktop_ready = crate::window::has_desktop_view();
-        let tray_ready =
-            unsafe { FindWindowW(PCWSTR::from_raw(tray_class.as_ptr()), PCWSTR::null()) }.is_ok();
-        let dwm_ready = unsafe { DwmIsCompositionEnabled() }.is_ok_and(|enabled| enabled.as_bool());
-        if desktop_ready && tray_ready && dwm_ready {
+        if stability.observe(desktop_sample()) {
             return true;
         }
-        let now = Instant::now();
-        if now >= deadline {
+        let remaining = timeout.saturating_sub(start.elapsed());
+        if remaining.is_zero() {
             return false;
         }
-        let remaining = deadline.saturating_duration_since(now);
-        std::thread::sleep(remaining.min(Duration::from_millis(50)));
+        std::thread::sleep(remaining.min(period));
     }
+}
+
+/// Store startup tasks have no command-line flag. Treat a missing shell or
+/// recently created taskbar process as logon, and skip delays on a mature shell.
+#[cfg(feature = "store")]
+#[must_use]
+pub fn desktop_starting() -> bool {
+    use windows::Win32::Foundation::FILETIME;
+    use windows::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
+    use windows::Win32::System::Threading::GetProcessTimes;
+    let Some(sample) = desktop_sample() else {
+        return true;
+    };
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(sample.tray, Some(&mut pid)) };
+    let Ok(process) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) })
+    else {
+        return true;
+    };
+    let mut created = FILETIME::default();
+    let times = unsafe {
+        GetProcessTimes(
+            process,
+            &mut created,
+            &mut FILETIME::default(),
+            &mut FILETIME::default(),
+            &mut FILETIME::default(),
+        )
+    };
+    unsafe {
+        let _ = CloseHandle(process);
+    }
+    let ticks =
+        |time: FILETIME| (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime);
+    times.is_err()
+        || ticks(unsafe { GetSystemTimeAsFileTime() }).saturating_sub(ticks(created))
+            < 60 * 10_000_000
 }
 
 /// Returns the Windows build number, or `0` when the query fails.
@@ -873,6 +970,36 @@ impl Drop for SingleInstance {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_wait_resets_on_shell_dwm_work_area_or_dpi_changes() {
+        let mut stable = DesktopStability::default();
+        let mut sample = DesktopSample {
+            desktop: HWND(1 as _),
+            tray: HWND(2 as _),
+            dpi: 96,
+            work: WorkArea {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1040,
+            },
+        };
+        assert!(!stable.observe(None)); // Explorer missing
+        assert!(!stable.observe(Some(sample)));
+        assert!(!stable.observe(None)); // DWM still starting
+        assert!(!stable.observe(Some(sample)));
+        sample.tray = HWND(3 as _);
+        assert!(!stable.observe(Some(sample)));
+        sample.work.bottom -= 20;
+        assert!(!stable.observe(Some(sample)));
+        sample.dpi = 120;
+        assert!(!stable.observe(Some(sample)));
+        assert!(!stable.observe(Some(sample)));
+        assert!(stable.observe(Some(sample)));
+        sample.desktop = HWND(4 as _);
+        assert!(!stable.observe(Some(sample)));
+    }
 
     #[test]
     fn windows_build_is_queryable() {

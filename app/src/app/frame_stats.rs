@@ -11,6 +11,13 @@ use crate::presenter::Submission;
 const BIN_US: u128 = 100;
 const BINS: usize = 10_001;
 
+#[derive(Clone, Copy)]
+pub(super) enum FrameOutcome {
+    Dock(Submission),
+    MenuOnly,
+    Hidden,
+}
+
 pub(super) struct FrameStats {
     posted_pointer: bool,
     cpu_start: Option<u64>,
@@ -20,6 +27,9 @@ pub(super) struct FrameStats {
     wakes: u32,
     submitted: u32,
     busy: u32,
+    failed: u32,
+    menu_only: u32,
+    hidden: u32,
 }
 
 impl FrameStats {
@@ -29,7 +39,11 @@ impl FrameStats {
             Ok("posted") if cfg!(debug_assertions) => true,
             _ => return None,
         };
-        Some(Self {
+        Some(Self::new(posted_pointer))
+    }
+
+    fn new(posted_pointer: bool) -> Self {
+        Self {
             posted_pointer,
             cpu_start: None,
             first: None,
@@ -38,7 +52,10 @@ impl FrameStats {
             wakes: 0,
             submitted: 0,
             busy: 0,
-        })
+            failed: 0,
+            menu_only: 0,
+            hidden: 0,
+        }
     }
 
     /// A benchmark posts mouse movement and leave messages itself.
@@ -53,9 +70,9 @@ impl FrameStats {
         self.wakes += 1;
     }
 
-    pub(super) fn record(&mut self, result: Submission) {
+    pub(super) fn record(&mut self, result: FrameOutcome) {
         match result {
-            Submission::Presented => {
+            FrameOutcome::Dock(Submission::Presented) => {
                 let now = Instant::now();
                 self.first.get_or_insert(now);
                 if let Some(last) = self.last.replace(now) {
@@ -64,8 +81,10 @@ impl FrameStats {
                 }
                 self.submitted += 1;
             }
-            Submission::Busy => self.busy += 1,
-            Submission::Failed => {}
+            FrameOutcome::Dock(Submission::Busy) => self.busy += 1,
+            FrameOutcome::Dock(Submission::Failed) => self.failed += 1,
+            FrameOutcome::MenuOnly => self.menu_only += 1,
+            FrameOutcome::Hidden => self.hidden += 1,
         }
     }
 
@@ -84,11 +103,21 @@ impl FrameStats {
                 .map_or(0.0, |(start, end)| {
                     (end.saturating_sub(start)) as f64 / 10_000.0 / f64::from(self.submitted.max(1))
                 });
+        let dock_attempts = self.submitted + self.busy + self.failed;
+        let submit_rate = if dock_attempts > 0 {
+            f64::from(self.submitted) / f64::from(dock_attempts)
+        } else {
+            1.0
+        };
         tracing::info!(
             gpu,
             wakes = self.wakes,
             submitted = self.submitted,
             busy = self.busy,
+            failed = self.failed,
+            submit_rate,
+            menu_only = self.menu_only,
+            hidden = self.hidden,
             elapsed_s = elapsed,
             fps = f64::from(intervals) / elapsed.max(1e-9),
             p95_ms,
@@ -101,6 +130,9 @@ impl FrameStats {
         self.wakes = 0;
         self.submitted = 0;
         self.busy = 0;
+        self.failed = 0;
+        self.menu_only = 0;
+        self.hidden = 0;
     }
 }
 
@@ -133,4 +165,36 @@ fn process_cpu_time() -> Option<u64> {
     let ticks =
         |time: FILETIME| u64::from(time.dwHighDateTime) << 32 | u64::from(time.dwLowDateTime);
     Some(ticks(kernel) + ticks(user))
+}
+
+#[test]
+fn stats_only_count_real_dock_submissions() {
+    let mut stats = FrameStats::new(false);
+    for result in [
+        FrameOutcome::Hidden,
+        FrameOutcome::MenuOnly,
+        FrameOutcome::Dock(Submission::Busy),
+        FrameOutcome::Dock(Submission::Failed),
+        FrameOutcome::Dock(Submission::Presented),
+    ] {
+        stats.begin_frame();
+        stats.record(result);
+    }
+    assert_eq!(
+        (
+            stats.wakes,
+            stats.submitted,
+            stats.busy,
+            stats.failed,
+            stats.menu_only,
+            stats.hidden
+        ),
+        (5, 1, 1, 1, 1, 1)
+    );
+    assert_eq!(stats.bins.iter().sum::<u32>(), 0);
+    stats.finish(true);
+    assert_eq!(
+        stats.wakes + stats.failed + stats.hidden + stats.menu_only,
+        0
+    );
 }

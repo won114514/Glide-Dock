@@ -80,10 +80,15 @@ pub(crate) fn prepare_dock_frame(
     caches: &mut RenderCaches,
     start_style: StartMenuStyle,
     scene: &DockScene<'_>,
+    scratch: Option<DockFrame>,
 ) -> DockFrame {
     let width = scene.geometry.window.width.ceil().max(1.0) as u32;
     let height = scene.geometry.window.height.ceil().max(1.0) as u32;
-    let mut frame = DockFrame::new(width, height);
+    let mut frame = scratch.unwrap_or_else(|| DockFrame::new(width, height));
+    frame.width = width;
+    frame.height = height;
+    frame.interactive_dock_backdrop = None;
+    frame.clip_bottom = None;
     let dock = scene.layout.dock;
     let radius = scene.geometry.radius;
     let margin = 6.0 * scene.metrics.scale;

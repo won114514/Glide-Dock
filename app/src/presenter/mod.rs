@@ -48,6 +48,24 @@ impl DockPresenter {
         })
     }
 
+    /// A hidden window cannot wait for the usual animation loop to submit
+    /// its first frame. Retry the same commands for at most three refreshes.
+    pub(crate) fn present_before_show(
+        &mut self,
+        renderer: &mut Renderer,
+        frame: &DockFrame,
+        gpu_requested: bool,
+        hz: u32,
+    ) -> Submission {
+        let period = std::time::Duration::from_secs_f64(1.0 / f64::from(hz.clamp(60, 500)));
+        present_with_busy_retries(
+            3,
+            || std::thread::sleep(period),
+            |use_gpu| self.present(renderer, frame, use_gpu),
+            gpu_requested,
+        )
+    }
+
     pub(crate) fn present(
         &mut self,
         renderer: &mut Renderer,
@@ -132,13 +150,31 @@ impl DockPresenter {
 
     pub(crate) fn detach(&mut self) {
         self.gpu = None;
+        self.input = InputMask::default();
     }
 
     /// Releases transient GPU scratch buffers and trims DXGI driver caches
     /// without destroying the active D3D11 device or swap chain.
     pub(crate) fn trim(&mut self) {
+        self.input.trim();
         if let Some(gpu) = &mut self.gpu {
             gpu.trim();
+        }
+    }
+
+    pub(crate) fn trim_idle(&mut self, hidden: bool) {
+        if hidden {
+            self.surface.release_bitmap();
+            self.input = InputMask::default();
+            if let Some(gpu) = &mut self.gpu {
+                gpu.discard_textures();
+                gpu.trim();
+            }
+        } else {
+            self.input.trim();
+            if let Some(gpu) = &mut self.gpu {
+                gpu.trim_deep();
+            }
         }
     }
 
@@ -157,6 +193,77 @@ fn test_fault() -> Option<TestFault> {
         Some("init") => Some(TestFault::Init),
         Some("present") => Some(TestFault::Present),
         Some("busy") => Some(TestFault::Busy),
+        Some("busy_all") => Some(TestFault::BusyAlways),
         _ => None,
+    }
+}
+
+fn present_with_busy_retries(
+    max_retries: usize,
+    mut wait: impl FnMut(),
+    mut submit: impl FnMut(bool) -> Submission,
+    gpu_requested: bool,
+) -> Submission {
+    for retry in 0..=max_retries {
+        let result = submit(gpu_requested);
+        if result != Submission::Busy {
+            if retry > 0 {
+                tracing::info!(retry, ?result, "first frame retry finished");
+            }
+            return result;
+        }
+        if retry < max_retries {
+            wait();
+        }
+    }
+    // Keep the configured preference. A later animation can retry the
+    // GPU after the desktop has finished initializing.
+    tracing::warn!("first GPU frame still busy after three retries, submitting CPU frame");
+    submit(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn first_frame_retries_busy_and_falls_back_to_cpu_after_budget() {
+        let mut calls = Vec::new();
+        let mut waits = 0usize;
+        let result = present_with_busy_retries(
+            3,
+            || waits += 1,
+            |gpu| {
+                calls.push(gpu);
+                if gpu {
+                    Submission::Busy
+                } else {
+                    Submission::Presented
+                }
+            },
+            true,
+        );
+        assert_eq!(result, Submission::Presented);
+        assert_eq!(waits, 3);
+        assert_eq!(calls, vec![true, true, true, true, false]);
+
+        let mut calls = Vec::new();
+        let mut waits = 0usize;
+        let result = present_with_busy_retries(
+            3,
+            || waits += 1,
+            |gpu| {
+                calls.push(gpu);
+                if calls.len() <= 2 {
+                    Submission::Busy
+                } else {
+                    Submission::Presented
+                }
+            },
+            true,
+        );
+        assert_eq!(result, Submission::Presented);
+        assert_eq!(waits, 2);
+        assert_eq!(calls, vec![true, true, true]);
     }
 }

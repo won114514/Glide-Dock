@@ -47,6 +47,7 @@ pub struct Renderer {
     caches: RenderCaches,
     start_style: StartMenuStyle,
     canvas: Option<Pixmap>,
+    scratch: Option<DockFrame>,
 }
 
 impl Renderer {
@@ -59,6 +60,7 @@ impl Renderer {
             caches: RenderCaches::default(),
             start_style: StartMenuStyle::Windows11,
             canvas: None,
+            scratch: None,
         }
     }
 
@@ -74,8 +76,9 @@ impl Renderer {
 
     /// Releases cached shadow and glyph rasters when settling into idle.
     pub fn trim_caches(&mut self) {
-        self.caches.trim();
+        self.caches = RenderCaches::default();
         self.canvas = None;
+        self.scratch = None;
     }
 
     /// Replaces the active text backend and clears cached glyph rasters.
@@ -106,7 +109,21 @@ impl Renderer {
         self.caches
             .raster
             .set_capacity(scene.config.items.len().saturating_mul(2));
-        scene::prepare_dock_frame(&*self.text, &mut self.caches, self.start_style, scene)
+        scene::prepare_dock_frame(
+            &*self.text,
+            &mut self.caches,
+            self.start_style,
+            scene,
+            self.scratch.take(),
+        )
+    }
+
+    /// Returns command storage to the renderer, dropping referenced bitmaps
+    /// immediately. Only one reusable frame is held at a time.
+    pub fn recycle_frame(&mut self, mut frame: DockFrame) {
+        frame.commands.clear();
+        frame.hit_shapes.clear();
+        self.scratch = Some(frame);
     }
 
     /// Executes the prepared frame with tiny-skia into a fresh pixmap.

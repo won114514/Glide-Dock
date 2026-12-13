@@ -91,7 +91,7 @@ pub(super) fn payload_path<R: io::Read>(
             "unsafe payload path component".into(),
         ));
     }
-    Ok(path.to_path_buf())
+    Ok(path)
 }
 
 pub(super) fn invalid_directory() -> io::Error {

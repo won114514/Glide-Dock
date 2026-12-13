@@ -207,7 +207,7 @@ impl ConfigStore {
         }
 
         if version > CONFIG_VERSION {
-            let mut config: DockConfig = match serde_json::from_value(value.clone()) {
+            let mut config: DockConfig = match serde_json::from_value(value) {
                 Ok(config) => config,
                 Err(error) => {
                     warnings.push(format!(

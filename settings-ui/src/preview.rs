@@ -76,7 +76,7 @@ pub(crate) fn render_settings_previews(directory: &Path) -> Result<(), Box<dyn s
 
     let font_catalog = preview_font_catalog();
     let font_lists = FontCatalogLists::from_catalog(&font_catalog);
-    let font_manager = FontManager::new(font_catalog.clone());
+    let font_manager = FontManager::new(std::sync::Arc::from(font_catalog.as_slice()));
     let resolved_fonts = font_manager.apply_pair("system", "follow_zh");
 
     let window = SettingsWindow::new()?;

@@ -247,18 +247,14 @@ impl DockItem {
         if target.is_empty() {
             return None;
         }
-        let mut key = target.to_ascii_lowercase();
+        let arguments = self.arguments.as_deref().unwrap_or("").trim();
+        let workdir = self.working_directory.as_deref().unwrap_or("").trim();
+        let mut key = String::with_capacity(target.len() + arguments.len() + workdir.len() + 2);
+        push_ascii_lowercase(&mut key, target);
         key.push('\u{0}');
-        key.push_str(self.arguments.as_deref().unwrap_or("").trim());
+        key.push_str(arguments);
         key.push('\u{0}');
-        key.push_str(
-            self.working_directory
-                .as_deref()
-                .unwrap_or("")
-                .trim()
-                .to_ascii_lowercase()
-                .as_str(),
-        );
+        push_ascii_lowercase(&mut key, workdir);
         Some(key)
     }
 
@@ -1199,14 +1195,19 @@ impl DockConfig {
         self.items.retain(|item| item.has_path());
         for item in &mut self.items {
             if item.kind == ItemKind::Separator {
-                item.display_name = "分隔线".to_string();
+                if item.display_name != "分隔线" {
+                    item.display_name = "分隔线".to_string();
+                }
                 item.target_path.clear();
                 item.icon_location = None;
                 item.arguments = None;
                 item.working_directory = None;
                 continue;
             }
-            item.display_name = item.display_name.trim().to_string();
+            let trimmed_len = item.display_name.trim().len();
+            if trimmed_len != item.display_name.len() {
+                item.display_name = item.display_name.trim().to_string();
+            }
             if item.display_name.is_empty() {
                 // A packaged app's target is an AUMID (`Package_Family!App`), not a
                 // path; `file_stem` would truncate it at the first dot.
@@ -1235,7 +1236,8 @@ impl DockConfig {
         // + working directory), case-insensitively, keeping the first occurrence
         // so the user's ordering wins. Separators and target-less shell shortcuts
         // are never merged.
-        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut seen: std::collections::HashSet<String> =
+            std::collections::HashSet::with_capacity(self.items.len());
         self.items.retain(|item| match item.dedup_key() {
             None => true,
             Some(key) => seen.insert(key),
@@ -1244,32 +1246,29 @@ impl DockConfig {
         // Make sure every item owns a unique, non-zero id. The first occurrence
         // of a duplicated id keeps it; every other entry gets the smallest free
         // value that is not reserved by a uniquely identified item.
-        let mut counts: std::collections::BTreeMap<u32, usize> = std::collections::BTreeMap::new();
+        let mut reserved: std::collections::HashSet<u32> =
+            std::collections::HashSet::with_capacity(self.items.len());
         for item in &self.items {
             if item.id != 0 {
-                *counts.entry(item.id).or_insert(0) += 1;
+                reserved.insert(item.id);
             }
         }
-        let mut assigned: Vec<u32> = Vec::with_capacity(self.items.len());
+        let mut assigned: std::collections::HashSet<u32> =
+            std::collections::HashSet::with_capacity(self.items.len());
+        let mut next_free = 1u32;
         for item in &mut self.items {
-            let uniquely_kept = item.id != 0 && counts.get(&item.id).copied() == Some(1);
-            if uniquely_kept {
-                assigned.push(item.id);
+            if item.id != 0 && assigned.insert(item.id) {
                 continue;
             }
-            if item.id != 0 && !assigned.contains(&item.id) {
-                assigned.push(item.id);
-                continue;
-            }
-            let mut candidate = 1u32;
-            while counts.contains_key(&candidate) || assigned.contains(&candidate) {
-                match candidate.checked_add(1) {
-                    Some(next) => candidate = next,
+            while reserved.contains(&next_free) || assigned.contains(&next_free) {
+                match next_free.checked_add(1) {
+                    Some(next) => next_free = next,
                     None => break,
                 }
             }
-            item.id = candidate;
-            assigned.push(candidate);
+            item.id = next_free;
+            assigned.insert(next_free);
+            next_free = next_free.saturating_add(1);
         }
 
         let max_id = self.items.iter().map(|item| item.id).max().unwrap_or(0);
@@ -1431,6 +1430,12 @@ fn clamp_u32(value: u32, min: u32, max: u32, fallback: u32) -> u32 {
 
 fn default_true() -> bool {
     true
+}
+
+fn push_ascii_lowercase(out: &mut String, text: &str) {
+    for ch in text.chars() {
+        out.push(ch.to_ascii_lowercase());
+    }
 }
 
 #[cfg(test)]
@@ -1937,5 +1942,43 @@ mod tests {
             config.items[0].display_name,
             "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"
         );
+    }
+
+    #[test]
+    fn normalize_assigns_smallest_free_unique_ids_for_large_batches() {
+        let mut config = DockConfig::default();
+        // Mix uniquely reserved IDs, duplicates, and zeroes across 200 items.
+        config.items.push(sample_item(2, "Two", "C:\\app_two.exe"));
+        config
+            .items
+            .push(sample_item(5, "Five", "C:\\app_five.exe"));
+        config
+            .items
+            .push(sample_item(5, "FiveDupId", "C:\\app_five_b.exe"));
+        config
+            .items
+            .push(sample_item(0, "Zero", "C:\\app_zero.exe"));
+        for i in 0..196u32 {
+            let id = if i % 3 == 0 { 2 } else { 0 };
+            config.items.push(sample_item(
+                id,
+                &format!("App {i}"),
+                &format!("C:\\batch\\app_{i}.exe"),
+            ));
+        }
+        config.normalize();
+        assert_eq!(config.items.len(), 200);
+        // First occurrence of reserved IDs 2 and 5 are kept; colliding items
+        // receive the smallest free IDs (1, 3, 4, 6, ...).
+        assert_eq!(config.items[0].id, 2);
+        assert_eq!(config.items[1].id, 5);
+        assert_eq!(config.items[2].id, 1);
+        assert_eq!(config.items[3].id, 3);
+        assert_eq!(config.items[4].id, 4);
+        assert_eq!(config.items[5].id, 6);
+        let unique: std::collections::HashSet<u32> = config.items.iter().map(|i| i.id).collect();
+        assert_eq!(unique.len(), 200);
+        assert!(!unique.contains(&0));
+        assert!(config.next_item_id > 200);
     }
 }

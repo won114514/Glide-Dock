@@ -390,7 +390,7 @@ fn extract_payload(destination: &Path, report: &mut impl FnMut(InstallProgress))
         let mut file = File::create(&destination_path)?;
         let declared = entry.size();
         let mut copied = 0u64;
-        let mut buffer = [0; 64 * 1024];
+        let mut buffer = vec![0_u8; 64 * 1024];
         loop {
             let bytes = entry.read(&mut buffer)?;
             if bytes == 0 {

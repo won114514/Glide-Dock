@@ -114,17 +114,21 @@ pub(super) fn update_view_from_snapshot(snapshot: &UpdateSnapshot) -> SettingsUp
 /// from settings to consequences testable without an HWND.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct SettingsEffect {
+    /// Any of the four editable configuration sections actually changed.
+    changed: bool,
     /// The dock became locked, so a live drag must be released.
     release_drag: bool,
     /// A layer or hide/hotkey setting changed, so the manual-hide latch no longer applies.
     reset_manual_hidden: bool,
     /// The background style changed and the glass state must be recomputed.
     refresh_glass: bool,
+    /// Layer, fullscreen-yield, or auto-hide settings changed, requiring a Z-order refresh.
+    layer_changed: bool,
     /// Icon metrics or the monitor offset moved, so the window needs a new geometry.
     relayout: bool,
     /// A configuration section changed, so the file must be rewritten.
     save: bool,
-    /// The toggle hotkey may have changed, so registrations must be re-synced.
+    /// The toggle hotkey changed, so registrations must be re-synced.
     sync_hotkeys: bool,
     /// Push the editable sections back to the panel so it shows the restored defaults.
     push_values: bool,
@@ -140,33 +144,55 @@ fn apply_values(
     dpi_scale: f32,
 ) -> SettingsEffect {
     values.normalize();
+    let changed = config.appearance != values.appearance
+        || config.behavior != values.behavior
+        || config.motion != values.motion
+        || config.monitor != values.monitor;
+    let previous_layout_metrics = Metrics::new(
+        &config.appearance,
+        &config.behavior,
+        &config.motion,
+        dpi_scale,
+    );
+    let dpi_changed = (previous_metrics.scale - previous_layout_metrics.scale).abs() > f32::EPSILON;
     let previous_offset = config.monitor.offset;
     let previous_style = config.appearance.background_style;
     let previous_layer = config.appearance.layer;
     let previous_auto_hide = config.behavior.auto_hide;
     let previous_auto_hide_mode = config.behavior.auto_hide_mode;
-    let previous_hotkey_enabled = config.behavior.toggle_hotkey.enabled;
+    let previous_yield = config.behavior.yield_to_fullscreen;
+    let previous_hotkey = config.behavior.toggle_hotkey.clone();
     config.appearance = values.appearance;
     config.behavior = values.behavior;
     config.motion = values.motion;
     config.monitor = values.monitor;
+    let next_layout_metrics = Metrics::new(
+        &config.appearance,
+        &config.behavior,
+        &config.motion,
+        dpi_scale,
+    );
+    let hotkey_changed = config.behavior.toggle_hotkey != previous_hotkey;
+    let layer_changed = config.appearance.layer != previous_layer
+        || config.behavior.auto_hide != previous_auto_hide
+        || config.behavior.auto_hide_mode != previous_auto_hide_mode
+        || config.behavior.yield_to_fullscreen != previous_yield;
     SettingsEffect {
-        release_drag: config.behavior.locked,
-        reset_manual_hidden: config.appearance.layer != previous_layer
-            || config.behavior.auto_hide != previous_auto_hide
-            || config.behavior.auto_hide_mode != previous_auto_hide_mode
-            || config.behavior.toggle_hotkey.enabled != previous_hotkey_enabled
-            || !config.behavior.auto_hide,
+        changed,
+        release_drag: changed && config.behavior.locked,
+        reset_manual_hidden: changed
+            && (config.appearance.layer != previous_layer
+                || config.behavior.auto_hide != previous_auto_hide
+                || config.behavior.auto_hide_mode != previous_auto_hide_mode
+                || config.behavior.toggle_hotkey.enabled != previous_hotkey.enabled
+                || !config.behavior.auto_hide),
         refresh_glass: config.appearance.background_style != previous_style,
-        relayout: Metrics::new(
-            &config.appearance,
-            &config.behavior,
-            &config.motion,
-            dpi_scale,
-        ) != previous_metrics
+        layer_changed,
+        relayout: dpi_changed
+            || next_layout_metrics != previous_layout_metrics
             || (config.monitor.offset - previous_offset).abs() > f32::EPSILON,
-        save: true,
-        sync_hotkeys: true,
+        save: changed,
+        sync_hotkeys: hotkey_changed,
         push_values: false,
         push_diagnostics: false,
     }
@@ -272,7 +298,7 @@ impl SettingsHost {
             .is_some_and(|child| sender_pid == child.id())
     }
 
-    fn has_live_child(&mut self) -> bool {
+    pub(super) fn has_live_child(&mut self) -> bool {
         self.poll_child();
         self.child.is_some()
     }
@@ -562,7 +588,15 @@ impl DockApp {
             self.hotkeys_suspended = false;
             self.sync_hotkeys(false);
         }
-        let font_manage = self.font_service.snapshot();
+        let font_manage = if matches!(mode, UiLaunchMode::Settings) {
+            self.font_service().snapshot()
+        } else {
+            self.font_service
+                .get()
+                .map_or_else(SettingsFontManageView::default, |service| {
+                    service.snapshot()
+                })
+        };
         let diagnostics_view = self.settings_diagnostics_view();
         let ctx = SettingsUiContext {
             owner: self.hwnd,
@@ -607,7 +641,7 @@ impl DockApp {
             self.set_error("配置为只读：可导出备份，修改与导入将被拒绝".to_string());
         }
         self.font_catalog = load_font_catalog();
-        self.font_service.refresh_catalog(false);
+        self.font_service().refresh_catalog(false);
         self.updater.check_if_needed();
         let snapshot = self.updater.snapshot();
         if let Err(error) = self.dispatch_settings_ui(UiLaunchMode::Settings, &snapshot) {
@@ -649,7 +683,10 @@ impl DockApp {
     }
 
     pub(super) fn on_font_manage_updated(&mut self) {
-        let (view, dirty, removed_ids) = self.font_service.take_updates();
+        let Some(service) = self.font_service.get() else {
+            return;
+        };
+        let (view, dirty, removed_ids) = service.take_updates();
         if !dirty {
             self.settings.update(SettingsUpdate {
                 font_manage: Some(view),
@@ -814,16 +851,16 @@ impl DockApp {
                 self.set_startup_mode(startup_mode_from(mode));
             }
             SettingsCommand::RefreshFontCatalog => {
-                self.font_service.refresh_catalog(true);
+                self.font_service().refresh_catalog(true);
             }
             SettingsCommand::DownloadFont(id) => {
-                if let Some(entry) = find_catalog_entry(&self.font_catalog, &id) {
-                    self.font_service.start_batch_download(vec![entry.clone()]);
+                if let Some(entry) = find_catalog_entry(&self.font_catalog, &id).cloned() {
+                    self.font_service().start_batch_download(vec![entry]);
                 }
             }
             SettingsCommand::RemoveFont(id) => {
-                if let Some(entry) = find_catalog_entry(&self.font_catalog, &id) {
-                    self.font_service.start_batch_remove(vec![entry.clone()]);
+                if let Some(entry) = find_catalog_entry(&self.font_catalog, &id).cloned() {
+                    self.font_service().start_batch_remove(vec![entry]);
                 }
             }
             SettingsCommand::DownloadFonts(ids) => {
@@ -832,7 +869,7 @@ impl DockApp {
                     .filter_map(|id| find_catalog_entry(&self.font_catalog, id).cloned())
                     .filter(|entry| !entry.installed)
                     .collect();
-                self.font_service.start_batch_download(entries);
+                self.font_service().start_batch_download(entries);
             }
             SettingsCommand::RemoveFonts(ids) => {
                 let entries: Vec<FontCatalogEntry> = ids
@@ -840,13 +877,15 @@ impl DockApp {
                     .filter_map(|id| find_catalog_entry(&self.font_catalog, id).cloned())
                     .filter(|entry| entry.installed)
                     .collect();
-                self.font_service.start_batch_remove(entries);
+                self.font_service().start_batch_remove(entries);
             }
             SettingsCommand::CancelFontManage => {
-                self.font_service.cancel();
+                if let Some(service) = self.font_service.get() {
+                    service.cancel();
+                }
             }
             SettingsCommand::ImportLocalFonts(paths) => {
-                self.font_service
+                self.font_service()
                     .start_local_import(paths.into_iter().map(PathBuf::from).collect());
             }
             SettingsCommand::OpenFontsDirectory => {
@@ -940,7 +979,9 @@ impl DockApp {
                     notify_popup,
                     route_mode,
                 );
-                self.font_service.set_route_mode(route_mode);
+                if let Some(service) = self.font_service.get() {
+                    service.set_route_mode(route_mode);
+                }
                 let snapshot = self.updater.snapshot();
                 self.settings.update(SettingsUpdate {
                     update_view: Some(update_view_from_snapshot(&snapshot)),
@@ -1095,10 +1136,14 @@ impl DockApp {
     }
 
     fn apply_config_effect(&mut self, effect: &SettingsEffect) {
+        if !effect.changed && !effect.relayout && !effect.sync_hotkeys && !effect.save {
+            return;
+        }
         if effect.release_drag
             && let Some(drag) = self.state.drag.take()
         {
             release_mouse();
+            self.drag_insertion_x = None;
             if drag.active {
                 self.motion
                     .set_drag(&self.config.items, &self.geometry, &self.metrics, None);
@@ -1108,22 +1153,26 @@ impl DockApp {
         if effect.reset_manual_hidden {
             self.manual_hidden = false;
         }
-        self.apply_motion_config();
-        self.theme = resolve_theme(self.config.appearance.theme);
-        self.palette = palette_for(&self.config, self.theme);
-        if effect.refresh_glass {
-            self.refresh_glass_state();
-        }
-        self.update_native_glass();
-        self.refresh_fullscreen_state();
-        self.sync_window_activatable();
-        self.apply_dock_layer_with_force(true);
-        if effect.sync_hotkeys {
+        if effect.changed {
+            self.apply_motion_config();
+            self.theme = resolve_theme(self.config.appearance.theme);
+            self.palette = palette_for(&self.config, self.theme);
+            if effect.refresh_glass {
+                self.refresh_glass_state();
+            }
+            self.update_native_glass();
+            self.refresh_fullscreen_state();
+            self.sync_window_activatable();
+            self.apply_dock_layer_with_force(effect.layer_changed);
+            if effect.sync_hotkeys {
+                self.sync_hotkeys(true);
+            }
+            self.sync_auto_hide_state();
+            self.sync_edge_poll_timer();
+            self.sync_dock_font();
+        } else if effect.sync_hotkeys {
             self.sync_hotkeys(true);
         }
-        self.sync_auto_hide_state();
-        self.sync_edge_poll_timer();
-        self.sync_dock_font();
         if effect.relayout {
             self.relayout_window(self.window_visible);
         }
@@ -1296,28 +1345,36 @@ mod tests {
         let mut styled = SettingsValues::from_config(&config);
         styled.appearance.background_style = BackgroundStyle::Crystal;
         let effect = apply_values(&mut config.clone(), styled, before, 1.0);
+        assert!(effect.changed);
         assert!(effect.refresh_glass);
         assert!(!effect.relayout);
         assert!(!effect.release_drag);
+        assert!(!effect.sync_hotkeys);
+        assert!(effect.save);
 
-        // Re-applying the current values changes nothing except the manual-hide latch,
-        // which resets whenever auto-hide is off.
+        // Re-applying unchanged values skips relayout, hotkey sync, and saving.
         let same = SettingsValues::from_config(&config);
-        let effect = apply_values(&mut config.clone(), same.clone(), before, 1.0);
-        assert_eq!(
-            effect,
-            SettingsEffect {
-                reset_manual_hidden: !same.behavior.auto_hide,
-                save: true,
-                sync_hotkeys: true,
-                ..Default::default()
-            }
-        );
+        let effect = apply_values(&mut config.clone(), same, before, 1.0);
+        assert_eq!(effect, SettingsEffect::default());
+
+        // Shrunk display metrics (fit_to_width) must not trigger spurious relayout
+        // when only non-layout settings change at the same DPI.
+        let mut shrunk = before;
+        shrunk.icon *= 0.75;
+        let mut tinted = SettingsValues::from_config(&config);
+        tinted.appearance.opacity = 0.55;
+        let effect = apply_values(&mut config.clone(), tinted, shrunk, 1.0);
+        assert!(effect.changed);
+        assert!(effect.save);
+        assert!(!effect.relayout);
+        assert!(!effect.sync_hotkeys);
 
         let mut locked = SettingsValues::from_config(&config);
         locked.behavior.locked = true;
-        let effect = apply_values(&mut config.clone(), locked, before, 1.0);
+        let mut cfg_locked = config;
+        let effect = apply_values(&mut cfg_locked, locked, before, 1.0);
         assert!(effect.release_drag);
+        assert!(!effect.sync_hotkeys);
     }
 
     #[test]
@@ -1332,11 +1389,17 @@ mod tests {
             effect.relayout,
             "metrics alone would not notice a moved dock"
         );
+        assert!(effect.save);
+        assert!(!effect.sync_hotkeys);
 
-        // Same values, different DPI: the geometry changes under the dock.
+        // Same values, different DPI: the geometry changes under the dock,
+        // without re-saving or re-registering hotkeys.
         let unchanged = SettingsValues::from_config(&config);
-        let effect = apply_values(&mut config.clone(), unchanged, before, 2.0);
+        let mut cfg_dpi = config;
+        let effect = apply_values(&mut cfg_dpi, unchanged, before, 2.0);
         assert!(effect.relayout);
+        assert!(!effect.save);
+        assert!(!effect.sync_hotkeys);
     }
 
     #[test]
@@ -1400,13 +1463,30 @@ mod tests {
         );
         assert_eq!(config.appearance.icon_size, 48.0);
         assert!(effect.save, "an apply must persist");
-        assert!(effect.sync_hotkeys);
+        assert!(
+            !effect.sync_hotkeys,
+            "unchanged hotkey must not re-register"
+        );
         assert!(effect.relayout, "icon size moves the metrics");
         assert!(!effect.push_values, "apply must not echo values back");
+
+        let mut rekey = SettingsValues::from_config(&config);
+        rekey.behavior.toggle_hotkey.enabled = !rekey.behavior.toggle_hotkey.enabled;
+        let current_metrics = metrics_of(&config, 1.0);
+        let effect = apply_settings_command(
+            &mut config,
+            &SettingsCommand::Apply(Box::new(rekey)),
+            current_metrics,
+            1.0,
+        );
+        assert!(effect.save);
+        assert!(effect.sync_hotkeys, "changed hotkey must re-register");
+        assert!(!effect.relayout);
 
         let effect = apply_settings_command(&mut config, &SettingsCommand::Reset, before, 1.0);
         assert_eq!(config.appearance, Appearance::default());
         assert!(effect.save);
+        assert!(effect.sync_hotkeys);
         assert!(effect.push_values, "reset must show the restored defaults");
         assert!(effect.push_diagnostics);
     }
