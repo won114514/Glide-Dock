@@ -20,7 +20,7 @@ use dock_platform_windows::{
 };
 use slint::ComponentHandle;
 use slint::winit_030::WinitWindowAccessor;
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::core::w;
 
@@ -38,6 +38,7 @@ pub(crate) struct SettingsWindowInit<'a> {
     pub(crate) config_dir: &'a str,
     pub(crate) startup_enabled: bool,
     pub(crate) startup_mode: StartupChoice,
+    pub(crate) store: bool,
     pub(crate) font_family: &'a str,
     pub(crate) font_catalog: &'a [FontCatalogEntry],
     pub(crate) font_lists: &'a Arc<FontCatalogLists>,
@@ -61,6 +62,7 @@ pub(crate) fn create_settings_window(
     populate_values(&window, init.initial, init.font_lists);
     window.set_startup_enabled(init.startup_enabled);
     window.set_startup_mode(init.startup_mode.as_id().into());
+    window.set_store_build(init.store);
     apply_settings_font_family(&window, init.font_family, false);
     window.set_error_toast("".into());
     apply_diagnostics_view(&window, init.diagnostics_view);
@@ -331,6 +333,7 @@ pub(crate) fn create_settings_window(
             "open-cnb-releases" => SettingsCommand::OpenCnbReleases,
             "open-github-releases" => SettingsCommand::OpenGithubReleases,
             "open-github-issues" => SettingsCommand::OpenGithubIssues,
+            "open-microsoft-store" => SettingsCommand::OpenMicrosoftStore,
             _ => return,
         };
         let _ = actions.send(command);
@@ -349,6 +352,99 @@ pub(crate) fn show_toast(
 ) {
     window.set_error_toast(message.into());
     window.set_toast_tone(if success { "success" } else { "error" }.into());
+}
+
+/// Sets the native icon every Glide-Dock window shows in the taskbar and Alt-Tab.
+///
+/// The brand icon comes from the icon group `build.rs` embeds in this executable.
+/// `ExtractAssociatedIconW` is avoided: it resolves the icon through the shell
+/// association and always yields a single 32px frame, so it cannot supply the
+/// distinct small and large sizes these surfaces request at high DPI.
+pub(crate) fn apply_window_icon(window: &slint::Window) {
+    use windows::Win32::UI::WindowsAndMessaging::{ICON_BIG, ICON_SMALL, SendMessageW, WM_SETICON};
+    window.with_winit_window(|native| {
+        use slint::winit_030::winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        let Ok(handle) = native.window_handle() else {
+            return;
+        };
+        let RawWindowHandle::Win32(win32) = handle.as_raw() else {
+            return;
+        };
+        let hwnd = HWND(win32.hwnd.get() as *mut _);
+        let (small, big) = window_icons(hwnd);
+        unsafe {
+            if small != 0 {
+                let _ = SendMessageW(
+                    hwnd,
+                    WM_SETICON,
+                    Some(WPARAM(ICON_SMALL as usize)),
+                    Some(LPARAM(small)),
+                );
+            }
+            if big != 0 {
+                let _ = SendMessageW(
+                    hwnd,
+                    WM_SETICON,
+                    Some(WPARAM(ICON_BIG as usize)),
+                    Some(LPARAM(big)),
+                );
+            }
+        }
+    });
+}
+
+/// Loads the embedded brand icon at the small and large sizes this window's DPI
+/// needs, caching one pair per scale factor.
+///
+/// Handles stay alive for the process: the window keeps referencing them after
+/// `WM_SETICON` returns, so they must not be destroyed, and only a handful of
+/// scale factors ever occur. A failed load is not cached so a later call retries.
+fn window_icons(hwnd: HWND) -> (isize, isize) {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
+    use windows::Win32::UI::WindowsAndMessaging::{SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON};
+    static CACHE: OnceLock<Mutex<HashMap<u32, (isize, isize)>>> = OnceLock::new();
+    let dpi = {
+        let dpi = unsafe { GetDpiForWindow(hwnd) };
+        if dpi == 0 { 96 } else { dpi }
+    };
+    let cache = CACHE.get_or_init(Default::default);
+    let mut guard = cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(entry) = guard.get(&dpi) {
+        return *entry;
+    }
+    let small = unsafe {
+        (
+            GetSystemMetricsForDpi(SM_CXSMICON, dpi),
+            GetSystemMetricsForDpi(SM_CYSMICON, dpi),
+        )
+    };
+    let large = unsafe {
+        (
+            GetSystemMetricsForDpi(SM_CXICON, dpi),
+            GetSystemMetricsForDpi(SM_CYICON, dpi),
+        )
+    };
+    let entry = (
+        embedded_icon(small.0, small.1),
+        embedded_icon(large.0, large.1),
+    );
+    if entry != (0, 0) {
+        guard.insert(dpi, entry);
+    }
+    entry
+}
+
+/// Loads one size of the icon group embedded in this executable. When the icon
+/// group has no frame that exact size, the system picks the closest one.
+fn embedded_icon(width: i32, height: i32) -> isize {
+    dock_platform_windows::icons::load_icon_resource(width, height)
+        .or_else(|| dock_platform_windows::icons::load_icon_resource(0, 0))
+        .map(|icon| icon.0 as isize)
+        .unwrap_or(0)
 }
 
 /// Native owner HWND for modal dialogs, or a null handle when unavailable.
@@ -388,6 +484,10 @@ pub(crate) fn theme_mode_from_id(id: &str) -> ThemeMode {
 }
 
 pub(crate) fn sync_slint_window_chrome(window: &slint::Window, dark: bool) {
+    // The native window only exists after show(), so the icon is set here rather
+    // than at component creation or WM_SETICON silently misses the HWND. Every
+    // DPI and theme change re-enters here too.
+    apply_window_icon(window);
     window.with_winit_window(|native| {
         use slint::winit_030::winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
         if let Ok(handle) = native.window_handle()
@@ -466,6 +566,7 @@ pub(crate) fn apply_settings_update(
 
 pub(crate) fn apply_update_view(window: &SettingsWindow, update: &SettingsUpdateView) {
     window.set_update_managed(update.managed);
+    window.set_update_store(update.store);
     window.set_update_checking(update.checking);
     window.set_update_downloading(update.downloading);
     window.set_update_ready(update.ready);
@@ -781,5 +882,67 @@ fn format_modifier_preview(sample: HotkeyKeyboardSample) -> String {
     } else {
         parts.push("…");
         parts.join(" + ")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Windows paints an icon whose transparent area was lost on an opaque tile, so
+    /// every size a legacy extractor may request has to stay an uncompressed 32bpp
+    /// BMP frame. PNG frames are only reliable for the 256px entry.
+    #[test]
+    fn shipped_icon_keeps_bmp_frames_for_legacy_consumers() {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../assets/brand/03-Windows-ICO/Glide-Dock-FullColor.ico");
+        let bytes = std::fs::read(path).expect("the brand icon must ship in the repository");
+        assert_eq!(
+            &bytes[2..4],
+            &[1, 0],
+            "the file must be an icon, not a cursor"
+        );
+        let count = u16::from_le_bytes([bytes[4], bytes[5]]) as usize;
+        assert_eq!(count, 10, "the icon carries one frame per brand size");
+        for index in 0..count {
+            let entry = 6 + index * 16;
+            let size = match bytes[entry] {
+                0 => 256,
+                other => usize::from(other),
+            };
+            let offset =
+                u32::from_le_bytes(bytes[entry + 12..entry + 16].try_into().unwrap()) as usize;
+            let is_png = bytes[offset..offset + 4] == [0x89, b'P', b'N', b'G'];
+            if size <= 64 {
+                assert!(
+                    !is_png,
+                    "{size}px frame must be BMP so alpha survives extraction"
+                );
+                let height = i32::from_le_bytes(bytes[offset + 8..offset + 12].try_into().unwrap());
+                assert_eq!(
+                    height,
+                    size as i32 * 2,
+                    "{size}px frame is missing its AND mask"
+                );
+                let bits = u16::from_le_bytes(bytes[offset + 14..offset + 16].try_into().unwrap());
+                assert_eq!(bits, 32, "{size}px frame must carry an alpha channel");
+            } else {
+                assert!(
+                    is_png,
+                    "{size}px frame should stay PNG to keep the payload small"
+                );
+            }
+        }
+    }
+
+    /// A failed load is what left every Glide-Dock window without a taskbar icon.
+    #[test]
+    fn window_icon_loads_from_the_embedded_resource() {
+        for size in [16, 24, 32, 48] {
+            assert!(
+                dock_platform_windows::icons::load_icon_resource(size, size).is_some(),
+                "resource id 1 should provide a {size}px icon"
+            );
+        }
     }
 }

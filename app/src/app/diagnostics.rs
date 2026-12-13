@@ -38,6 +38,9 @@ const APP_COMPAT_REGISTRY_KEY: &str =
 pub(super) const BUILTIN_ADMIN_COMMAND_TEXT: &str = r#"reg add "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System" /v FilterAdministratorToken /t REG_DWORD /d 1 /f"#;
 
 fn startup_mode_label(mode: StartupMode) -> &'static str {
+    if cfg!(feature = "store") {
+        return "Microsoft Store 自启";
+    }
     match mode {
         StartupMode::Task => "登录任务",
         StartupMode::Run => "兼容启动",

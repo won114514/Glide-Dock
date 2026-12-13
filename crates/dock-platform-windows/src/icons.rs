@@ -12,20 +12,22 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{HWND, LPARAM, SIZE, WPARAM};
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS,
     DeleteDC, DeleteObject, GetDC, GetDIBits, GetObjectW, HBITMAP, HGDIOBJ, ReleaseDC,
     SelectObject,
 };
 use windows::Win32::System::Com::{CoFreeUnusedLibrariesEx, IBindCtx};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Shell::{
     IShellItemImageFactory, SHCreateItemFromParsingName, SHDefExtractIconW, SIIGBF,
     SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY, SIIGBF_RESIZETOFIT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    DI_IMAGE, DI_MASK, DestroyIcon, DispatchMessageW, DrawIconEx, HICON, MSG, PM_REMOVE,
-    PeekMessageW, PostMessageW, TranslateMessage, WM_APP,
+    DI_IMAGE, DI_MASK, DestroyIcon, DispatchMessageW, DrawIconEx, HICON, IMAGE_ICON,
+    LR_DEFAULTCOLOR, LoadImageW, MSG, PM_REMOVE, PeekMessageW, PostMessageW, TranslateMessage,
+    WM_APP,
 };
 use windows::core::PCWSTR;
 
@@ -294,6 +296,38 @@ fn process_request(
         },
         true,
     )
+}
+
+/// Loads a size of the icon group that `build.rs` embeds in this executable, for
+/// the app's own window, tray and taskbar icons.
+///
+/// A `width`/`height` of 0 lets the system pick the closest available frame. The
+/// caller owns the handle and must keep it alive while a window or tray entry
+/// still references it.
+///
+/// Preferred over `ExtractAssociatedIconW` and `ExtractIconExW`, which resolve the
+/// shell association for the exe path and can return a mask-only icon whose
+/// transparent area Windows then paints as an opaque white tile.
+pub fn load_icon_resource(width: i32, height: i32) -> Option<HICON> {
+    let module = unsafe { GetModuleHandleW(None) }.ok()?;
+    // `MAKEINTRESOURCEW(1)`: winres names the embedded icon group with id 1, and
+    // that macro is only a string pointer holding an id below 0xFFFF. windows-rs
+    // ships no binding for it, so the value is an encoded id, never dereferenced.
+    #[allow(clippy::manual_dangling_ptr)]
+    let name = PCWSTR(1 as *const u16);
+    let handle = unsafe {
+        LoadImageW(
+            Some(HINSTANCE(module.0)),
+            name,
+            IMAGE_ICON,
+            width,
+            height,
+            LR_DEFAULTCOLOR,
+        )
+    }
+    .ok()?;
+    let icon = HICON(handle.0);
+    (!icon.is_invalid()).then_some(icon)
 }
 
 /// Extracts a single icon, honouring an `icon_location` resource index.

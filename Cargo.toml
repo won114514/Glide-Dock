@@ -12,7 +12,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.6.4"
+version = "0.6.5"
 edition = "2024"
 rust-version = "1.95"
 authors = ["Glide-Dock contributors"]
@@ -24,8 +24,10 @@ dock-render = { path = "crates/dock-render" }
 dock-storage = { path = "crates/dock-storage" }
 dock-platform-windows = { path = "crates/dock-platform-windows" }
 
+windows-future = "0.3.2"
 windows-numerics = "0.3.1"
 windows = { version = "0.62.2", features = [    "Win32_Foundation",
+    "ApplicationModel",
     "Foundation",
     "Graphics_Effects",
     "UI_Composition",

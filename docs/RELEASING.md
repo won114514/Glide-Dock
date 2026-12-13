@@ -50,7 +50,7 @@ flowchart LR
 ## 3. 发布新版本操作步骤
 
 1. **同步版本号**：
-   - 更新工作区根目录 `Cargo.toml` 中 `[workspace.package].version`（当前 `0.5.3`）；
+   - 更新工作区根目录 `Cargo.toml` 中 `[workspace.package].version`（当前 `0.6.4`）；
    - 同步更新 `installer/ui/package.json` 与 `installer/ui/package-lock.json` 中的项目版本；
    - 确认 `Cargo.lock` 与工作区版本一致。
 2. **编写发布说明**：
@@ -128,3 +128,61 @@ node scripts/mirror-github-release.mjs --tag v0.5.3
 ```powershell
 node --test scripts/tests/publish-cnb.test.mjs scripts/tests/mirror-github-release.test.mjs
 ```
+
+---
+
+## 6. Microsoft Store（MSIX）渠道
+
+Microsoft Store 是与 GitHub/CNB 并行的**付费**分发渠道：应用以 MSIX 包（`runFullTrust` 全信任桌面应用）提交 Partner Center，认证通过后由商店用微软证书重签名并托管更新。免费安装器渠道完全不受影响。
+
+### 6.1 一次性配置：Partner Center 产品身份
+
+1. 在 [Partner Center](https://partner.microsoft.com/dashboard)「应用和游戏」保留应用名（`Glide-Dock`）。
+2. 进入「产品管理 → 产品身份」，将三个值**逐字符**抄入 `scripts/store-identity.json`（公开信息，提交进仓库）：
+   - `IdentityName`：包身份 Name（形如 `12345ABCDEF.Glide-Dock`）；
+   - `Publisher`：形如 `CN=<GUID>`，必须与清单 Publisher 完全一致；
+   - `PublisherDisplayName`：发布者显示名。
+3. `DisplayName` 必须等于已保留的应用名。身份未配置（占位值）时 `build-msix.ps1` 直接报错。
+
+### 6.2 商店构建开关（`store` feature）
+
+`cargo build --features glide-dock/store` 编译商店专用二进制，行为差异：
+
+| 行为 | GitHub/CNB 安装版 | 商店版（store feature） |
+| --- | --- | --- |
+| 应用更新 | 内置更新器（CNB/GitHub 双源） | 外部安装器更新编译期禁用；关于页提供**商店 API 检查/触发**（Windows.Services.Store），交付仍由商店完成 |
+| 开机自启 | 计划任务 / Run 键 | 包 `desktop:StartupTask`（任务管理器「启动应用」管理） |
+| 字体安装目录 | `<安装目录>\assets\fonts`（可能 UAC） | `%LOCALAPPDATA%\Glide-Dock\fonts`（免 UAC） |
+| 配置/日志 | `%APPDATA%` / `%LOCALAPPDATA%\Glide-Dock` | 逻辑路径相同，被包虚拟化重定向到 `Packages\<PFN>\LocalCache\...`；**卸载即清除**，跨渠道用导出/导入迁移 |
+| 设置「关于」页 | 更新检查/发布页按钮 | 「Microsoft Store 版」徽章，隐藏更新偏好与 GitHub/CNB 发布页按钮；**保留赞助页**（纯捐赠，政策 10.8.2 允许） |
+| 单实例 | 同机两渠道共享互斥体，不能同时运行 | 同左 |
+
+### 6.3 本地打包与测试
+
+```powershell
+# 完整打包（构建 store 二进制 → 复用 package.ps1 便携目录 → 清单/图标/makepri → makeappx）
+.\scripts\build-msix.ps1 -OutputDirectory dist\msix
+
+# 本地侧载测试：自签名证书 Subject 必须与 store-identity.json 的 Publisher 逐字符一致
+$cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject "CN=<Partner Center GUID>" `
+    -KeyUsage DigitalSignature -CertStoreLocation Cert:\CurrentUser\My `
+    -FriendlyName "Glide-Dock MSIX Test" -NotAfter (Get-Date).AddYears(1)
+Export-Certificate -Cert $cert -FilePath test.cer
+Import-Certificate -FilePath test.cer -CertStoreLocation Cert:\CurrentUser\TrustedPeople
+.\scripts\build-msix.ps1 -SignThumbprint $cert.Thumbprint
+Add-AppxPackage .\dist\msix\Glide-Dock-v<version>-x64.msix
+```
+
+- 需要 Windows SDK（`makeappx.exe`/`makepri.exe`/`signtool.exe`，脚本自动发现，可用 `MAKEAPPX_PATH` 覆盖；`build-msix.ps1` 自动调用 `makepri.exe` 生成 `resources.pri` 以支持无底板任务栏图标与多 DPI 缩放）。
+- 迭代期可开启开发者模式后免打包注册：`Add-AppxPackage -Register <layout>\AppxManifest.xml`（layout 位于 `%LOCALAPPDATA%\Glide-Dock\msix-layout-v<version>`）。
+- 商店路径自检构建用 `--features glide-dock/store,preview`（`--selftest` 仅在 debug 或 preview 下编译）；**提交商店的正式包只开 `store`**。
+- 版本号规则：MSIX 版本 = Cargo 三段版本 + `.0`（如 `0.6.4` → `0.6.4.0`），第四位必须为 0（留给商店）。
+
+### 6.4 打包与提交
+
+- **MSIX 仅在本地打包**：CI 不构建 MSIX（`rust-checks` 仍包含 store feature 的 clippy 检查，保证商店代码路径零警告）。本地运行 `.\scripts\build-msix.ps1 -OutputDirectory dist\msix` 产出 `.msix`。
+- **不做商店自动提交**：本地打包后人工上传 Partner Center（商店会重签名，提交包无需签名；本地侧载测试才用 `-SignThumbprint`）。
+- **赞助定位（sponsorware）**：商店付费购买定位为对开源项目的赞助，功能与免费开源版完全一致，购买不解锁额外功能。商店一览描述与认证备注中明确：软件开源（MIT OR Apache-2.0），商店收入用于支持开发。应用内赞助页（微信/支付宝）在商店版**保留**：纯捐赠不换取数字商品，符合 Store 政策 10.8.2 的第三方捐赠条款；提交时在 Partner Center 注明使用第三方支付/捐赠渠道。一览与描述**不得引导外部免费下载**（付费应用政策风险）。
+- **更新仅经商店**：MSIX 商店包由商店服务机制更新（后台差量、免 UAC）；下载执行外部安装器的自更新违反政策 10.2.2（动态引入代码）且会在商店版旁装出第二份副本，禁止恢复。关于页「检查更新 / 下载并安装」走 Windows.Services.Store（查询可用更新并触发商店下载安装），是合规的应用内更新入口；仅商店安装版可用，侧载或未上架时返回错误提示文案。
+- 提交要点：隐私政策 URL `https://dock.xiaowon.cn/privacy`（Win32 应用必需）；受限功能说明 `runFullTrust`（Win32/COM shell 集成，无注入/钩子/驱动）；商店一览与描述**不得包含 GitHub/CNB 下载链接或外部支付引导**；认证通常需数天。
+- 后续商店更新：递增 Cargo 版本 → 本地重新打包 → Partner Center 新建提交（版本如 `0.6.5.0`）。

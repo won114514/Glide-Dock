@@ -1,0 +1,50 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Package xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
+         xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
+         xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
+         xmlns:desktop="http://schemas.microsoft.com/appx/manifest/desktop/windows10"
+         IgnorableNamespaces="uap rescap desktop">
+  <Identity Name="@@IDENTITY_NAME@@"
+            Publisher="@@PUBLISHER@@"
+            Version="@@VERSION@@.0"
+            ProcessorArchitecture="x64" />
+  <Properties>
+    <DisplayName>@@DISPLAY_NAME@@</DisplayName>
+    <PublisherDisplayName>@@PUBLISHER_DISPLAY_NAME@@</PublisherDisplayName>
+    <Logo>StoreAssets\StoreLogo.png</Logo>
+  </Properties>
+  <Dependencies>
+    <TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.17763.0" MaxVersionTested="10.0.26100.0" />
+  </Dependencies>
+  <Resources>
+    <Resource Language="zh-CN" />
+  </Resources>
+  <Capabilities>
+    <rescap:Capability Name="runFullTrust" />
+  </Capabilities>
+  <Applications>
+    <Application Id="GlideDock" Executable="glide-dock.exe" EntryPoint="Windows.FullTrustApplication">
+      <uap:VisualElements DisplayName="@@DISPLAY_NAME@@"
+                          Description="轻巧好用的 Windows 桌面 Dock"
+                          BackgroundColor="transparent"
+                          Square150x150Logo="StoreAssets\Square150x150Logo.png"
+                          Square44x44Logo="StoreAssets\Square44x44Logo.png" />
+      <Extensions>
+        <desktop:Extension Category="windows.startupTask">
+          <desktop:StartupTask TaskId="GlideDockStartup" Enabled="false" DisplayName="@@DISPLAY_NAME@@" />
+        </desktop:Extension>
+      </Extensions>
+    </Application>
+    <!-- The settings centre is a separate executable. Without its own Application
+         entry the taskbar has no application identity to resolve a logo from, so it
+         paints the button on a plate; the unpackaged build never does this. -->
+    <Application Id="GlideSettings" Executable="glide-settings.exe" EntryPoint="Windows.FullTrustApplication">
+      <uap:VisualElements DisplayName="@@DISPLAY_NAME@@ 设置"
+                          Description="Glide-Dock 设置中心"
+                          BackgroundColor="transparent"
+                          Square150x150Logo="StoreAssets\Square150x150Logo.png"
+                          Square44x44Logo="StoreAssets\Square44x44Logo.png"
+                          AppListEntry="none" />
+    </Application>
+  </Applications>
+</Package>

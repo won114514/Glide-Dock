@@ -93,6 +93,7 @@ struct UiAppState {
     config_dir: String,
     startup_enabled: bool,
     startup_mode: StartupChoice,
+    store: bool,
     live_timer: slint::Timer,
     live_timer_running: bool,
     hotkey_timer: slint::Timer,
@@ -172,6 +173,7 @@ impl UiAppState {
             config_dir: &self.config_dir,
             startup_enabled: self.startup_enabled,
             startup_mode: self.startup_mode,
+            store: self.store,
             font_family: &self.font_family,
             font_catalog: &self.font_catalog,
             font_lists: &self.font_lists,
@@ -803,6 +805,7 @@ fn main() -> ExitCode {
         config_dir: boot.config_dir.clone(),
         startup_enabled: boot.startup_enabled,
         startup_mode: boot.startup_mode,
+        store: boot.store,
         live_timer: slint::Timer::default(),
         live_timer_running: false,
         hotkey_timer: slint::Timer::default(),
@@ -1469,6 +1472,8 @@ mod update_view_tests {
         window.set_page(5);
         window.set_subpage("open-source".into());
         assert_eq!(window.get_subpage().as_str(), "open-source");
+        window.set_subpage("support".into());
+        assert_eq!(window.get_subpage().as_str(), "support");
         window.set_page(2);
         window.set_subpage("".into());
         assert_eq!(window.get_subpage().as_str(), "");
@@ -1696,6 +1701,7 @@ mod update_view_tests {
             config_dir: "",
             startup_enabled: false,
             startup_mode: StartupChoice::Task,
+            store: false,
             font_family: "system",
             font_catalog: &[],
             font_lists: &lists,
@@ -1919,5 +1925,136 @@ mod update_view_tests {
         pump_software_window(&msw, &mut buffer);
         assert_eq!(window.get_theme().as_str(), "light");
         assert_eq!(changes.get(), 2);
+    }
+
+    #[test]
+    fn support_and_about_store_build_render_cleanly() {
+        use std::sync::mpsc;
+        use std::sync::{Arc, Mutex};
+
+        use dock_core::settings_ipc::{
+            HotkeyStatusView, SettingsCommand, SettingsDiagnosticsView, SettingsUpdateView,
+            SettingsValues, StartupChoice,
+        };
+        use slint::platform::WindowEvent;
+        use slint::{PhysicalSize, Rgb8Pixel, SharedPixelBuffer};
+
+        use crate::fonts::FontCatalogLists;
+        use crate::settings_window::{SettingsWindowInit, create_settings_window};
+
+        ensure_test_platform();
+        let (tx, rx) = mpsc::channel();
+        let live = Arc::new(Mutex::new(SettingsValues::default()));
+        let initial = SettingsValues::default();
+        let lists = Arc::new(FontCatalogLists::from_catalog(&[]));
+        let update_view = SettingsUpdateView {
+            managed: false,
+            store: true,
+            status: "当前已是最新版本（Microsoft Store）。".into(),
+            ..Default::default()
+        };
+        let diagnostics = SettingsDiagnosticsView::default();
+        let hotkeys = HotkeyStatusView::default();
+        let init = SettingsWindowInit {
+            dock_hwnd: 0,
+            commands: &tx,
+            latest_values: &live,
+            initial: &initial,
+            app_version: env!("CARGO_PKG_VERSION"),
+            config_dir: "",
+            startup_enabled: false,
+            startup_mode: StartupChoice::Task,
+            store: true,
+            font_family: "Microsoft YaHei",
+            font_catalog: &[],
+            font_lists: &lists,
+            system_dark: false,
+            update_view: &update_view,
+            diagnostics_view: &diagnostics,
+            toggle_hotkey_status: &hotkeys,
+        };
+        let window = create_settings_window(&init).expect("settings window should initialize");
+        let msw = LAST_TEST_WINDOW
+            .with(|slot| slot.borrow().clone())
+            .expect("software window adapter should be captured");
+
+        window.set_available_width(1920.0);
+        window.set_available_height(1080.0);
+        window.set_motion_enabled(false);
+        msw.window()
+            .dispatch_event(WindowEvent::ScaleFactorChanged { scale_factor: 1.5 });
+        msw.set_size(PhysicalSize::new(1470, 1080));
+        window.show().expect("show test window");
+
+        let mut buffer = SharedPixelBuffer::<Rgb8Pixel>::new(1470, 1080);
+
+        #[cfg(any(debug_assertions, feature = "preview"))]
+        let dump_dir = std::env::var_os("GLIDE_VERIFY_PREVIEW_DIR").map(std::path::PathBuf::from);
+        #[cfg(any(debug_assertions, feature = "preview"))]
+        if let Some(ref dir) = dump_dir {
+            std::fs::create_dir_all(dir).expect("create preview verify dir");
+        }
+
+        #[cfg(any(debug_assertions, feature = "preview"))]
+        let maybe_dump = |name: &str, w: u32, h: u32, buf: &SharedPixelBuffer<Rgb8Pixel>| {
+            if let Some(ref dir) = dump_dir {
+                let png = crate::preview::encode_png_rgb(w, h, buf.as_bytes());
+                std::fs::write(dir.join(name), png).expect("write verify png");
+            }
+        };
+
+        // 1. AboutPage with store-build = true (light)
+        window.set_theme("light".into());
+        window.set_system_dark(false);
+        window.set_store_build(true);
+        window.set_page(5);
+        window.set_subpage("".into());
+        pump_software_window(&msw, &mut buffer);
+        #[cfg(any(debug_assertions, feature = "preview"))]
+        maybe_dump("about-store-light.png", 1470, 1080, &buffer);
+
+        // 2. SupportPage with store-build = false (light & dark)
+        window.set_store_build(false);
+        window.set_subpage("support".into());
+        pump_software_window(&msw, &mut buffer);
+        window.set_theme("dark".into());
+        window.set_system_dark(true);
+        pump_software_window(&msw, &mut buffer);
+
+        // 3. SupportPage with store-build = true (light & dark)
+        window.set_store_build(true);
+        window.set_theme("light".into());
+        window.set_system_dark(false);
+        pump_software_window(&msw, &mut buffer);
+        #[cfg(any(debug_assertions, feature = "preview"))]
+        maybe_dump("support-store-light.png", 1470, 1080, &buffer);
+
+        window.set_theme("dark".into());
+        window.set_system_dark(true);
+        pump_software_window(&msw, &mut buffer);
+        #[cfg(any(debug_assertions, feature = "preview"))]
+        maybe_dump("support-store-dark.png", 1470, 1080, &buffer);
+
+        // 4. SupportPage narrow responsive layout (640x480 logical @ 1.5x)
+        window.set_theme("light".into());
+        window.set_system_dark(false);
+        msw.set_size(PhysicalSize::new(960, 720));
+        let mut narrow_buf = SharedPixelBuffer::<Rgb8Pixel>::new(960, 720);
+        pump_software_window(&msw, &mut narrow_buf);
+        #[cfg(any(debug_assertions, feature = "preview"))]
+        maybe_dump("support-store-narrow.png", 960, 720, &narrow_buf);
+
+        // 5. Verify store action callback dispatches OpenMicrosoftStore
+        window.invoke_action("open-microsoft-store".into());
+        let mut got_open_store = false;
+        while let Ok(cmd) = rx.try_recv() {
+            if matches!(cmd, SettingsCommand::OpenMicrosoftStore) {
+                got_open_store = true;
+            }
+        }
+        assert!(
+            got_open_store,
+            "open-microsoft-store action should send SettingsCommand::OpenMicrosoftStore"
+        );
     }
 }

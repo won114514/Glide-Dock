@@ -698,10 +698,7 @@ pub fn run_font_worker(args: &[String]) -> i32 {
     if !is_elevated() {
         return 5;
     }
-    let Some(expected_root) = std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(|dir| dir.join("assets").join("fonts")))
-    else {
+    let Some(expected_root) = crate::fonts::fonts_root() else {
         return 3;
     };
     if !same_path_insensitive(&batch.target_root, &expected_root) {

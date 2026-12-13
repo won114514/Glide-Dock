@@ -1,0 +1,264 @@
+import { ActionBar, CardHeader, ContentCard, DockButton, SectionLabel } from "../components.slint";
+import { SettingsStyle } from "../styles.slint";
+
+component PayCodeCard inherits Rectangle {
+    in property <string> label;
+    in property <string> hint;
+    in property <color> brand-accent;
+    in property <color> brand-bg;
+    in property <color> brand-fg;
+    in property <image> code;
+
+    horizontal-stretch: 1;
+    min-width: 0px;
+    vertical-stretch: 0;
+    preferred-height: card-body.preferred-height;
+    height: self.preferred-height;
+    background: SettingsStyle.surface;
+    border-color: SettingsStyle.line;
+    border-width: 1px;
+    border-radius: SettingsStyle.card-radius;
+    animate background, border-color { duration: SettingsStyle.color-duration; easing: ease-out; }
+
+    card-body := VerticalLayout {
+        padding-left: 16px;
+        padding-right: 16px;
+        padding-top: 16px;
+        padding-bottom: 14px;
+        spacing: 12px;
+
+        HorizontalLayout {
+            alignment: center;
+            Rectangle {
+                height: 26px;
+                width: pill-label.preferred-width + 35px;
+                border-radius: 13px;
+                background: root.brand-bg;
+                animate background { duration: SettingsStyle.color-duration; easing: ease-out; }
+
+                HorizontalLayout {
+                    padding-left: 10px;
+                    padding-right: 12px;
+                    spacing: 6px;
+                    alignment: center;
+                    VerticalLayout {
+                        alignment: center;
+                        horizontal-stretch: 0;
+                        Rectangle {
+                            width: 7px;
+                            height: 7px;
+                            border-radius: 3.5px;
+                            background: root.brand-accent;
+                            animate background { duration: SettingsStyle.color-duration; easing: ease-out; }
+                        }
+                    }
+                    pill-label := Text {
+                        text: root.label;
+                        color: root.brand-fg;
+                        font-size: 12.5px;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                        animate color { duration: SettingsStyle.color-duration; easing: ease-out; }
+                    }
+                }
+            }
+        }
+
+        HorizontalLayout {
+            alignment: center;
+            Rectangle {
+                width: 152px;
+                height: 152px;
+                border-radius: 10px;
+                background: SettingsStyle.qr-surface;
+                border-width: 1px;
+                border-color: SettingsStyle.qr-border;
+                drop-shadow-blur: 10px;
+                drop-shadow-offset-y: 2px;
+                drop-shadow-color: SettingsStyle.qr-shadow;
+                animate border-color { duration: SettingsStyle.color-duration; easing: ease-out; }
+
+                Image {
+                    x: 4px;
+                    y: 4px;
+                    width: parent.width - 8px;
+                    height: parent.height - 8px;
+                    source: root.code;
+                    image-fit: contain;
+                    accessible-role: image;
+                    accessible-label: root.label + "收款二维码";
+                }
+            }
+        }
+
+        Text {
+            text: root.hint;
+            color: SettingsStyle.muted;
+            font-size: 12px;
+            horizontal-alignment: center;
+            wrap: word-wrap;
+            min-width: 0px;
+            animate color { duration: SettingsStyle.color-duration; easing: ease-out; }
+        }
+    }
+}
+
+export component SupportPage inherits VerticalLayout {
+    in property <bool> store-build: false;
+    property <bool> stacked: self.width < 460px;
+
+    min-width: 0px;
+    spacing: 10px;
+
+    callback action(string);
+
+    ContentCard {
+        CardHeader {
+            title: root.store-build
+                ? "感谢通过 Microsoft Store 支持 Glide-Dock"
+                : "感谢使用 Glide-Dock";
+            description: root.store-build
+                ? "你的购买直接支持着项目的长期维护与更新。商店版与官网开源版功能完全一致，仅在安装与更新方式上有所不同。"
+                : "Glide-Dock 免费且开源，所有版本功能完全一致。如果它让你的桌面更顺手，欢迎选择以下任一方式自愿支持持续维护。";
+            badge-text: root.store-build ? "已赞助" : "免费开源";
+            badge-tone: root.store-build ? "good" : "neutral";
+        }
+
+        if root.store-build: Rectangle {
+            height: 1px;
+            background: SettingsStyle.line-subtle;
+            animate background { duration: SettingsStyle.color-duration; easing: ease-out; }
+        }
+
+        if root.store-build && !root.stacked: HorizontalLayout {
+            spacing: 12px;
+            Text {
+                text: "由 Microsoft Store 自动更新，也欢迎在商店页留下评价。";
+                color: SettingsStyle.muted;
+                font-size: 12px;
+                horizontal-stretch: 1;
+                min-width: 0px;
+                vertical-alignment: center;
+                wrap: word-wrap;
+                animate color { duration: SettingsStyle.color-duration; easing: ease-out; }
+            }
+            VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 0;
+                DockButton {
+                    text: "打开商店页面";
+                    clicked => { root.action("open-microsoft-store"); }
+                }
+            }
+        }
+
+        if root.store-build && root.stacked: VerticalLayout {
+            spacing: 8px;
+            Text {
+                text: "由 Microsoft Store 自动更新，也欢迎在商店页留下评价。";
+                color: SettingsStyle.muted;
+                font-size: 12px;
+                wrap: word-wrap;
+                min-width: 0px;
+                animate color { duration: SettingsStyle.color-duration; easing: ease-out; }
+            }
+            ActionBar {
+                DockButton {
+                    text: "打开商店页面";
+                    clicked => { root.action("open-microsoft-store"); }
+                }
+            }
+        }
+    }
+
+    SectionLabel {
+        text: root.store-build ? "更多支持方式" : "支持方式";
+    }
+
+    if !root.store-build: ContentCard {
+        if !root.stacked: HorizontalLayout {
+            spacing: 14px;
+            VerticalLayout {
+                horizontal-stretch: 1;
+                min-width: 0px;
+                alignment: center;
+                spacing: 4px;
+                Text {
+                    text: "Microsoft Store";
+                    color: SettingsStyle.text;
+                    font-size: 14px;
+                    font-weight: 600;
+                    wrap: word-wrap;
+                    animate color { duration: SettingsStyle.color-duration; easing: ease-out; }
+                }
+                Text {
+                    text: "一次购买即视为赞助，并由微软商店自动管理安装与更新。";
+                    color: SettingsStyle.muted;
+                    font-size: 12px;
+                    wrap: word-wrap;
+                    min-width: 0px;
+                    animate color { duration: SettingsStyle.color-duration; easing: ease-out; }
+                }
+            }
+            VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 0;
+                DockButton {
+                    text: "前往商店";
+                    primary: true;
+                    clicked => { root.action("open-microsoft-store"); }
+                }
+            }
+        }
+
+        if root.stacked: VerticalLayout {
+            spacing: 10px;
+            CardHeader {
+                title: "Microsoft Store";
+                description: "一次购买即视为赞助，并由微软商店自动管理安装与更新。";
+            }
+            ActionBar {
+                DockButton {
+                    text: "前往商店";
+                    primary: true;
+                    clicked => { root.action("open-microsoft-store"); }
+                }
+            }
+        }
+    }
+
+    HorizontalLayout {
+        spacing: 10px;
+        PayCodeCard {
+            label: "微信支付";
+            hint: "使用微信「扫一扫」";
+            brand-accent: SettingsStyle.wechat-accent;
+            brand-bg: SettingsStyle.wechat-bg;
+            brand-fg: SettingsStyle.wechat-fg;
+            code: @image-url("../../../assets/support/wechat-pay-qr.png");
+        }
+        PayCodeCard {
+            label: "支付宝";
+            hint: "使用支付宝「扫一扫」";
+            brand-accent: SettingsStyle.alipay-accent;
+            brand-bg: SettingsStyle.alipay-bg;
+            brand-fg: SettingsStyle.alipay-fg;
+            code: @image-url("../../../assets/support/alipay-qr.png");
+        }
+    }
+
+    VerticalLayout {
+        padding-top: 2px;
+        Text {
+            text: root.store-build
+                ? "你已通过 Microsoft Store 完成赞助，扫码仅作自愿额外赞赏；无论是否打赏，Glide-Dock 都会持续用心维护。"
+                : "扫码金额由你决定；无论是否支持，Glide-Dock 都会保持免费开源并持续用心维护。";
+            color: SettingsStyle.muted;
+            font-size: 12px;
+            horizontal-alignment: center;
+            wrap: word-wrap;
+            min-width: 0px;
+            animate color { duration: SettingsStyle.color-duration; easing: ease-out; }
+        }
+    }
+}

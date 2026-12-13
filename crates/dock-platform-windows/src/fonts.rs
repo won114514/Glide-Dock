@@ -120,8 +120,17 @@ fn load_cached_cloud_catalog_from(path: &Path) -> Option<CachedCloudFontCatalog>
 }
 
 /// Locates `<exe_dir>/assets/fonts` next to the running executable.
+///
+/// Store builds keep downloaded fonts under `%LOCALAPPDATA%\Glide-Dock\fonts`
+/// because the MSIX install directory is read-only.
 #[must_use]
 pub fn fonts_root() -> Option<PathBuf> {
+    if cfg!(feature = "store") {
+        return std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .filter(|path| !path.as_os_str().is_empty())
+            .map(|dir| dir.join("Glide-Dock").join("fonts"));
+    }
     std::env::current_exe()
         .ok()
         .and_then(|exe| exe.parent().map(|dir| dir.join("assets").join("fonts")))

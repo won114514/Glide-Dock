@@ -82,6 +82,7 @@ fn startup_mode_from(choice: StartupChoice) -> StartupMode {
 pub(super) fn update_view_from_snapshot(snapshot: &UpdateSnapshot) -> SettingsUpdateView {
     SettingsUpdateView {
         managed: snapshot.managed,
+        store: cfg!(feature = "store"),
         checking: snapshot.checking,
         downloading: snapshot.downloading,
         ready: snapshot.ready,
@@ -359,6 +360,7 @@ impl SettingsHost {
             values: ctx.values.clone(),
             startup_enabled: startup_state.enabled,
             startup_mode: startup_choice(startup_state.preferred),
+            store: cfg!(feature = "store"),
             system_dark: !prefers_light_theme(),
             update_view: update_view_from_snapshot(ctx.update_snapshot),
             font_manage: ctx.font_manage.clone(),
@@ -956,6 +958,9 @@ impl DockApp {
             }
             SettingsCommand::OpenGithubIssues => {
                 let _ = open_path("https://github.com/won114514/Glide-Dock/issues");
+            }
+            SettingsCommand::OpenMicrosoftStore => {
+                let _ = open_path("ms-windows-store://pdp/?PFN=won114514.Glide-Dock_myk48m89yn5ta");
             }
             SettingsCommand::OpenLocalSecurityPolicy => {
                 if let Err(secpol_error) = open_path("secpol.msc")

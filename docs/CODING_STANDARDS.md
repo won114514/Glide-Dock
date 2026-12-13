@@ -172,7 +172,7 @@ flowchart TD
 
 ### 7.1 `settings-ui/`（Rust + Slint 1.19）
 
-- 颜色、圆角、字号与动画时长令牌统一收口于 `ui/styles.slint`（`global SettingsStyle`）；复用控件统一放于 `ui/components.slint` 与 `ui/window-controls.slint`；各设置分区独立拆分在 `ui/pages/{general,appearance,behavior,motion,diagnostics,about,open-source}.slint`。
+- 颜色、圆角、字号与动画时长令牌统一收口于 `ui/styles.slint`（`global SettingsStyle`）；复用控件统一放于 `ui/components.slint` 与 `ui/window-controls.slint`；各设置分区独立拆分在 `ui/pages/{general,appearance,behavior,motion,diagnostics,about,open-source,support}.slint`。
 - 新增或修改 `.slint` 文件时，同步更新 `settings-ui/build.rs` 中的 `cargo:rerun-if-changed` 清单。
 - **按需轮询**：禁止常驻全局定时器。`UiAppState::sync_live_timer` 仅在设置窗口打开且位于第 4 页（诊断与维护）时启用 2 秒定时刷新，切页或关窗即停；切换至第 5 页（关于）时仅触发一次静默检查。
 - 窗口关闭检查设置页、字体管理窗、更新窗与通知窗四态，全部关闭或 500 ms 宿主看门狗检测到 Dock 退出后立即结束进程。
@@ -204,6 +204,7 @@ flowchart TD
 # 1. Rust 代码格式与零警告 Clippy（与 CI 参数对齐）
 cargo fmt --all -- --check
 cargo clippy --locked --workspace --all-targets --profile ci -- -D warnings
+cargo clippy --locked -p glide-dock -p glide-settings -p dock-platform-windows --features glide-dock/store --all-targets --profile ci -- -D warnings
 
 # 2. 全工作区单元测试（CI 使用单线程确保涉及全局/进程环境的测试确定性）
 $env:RUST_TEST_THREADS = '1'

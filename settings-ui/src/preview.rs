@@ -164,6 +164,22 @@ pub(crate) fn render_settings_previews(directory: &Path) -> Result<(), Box<dyn s
             system_dark: false,
             accent: "blue",
         },
+        PreviewShotSpec {
+            filename: "41-settings-support-light.png",
+            page: 5,
+            subpage: "support",
+            theme: "light",
+            system_dark: false,
+            accent: "blue",
+        },
+        PreviewShotSpec {
+            filename: "42-settings-support-dark.png",
+            page: 5,
+            subpage: "support",
+            theme: "dark",
+            system_dark: true,
+            accent: "blue",
+        },
     ];
 
     let mut buffer = SharedPixelBuffer::<Rgb8Pixel>::new(phys_w, phys_h);
@@ -407,6 +423,7 @@ fn preview_update_view() -> SettingsUpdateView {
     let version = env!("CARGO_PKG_VERSION").to_string();
     SettingsUpdateView {
         managed: true,
+        store: false,
         checking: false,
         downloading: false,
         ready: false,
@@ -463,7 +480,7 @@ fn preview_ready_update_view() -> SettingsUpdateView {
 
 /// Encodes packed 24-bit RGB scanlines (`width * height * 3`) into a valid
 /// PNG compressed via PNG Sub filtering and RFC 1951 Fixed-Huffman DEFLATE.
-fn encode_png_rgb(width: u32, height: u32, rgb: &[u8]) -> Vec<u8> {
+pub(crate) fn encode_png_rgb(width: u32, height: u32, rgb: &[u8]) -> Vec<u8> {
     let row_bytes = (width as usize) * 3;
     let mut filtered = Vec::with_capacity((row_bytes + 1) * (height as usize));
     for y in 0..(height as usize) {

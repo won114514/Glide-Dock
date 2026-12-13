@@ -800,9 +800,39 @@ export component SettingRow inherits VerticalLayout {
     if root.divider: RowDivider {}
 }
 
+export component StatusBadge inherits Rectangle {
+    in property <string> text;
+    in property <string> tone: "neutral";
+    height: 24px;
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+    width: label.preferred-width + 18px;
+    border-radius: SettingsStyle.pill-radius;
+    background: root.tone == "good"
+        ? SettingsStyle.success-bg
+        : root.tone == "warn"
+            ? SettingsStyle.warn-bg
+            : SettingsStyle.accent-soft;
+    animate background, width { duration: SettingsStyle.fast-duration; easing: ease-out; }
+    label := Text {
+        text: root.text;
+        font-size: 11.5px;
+        font-weight: 600;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        color: root.tone == "good"
+            ? SettingsStyle.success-fg
+            : root.tone == "warn"
+                ? SettingsStyle.warn-fg
+                : SettingsStyle.accent;
+    }
+}
+
 export component NavLinkRow inherits VerticalLayout {
     in property <string> title;
     in property <string> value: "";
+    in property <string> badge-text: "";
+    in property <string> badge-tone: "neutral";
     in property <bool> divider: false;
     callback clicked();
 
@@ -847,6 +877,14 @@ export component NavLinkRow inherits VerticalLayout {
                     font-size: 12.5px;
                     vertical-alignment: center;
                     animate color { duration: SettingsStyle.color-duration; easing: ease-out; }
+                }
+                if root.badge-text != "": VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 0;
+                    StatusBadge {
+                        text: root.badge-text;
+                        tone: root.badge-tone;
+                    }
                 }
                 VerticalLayout {
                     alignment: center;
@@ -981,34 +1019,6 @@ export component ContentCard inherits Rectangle {
         padding: SettingsStyle.card-padding;
         spacing: 12px;
         @children
-    }
-}
-
-export component StatusBadge inherits Rectangle {
-    in property <string> text;
-    in property <string> tone: "neutral";
-    height: 24px;
-    horizontal-stretch: 0;
-    vertical-stretch: 0;
-    width: label.preferred-width + 18px;
-    border-radius: SettingsStyle.pill-radius;
-    background: root.tone == "good"
-        ? SettingsStyle.success-bg
-        : root.tone == "warn"
-            ? SettingsStyle.warn-bg
-            : SettingsStyle.accent-soft;
-    animate background, width { duration: SettingsStyle.fast-duration; easing: ease-out; }
-    label := Text {
-        text: root.text;
-        font-size: 11.5px;
-        font-weight: 600;
-        horizontal-alignment: center;
-        vertical-alignment: center;
-        color: root.tone == "good"
-            ? SettingsStyle.success-fg
-            : root.tone == "warn"
-                ? SettingsStyle.warn-fg
-                : SettingsStyle.accent;
     }
 }
 

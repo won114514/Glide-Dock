@@ -1,7 +1,7 @@
 //! Win32 message dispatch, hit-testing, hover/press/drag, and drop handling.
 
 use std::ffi::c_void;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use dock_core::events::DockCommand;
 use dock_core::geometry::Point;
@@ -11,11 +11,12 @@ use dock_core::settings_ipc::{COPYDATA_UI_MAGIC, MAX_COPYDATA_BYTES};
 use dock_core::state::{DragSession, MenuTarget};
 use dock_platform_windows::{
     DockZPlacement, DropPayload, GlassBackdrop, WM_APP_DISPLAY_STATE, WM_APP_FOREGROUND_CHANGED,
-    WM_APP_LAUNCH_RESULT, WM_APP_RECYCLE_RESULT, WM_APP_STORE_APPS, WM_APP_SYSTEM_ITEMS,
-    WM_APP_WINDOW_EVENT, WM_ICON_READY, WM_PATHS_RESOLVED, WorkArea, animations_enabled,
-    capture_mouse, copydata_payload, cursor_position, focus_dock_window, foreground_window,
-    has_window_overlapping_rect, is_desktop_or_taskbar_window, is_dock_occluded, parse_drop,
-    place_dock_stack, release_mouse, restore_foreground_window, screen_to_client,
+    WM_APP_GLASS_Z_DRIFT, WM_APP_LAUNCH_RESULT, WM_APP_RECYCLE_RESULT, WM_APP_STORE_APPS,
+    WM_APP_SYSTEM_ITEMS, WM_APP_WINDOW_EVENT, WM_ICON_READY, WM_PATHS_RESOLVED, WorkArea,
+    animations_enabled, capture_mouse, copydata_payload, cursor_position, focus_dock_window,
+    foreground_window, has_window_overlapping_rect, is_desktop_or_taskbar_window, is_dock_occluded,
+    is_glass_immediately_below, parse_drop, place_dock_stack, release_mouse,
+    restore_foreground_window, screen_to_client,
 };
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, PAINTSTRUCT};
@@ -24,12 +25,17 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_LEFT, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    DefWindowProcW, HTCLIENT, HTTRANSPARENT, MA_ACTIVATE, MA_NOACTIVATE, PostQuitMessage, SetTimer,
-    WA_INACTIVE, WM_ACTIVATE, WM_CAPTURECHANGED, WM_CLOSE, WM_COPYDATA, WM_DESTROY, WM_DROPFILES,
-    WM_ENDSESSION, WM_ERASEBKGND, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCHITTEST, WM_PAINT, WM_QUERYENDSESSION, WM_RBUTTONDOWN,
-    WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER,
+    DefWindowProcW, HTCLIENT, HTTRANSPARENT, MA_ACTIVATE, MA_NOACTIVATE, PostMessageW,
+    PostQuitMessage, SWP_NOZORDER, SWP_SHOWWINDOW, SetTimer, WA_INACTIVE, WINDOWPOS, WM_ACTIVATE,
+    WM_CAPTURECHANGED, WM_CLOSE, WM_COPYDATA, WM_DESTROY, WM_DROPFILES, WM_ENDSESSION,
+    WM_ERASEBKGND, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE,
+    WM_MOUSEMOVE, WM_NCHITTEST, WM_PAINT, WM_QUERYENDSESSION, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    WM_SETTINGCHANGE, WM_TIMER, WM_WINDOWPOSCHANGED,
 };
+
+const WM_DWMCOMPOSITIONCHANGED: u32 = 0x031E;
+const GLASS_Z_REPAIR_BURST_LIMIT: u8 = 8;
+const GLASS_Z_REPAIR_WINDOW: Duration = Duration::from_millis(500);
 
 use super::frame_stats::FrameStats;
 use super::menu::MenuView;
@@ -260,6 +266,32 @@ impl DockApp {
                 self.on_launch_results();
                 LRESULT(0)
             }
+            WM_WINDOWPOSCHANGED => {
+                if hwnd == self.hwnd && self.window_visible && self.native_glass {
+                    let wp = lparam.0 as *const WINDOWPOS;
+                    if !wp.is_null() {
+                        let flags = unsafe { (*wp).flags };
+                        if ((flags.0 & SWP_NOZORDER.0) == 0 || (flags.0 & SWP_SHOWWINDOW.0) != 0)
+                            && self
+                                .glass
+                                .as_ref()
+                                .is_some_and(|g| !is_glass_immediately_below(self.hwnd, g.hwnd()))
+                        {
+                            self.queue_glass_z_sync();
+                        }
+                    }
+                }
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
+            WM_APP_GLASS_Z_DRIFT => {
+                self.glass_z_sync_queued = false;
+                self.repair_glass_z_order();
+                LRESULT(0)
+            }
+            WM_DWMCOMPOSITIONCHANGED => {
+                self.on_dwm_composition_changed();
+                LRESULT(0)
+            }
             WM_QUERYENDSESSION => {
                 // Flush debounced edits before Windows ends the session; a forced
                 // logoff may not deliver a later WM_CLOSE.
@@ -332,6 +364,65 @@ impl DockApp {
         self.layer_placement = placement;
     }
 
+    fn queue_glass_z_sync(&mut self) {
+        if !self.glass_z_sync_queued {
+            self.glass_z_sync_queued = true;
+            let _ = unsafe {
+                PostMessageW(Some(self.hwnd), WM_APP_GLASS_Z_DRIFT, WPARAM(0), LPARAM(0))
+            };
+        }
+    }
+
+    fn repair_glass_z_order(&mut self) {
+        if !self.window_visible || !self.native_glass {
+            return;
+        }
+        if self
+            .glass
+            .as_ref()
+            .is_none_or(|g| is_glass_immediately_below(self.hwnd, g.hwnd()))
+        {
+            self.glass_z_repair_streak = 0;
+            return;
+        }
+        let now = Instant::now();
+        if self
+            .last_glass_z_repair
+            .is_some_and(|last| now.duration_since(last) < GLASS_Z_REPAIR_WINDOW)
+        {
+            self.glass_z_repair_streak = self.glass_z_repair_streak.saturating_add(1);
+        } else {
+            self.glass_z_repair_streak = 1;
+        }
+        self.last_glass_z_repair = Some(now);
+        if self.glass_z_repair_streak > GLASS_Z_REPAIR_BURST_LIMIT {
+            tracing::warn!("glass Z-order repair burst limit reached; deferring until next event");
+            return;
+        }
+        self.apply_dock_stack(false, false);
+    }
+
+    fn on_dwm_composition_changed(&mut self) {
+        if !self.window_visible
+            || !self
+                .config
+                .appearance
+                .background_style
+                .uses_native_backdrop()
+        {
+            return;
+        }
+        self.glass = None;
+        self.native_glass = false;
+        self.glass_failed = false;
+        self.glass_z_repair_streak = 0;
+        self.reset_glass_retry();
+        self.ensure_native_glass();
+        if !self.native_glass {
+            self.animate();
+        }
+    }
+
     pub(super) fn refresh_display_mode_state(&mut self, force_shell_z: bool) {
         let prev_placement = self.layer_placement;
         self.refresh_fullscreen_state();
@@ -394,6 +485,7 @@ impl DockApp {
         if !foreground.0.is_null() && own.contains(&foreground) {
             return;
         }
+        self.glass_z_repair_streak = 0;
         let shell_active = !foreground.0.is_null() && is_desktop_or_taskbar_window(foreground);
         self.refresh_display_mode_state(shell_active);
     }
@@ -438,6 +530,7 @@ impl DockApp {
         self.begin_show_animation();
         self.apply_dock_layer_with_force(true);
         focus_dock_window(self.hwnd);
+        self.apply_dock_layer_with_force(true);
         self.animate();
     }
 
@@ -665,6 +758,7 @@ impl DockApp {
             self.apply_dock_layer_with_force(true);
             if self.config.appearance.layer == DockLayer::Dynamic {
                 focus_dock_window(self.hwnd);
+                self.apply_dock_layer_with_force(true);
             }
             self.sync_edge_poll_timer();
         }

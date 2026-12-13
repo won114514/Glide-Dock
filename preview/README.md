@@ -76,6 +76,8 @@ cargo run --release -p glide-dock -- --settings
 | `38-dock-crystal-dark.png` | 晶透玻璃（`background_style = crystal`）轻模糊高通透材质展示图 |
 | `39-dock-clear-glass-dark.png` | 清透玻璃（`background_style = clear_glass`）无模糊低浓度透明玻璃展示图 |
 | `40-dock-transparent-dark.png` | 纯透明（`background_style = transparent`）无背景桌面悬浮展示图 |
+| `41-settings-support-light.png` | Slint 设置中心 · 浅色 · 支持 Glide-Dock 子页（Microsoft Store 与微信 / 支付宝收款二维码，深色下仍保持白底可扫） |
+| `42-settings-support-dark.png` | Slint 设置中心 · 深色 · 支持 Glide-Dock 子页（二维码白底与深色卡片对比） |
 
 评审重点：
 

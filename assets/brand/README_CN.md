@@ -13,6 +13,8 @@
 
 PNG 与 Windows ICO 均从同一份 SVG 直接按目标尺寸渲染，保留透明通道。
 PNG 提供 16、20、24、32、40、48、64、96、128、256、512、1024 像素；ICO 内含 16–256 像素的十个尺寸。
+ICO 中 64 像素及以下的帧使用未压缩 32 位 BMP，96 及以上使用 PNG：PNG 压缩帧只在 256 像素时被可靠支持，
+`ExtractAssociatedIconW`、`ExtractIconExW`、`LoadImageW` 取小尺寸时可能读不到 alpha 而退化成掩码图标，任务栏就会给它铺上白色底板。
 FullColor 用于默认应用图标，Light/Dark 为背景适配版本；Mono SVG 使用 currentColor。
 05-Source 仅保留 SVG 源文件。01-Logo 中的横版 PNG 从新版 SVG 生成，供安装器等界面使用。
 

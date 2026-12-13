@@ -10,19 +10,26 @@ use dock_core::theme::ResolvedTheme;
 use dock_platform_windows::{
     DockZPlacement, GlassBackdrop, GlassSpec, MonitorMetrics, cursor_position, foreground_window,
     is_remote_path, metrics_for_window, move_dock_and_glass, paths_match, place_dock,
-    release_mouse, restore_foreground_window, set_bounds, set_window_visible, trim_working_set,
-    visible_window_paths,
+    release_mouse, restore_foreground_window, set_bounds, set_window_input_region,
+    set_window_visible, trim_working_set, visible_window_paths,
 };
 use dock_render::{DockFrame, DockScene, DragVisual};
-use windows::Win32::Foundation::HANDLE;
+use windows::Win32::Foundation::{HANDLE, RECT};
 use windows::Win32::UI::WindowsAndMessaging::{KillTimer, SetTimer};
 
 use super::{
     CACHE_TRIM_DELAY_MS, DockApp, EDGE_POLL_MS, EDGE_WAKE_GRACE_SECS, ERROR_LIFETIME_MS,
     IDLE_TRIM_DELAY_MS, TIMER_AUTO_HIDE, TIMER_CACHE_TRIM, TIMER_DISPLAY_SYNC, TIMER_EDGE_POLL,
-    TIMER_ERROR, TIMER_IDLE_TRIM, TIMER_MENU, TIMER_RECYCLE_POLL, TIMER_RUNNING, TIMER_SAVE,
-    TIMER_TOOLTIP, TIMER_TRAY_RETRY, TOOLTIP_DELAY_MS, icon_to_pixmap, palette_for, resolve_theme,
+    TIMER_ERROR, TIMER_GLASS_RETRY, TIMER_IDLE_TRIM, TIMER_MENU, TIMER_RECYCLE_POLL, TIMER_RUNNING,
+    TIMER_SAVE, TIMER_TOOLTIP, TIMER_TRAY_RETRY, TOOLTIP_DELAY_MS, icon_to_pixmap, palette_for,
+    resolve_theme,
 };
+
+pub(super) const GLASS_RETRY_DELAYS_MS: [u32; 5] = [1_000, 2_000, 4_000, 8_000, 15_000];
+
+pub(super) fn glass_retry_delay(index: usize) -> Option<u32> {
+    GLASS_RETRY_DELAYS_MS.get(index).copied()
+}
 use crate::presenter::Submission;
 use crate::render_loop::TIMER_FRAME;
 
@@ -115,6 +122,9 @@ impl DockApp {
                 .uses_native_backdrop()
         {
             self.ensure_native_glass();
+        }
+        if self.window_visible && self.native_glass {
+            self.apply_dock_layer();
         }
         self.icons.set_capacity(self.config.items.len().max(16));
         let needed_icon_size = Self::desired_icon_size(&self.metrics);
@@ -216,19 +226,31 @@ impl DockApp {
             return;
         }
         if self.glass.is_some() {
+            self.reset_glass_retry();
             self.native_glass = true;
             self.update_native_glass();
             if self.window_visible {
+                self.dock_dirty = true;
+                self.on_frame();
+                if let Some(glass) = &self.glass {
+                    glass.flush();
+                }
                 self.apply_dock_stack(true, true);
             }
             return;
         }
         let spec = self.glass_spec();
-        match GlassBackdrop::create_hidden(spec) {
+        match GlassBackdrop::create_hidden_for_dock(self.hwnd, spec) {
             Some(glass) => {
+                self.reset_glass_retry();
                 self.glass = Some(glass);
                 self.native_glass = true;
                 if self.window_visible {
+                    self.dock_dirty = true;
+                    self.on_frame();
+                    if let Some(glass) = &self.glass {
+                        glass.flush();
+                    }
                     self.apply_dock_stack(true, true);
                 }
                 tracing::info!(
@@ -240,9 +262,65 @@ impl DockApp {
                 );
             }
             None => {
-                self.glass_failed = true;
+                self.schedule_glass_retry();
             }
         }
+    }
+
+    pub(super) fn schedule_glass_retry(&mut self) {
+        if self.shutdown_done
+            || !self.persist
+            || self.glass_retry_timer
+            || self.native_glass
+            || !self
+                .config
+                .appearance
+                .background_style
+                .uses_native_backdrop()
+        {
+            return;
+        }
+        let Some(delay) = glass_retry_delay(self.glass_retry_index) else {
+            self.glass_failed = true;
+            tracing::warn!(
+                "glass backdrop retries exhausted; waiting for Explorer/DWM event or style change"
+            );
+            return;
+        };
+        let created = unsafe { SetTimer(Some(self.hwnd), TIMER_GLASS_RETRY, delay, None) };
+        if created == 0 {
+            self.glass_failed = true;
+            tracing::warn!(delay, "could not schedule glass backdrop retry");
+            return;
+        }
+        self.glass_retry_timer = true;
+    }
+
+    pub(super) fn reset_glass_retry(&mut self) {
+        if self.glass_retry_timer {
+            self.kill_timer(TIMER_GLASS_RETRY);
+        }
+        self.glass_retry_timer = false;
+        self.glass_retry_index = 0;
+    }
+
+    pub(super) fn on_glass_retry(&mut self) {
+        self.kill_timer(TIMER_GLASS_RETRY);
+        self.glass_retry_timer = false;
+        if self.shutdown_done
+            || !self.window_visible
+            || self.native_glass
+            || !self
+                .config
+                .appearance
+                .background_style
+                .uses_native_backdrop()
+        {
+            self.reset_glass_retry();
+            return;
+        }
+        self.glass_retry_index += 1;
+        self.ensure_native_glass();
     }
 
     pub(super) fn update_native_glass(&mut self) {
@@ -256,6 +334,7 @@ impl DockApp {
     }
 
     pub(super) fn refresh_glass_state(&mut self) {
+        self.reset_glass_retry();
         if !self
             .config
             .appearance
@@ -345,11 +424,46 @@ impl DockApp {
             self.config.appearance.gpu_acceleration,
         );
         if result == Submission::Presented {
+            self.apply_input_region(&frame);
             self.layout = layout;
             self.hit_shapes = frame.hit_shapes;
         }
         self.present_menu();
         result
+    }
+
+    /// Clips the window to what the frame actually paints.
+    ///
+    /// The layered window reserves hundreds of pixels of slack around the
+    /// capsule for magnified icons and tooltips. A click landing in that slack
+    /// reaches the dock window instead of the window underneath, and neither
+    /// the layered mask nor `HTTRANSPARENT` forwards it to another process.
+    fn apply_input_region(&mut self, frame: &DockFrame) {
+        let Some(bounds) = frame.painted_bounds() else {
+            return;
+        };
+        let clip_bottom = frame
+            .clip_bottom
+            .unwrap_or(frame.height as f32)
+            .floor()
+            .max(0.0);
+        let rect = RECT {
+            left: bounds.left().floor().max(0.0) as i32,
+            top: bounds.top().floor().max(0.0) as i32,
+            right: bounds.right().ceil().min(frame.width as f32) as i32,
+            bottom: bounds
+                .bottom()
+                .ceil()
+                .min(clip_bottom)
+                .min(frame.height as f32) as i32,
+        };
+        let next = [rect.left, rect.top, rect.right, rect.bottom];
+        if self.input_region == Some(next) {
+            return;
+        }
+        if set_window_input_region(self.hwnd, rect) {
+            self.input_region = Some(next);
+        }
     }
 
     pub fn frame_wait_handle(&self) -> Option<HANDLE> {
@@ -530,6 +644,7 @@ impl DockApp {
             TIMER_AUTO_HIDE,
             TIMER_EDGE_POLL,
             TIMER_DISPLAY_SYNC,
+            TIMER_GLASS_RETRY,
         ] {
             self.kill_timer(id);
         }
@@ -543,8 +658,10 @@ impl DockApp {
         self.auto_hide_timer = false;
         self.edge_poll_timer = false;
         self.display_sync_timer = false;
+        self.glass_retry_timer = false;
         self.edge_dwell_since = None;
         self.tray_retry_index = 0;
+        self.glass_retry_index = 0;
     }
 
     pub(super) fn begin_show_animation(&mut self) {
@@ -570,19 +687,24 @@ impl DockApp {
             {
                 if self.glass.is_none() {
                     let spec = self.glass_spec();
-                    if let Some(glass) = GlassBackdrop::create_hidden(spec) {
+                    if let Some(glass) = GlassBackdrop::create_hidden_for_dock(self.hwnd, spec) {
+                        self.reset_glass_retry();
                         self.glass = Some(glass);
                         self.native_glass = true;
                     } else {
-                        self.glass_failed = true;
+                        self.schedule_glass_retry();
                     }
                 } else {
+                    self.reset_glass_retry();
                     self.native_glass = true;
                 }
             }
             self.apply_window_slide_position();
             self.dock_dirty = true;
             self.on_frame();
+            if let Some(glass) = &self.glass {
+                glass.flush();
+            }
             self.apply_dock_stack(true, true);
         } else {
             self.apply_window_slide_position();
@@ -632,6 +754,7 @@ impl DockApp {
         if let Some(glass) = &self.glass {
             glass.set_visible(false);
         }
+        self.reset_glass_retry();
         self.native_glass = false;
         set_window_visible(self.hwnd, false);
         self.dock_dirty = false;
@@ -724,6 +847,7 @@ impl DockApp {
                 self.poll_recycle_bin();
             }
             TIMER_TRAY_RETRY => self.on_tray_retry(),
+            TIMER_GLASS_RETRY => self.on_glass_retry(),
             TIMER_CACHE_TRIM => {
                 self.kill_timer(TIMER_CACHE_TRIM);
                 self.cache_trim_timer = false;
@@ -973,6 +1097,7 @@ impl DockApp {
             && !self.error_timer
             && !self.running_timer
             && !self.tray_retry_timer
+            && !self.glass_retry_timer
             && !self.auto_hide_timer
             && !self.edge_poll_timer
             && !self.display_sync_timer

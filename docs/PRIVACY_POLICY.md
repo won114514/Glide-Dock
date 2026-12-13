@@ -1,8 +1,8 @@
-# Glide-Dock 隐私政策（v1.5）
+# Glide-Dock 隐私政策（v1.6）
 
-> **版本信息**：v1.5（对应软件版本 `v0.6.4`）  
+> **版本信息**：v1.6（对应软件版本 `v0.6.4`）  
 > **生效日期**：2026 年 12 月 12 日  
-> **适用范围**：Glide-Dock Windows 桌面客户端（含 `glide-dock.exe`、`glide-settings.exe`、安装向导与卸载程序）。
+> **适用范围**：Glide-Dock Windows 桌面客户端（含 `glide-dock.exe`、`glide-settings.exe`、安装向导与卸载程序），涵盖 GitHub/CNB 安装版与 Microsoft Store 分发渠道（商店版特别约定见第五条）。
 
 ---
 
@@ -50,7 +50,8 @@ Glide-Dock **完全取消账号体系、设备硬件指纹（HWID）计算、启
 | 会话运行日志 | `%LOCALAPPDATA%\Glide-Dock\logs\glide-dock-YYYYMMDD-HHMMSS-<pid>.log` | 按启动会话分文件记录，单文件上限 `2 MiB`；自动轮转仅保留最近 **5 次** |
 | 图标缓存与字体目录缓存 | `%LOCALAPPDATA%\Glide-Dock\icon-cache\*.gdi`、`fonts-catalog-cache.json` | 缓存满 `256` 项自动裁剪至 `192` 项；随卸载清理 |
 | 更新与字体暂存 | `%LOCALAPPDATA%\Glide-Dock\updates\` 与安装包 `.download` 断点文件 | 更新完成或安装成功后自动清理过期目录 |
-| 开机自启与卸载项 | `HKCU\...\Run` 或计划任务 `Glide-Dock`、`HKCU/HKLM\...\Uninstall\Glide-Dock` | 禁用自启或卸载程序时自动删除 |
+| 开机自启与卸载项 | `HKCU\...\Run` 或计划任务 `Glide-Dock`、`HKCU/HKLM\...\Uninstall\Glide-Dock`（仅安装版；商店版见第五条） | 禁用自启或卸载程序时自动删除 |
+| Microsoft Store 版数据（仅商店渠道） | `%LOCALAPPDATA%\Packages\<PackageFamilyName>\LocalCache\{Roaming\|Local}\Glide-Dock\`（逻辑路径仍为 `%APPDATA%\Glide-Dock` 与 `%LOCALAPPDATA%\Glide-Dock`，由 Windows 包虚拟化重定向） | 随商店版卸载一并清除；跨渠道迁移请使用设置中心的导出/导入配置 |
 
 ---
 
@@ -66,7 +67,18 @@ Glide-Dock **完全取消账号体系、设备硬件指纹（HWID）计算、启
 
 ---
 
-## 第五条 信息存储期限与用户控制权
+## 第五条 Microsoft Store 分发渠道特别约定
+
+通过 Microsoft Store 分发的 Glide-Dock（MSIX 包）除遵守本政策全部条款外，还适用以下约定：
+
+1. **更新交付**：商店版的外部安装器更新器已在编译期禁用，版本更新**仅由 Microsoft Store 交付**。关于页的「检查更新」通过 Microsoft Store 接口（Windows.Services.Store）查询可用更新，并可交由商店下载安装；软件不会从 GitHub/CNB 检查或下载应用更新安装包。可选开源字体下载仍遵循第四条白名单。GitHub/CNB 安装版不受此影响，继续使用内置更新器。
+2. **数据存储与卸载**：商店版的配置、日志与缓存由 Windows 包虚拟化机制重定向至包私有目录（见第三条表格）。**卸载商店版会一并清除上述数据**，与安装版“卸载默认保留用户数据”的行为不同；如需在两个渠道之间迁移配置，请使用「设置中心 → 导出/导入配置」。
+3. **开机自启**：商店版通过 Windows「启动应用」（StartupTask）机制登记自启，可在「任务管理器 → 启动应用」中查看与管理；不写入注册表 Run 键，也不创建计划任务。
+4. **微软的数据处理**：商店版的购买、下载与更新交付由 Microsoft Store 完成，该过程涉及的个人数据（如购买记录、设备诊断）受[《Microsoft 隐私声明》](https://privacy.microsoft.com/privacystatement)约束。本软件自身不访问、不收集商店的购买或用户数据，零遥测承诺不变。
+
+---
+
+## 第六条 信息存储期限与用户控制权
 
 1. **存储期限**：
    - 本地 `logs\` 仅保留最近 **5 次**运行日志文件（单文件 ≤ `2 MiB`），超出自动清理。
@@ -77,13 +89,13 @@ Glide-Dock **完全取消账号体系、设备硬件指纹（HWID）计算、启
 
 ---
 
-## 第六条 未成年人保护
+## 第七条 未成年人保护
 
 本软件为通用离线桌面效率工具，不收集个人身份信息，也不提供账号注册或云端存储服务。若未成年人在使用过程中主动前往 GitHub Issues 公开反馈问题，应在法定监护人的知情与指导下进行，并注意避免在公开 Issue 中粘贴包含个人隐私信息的截图或日志。
 
 ---
 
-## 第七条 隐私政策的更新与联系方式
+## 第八条 隐私政策的更新与联系方式
 
 项目维护者可能会随着软件功能演进或适用的法律法规要求更新本隐私政策。修订后的版本将同步发布于官方代码仓库 `docs/PRIVACY_POLICY.md` 与官方网站 `/privacy`，并更新文首版本号与生效日期。
 

@@ -62,6 +62,7 @@ const TIMER_AUTO_HIDE: usize = 11;
 const TIMER_EDGE_POLL: usize = 12;
 const TIMER_DISPLAY_SYNC: usize = 13;
 const TIMER_RECYCLE_POLL: usize = 14;
+const TIMER_GLASS_RETRY: usize = 15;
 /// Interval for re-reading Recycle Bin contents while a bin entry is pinned.
 const RECYCLE_POLL_MS: u32 = 5_000;
 const CACHE_TRIM_DELAY_MS: u32 = 5_000;
@@ -102,6 +103,8 @@ pub struct DockApp {
     hwnd: HWND,
     presenter: crate::presenter::DockPresenter,
     hit_shapes: Vec<HitShape>,
+    /// Window region currently applied to `hwnd`, as `[left, top, right, bottom]`.
+    input_region: Option<[i32; 4]>,
     renderer: Renderer,
     store: ConfigStore,
     config: DockConfig,
@@ -171,6 +174,11 @@ pub struct DockApp {
     glass: Option<GlassBackdrop>,
     native_glass: bool,
     glass_failed: bool,
+    glass_retry_timer: bool,
+    glass_retry_index: usize,
+    glass_z_sync_queued: bool,
+    glass_z_repair_streak: u8,
+    last_glass_z_repair: Option<Instant>,
     settings: SettingsHost,
     updater: crate::update::UpdateService,
     font_service: crate::font_manager::FontManageService,
@@ -260,6 +268,7 @@ impl DockApp {
             hwnd,
             presenter,
             hit_shapes: Vec::new(),
+            input_region: None,
             renderer,
             store,
             config,
@@ -329,6 +338,11 @@ impl DockApp {
             glass: None,
             native_glass: false,
             glass_failed: false,
+            glass_retry_timer: false,
+            glass_retry_index: 0,
+            glass_z_sync_queued: false,
+            glass_z_repair_streak: 0,
+            last_glass_z_repair: None,
             settings: SettingsHost::default(),
             updater,
             font_service,
@@ -394,7 +408,8 @@ impl DockApp {
             && self.glass.is_none()
         {
             let spec = self.glass_spec();
-            if let Some(glass) = GlassBackdrop::create_hidden(spec) {
+            if let Some(glass) = GlassBackdrop::create_hidden_for_dock(self.hwnd, spec) {
+                self.reset_glass_retry();
                 self.glass = Some(glass);
                 self.native_glass = true;
                 tracing::info!(
@@ -405,7 +420,7 @@ impl DockApp {
                     "Windows.UI.Composition glass backdrop enabled"
                 );
             } else {
-                self.glass_failed = true;
+                self.schedule_glass_retry();
             }
         }
         self.window_visible = true;
@@ -613,6 +628,7 @@ impl DockApp {
         self.tray_menu = None;
         self.glass = None;
         self.native_glass = false;
+        self.glass_z_sync_queued = false;
         self.window_visible = false;
         set_window_visible(self.hwnd, false);
     }
@@ -674,6 +690,7 @@ mod tests {
     use dock_platform_windows::paths_match;
 
     use super::items::insert_item_at;
+    use super::render::{GLASS_RETRY_DELAYS_MS, glass_retry_delay};
     use super::tray_menu::{TRAY_RETRY_DELAYS_MS, tray_retry_delay};
 
     #[test]
@@ -708,6 +725,17 @@ mod tests {
             60_000
         );
         assert_eq!(tray_retry_delay(TRAY_RETRY_DELAYS_MS.len()), None);
+    }
+
+    #[test]
+    fn glass_retries_are_bounded_to_thirty_seconds() {
+        assert_eq!(
+            (0..GLASS_RETRY_DELAYS_MS.len())
+                .map(|index| glass_retry_delay(index).expect("scheduled delay"))
+                .sum::<u32>(),
+            30_000
+        );
+        assert_eq!(glass_retry_delay(GLASS_RETRY_DELAYS_MS.len()), None);
     }
 
     #[test]

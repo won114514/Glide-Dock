@@ -1,4 +1,4 @@
-﻿param([switch]$SkipBuild)
+﻿param([switch]$SkipBuild, [string]$StageSuffix)
 # Builds a runnable Glide-Dock distribution outside the repository.
 # The package contains the Rust Dock and its documentation. The standalone
 # Tauri installer is built separately by build-installer.ps1.
@@ -11,7 +11,9 @@ $version = $versionLine.Matches[0].Groups[1].Value
 $local = [Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData)
 if ([string]::IsNullOrWhiteSpace($local)) { throw 'LOCALAPPDATA is unavailable' }
 $stageRoot = Join-Path $local 'Glide-Dock'
-$stage = Join-Path $stageRoot "Glide-Dock-v$version"
+$stageName = "Glide-Dock-v$version"
+if (-not [string]::IsNullOrWhiteSpace($StageSuffix)) { $stageName = "$stageName-$StageSuffix" }
+$stage = Join-Path $stageRoot $stageName
 if (-not $SkipBuild) {
     Write-Host "Building Glide-Dock $version..."
     cargo build --locked --release -p glide-dock -p glide-settings | Out-Host
@@ -62,7 +64,7 @@ function Assert-MediumIntegrity([string] $Path) {
 }
 Assert-MediumIntegrity (Join-Path $stage 'glide-dock.exe')
 Assert-MediumIntegrity (Join-Path $stage 'glide-settings.exe')
-$zip = Join-Path $stageRoot "Glide-Dock-v$version-payload.zip"
+$zip = Join-Path $stageRoot "$stageName-payload.zip"
 if (Test-Path -LiteralPath $zip) {
     $resolvedZip = [IO.Path]::GetFullPath($zip)
     $resolvedRoot = [IO.Path]::GetFullPath($stageRoot).TrimEnd([IO.Path]::DirectorySeparatorChar, [IO.Path]::AltDirectorySeparatorChar) + [IO.Path]::DirectorySeparatorChar

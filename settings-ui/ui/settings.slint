@@ -7,6 +7,7 @@ import { DiagnosticsPage } from "pages/diagnostics.slint";
 import { GeneralPage } from "pages/general.slint";
 import { MotionPage } from "pages/motion.slint";
 import { OpenSourceNoticesPage } from "pages/open-source.slint";
+import { SupportPage } from "pages/support.slint";
 import { SettingsStyle } from "styles.slint";
 import { WindowControls } from "window-controls.slint";
 export { FontCatalogItem } from "components.slint";
@@ -30,6 +31,7 @@ export component SettingsWindow inherits Window {
     in property <bool> system-animations: true;
     in property <string> app-version;
     in property <bool> update-managed: false;
+    in property <bool> update-store: false;
     in property <bool> update-checking: false;
     in property <bool> update-downloading: false;
     in property <bool> update-ready: false;
@@ -60,8 +62,8 @@ export component SettingsWindow inherits Window {
     property <int> nav-dir-x: 0;
     property <int> nav-dir-y: 1;
     property <string> page-title: ["常规", "外观", "行为", "动画", "诊断与维护", "关于"][root.page];
-    property <string> subpage-title: root.subpage == "open-source" ? "开源鸣谢" : "";
-    property <string> parent-crumb: root.subpage == "open-source" ? "关于" : "";
+    property <string> subpage-title: root.subpage == "open-source" ? "开源鸣谢" : root.subpage == "support" ? "支持 Glide-Dock" : "";
+    property <string> parent-crumb: root.subpage != "" ? "关于" : "";
 
     in-out property <int> page: 0;
     in-out property <string> subpage: "";
@@ -112,6 +114,7 @@ export component SettingsWindow inherits Window {
     in-out property <float> elasticity: 75;
     in-out property <bool> startup-enabled: false;
     in-out property <string> startup-mode: "task";
+    in property <bool> store-build: false;
     in-out property <string> error-toast: "";
     in-out property <string> toast-tone: "error";
     in-out property <string> diag-version: "";
@@ -504,6 +507,7 @@ export component SettingsWindow inherits Window {
                                                     installed-fonts-summary: root.installed-fonts-summary;
                                                     startup-enabled <=> root.startup-enabled;
                                                     startup-mode <=> root.startup-mode;
+                                                    store-build: root.store-build;
                                                     settings-changed => { root.settings-changed(); }
                                                     action(cmd) => { root.action(cmd); }
                                                     font-zh-selected(idx) => { root.font-zh-selected(idx); }
@@ -587,7 +591,9 @@ export component SettingsWindow inherits Window {
                                                 }
                                                 if root.page == 5 && root.subpage == "": AboutPage {
                                                     app-version: root.app-version;
+                                                    store-build: root.store-build;
                                                     update-managed: root.update-managed;
+                                                    update-store: root.update-store;
                                                     update-checking: root.update-checking;
                                                     update-downloading: root.update-downloading;
                                                     update-ready: root.update-ready;
@@ -609,6 +615,10 @@ export component SettingsWindow inherits Window {
                                                     open-update-window => { root.open-update-window(); }
                                                 }
                                                 if root.page == 5 && root.subpage == "open-source": OpenSourceNoticesPage { }
+                                                if root.page == 5 && root.subpage == "support": SupportPage {
+                                                    store-build: root.store-build;
+                                                    action(cmd) => { root.action(cmd); }
+                                                }
                                             }
                                         }
                                         Rectangle { horizontal-stretch: 1; min-width: root.outer-pad; background: transparent; }

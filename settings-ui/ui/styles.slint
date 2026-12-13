@@ -15,6 +15,17 @@ export global SettingsStyle {
     out property <color> surface-hover: dark ? #262c37 : #f8fafc;
     out property <color> surface-subtle: dark ? #181c23 : #f1f4f9;
 
+    // Payment codes stay light in both themes so phone cameras can read them
+    out property <color> qr-surface: #ffffff;
+    out property <color> qr-border: dark ? #ffffff.with-alpha(0.14) : #e2e8f0;
+    out property <color> qr-shadow: dark ? #000000.with-alpha(0.32) : #0f172a.with-alpha(0.06);
+    out property <color> wechat-accent: dark ? #4ade80 : #07c160;
+    out property <color> wechat-bg: dark ? #22c55e.with-alpha(0.14) : #07c160.with-alpha(0.10);
+    out property <color> wechat-fg: dark ? #86efac : #067d3f;
+    out property <color> alipay-accent: dark ? #60a5fa : #1677ff;
+    out property <color> alipay-bg: dark ? #3b82f6.with-alpha(0.16) : #1677ff.with-alpha(0.10);
+    out property <color> alipay-fg: dark ? #93c5fd : #0958d9;
+
     // Borders and inset hairline dividers
     out property <color> line: dark ? #2c3340 : #e2e8f0;
     out property <color> line-subtle: dark ? #252c38 : #edf2f7;

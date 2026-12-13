@@ -99,6 +99,8 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Clippy
         run: cargo clippy --locked --workspace --all-targets --profile ci -- -D warnings
+      - name: Clippy (store feature)
+        run: cargo clippy --locked -p glide-dock -p glide-settings -p dock-platform-windows --features glide-dock/store --all-targets --profile ci -- -D warnings
       - name: Test
         env:
           RUST_TEST_THREADS: 1

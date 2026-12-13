@@ -6,7 +6,7 @@
 //! an acrylic tint brush. Keeping the root visual opaque and scaling only the
 //! tint alpha ensures sharp unblurred desktop pixels never bleed through.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::ptr;
 
@@ -24,7 +24,8 @@ use windows::UI::Composition::{
     CompositionRoundedRectangleGeometry, Compositor, ContainerVisual, SpriteVisual,
 };
 use windows::Win32::Foundation::{
-    E_INVALIDARG, E_POINTER, HWND, LPARAM, LRESULT, RPC_E_CHANGED_MODE, WPARAM,
+    E_INVALIDARG, E_POINTER, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, RPC_E_CHANGED_MODE,
+    WPARAM,
 };
 use windows::Win32::Graphics::Direct2D::Common::D2D1_BORDER_MODE_HARD;
 use windows::Win32::Graphics::Direct2D::{
@@ -47,10 +48,11 @@ use windows::Win32::System::WinRT::Graphics::Direct2D::{
 };
 use windows::Win32::System::WinRT::{RO_INIT_SINGLETHREADED, RoInitialize};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, HTTRANSPARENT, MA_NOACTIVATE, SW_HIDE,
-    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos, ShowWindow, WINDOW_EX_STYLE,
-    WM_ERASEBKGND, WM_MOUSEACTIVATE, WM_NCHITTEST, WM_PAINT, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TRANSPARENT, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetWindowLongPtrW,
+    HTTRANSPARENT, IsWindowVisible, MA_NOACTIVATE, PostMessageW, SW_HIDE, SW_SHOWNOACTIVATE,
+    SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    WINDOW_EX_STYLE, WINDOWPOS, WM_ERASEBKGND, WM_MOUSEACTIVATE, WM_NCHITTEST, WM_PAINT,
+    WM_WINDOWPOSCHANGED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::{BOOL, GUID, HSTRING, IUnknown, Interface, PCWSTR, Result, implement};
 use windows_numerics::Vector2;
@@ -59,6 +61,10 @@ use crate::window::{register_class, wide};
 
 /// Window class used by the composition backdrop.
 pub const GLASS_WINDOW_CLASS: &str = "Glide-Dock.GlassBackdrop";
+
+/// Posted to the dock HWND when the backdrop's Z-order or visibility drifts
+/// out of alignment with the dock window.
+pub const WM_APP_GLASS_Z_DRIFT: u32 = 0x8000 + 15;
 
 const DWMWA_USE_HOSTBACKDROPBRUSH: DWMWINDOWATTRIBUTE = DWMWINDOWATTRIBUTE(17);
 const DWMWA_BORDER_COLOR: DWMWINDOWATTRIBUTE = DWMWINDOWATTRIBUTE(34);
@@ -121,6 +127,28 @@ unsafe extern "system" fn glass_wndproc(
             let _ = unsafe { BeginPaint(hwnd, &mut paint) };
             let _ = unsafe { EndPaint(hwnd, &paint) };
             LRESULT(0)
+        }
+        WM_WINDOWPOSCHANGED => {
+            let wp = lparam.0 as *const WINDOWPOS;
+            if !wp.is_null() {
+                let flags = unsafe { (*wp).flags };
+                if (flags.0 & SWP_NOZORDER.0) == 0 || (flags.0 & SWP_SHOWWINDOW.0) != 0 {
+                    let raw_dock = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) };
+                    if raw_dock != 0 {
+                        let dock = HWND(raw_dock as *mut c_void);
+                        if crate::window::is_window(dock)
+                            && unsafe { IsWindowVisible(dock) }.as_bool()
+                            && unsafe { IsWindowVisible(hwnd) }.as_bool()
+                            && !crate::window::is_glass_immediately_below(dock, hwnd)
+                        {
+                            let _ = unsafe {
+                                PostMessageW(Some(dock), WM_APP_GLASS_Z_DRIFT, WPARAM(0), LPARAM(0))
+                            };
+                        }
+                    }
+                }
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     }
@@ -364,6 +392,31 @@ fn create_frosted_brush(
 thread_local! {
     /// Whether this thread already holds the WinRT apartment reference.
     static WINRT_APARTMENT: Cell<bool> = const { Cell::new(false) };
+    /// Thread-owned dispatcher queue controller for `Windows.UI.Composition`.
+    static DISPATCHER_QUEUE: RefCell<Option<IUnknown>> = const { RefCell::new(None) };
+}
+
+fn ensure_dispatcher_queue() -> bool {
+    if DISPATCHER_QUEUE.with(|slot| slot.borrow().is_some()) {
+        return true;
+    }
+    let options = DispatcherQueueOptions {
+        size: std::mem::size_of::<DispatcherQueueOptions>() as u32,
+        thread_type: 2,    // DQTYPE_THREAD_CURRENT
+        apartment_type: 2, // DQTAT_COM_STA
+    };
+    let mut controller = ptr::null_mut();
+    let hr = unsafe { CreateDispatcherQueueController(options, &mut controller) };
+    if hr.is_ok() && !controller.is_null() {
+        let dispatcher = unsafe { IUnknown::from_raw(controller) };
+        DISPATCHER_QUEUE.with(|slot| *slot.borrow_mut() = Some(dispatcher));
+        return true;
+    }
+    if hr == windows::core::HRESULT::from_win32(ERROR_ALREADY_EXISTS.0) {
+        return true;
+    }
+    tracing::warn!(?hr, "dispatcher queue unavailable for composition backdrop");
+    false
 }
 
 /// Gives the calling thread a WinRT apartment for `Windows.UI.Composition`.
@@ -408,7 +461,6 @@ pub struct GlassBackdrop {
     backdrop: SpriteVisual,
     _tint_visual: SpriteVisual,
     compositor: Compositor,
-    _dispatcher: IUnknown,
     last_spec: Option<GlassSpec>,
 }
 
@@ -416,13 +468,13 @@ impl GlassBackdrop {
     /// Creates the glass window and builds its composition tree while keeping
     /// the HWND hidden so callers can commit Dock content and atomically show both.
     pub fn create_hidden(spec: GlassSpec) -> Option<Self> {
-        if !ensure_winrt_apartment() {
+        if !ensure_winrt_apartment() || !ensure_dispatcher_queue() {
             return None;
         }
         let instance = register_class(GLASS_WINDOW_CLASS, Some(glass_wndproc)).ok()?;
         let class = wide(GLASS_WINDOW_CLASS);
         let title = wide("Glide-Dock Glass");
-        let hwnd = unsafe {
+        let hwnd = match unsafe {
             CreateWindowExW(
                 WS_EX_NOREDIRECTION | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
                 PCWSTR::from_raw(class.as_ptr()),
@@ -437,26 +489,15 @@ impl GlassBackdrop {
                 Some(instance),
                 None,
             )
-        }
-        .ok()?;
-
-        let options = DispatcherQueueOptions {
-            size: std::mem::size_of::<DispatcherQueueOptions>() as u32,
-            thread_type: 2,    // DQTYPE_THREAD_CURRENT
-            apartment_type: 2, // DQTAT_COM_STA
-        };
-        let mut controller = ptr::null_mut();
-        let hr = unsafe { CreateDispatcherQueueController(options, &mut controller) };
-        if hr.is_err() || controller.is_null() {
-            unsafe {
-                let _ = DestroyWindow(hwnd);
+        } {
+            Ok(hwnd) => hwnd,
+            Err(error) => {
+                tracing::warn!(%error, "CreateWindowExW failed for glass backdrop");
+                return None;
             }
-            tracing::warn!(?hr, "dispatcher queue unavailable for composition backdrop");
-            return None;
-        }
-        let dispatcher = unsafe { IUnknown::from_raw(controller) };
+        };
 
-        let glass = Self::build(hwnd, dispatcher, spec);
+        let glass = Self::build(hwnd, spec);
         if glass.is_none() {
             tracing::info!("Windows.UI.Composition Gaussian frosted backdrop unavailable");
             unsafe {
@@ -464,6 +505,25 @@ impl GlassBackdrop {
             }
         }
         glass
+    }
+
+    /// Creates the hidden glass backdrop, attaches it as a Z-order observer
+    /// for `dock`, and places it behind `dock` while still hidden.
+    pub fn create_hidden_for_dock(dock: HWND, spec: GlassSpec) -> Option<Self> {
+        let glass = Self::create_hidden(spec)?;
+        glass.set_z_observer(dock);
+        glass.place_below(dock);
+        Some(glass)
+    }
+
+    /// Registers `dock` so `WM_WINDOWPOSCHANGED` on this backdrop posts
+    /// [`WM_APP_GLASS_Z_DRIFT`] whenever `glass` drifts out of alignment.
+    pub fn set_z_observer(&self, dock: HWND) {
+        if crate::window::is_window(self.hwnd) {
+            unsafe {
+                SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, dock.0 as isize);
+            }
+        }
     }
 
     /// Creates the glass window. Returns `None` when composition, host
@@ -475,7 +535,7 @@ impl GlassBackdrop {
         Some(glass)
     }
 
-    fn build(hwnd: HWND, dispatcher: IUnknown, spec: GlassSpec) -> Option<Self> {
+    fn build(hwnd: HWND, spec: GlassSpec) -> Option<Self> {
         let enable: i32 = 1;
         let attribute = unsafe {
             DwmSetWindowAttribute(
@@ -513,9 +573,27 @@ impl GlassBackdrop {
             );
         }
 
-        let compositor = Compositor::new().ok()?;
-        let interop: ICompositorDesktopInterop = compositor.cast().ok()?;
-        let target = unsafe { interop.CreateDesktopWindowTarget(hwnd, false) }.ok()?;
+        let compositor = match Compositor::new() {
+            Ok(compositor) => compositor,
+            Err(error) => {
+                tracing::warn!(%error, "Compositor::new failed for glass backdrop");
+                return None;
+            }
+        };
+        let interop: ICompositorDesktopInterop = match compositor.cast() {
+            Ok(interop) => interop,
+            Err(error) => {
+                tracing::warn!(%error, "ICompositorDesktopInterop cast failed for glass backdrop");
+                return None;
+            }
+        };
+        let target = match unsafe { interop.CreateDesktopWindowTarget(hwnd, false) } {
+            Ok(target) => target,
+            Err(error) => {
+                tracing::warn!(%error, "CreateDesktopWindowTarget failed for glass backdrop");
+                return None;
+            }
+        };
 
         let root = compositor.CreateContainerVisual().ok()?;
         root.SetRelativeSizeAdjustment(Vector2::new(1.0, 1.0))
@@ -554,10 +632,21 @@ impl GlassBackdrop {
         let clip = compositor.CreateGeometricClipWithGeometry(&geometry).ok()?;
         content.SetClip(&clip).ok()?;
 
-        let host_brush = compositor.CreateHostBackdropBrush().ok()?;
+        let host_brush = match compositor.CreateHostBackdropBrush() {
+            Ok(brush) => brush,
+            Err(error) => {
+                tracing::warn!(%error, "CreateHostBackdropBrush failed for glass backdrop");
+                return None;
+            }
+        };
         let blur_sigma = blur_sigma_for_style(spec.style, spec.dpi_scale);
         let saturation = spec.style.saturation();
-        let frosted_brush = create_frosted_brush(&compositor, &host_brush, blur_sigma, saturation)?;
+        let Some(frosted_brush) =
+            create_frosted_brush(&compositor, &host_brush, blur_sigma, saturation)
+        else {
+            tracing::warn!("create_frosted_brush failed for glass backdrop");
+            return None;
+        };
 
         let backdrop = compositor.CreateSpriteVisual().ok()?;
         backdrop
@@ -592,7 +681,6 @@ impl GlassBackdrop {
             backdrop,
             _tint_visual: tint_visual,
             compositor,
-            _dispatcher: dispatcher,
             last_spec: None,
         };
         glass.update_visuals_only(spec);
@@ -766,6 +854,7 @@ impl Drop for GlassBackdrop {
             .SetRoot(None::<&windows::UI::Composition::Visual>);
         if !self.hwnd.is_invalid() {
             unsafe {
+                SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
                 let _ = DestroyWindow(self.hwnd);
             }
         }

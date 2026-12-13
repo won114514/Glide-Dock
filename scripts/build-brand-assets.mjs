@@ -31,11 +31,20 @@ const variants = {
   FullColor: mark,
   Light: mark.replaceAll('#13B6B3', '#078C91').replaceAll('#2A88F4', '#216DE0').replaceAll('#5860E8', '#4C43CE'),
   Dark: mark.replaceAll('#13B6B3', '#51E4CD').replaceAll('#2A88F4', '#6AB5FF').replaceAll('#5860E8', '#9B99FF'),
-  Mono: mark.replace(/<defs>[\s\S]*?<\/defs>/, '').replace('role="img"', 'color="#26334D" role="img"')
+  // Dropping the gradient defs leaves the indentation of the line they occupied,
+  // so clear whitespace-only lines to keep the output byte-stable.
+  Mono: mark.replace(/<defs>[\s\S]*?<\/defs>/, '').replace(/^[ \t]+$/gm, '')
+    .replace('role="img"', 'color="#26334D" role="img"')
     .replace('fill="url(#glide-gradient)"', 'fill="currentColor"'),
 };
 const sizes = [16, 20, 24, 32, 40, 48, 64, 96, 128, 256, 512, 1024];
 const icoSizes = sizes.filter(size => size <= 256);
+// PNG-compressed ICO frames are only guaranteed for the 256px entry. Legacy
+// consumers (ExtractAssociatedIconW, ExtractIconExW, LoadImageW, the shell and
+// the taskbar) ask for 16-64px and may fall back to a mask-only icon there,
+// which Windows 11 then paints on an opaque white tile. Keep those sizes as
+// uncompressed 32bpp BMP frames.
+const bmpMaxSize = 64;
 const dataUrl = svg => 'data:image/svg+xml;base64,' + Buffer.from(svg).toString('base64');
 async function save(relative, bytes) {
   const destination = path.join(brand, relative);
@@ -58,6 +67,50 @@ function encodeIco(frames) {
   });
   return Buffer.concat([directory, ...frames.map(frame => frame.bytes)]);
 }
+// Builds an uncompressed 32bpp icon frame: BITMAPINFOHEADER with a doubled
+// height, bottom-up BGRA pixels, then an all-zero 1bpp AND mask so the alpha
+// channel alone decides transparency.
+function bmpFrame(size, rgba) {
+  const header = Buffer.alloc(40);
+  header.writeUInt32LE(40, 0);
+  header.writeInt32LE(size, 4);
+  header.writeInt32LE(size * 2, 8);
+  header.writeUInt16LE(1, 12);
+  header.writeUInt16LE(32, 14);
+  const pixels = Buffer.alloc(size * size * 4);
+  for (let row = 0; row < size; row += 1) {
+    const source = (size - 1 - row) * size * 4;
+    const target = row * size * 4;
+    for (let column = 0; column < size; column += 1) {
+      const s = source + column * 4;
+      const t = target + column * 4;
+      pixels[t] = rgba[s + 2];
+      pixels[t + 1] = rgba[s + 1];
+      pixels[t + 2] = rgba[s];
+      pixels[t + 3] = rgba[s + 3];
+    }
+  }
+  const mask = Buffer.alloc(Math.ceil(size / 32) * 4 * size);
+  return Buffer.concat([header, pixels, mask]);
+}
+function assertIcoFrames(name, ico, frames) {
+  if (ico.readUInt16LE(0) !== 0 || ico.readUInt16LE(2) !== 1) throw new Error(name + ' is not an icon file.');
+  const count = ico.readUInt16LE(4);
+  if (count !== frames.length) throw new Error(name + ' has ' + count + ' frames, expected ' + frames.length + '.');
+  frames.forEach(({ size, bytes }, index) => {
+    const entry = 6 + index * 16;
+    const offset = ico.readUInt32LE(entry + 12);
+    const isPng = ico.readUInt32BE(offset) === 0x89504e47;
+    const expectedPng = size > bmpMaxSize;
+    if (isPng !== expectedPng) {
+      throw new Error(name + ' frame ' + size + ' must be ' + (expectedPng ? 'PNG' : 'BMP') + ' encoded.');
+    }
+    if (!isPng && ico.readInt32LE(offset + 8) !== size * 2) {
+      throw new Error(name + ' frame ' + size + ' needs a doubled DIB height for its AND mask.');
+    }
+    if (ico.readUInt32LE(entry + 8) !== bytes.length) throw new Error(name + ' frame ' + size + ' size mismatch.');
+  });
+}
 
 let browserPath = values.browser ?? process.env.GLIDE_BRAND_BROWSER;
 if (!browserPath && process.platform === 'win32') {
@@ -72,8 +125,8 @@ if (!browserPath && process.platform === 'win32') {
 const browser = await chromium.launch({ headless: true, ...(browserPath ? { executablePath: browserPath } : {}) });
 try {
   const page = await browser.newPage({ viewport: { width: 1024, height: 768 }, colorScheme: 'light' });
-  async function raster(svg, width, height = width) {
-    const rendered = await page.evaluate(async ({ svg, width, height }) => {
+  async function raster(svg, width, height = width, wantPixels = false) {
+    const rendered = await page.evaluate(async ({ svg, width, height, wantPixels }) => {
       const image = new Image();
       image.src = 'data:image/svg+xml;base64,' + btoa(unescape(encodeURIComponent(svg)));
       await image.decode();
@@ -89,26 +142,39 @@ try {
         // Ignore sub-visible coverage where 8-bit premultiplied colors round to zero.
         if (pixels[index + 3] >= 16 && Math.max(pixels[index], pixels[index + 1], pixels[index + 2]) < 12) opaqueBlack = true;
       }
-      return { base64: canvas.toDataURL('image/png').split(',')[1], transparentCorners, opaqueBlack };
-    }, { svg, width, height });
+      let rgbaBase64 = '';
+      if (wantPixels) {
+        let binary = '';
+        for (let start = 0; start < pixels.length; start += 0x8000) {
+          binary += String.fromCharCode.apply(null, pixels.subarray(start, start + 0x8000));
+        }
+        rgbaBase64 = btoa(binary);
+      }
+      return { base64: canvas.toDataURL('image/png').split(',')[1], rgba: rgbaBase64, transparentCorners, opaqueBlack };
+    }, { svg, width, height, wantPixels });
     if (!rendered.transparentCorners || rendered.opaqueBlack) throw new Error('An export contains a background or black edge.');
     const bytes = Buffer.from(rendered.base64, 'base64');
     if (bytes.readUInt32BE(16) !== width || bytes.readUInt32BE(20) !== height) throw new Error('Unexpected PNG dimensions.');
-    return bytes;
+    const rgba = rendered.rgba ? Buffer.from(rendered.rgba, 'base64') : null;
+    if (rgba && rgba.length !== width * height * 4) throw new Error('Unexpected pixel readback length.');
+    return { png: bytes, rgba };
   }
   for (const [variant, svg] of Object.entries(variants)) {
     const suffix = variant === 'FullColor' ? '' : '-' + variant;
     await save('01-Logo/Glide-Dock-Logo-Symbol' + suffix + '.svg', svg);
     const frames = [];
     for (const size of sizes) {
-      const bytes = await raster(svg, size);
-      await save('02-App-Icons/' + variant + '/Glide-Dock-' + variant + '-' + size + 'x' + size + '.png', bytes);
-      if (icoSizes.includes(size)) frames.push({ size, bytes });
+      const asBmp = icoSizes.includes(size) && size <= bmpMaxSize;
+      const { png, rgba } = await raster(svg, size, size, asBmp);
+      await save('02-App-Icons/' + variant + '/Glide-Dock-' + variant + '-' + size + 'x' + size + '.png', png);
+      if (icoSizes.includes(size)) frames.push({ size, bytes: asBmp ? bmpFrame(size, rgba) : png });
     }
-    await save('03-Windows-ICO/Glide-Dock-' + variant + '.ico', encodeIco(frames));
+    const ico = encodeIco(frames);
+    assertIcoFrames('Glide-Dock-' + variant + '.ico', ico, frames);
+    await save('03-Windows-ICO/Glide-Dock-' + variant + '.ico', ico);
   }
   await save('01-Logo/Glide-Dock-Logo-Horizontal.svg', horizontal);
-  await save('01-Logo/Glide-Dock-Logo-Horizontal.png', await raster(horizontal, horizontalWidth * 2, 256));
+  await save('01-Logo/Glide-Dock-Logo-Horizontal.png', (await raster(horizontal, horizontalWidth * 2, 256)).png);
 
   await page.setViewportSize({ width: 1000, height: 600 });
   await page.setContent('<!doctype html><html lang="zh-CN"><meta charset="utf-8"><style>'
@@ -123,7 +189,7 @@ try {
     + '</main><footer><img src="' + dataUrl(horizontal) + '" alt="Glide-Dock"><span>SVG · Transparent · 16–1024 px</span></footer></html>');
   await page.locator('img').evaluateAll(images => Promise.all(images.map(image => image.decode())));
   await page.screenshot({ path: path.join(brand, '04-Showcase', 'Glide-Dock-Brand-Preview.png') });
-  console.log('Generated vector logos, 48 transparent PNGs, four 10-frame ICOs, and the brand preview.');
+  console.log('Generated vector logos, 48 transparent PNGs, four 10-frame ICOs (BMP up to ' + bmpMaxSize + 'px, PNG above), and the brand preview.');
 } finally {
   await browser.close();
 }

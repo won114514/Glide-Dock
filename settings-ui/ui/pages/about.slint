@@ -6,7 +6,9 @@ import { SettingsStyle } from "../styles.slint";
 
 export component AboutPage inherits VerticalLayout {
     in property <string> app-version;
+    in property <bool> store-build: false;
     in property <bool> update-managed;
+    in property <bool> update-store;
     in property <bool> update-checking;
     in property <bool> update-downloading;
     in property <bool> update-ready;
@@ -42,7 +44,9 @@ export component AboutPage inherits VerticalLayout {
                             ? ("发现新版本 v" + root.update-version)
                             : "版本与更新";
             description: root.update-message;
-            badge-text: !root.update-managed
+            badge-text: root.update-store
+                ? "Microsoft Store 版"
+                : !root.update-managed
                 ? "便携模式"
                 : root.update-ready
                     ? ("可更新至 v" + root.update-version)
@@ -53,7 +57,9 @@ export component AboutPage inherits VerticalLayout {
                             : root.update-version != ""
                                 ? ("v" + root.update-version)
                                 : ("v" + root.app-version);
-            badge-tone: root.update-ready
+            badge-tone: root.update-store
+                ? "good"
+                : root.update-ready
                 ? "good"
                 : (root.update-downloading || root.update-checking)
                     ? "neutral"
@@ -116,13 +122,27 @@ export component AboutPage inherits VerticalLayout {
                 DockButton { text: "GitHub 发布页"; clicked => { root.action("open-github-releases"); } }
             }
         }
-        if !root.update-managed: ActionBar {
+        if root.update-store: ActionBar {
+            DockButton {
+                text: root.update-checking ? "正在检查…" : "检查更新";
+                primary: root.update-version == "";
+                enabled: !root.update-checking && !root.update-launching;
+                clicked => { root.action("check-updates"); }
+            }
+            if root.update-version != "": DockButton {
+                text: root.update-launching ? "正在交由商店安装…" : "下载并安装";
+                primary: true;
+                enabled: !root.update-checking && !root.update-launching;
+                clicked => { root.action("install-update"); }
+            }
+        }
+        if !root.update-managed && !root.update-store: ActionBar {
             DockButton { text: "CNB 发布页"; primary: true; clicked => { root.action("open-cnb-releases"); } }
             DockButton { text: "GitHub Releases"; clicked => { root.action("open-github-releases"); } }
         }
     }
-    SectionLabel { text: "更新偏好"; }
-    SettingsGroup {
+    if !root.update-store: SectionLabel { text: "更新偏好"; }
+    if !root.update-store: SettingsGroup {
         SettingRow {
             title: "启动时自动检查";
             divider: true;
@@ -220,6 +240,14 @@ export component AboutPage inherits VerticalLayout {
         }
     }
     SettingsGroup {
+        NavLinkRow {
+            title: "支持 Glide-Dock";
+            value: root.store-build ? "Microsoft Store" : "Microsoft Store / 微信 / 支付宝";
+            badge-text: root.store-build ? "已赞助" : "";
+            badge-tone: "good";
+            divider: true;
+            clicked => { root.open-subpage("support"); }
+        }
         NavLinkRow {
             title: "开源鸣谢";
             value: "38 项第三方组件";

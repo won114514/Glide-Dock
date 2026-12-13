@@ -250,4 +250,206 @@ impl DockFrame {
     pub(crate) fn hit_shape(&mut self, rect: Rect, radius: f32) {
         self.hit_shapes.push(HitShape { rect, radius });
     }
+
+    /// Bounding box of every pixel this frame paints or keeps interactive, in
+    /// window pixels. `None` when the frame draws nothing.
+    ///
+    /// The layered window is far larger than the dock so magnified icons and
+    /// tooltips have room; this is the box the window may actually claim.
+    #[must_use]
+    pub fn painted_bounds(&self) -> Option<Rect> {
+        let mut bounds: Option<Rect> = None;
+        let mut extend = |rect: Rect| {
+            bounds = Some(match bounds {
+                Some(current) => Rect::from_ltrb(
+                    current.left().min(rect.left()),
+                    current.top().min(rect.top()),
+                    current.right().max(rect.right()),
+                    current.bottom().max(rect.bottom()),
+                ),
+                None => rect,
+            });
+        };
+
+        for command in &self.commands {
+            match *command {
+                DrawCommand::Fill { rect, .. } | DrawCommand::FillVerticalGradient { rect, .. } => {
+                    extend(rect);
+                }
+                DrawCommand::Stroke { rect, width, .. }
+                | DrawCommand::StrokeVerticalGradient { rect, width, .. } => {
+                    // D2D strokes straddle the path, so half the width lands outside.
+                    extend(rect.inset(-width / 2.0));
+                }
+                DrawCommand::Line {
+                    from, to, width, ..
+                } => extend(
+                    Rect::from_ltrb(
+                        from.0.min(to.0),
+                        from.1.min(to.1),
+                        from.0.max(to.0),
+                        from.1.max(to.1),
+                    )
+                    .inset(-width / 2.0),
+                ),
+                DrawCommand::Circle {
+                    center,
+                    radius,
+                    stroke,
+                    ..
+                } => {
+                    let outer = radius + stroke.unwrap_or(0.0) / 2.0;
+                    extend(Rect::from_center(
+                        Point::new(center.0, center.1),
+                        outer * 2.0,
+                        outer * 2.0,
+                    ));
+                }
+                DrawCommand::Polygon { points, len, .. } => {
+                    let used = &points[..usize::from(len).min(points.len())];
+                    if let Some(&(x, y)) = used.first() {
+                        let mut rect = Rect::new(x, y, 0.0, 0.0);
+                        for &(x, y) in used {
+                            rect = Rect::from_ltrb(
+                                rect.left().min(x),
+                                rect.top().min(y),
+                                rect.right().max(x),
+                                rect.bottom().max(y),
+                            );
+                        }
+                        extend(rect);
+                    }
+                }
+                DrawCommand::Glow { rect, spread, .. } => extend(rect.inset(-spread)),
+                DrawCommand::Shadow {
+                    rect, blur, offset, ..
+                } => {
+                    // The GPU blur pads by three standard deviations at
+                    // sigma = blur / 2; the CPU box-blur approximation pads by
+                    // three box radii plus two pixels, which is the wider one.
+                    let box_radius = (blur * 0.5).round().clamp(1.0, 64.0);
+                    let pad = (box_radius * 3.0 + 2.0).max((blur.max(1.0) * 1.5).ceil() + 1.0);
+                    extend(rect.translate(0.0, offset).inset(-pad));
+                }
+                DrawCommand::Bitmap {
+                    ref pixels,
+                    transform,
+                    ..
+                } => {
+                    let (width, height) = (pixels.width() as f32, pixels.height() as f32);
+                    let mut corners = [
+                        tiny_skia::Point::from_xy(0.0, 0.0),
+                        tiny_skia::Point::from_xy(width, 0.0),
+                        tiny_skia::Point::from_xy(0.0, height),
+                        tiny_skia::Point::from_xy(width, height),
+                    ];
+                    transform.map_points(&mut corners);
+                    if let Some(first) = corners.first() {
+                        let mut rect = Rect::new(first.x, first.y, 0.0, 0.0);
+                        for corner in &corners[1..] {
+                            rect = Rect::from_ltrb(
+                                rect.left().min(corner.x),
+                                rect.top().min(corner.y),
+                                rect.right().max(corner.x),
+                                rect.bottom().max(corner.y),
+                            );
+                        }
+                        extend(rect);
+                    }
+                }
+            }
+        }
+
+        // Interactive geometry counts even when nothing paints it: with the
+        // native glass backdrop the dock frame draws no capsule at all.
+        for shape in &self.hit_shapes {
+            extend(shape.rect);
+        }
+        if let Some((rect, _)) = self.interactive_dock_backdrop {
+            extend(rect);
+        }
+        bounds
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tiny_skia::Pixmap;
+
+    fn assert_bounds(frame: &DockFrame, left: f32, top: f32, right: f32, bottom: f32) {
+        let bounds = frame.painted_bounds().expect("bounds");
+        assert_eq!(
+            (
+                bounds.left().round(),
+                bounds.top().round(),
+                bounds.right().round(),
+                bounds.bottom().round()
+            ),
+            (left, top, right, bottom)
+        );
+    }
+
+    #[test]
+    fn empty_frame_has_no_bounds() {
+        assert!(DockFrame::new(400, 200).painted_bounds().is_none());
+    }
+
+    #[test]
+    fn shadow_blur_and_offset_grow_the_bounds() {
+        let mut frame = DockFrame::new(400, 200);
+        frame.shadow(
+            Rect::new(100.0, 100.0, 50.0, 20.0),
+            8.0,
+            12.0,
+            6.0,
+            Color::rgb(0, 0, 0),
+        );
+        // Box radius 6, so the CPU pad of 3 * 6 + 2 = 20 wins.
+        assert_bounds(&frame, 80.0, 86.0, 170.0, 146.0);
+    }
+
+    #[test]
+    fn stroke_grows_by_half_its_width() {
+        let mut frame = DockFrame::new(400, 200);
+        frame.stroke_rounded(
+            Rect::new(10.0, 10.0, 100.0, 40.0),
+            6.0,
+            4.0,
+            Color::rgb(0, 0, 0),
+        );
+        assert_bounds(&frame, 8.0, 8.0, 112.0, 52.0);
+    }
+
+    #[test]
+    fn bitmap_bounds_follow_the_transform() {
+        let mut frame = DockFrame::new(400, 200);
+        let pixels = Arc::new(Pixmap::new(16, 16).expect("pixmap"));
+        frame.bitmap(
+            pixels,
+            Transform::from_scale(2.0, 2.0).post_translate(30.0, 40.0),
+            1.0,
+        );
+        assert_bounds(&frame, 30.0, 40.0, 62.0, 72.0);
+    }
+
+    #[test]
+    fn hit_shapes_count_without_painted_pixels() {
+        let mut frame = DockFrame::new(400, 200);
+        frame.hit_shape(Rect::new(20.0, 30.0, 200.0, 60.0), 12.0);
+        assert_bounds(&frame, 20.0, 30.0, 220.0, 90.0);
+    }
+
+    #[test]
+    fn painted_pixels_outside_hit_shapes_still_count() {
+        let mut frame = DockFrame::new(400, 200);
+        frame.hit_shape(Rect::new(100.0, 100.0, 80.0, 40.0), 10.0);
+        frame.glow(
+            Rect::new(40.0, 40.0, 20.0, 20.0),
+            6.0,
+            Color::rgb(0, 0, 0),
+            1.0,
+        );
+        assert_bounds(&frame, 34.0, 34.0, 180.0, 140.0);
+    }
 }

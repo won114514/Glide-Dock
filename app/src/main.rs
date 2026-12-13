@@ -259,7 +259,9 @@ fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
         }
     };
 
-    if options.autostart {
+    // Store StartupTask launches without --autostart, so always wait briefly
+    // for the desktop; the wait returns immediately once it is ready.
+    if options.autostart || cfg!(feature = "store") {
         let ready = wait_for_desktop(Duration::from_secs(5));
         tracing::info!(ready, "autostart desktop readiness");
     }
@@ -355,6 +357,9 @@ fn finish_dock_run(
 }
 
 fn repair_autostart_task() {
+    if cfg!(feature = "store") {
+        return;
+    }
     let result =
         std::env::current_exe().and_then(|executable| startup::repair_existing_task(&executable));
     match result {

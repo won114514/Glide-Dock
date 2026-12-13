@@ -12,8 +12,8 @@ use windows::Win32::UI::Shell::{
     Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    DestroyIcon, HICON, IDI_APPLICATION, LoadIconW, RegisterWindowMessageW, WM_APP,
-    WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP,
+    DestroyIcon, GetSystemMetrics, HICON, IDI_APPLICATION, LoadIconW, RegisterWindowMessageW,
+    SM_CXSMICON, WM_APP, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP,
 };
 use windows::core::PCWSTR;
 
@@ -151,6 +151,11 @@ impl Drop for TrayIcon {
 }
 
 fn icon_for_current_exe() -> (HICON, bool) {
+    let edge = unsafe { GetSystemMetrics(SM_CXSMICON) };
+    let edge = if edge > 0 { edge } else { 16 };
+    if let Some(icon) = crate::icons::load_icon_resource(edge, edge) {
+        return (icon, true);
+    }
     let mut icon = HICON::default();
     if let Ok(path) = std::env::current_exe() {
         let path = wide(&path.to_string_lossy());

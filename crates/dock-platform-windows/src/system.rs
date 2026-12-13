@@ -9,7 +9,7 @@ use windows::Win32::Foundation::{
     CloseHandle, ERROR_ALREADY_EXISTS, ERROR_SUCCESS, HANDLE, HWND, LPARAM, RECT, SetLastError,
 };
 use windows::Win32::Graphics::Dwm::{
-    DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
+    DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute, DwmIsCompositionEnabled,
 };
 use windows::Win32::Security::{
     GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TOKEN_ELEVATION,
@@ -48,17 +48,24 @@ pub const GUARD_STOP_EVENT: &str = r"Local\Glide-Dock.Guard.Stop";
 /// Named Win32 mutex acquired exclusively while Setup or Uninstall is mutating an install tree.
 pub const SETUP_OPERATION_MUTEX: &str = r"Local\Glide-Dock.Setup.Operation";
 
-/// Waits until Explorer's desktop window exists, or `timeout` expires.
+/// Waits until Explorer's desktop view, taskbar shell, and DWM composition are
+/// active, or `timeout` expires.
 ///
-/// A Task Scheduler logon task can start before the shell has created
-/// `Progman`; `place_above_desktop` needs that anchor. The wait is bounded so a
-/// missing/slow shell can never block the dock forever.
+/// A Task Scheduler or Store logon launch can start before `SHELLDLL_DefView`,
+/// `Shell_TrayWnd`, or DWM host-backdrop composition finish initializing;
+/// waiting briefly prevents cold-boot Z-order anchors and `GlassBackdrop`
+/// creation from racing the shell. The wait is bounded so a missing/slow shell
+/// can never block the dock forever.
 #[must_use]
 pub fn wait_for_desktop(timeout: Duration) -> bool {
-    let class = wide("Progman");
+    let tray_class = wide("Shell_TrayWnd");
     let deadline = Instant::now() + timeout;
     loop {
-        if unsafe { FindWindowW(PCWSTR::from_raw(class.as_ptr()), PCWSTR::null()) }.is_ok() {
+        let desktop_ready = crate::window::has_desktop_view();
+        let tray_ready =
+            unsafe { FindWindowW(PCWSTR::from_raw(tray_class.as_ptr()), PCWSTR::null()) }.is_ok();
+        let dwm_ready = unsafe { DwmIsCompositionEnabled() }.is_ok_and(|enabled| enabled.as_bool());
+        if desktop_ready && tray_ready && dwm_ready {
             return true;
         }
         let now = Instant::now();

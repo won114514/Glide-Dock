@@ -201,6 +201,9 @@ pub struct StartupState {
 
 /// Queries current-user registrations without changing them.
 pub fn query(config_directory: &Path) -> io::Result<StartupState> {
+    if cfg!(feature = "store") {
+        return crate::startup_store::query();
+    }
     let preferred = read_preference(config_directory);
     // A disabled/unavailable Task Scheduler service must not hide the Run-key
     // registration; degrade to "no task" and keep reading the Run value.
@@ -237,6 +240,9 @@ pub fn enable(
     executable: &Path,
     config_directory: &Path,
 ) -> io::Result<Option<String>> {
+    if cfg!(feature = "store") {
+        return crate::startup_store::enable();
+    }
     enable_with_elevation(mode, executable, config_directory, &elevate_logon_task)
 }
 
@@ -248,6 +254,9 @@ pub fn enable_with_elevation(
     config_directory: &Path,
     elevate: &impl Fn(LogonTaskAction) -> io::Result<()>,
 ) -> io::Result<Option<String>> {
+    if cfg!(feature = "store") {
+        return crate::startup_store::enable();
+    }
     let executable = canonical_win32_path(executable)?;
     match mode {
         StartupMode::Task => match run_logon_task(
@@ -292,6 +301,9 @@ pub fn enable_with_elevation(
 
 /// Removes this user's recognized Task Scheduler and Run registrations.
 pub fn disable() -> io::Result<()> {
+    if cfg!(feature = "store") {
+        return crate::startup_store::disable();
+    }
     disable_with_elevation(&elevate_logon_task)
 }
 
@@ -302,6 +314,9 @@ fn disable_with_elevation(elevate: &impl Fn(LogonTaskAction) -> io::Result<()>) 
 
 /// Stores a mode preference without changing the current registration.
 pub fn set_preferred_mode(mode: StartupMode, config_directory: &Path) -> io::Result<()> {
+    if cfg!(feature = "store") {
+        return Ok(());
+    }
     write_preference(config_directory, mode)
 }
 

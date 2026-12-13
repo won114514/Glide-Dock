@@ -2,6 +2,7 @@
 
 mod provider;
 mod storage;
+mod store;
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -58,12 +59,17 @@ pub(super) struct UpdateService {
 
 impl UpdateService {
     pub(super) fn new(enabled: bool, owner: isize) -> Self {
-        let managed = enabled && registered_running_install().is_some();
+        // Store builds must receive updates exclusively through the Microsoft Store.
+        let managed =
+            enabled && cfg!(not(feature = "store")) && registered_running_install().is_some();
         let state_path = state_path()
             .unwrap_or_else(|| std::env::temp_dir().join("Glide-Dock-update-state.json"));
         let mut initial = load_snapshot();
         if reconcile_loaded_snapshot(&mut initial, managed, env!("CARGO_PKG_VERSION")) {
             save_snapshot(&state_path, &initial);
+        }
+        if cfg!(feature = "store") {
+            initial.status = "更新由 Microsoft Store 自动交付，也可手动检查。".into();
         }
         initial.last_check_text = format_last_checked(initial.last_checked, unix_now());
         let snapshot = Arc::new(Mutex::new(initial));
@@ -104,7 +110,7 @@ impl UpdateService {
     pub(super) fn check_now(&self) {
         {
             let mut state = self.snapshot.lock_recover();
-            if !state.managed {
+            if !state.managed && cfg!(not(feature = "store")) {
                 return;
             }
             if state.downloading {
@@ -124,7 +130,7 @@ impl UpdateService {
     pub(super) fn check_if_needed(&self) {
         let should_trigger = {
             let state = self.snapshot.lock_recover();
-            if !state.managed
+            if (!state.managed && cfg!(not(feature = "store")))
                 || state.checking
                 || state.downloading
                 || state.launching
@@ -168,7 +174,8 @@ impl UpdateService {
     }
 
     pub(super) fn launch_update(&self) {
-        if self.snapshot().ready {
+        let state = self.snapshot();
+        if state.ready || (cfg!(feature = "store") && !state.latest_version.is_empty()) {
             let _ = self.commands.send(WorkerCommand::LaunchUpdate);
         }
     }
@@ -297,6 +304,15 @@ fn update_worker(
             }
             Ok(WorkerCommand::LaunchUpdate) if managed => {
                 launch_cached_update(&snapshot, owner);
+            }
+            Ok(WorkerCommand::CheckManual) if cfg!(feature = "store") => {
+                store::run_check(&snapshot, owner);
+            }
+            Ok(WorkerCommand::CheckSilent) if cfg!(feature = "store") => {
+                store::run_check(&snapshot, owner);
+            }
+            Ok(WorkerCommand::LaunchUpdate) if cfg!(feature = "store") => {
+                store::request_install(&snapshot, owner);
             }
             Ok(WorkerCommand::ReloadSchedule) => {}
             Ok(_) => {}
@@ -717,6 +733,9 @@ fn download_candidates(
 }
 
 fn launch_cached_update(snapshot: &Arc<Mutex<UpdateSnapshot>>, owner: isize) {
+    if cfg!(feature = "store") {
+        return;
+    }
     let (path, expected_hash) = {
         let mut state = snapshot.lock_recover();
         if !state.ready || state.launching {

@@ -193,6 +193,9 @@ impl SettingsValues {
 pub struct SettingsUpdateView {
     /// Whether update checking/installing is supported by the installation mode.
     pub managed: bool,
+    /// Whether this is a Microsoft Store build (updates delivered by the Store).
+    #[serde(default)]
+    pub store: bool,
     /// Whether a manifest check is currently running.
     pub checking: bool,
     /// Whether an installer download is in progress.
@@ -424,6 +427,9 @@ pub struct UiBootstrap {
     pub startup_enabled: bool,
     /// Preferred startup mode.
     pub startup_mode: StartupChoice,
+    /// Whether this is a Microsoft Store build (StartupTask autostart, Store updates).
+    #[serde(default)]
+    pub store: bool,
     /// Current Windows dark theme flag.
     pub system_dark: bool,
     /// Initial updater status snapshot.
@@ -559,6 +565,8 @@ pub enum SettingsCommand {
     OpenGithubReleases,
     /// Opens GitHub Issues page for feedback and bug reports.
     OpenGithubIssues,
+    /// Opens the Microsoft Store product page (sponsor channel).
+    OpenMicrosoftStore,
     /// Launches `secpol.msc` for the built-in admin notice dialog.
     OpenLocalSecurityPolicy,
     /// Copies the built-in admin registry command to the clipboard.

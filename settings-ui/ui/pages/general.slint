@@ -13,6 +13,7 @@ export component GeneralPage inherits VerticalLayout {
     in property <string> installed-fonts-summary;
     in-out property <bool> startup-enabled;
     in-out property <string> startup-mode;
+    in property <bool> store-build;
 
     callback settings-changed();
     callback action(string);
@@ -58,14 +59,14 @@ export component GeneralPage inherits VerticalLayout {
     SettingsGroup {
         SettingRow {
             title: "开机自启动";
-            divider: root.startup-enabled;
+            divider: root.startup-enabled && !root.store-build;
             AccentSwitch {
                 accessible-label: "开机自启动";
                 checked <=> root.startup-enabled;
                 toggled => { root.action(self.checked ? "startup-enable" : "startup-disable"); }
             }
         }
-        if root.startup-enabled: SettingRow {
+        if root.startup-enabled && !root.store-build: SettingRow {
             title: "启动方式";
             DockSelect {
                 width: SettingsStyle.control-width;
