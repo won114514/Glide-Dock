@@ -90,8 +90,6 @@ pub struct IconResult {
     pub generation: u64,
     /// Extracted image, when successful.
     pub image: Option<IconImage>,
-    /// Path that produced the image.
-    pub source: Option<String>,
     /// Failure description.
     pub error: Option<String>,
 }
@@ -104,12 +102,6 @@ pub struct IconService {
 }
 
 impl IconService {
-    /// Spawns the worker without disk caching. `hwnd` is used to wake the UI thread.
-    #[must_use]
-    pub fn spawn(hwnd: HWND) -> Self {
-        Self::with_cache_dir(hwnd, None)
-    }
-
     /// Spawns the worker backed by an optional disk cache directory.
     #[must_use]
     pub fn with_cache_dir(hwnd: HWND, cache_dir: Option<PathBuf>) -> Self {
@@ -247,7 +239,6 @@ fn process_request(
                 item_id: request.item_id,
                 generation: request.generation,
                 image: Some(image),
-                source: request.paths.iter().find(|p| !p.trim().is_empty()).cloned(),
                 error: None,
             },
             false,
@@ -275,7 +266,6 @@ fn process_request(
                         item_id: request.item_id,
                         generation: request.generation,
                         image: Some(image),
-                        source: Some(path.clone()),
                         error: None,
                     },
                     true,
@@ -291,7 +281,6 @@ fn process_request(
             item_id: request.item_id,
             generation: request.generation,
             image: None,
-            source: None,
             error: Some("no candidate path produced an icon".to_string()),
         },
         true,

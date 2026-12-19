@@ -12,7 +12,11 @@ path = "src/main.rs"
 
 [features]
 preview = ["dock-render/preview", "dock-platform-windows/preview"]
-store = ["dock-platform-windows/store"]
+store = [
+    "dock-platform-windows/store",
+    "windows/Foundation_Collections",
+    "windows/Services_Store",
+]
 
 [dependencies]
 dock-core.workspace = true
@@ -20,15 +24,9 @@ dock-render.workspace = true
 dock-storage.workspace = true
 dock-platform-windows.workspace = true
 windows = { workspace = true, features = [
-    "Foundation_Collections",
-    "Services_Store",
-    "Win32_Graphics_Direct2D",
-    "Win32_Graphics_Direct2D_Common",
     "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D11",
     "Win32_Graphics_DirectComposition",
-    "Win32_Graphics_Dxgi",
-    "Win32_Graphics_Dxgi_Common",
 ] }
 windows-numerics.workspace = true
 tiny-skia.workspace = true

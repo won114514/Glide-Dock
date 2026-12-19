@@ -421,15 +421,13 @@ fn reflow_group(
     }
 }
 
-/// One rendered frame: icon rectangles, animated background and insertion point.
+/// One rendered frame: icon rectangles and dock background.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FrameLayout {
     /// Animated icon rectangles, indexed like `config.items`.
     pub icons: Vec<Rect>,
-    /// Animated dock background.
+    /// Static dock background rectangle.
     pub dock: Rect,
-    /// Content bounds of the animated icons.
-    pub content: Rect,
 }
 
 impl FrameLayout {
@@ -453,7 +451,6 @@ impl FrameLayout {
             return Self {
                 icons,
                 dock: geometry.dock_base,
-                content: geometry.content_base,
             };
         }
 
@@ -496,51 +493,9 @@ impl FrameLayout {
                 start = end + 1;
             }
         }
-        let extra_top = icons
-            .iter()
-            .map(|icon| icon.height - metrics.icon)
-            .fold(0.0, f32::max);
-
-        let icon_left = icons
-            .iter()
-            .map(|rect| rect.left())
-            .fold(f32::MAX, f32::min);
-        let icon_right = icons
-            .iter()
-            .map(|rect| rect.right())
-            .fold(f32::MIN, f32::max);
-        let dock_left = geometry
-            .dock_base
-            .left()
-            .min(icon_left - metrics.padding)
-            .max(metrics.shadow * 0.35);
-        let dock_right = geometry
-            .dock_base
-            .right()
-            .max(icon_right + metrics.padding)
-            .min(geometry.window.width - metrics.shadow * 0.35);
-
-        let dock = Rect::new(
-            dock_left,
-            geometry.dock_base.top() - extra_top,
-            (dock_right - dock_left).max(1.0),
-            geometry.dock_base.height + extra_top,
-        );
-
-        let content = Rect::from_ltrb(
-            icons[0].left(),
-            icons.iter().map(|rect| rect.top()).fold(f32::MAX, f32::min),
-            icons[count - 1].right(),
-            icons
-                .iter()
-                .map(|rect| rect.bottom())
-                .fold(f32::MIN, f32::max),
-        );
-
         Self {
             icons,
-            dock,
-            content,
+            dock: geometry.dock_base,
         }
     }
 
@@ -733,6 +688,7 @@ pub fn drag_preview_slot_centers(
 }
 
 /// Horizontal position of the insertion indicator, skipping `excluded`.
+#[cfg(test)]
 #[must_use]
 pub fn insertion_x_excluding(
     icons: &[Rect],

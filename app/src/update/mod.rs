@@ -2,6 +2,7 @@
 
 mod provider;
 mod storage;
+#[cfg(feature = "store")]
 mod store;
 
 use std::path::Path;
@@ -307,13 +308,16 @@ fn update_worker(
             Ok(WorkerCommand::LaunchUpdate) if managed => {
                 launch_cached_update(&snapshot, owner);
             }
-            Ok(WorkerCommand::CheckManual) if cfg!(feature = "store") => {
+            #[cfg(feature = "store")]
+            Ok(WorkerCommand::CheckManual) => {
                 store::run_check(&snapshot, owner);
             }
-            Ok(WorkerCommand::CheckSilent) if cfg!(feature = "store") => {
+            #[cfg(feature = "store")]
+            Ok(WorkerCommand::CheckSilent) => {
                 store::run_check(&snapshot, owner);
             }
-            Ok(WorkerCommand::LaunchUpdate) if cfg!(feature = "store") => {
+            #[cfg(feature = "store")]
+            Ok(WorkerCommand::LaunchUpdate) => {
                 store::request_install(&snapshot, owner);
             }
             Ok(WorkerCommand::ReloadSchedule) => {}

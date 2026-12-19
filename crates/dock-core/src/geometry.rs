@@ -22,15 +22,6 @@ impl Point {
         Self { x, y }
     }
 
-    /// Linear interpolation between two points; `t` outside `0..=1` extrapolates.
-    #[must_use]
-    pub fn lerp(self, other: Self, t: f32) -> Self {
-        Self::new(
-            lerp_unclamped(self.x, other.x, t),
-            lerp_unclamped(self.y, other.y, t),
-        )
-    }
-
     /// Euclidian distance.
     #[must_use]
     pub fn distance(self, other: Self) -> f32 {

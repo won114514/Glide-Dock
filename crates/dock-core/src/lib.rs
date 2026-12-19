@@ -33,7 +33,7 @@ pub use geometry::{Point, Rect, Size};
 pub use layout::{
     DockGeometry, FrameLayout, MAX_FRAME_EDGE, MAX_FRAME_PIXELS, Metrics,
     drag_preview_slot_centers, frame_allocatable, insertion_index, insertion_index_excluding,
-    insertion_x_excluding, tooltip_rect,
+    tooltip_rect,
 };
 pub use models::{
     Appearance, AutoHideMode, BackgroundStyle, Behavior, CONFIG_VERSION, DockConfig, DockFont,
@@ -46,7 +46,7 @@ pub use motion::{
 };
 pub use settings_ipc::{HotkeyStatusView, ReleaseRouteMode, StartupChoice};
 pub use state::{
-    DockState, DragSession, ErrorToast, MenuAction, MenuEntry, MenuIcon, MenuTarget, TooltipState,
+    DockState, DragSession, MenuAction, MenuEntry, MenuIcon, MenuTarget, TooltipState,
 };
 pub use sync::LockRecover;
 pub use theme::{AccentColor, Color, Palette, ResolvedTheme, ThemeMode};

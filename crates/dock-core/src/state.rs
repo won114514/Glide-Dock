@@ -217,22 +217,11 @@ pub struct DragSession {
     pub removing: bool,
 }
 
-/// Progress of the hover tooltip.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
+/// Active tooltip target.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct TooltipState {
     /// Item index currently described.
     pub index: Option<usize>,
-    /// Fade-in progress in `0..=1` (driven by a spring in the app).
-    pub progress: f32,
-}
-
-/// A transient error bubble rendered above the dock.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ErrorToast {
-    /// Message text.
-    pub message: String,
-    /// Monotonic counter used to restart the fade animation.
-    pub serial: u64,
 }
 
 /// Everything that changes while the dock is running.
@@ -253,8 +242,6 @@ pub struct DockState {
     pub unresolved: BTreeSet<u32>,
     /// Hover tooltip state.
     pub tooltip: TooltipState,
-    /// Transient error message.
-    pub error: Option<ErrorToast>,
     /// True while the context menu is open.
     pub menu_open: bool,
     /// Item index selected by keyboard navigation.
@@ -308,10 +295,7 @@ mod tests {
             cursor: Some(Point::new(1.0, 2.0)),
             hovered: Some(3),
             pressed: Some(4),
-            tooltip: TooltipState {
-                index: Some(3),
-                progress: 0.5,
-            },
+            tooltip: TooltipState { index: Some(3) },
             ..DockState::default()
         };
         state.clear_pointer();

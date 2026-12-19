@@ -45,15 +45,15 @@ pub use file_dialog::{pick_files, pick_open_path, pick_save_path};
 pub use fonts::{
     CachedCloudFontCatalog, find_catalog_entry, find_font_by_id, font_catalog_cache_path,
     font_download_cache_dir, fonts_dir_writable, fonts_root, load_cached_cloud_catalog,
-    load_font_catalog, merge_catalog_with_installed, parse_cloud_font_catalog,
-    pick_local_font_files, resolve_font_files, resolve_font_files_from, save_cached_cloud_catalog,
+    load_font_catalog, parse_cloud_font_catalog, pick_local_font_files, resolve_font_files,
+    resolve_font_files_from, save_cached_cloud_catalog,
 };
 pub use glass::{GlassBackdrop, GlassSpec, WM_APP_GLASS_Z_DRIFT, clear_glass_z_drift_pending};
 pub use icon_cache::IconCache;
 pub use icons::{IconImage, IconResult, IconService, WM_ICON_READY, extract_icon};
 pub use monitor::{
-    MenuPlacement, MonitorMetrics, VsyncPacer, WorkArea, has_monitor_below, metrics_for_point,
-    metrics_for_window, place_dock, place_menu_bubble, primary_work_area,
+    MenuPlacement, MonitorMetrics, VsyncPacer, WorkArea, metrics_for_point, metrics_for_window,
+    place_dock, place_menu_bubble, primary_work_area,
 };
 #[cfg(any(debug_assertions, feature = "preview"))]
 pub use preview::{
@@ -100,10 +100,10 @@ pub use window::{
     create_message_window, cursor_position, focus_dock_window, foreground_window,
     hide_dock_and_glass, inspect_dock_stack, is_desktop_or_taskbar_window, is_glass_above_dock,
     is_glass_immediately_below, is_window, is_window_topmost, last_error, move_dock_and_glass,
-    place_above_desktop, place_dock_stack, raise_topmost, register_class, release_mouse,
-    restore_foreground_window, sample_hotkey_keyboard, screen_to_client, send_copydata_from,
-    set_bounds, set_topmost, set_window_activatable, set_window_input_region, set_window_visible,
-    show_no_activate, wide, window_class_name, window_process_id,
+    place_dock_stack, raise_topmost, register_class, release_mouse, restore_foreground_window,
+    sample_hotkey_keyboard, screen_to_client, send_copydata_from, set_bounds,
+    set_window_activatable, set_window_input_region, set_window_visible, wide, window_class_name,
+    window_process_id,
 };
 
 /// Window class name for the dock window.

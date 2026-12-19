@@ -352,6 +352,7 @@ impl MotionEngine {
     /// Preserves each item's visual horizontal position across a `MoveItem`
     /// reorder so the icons glide smoothly to their new resting slots with zero
     /// 1-frame snap.
+    #[cfg(test)]
     pub fn commit_drag_reorder(
         &mut self,
         old_items: &[DockItem],
@@ -437,13 +438,6 @@ impl MotionEngine {
     pub fn window_closed(&mut self, id: u32) {
         if let Some(item) = self.items.get_mut(&id) {
             item.launch.window_closed();
-        }
-    }
-
-    /// Sets the tracker confirmation without changing the phase.
-    pub fn set_confirmed(&mut self, id: u32, confirmed: bool) {
-        if let Some(item) = self.items.get_mut(&id) {
-            item.launch.set_confirmed(confirmed);
         }
     }
 

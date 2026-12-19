@@ -521,12 +521,6 @@ impl BackgroundStyle {
             other => other,
         }
     }
-
-    /// Returns `true` when this style renders a visible background material.
-    #[must_use]
-    pub const fn has_visible_backdrop(self) -> bool {
-        !matches!(self, Self::Transparent)
-    }
 }
 
 impl Serialize for BackgroundStyle {

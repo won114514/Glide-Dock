@@ -1015,9 +1015,8 @@ fn prepare_dock_sample(
         sample.motion,
     );
 
-    let mut layout = FrameLayout::compute(&geometry, &metrics, &snapshot.layout_scales);
+    let layout = FrameLayout::compute(&geometry, &metrics, &snapshot.layout_scales);
     let native_glass = config.appearance.background_style.uses_native_backdrop();
-    layout.dock = geometry.dock_base;
 
     let mut state = DockState {
         cursor,
@@ -1030,7 +1029,6 @@ fn prepare_dock_sample(
     }
     if sample.tooltip {
         state.tooltip.index = sample.hover_index;
-        state.tooltip.progress = 1.0;
     }
 
     let drag = sample.drag.and_then(|(index, target_logical)| {

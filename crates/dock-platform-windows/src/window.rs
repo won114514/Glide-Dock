@@ -137,14 +137,6 @@ pub fn set_bounds(hwnd: HWND, x: i32, y: i32, width: u32, height: u32, show: boo
     }
 }
 
-/// Shows the window without stealing focus and places it above the desktop.
-pub fn show_no_activate(hwnd: HWND) {
-    unsafe {
-        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-    }
-    place_above_desktop(hwnd);
-}
-
 /// Shows or hides a window without modifying activation or Z order.
 pub fn set_window_visible(hwnd: HWND, visible: bool) {
     if !is_window(hwnd) {
@@ -153,11 +145,6 @@ pub fn set_window_visible(hwnd: HWND, visible: bool) {
     unsafe {
         let _ = ShowWindow(hwnd, if visible { SW_SHOWNOACTIVATE } else { SW_HIDE });
     }
-}
-
-/// Raises the window above normal applications without activating it.
-pub fn set_topmost(hwnd: HWND) {
-    raise_topmost(hwnd, false);
 }
 
 /// Raises the window to the front of the `HWND_TOPMOST` band without activating it.
@@ -179,33 +166,6 @@ pub fn raise_topmost(hwnd: HWND, force_z: bool) {
             );
         }
     }
-}
-
-/// Places the window immediately above the desktop view host (`Progman` or `WorkerW`),
-/// below normal applications.
-pub fn place_above_desktop(hwnd: HWND) {
-    clear_topmost(hwnd);
-
-    for candidate in find_desktop_candidates(&[hwnd]) {
-        match unsafe {
-            SetWindowPos(
-                hwnd,
-                Some(candidate),
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-            )
-        } {
-            Ok(()) => return,
-            Err(error) => {
-                tracing::debug!(%error, "z-order candidate rejected");
-            }
-        }
-    }
-
-    tracing::debug!("no permitted desktop z-order anchor; keeping normal window order");
 }
 
 /// Z-order band placement for the dock window stack.
@@ -1007,22 +967,6 @@ fn find_desktop_host() -> Option<HWND> {
     }
     let progman_class = wide("Progman");
     unsafe { FindWindowW(PCWSTR::from_raw(progman_class.as_ptr()), PCWSTR::null()) }.ok()
-}
-
-fn clear_topmost(hwnd: HWND) {
-    if is_topmost(hwnd) {
-        unsafe {
-            let _ = SetWindowPos(
-                hwnd,
-                Some(HWND_NOTOPMOST),
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-            );
-        }
-    }
 }
 
 fn is_topmost(hwnd: HWND) -> bool {

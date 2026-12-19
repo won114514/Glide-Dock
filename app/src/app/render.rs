@@ -497,13 +497,12 @@ impl DockApp {
             &self.state.running,
             std::mem::take(&mut self.snapshot),
         );
-        let mut layout = FrameLayout::compute_reusing(
+        let layout = FrameLayout::compute_reusing(
             &self.geometry,
             &self.metrics,
             &snapshot.layout_scales,
             std::mem::take(&mut self.layout_buffer),
         );
-        layout.dock = self.geometry.dock_base;
         (snapshot, layout)
     }
 

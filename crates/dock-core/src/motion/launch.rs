@@ -179,14 +179,6 @@ impl LaunchState {
         }
     }
 
-    /// Sets tracker confirmation without changing the phase.
-    pub fn set_confirmed(&mut self, confirmed: bool) {
-        self.confirmed = confirmed;
-        if confirmed && self.phase == LaunchPhase::Waiting {
-            self.phase = LaunchPhase::Idle;
-        }
-    }
-
     /// Launch failed: clear waiting state and ease the icon back.
     pub fn fail(&mut self, now: f32, metrics: &Metrics) {
         self.confirmed = false;

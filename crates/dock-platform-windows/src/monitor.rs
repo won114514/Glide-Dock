@@ -6,8 +6,7 @@ use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, POINT, RECT};
 use windows::Win32::Graphics::Dwm::{DWM_TIMING_INFO, DwmFlush, DwmGetCompositionTimingInfo};
 use windows::Win32::Graphics::Gdi::{
     DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW, GetMonitorInfoW, HMONITOR,
-    MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, MONITORINFO, MONITORINFOEXW, MonitorFromPoint,
-    MonitorFromWindow,
+    MONITOR_DEFAULTTONEAREST, MONITORINFO, MONITORINFOEXW, MonitorFromPoint, MonitorFromWindow,
 };
 use windows::Win32::System::Threading::{
     CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, INFINITE, SetWaitableTimer,
@@ -118,18 +117,6 @@ fn metrics_for_monitor(monitor: HMONITOR, hwnd: Option<HWND>) -> MonitorMetrics 
         dpi_scale,
         refresh_hz: monitor_refresh_hz(monitor).unwrap_or_else(composition_refresh_hz),
     }
-}
-
-/// Returns `true` when another monitor exists directly below `screen`.
-#[must_use]
-pub fn has_monitor_below(screen: WorkArea) -> bool {
-    let probe = POINT {
-        x: screen.left + screen.width() / 2,
-        y: screen.bottom + 8,
-    };
-    !unsafe { MonitorFromPoint(probe, MONITOR_DEFAULTTONULL) }
-        .0
-        .is_null()
 }
 
 fn monitor_refresh_hz(monitor: HMONITOR) -> Option<u32> {

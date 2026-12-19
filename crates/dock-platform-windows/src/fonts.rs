@@ -188,6 +188,7 @@ pub fn load_font_catalog() -> Vec<FontCatalogEntry> {
 /// Recognizes `<dir>/font.json` sidecars first, falls back to legacy `<root>/catalog.json`
 /// (preserving v0.5.0 upgrades), then `cloud_fonts`, and finally synthesizes entries for
 /// standalone directories containing `.ttf` / `.otf` files.
+#[cfg(test)]
 #[must_use]
 pub fn merge_catalog_with_installed(
     root: &Path,

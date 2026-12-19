@@ -16,7 +16,7 @@ mod text_backend;
 
 use std::sync::Arc;
 
-pub use frame::{DockFrame, DrawCommand, GradientStop, HitShape};
+pub use frame::{DockFrame, DrawCommand, HitShape};
 pub use menu::{MenuFrame, MenuLayout, MenuRow, MenuScene, menu_layout};
 pub use scene::{DockScene, DragVisual, StartMenuStyle};
 pub use text_backend::{NoText, TextBackend, Weight};
@@ -160,23 +160,12 @@ impl Renderer {
                     radius,
                     color,
                 } => painter::fill_rounded(pixmap, rect, radius, painter::color(color)),
-                DrawCommand::FillVerticalGradient {
-                    rect,
-                    radius,
-                    stops,
-                } => painter::fill_rounded_vertical_gradient(pixmap, rect, radius, stops),
                 DrawCommand::Stroke {
                     rect,
                     radius,
                     width,
                     color,
                 } => painter::stroke_rounded(pixmap, rect, radius, width, painter::color(color)),
-                DrawCommand::StrokeVerticalGradient {
-                    rect,
-                    radius,
-                    width,
-                    stops,
-                } => painter::stroke_rounded_vertical_gradient(pixmap, rect, radius, width, stops),
                 DrawCommand::Line {
                     from,
                     to,

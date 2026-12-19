@@ -60,23 +60,6 @@ impl HitShape {
     }
 }
 
-/// One color stop along a normalized `0.0..=1.0` vertical linear gradient.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct GradientStop {
-    /// Position along the vertical axis (`0.0` = top edge, `1.0` = bottom edge).
-    pub position: f32,
-    /// Straight RGBA color at this stop.
-    pub color: Color,
-}
-
-impl GradientStop {
-    /// Creates a gradient stop at normalized offset `position` (`0.0..=1.0`).
-    #[must_use]
-    pub const fn new(position: f32, color: Color) -> Self {
-        Self { position, color }
-    }
-}
-
 /// A draw operation with straight-alpha colors and premultiplied bitmap assets.
 #[allow(missing_docs)]
 pub enum DrawCommand {
@@ -85,22 +68,11 @@ pub enum DrawCommand {
         radius: f32,
         color: Color,
     },
-    FillVerticalGradient {
-        rect: Rect,
-        radius: f32,
-        stops: [GradientStop; 4],
-    },
     Stroke {
         rect: Rect,
         radius: f32,
         width: f32,
         color: Color,
-    },
-    StrokeVerticalGradient {
-        rect: Rect,
-        radius: f32,
-        width: f32,
-        stops: [GradientStop; 4],
     },
     Line {
         from: (f32, f32),
@@ -273,11 +245,10 @@ impl DockFrame {
 
         for command in &self.commands {
             match *command {
-                DrawCommand::Fill { rect, .. } | DrawCommand::FillVerticalGradient { rect, .. } => {
+                DrawCommand::Fill { rect, .. } => {
                     extend(rect);
                 }
-                DrawCommand::Stroke { rect, width, .. }
-                | DrawCommand::StrokeVerticalGradient { rect, width, .. } => {
+                DrawCommand::Stroke { rect, width, .. } => {
                     // D2D strokes straddle the path, so half the width lands outside.
                     extend(rect.inset(-width / 2.0));
                 }
