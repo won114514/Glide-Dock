@@ -21,7 +21,7 @@
 
 ```json
 {
-  "version": 4,
+  "version": 5,
   "appearance": {
     "icon_size": 48.0,
     "spacing": 18.0,
@@ -75,7 +75,7 @@
 
 ## 2. 五层动效引擎架构
 
-`MotionEngine` 完全位于 `dock-core`（零 `unsafe`、无操作系统依赖），每帧仅推进一次，产出统一的 `MotionSnapshot` 供布局、绘制与休眠判定共享。
+`MotionEngine` 完全位于 `dock-core`（零 `unsafe`、无操作系统依赖），内部以平行连续切片（`item_ids` / `item_states` + `item_index`）维护状态，每帧仅推进一次并跳过静止弹簧与无启动时的邻位计算，产出统一的 `MotionSnapshot` 供布局（全 `1.0` 时走 `all_unit` 快路径）、绘制与休眠判定共享。
 
 ```mermaid
 flowchart TD
@@ -170,7 +170,7 @@ stateDiagram-v2
     Waiting --> Idle: WindowTracker 确认窗口 / 启动失败 / 12s 超时
 ```
 
-- **等待呼吸点**：图标下方直径 `4 DIP`，周期 `1.0 s` 余弦呼吸（透明度 `0.55..=1.00`）；减少动态效果时固定 `0.75`，仍保留 12 s 超时清理。
+- **等待呼吸点**：图标下方直径 `4 DIP`，周期 `1.0 s` 余弦呼吸（透明度 `0.55..=1.00`）；关闭动画或减少动态效果时固定 `0.75` 并切换为一次性 12 s 超时定时器，彻底消除无意义高帧率循环。
 - **运行状态唯一来源**：`LauncherService` 成功仅表示进程投递成功，不会结束 `Waiting` 或点亮运行点；必须由 `WindowTracker` 检测到匹配顶层窗口后点亮。
 
 ---
@@ -205,7 +205,7 @@ flowchart TD
     CreateGpu -->|"成功"| DrawGpu
     CreateGpu -->|"失败"| Fallback["置 gpu_blocked = true\n卸载 DirectComposition 视觉对象"]
     DrawGpu --> Present["Present(0, DXGI_PRESENT_DO_NOT_WAIT)"]
-    Present -->|"DXGI_ERROR_WAS_STILL_DRAWING"| Busy["返回 Submission::Busy\n下一帧时隙重试 (含最终静止帧)"]
+    Present -->|"DXGI_ERROR_WAS_STILL_DRAWING"| Busy["返回 Submission::Busy\n渐进退避有限重试（超预算回退 CPU）"]
     Present -->|"成功"| InputMask["InputMask 行扫描差分\n→ UpdateLayeredWindowIndirect 脏区更新\n+ DirectComposition Commit"]
     Present -->|"设备丢失 / 错误"| Fallback
     Fallback --> CpuPath
@@ -214,7 +214,7 @@ flowchart TD
 关键实现细节：
 
 - **默认 CPU，按需切换 GPU**：`appearance.gpu_acceleration` 默认 `false`；在设置中心“外观”页切换时实时生效，无需重启。由 GPU 切回 CPU 时先完成一帧 CPU `UpdateLayeredWindow` 提交后再释放 `GpuSurface`，避免闪白/闪烁。
-- **D2D 懒初始化与缓存**（`app/src/presenter/d2d.rs`）：阴影离屏上下文与高斯模糊效果（`shadow_context`、`shadow`）均为延迟按需创建；位图纹理缓存使用 `Arc` 指针 + `Weak<Pixmap>` 双重校验防止地址复用误命；缩放/倾斜图标采用 `HIGH_QUALITY_CUBIC` 插值。
+- **D2D 懒初始化与缓存**（`app/src/presenter/d2d.rs`）：阴影离屏上下文与高斯模糊效果（`shadow_context`、`shadow`）均为延迟按需创建；探测并优先使用 `DXGI_FORMAT_R8G8B8A8_UNORM` 直传以省略像素重排（不支持时自动回退 BGRA 字交换）；位图纹理缓存使用 `Arc` 指针 + `Weak<Pixmap>` 双重校验并每 64 帧巡检清理；临时上传缓冲保留上限为 `256 KiB`；缩放/倾斜图标采用 `HIGH_QUALITY_CUBIC` 插值。
 - **输入掩码透明穿透**（`app/src/presenter/mask.rs`）：GPU 模式下 `InputMask` 按行合并 `hit_shapes` 扫描区间并与上一帧差分，仅对变更边界矩形调用 `UpdateLayeredWindowIndirect`，命中区写 `alpha = 1`、阴影/透明区写 `alpha = 0` 实现跨进程点击穿透；几何未变化帧完全跳过扫描。
 - **五档背景材质**：`frosted` 与 `crystal` 通过 `GlassBackdrop`（独立 `WS_EX_NOREDIRECTIONBITMAP | WS_EX_TRANSPARENT` 窗口）将 `HostBackdropBrush` 接入 Direct2D `GaussianBlur`（`18×DPI` / `6×DPI`）+ `Saturation` 效果链位于主 Dock 下方，无原生毛玻璃时 `frosted` / `crystal` 分别降级为 `translucent` / `clear_glass`；`clear_glass` 与 `translucent` 直接绘制无边框无投影半透明着色；`transparent` 不绘制任何底框，并通过 `interactive_dock_backdrop`（CPU `alpha = 1`）与 `InputMask` 保留图标间隙的隐形交互热区。
 - **静止期设备丢失恢复**：收到 `WM_PAINT` 时 `recover_on_paint()` 检查 D3D 设备与 DirectComposition 状态，失效则触发单向回退并安排 CPU 重绘。
@@ -241,7 +241,7 @@ cargo run --locked -p glide-dock -- --render-preview preview
 | --- | --- | --- |
 | `RUST_LOG=info` / `debug` | 全构建 | 输出渲染后端切换、回退原因与空闲回收日志 |
 | `GLIDE_DOCK_RENDERER=cpu` | 全构建 | 优先于 `config.json`，强制走 `tiny-skia` CPU 渲染 |
-| `GLIDE_DOCK_GPU_TEST_FAULT` | 仅 Debug | 支持 `init`（初始化失败）、`present`（首帧后提交失败）、`busy`（首次提交返回队列繁忙） |
+| `GLIDE_DOCK_GPU_TEST_FAULT` | 仅 Debug | 支持 `init`（初始化失败）、`present`（首帧后提交失败）、`busy`（首次提交返回队列繁忙）、`busy_all`（持续繁忙触发退避与 CPU 回退） |
 | `GLIDE_DOCK_FRAME_STATS=1` | 全构建 | 动效收敛时输出直方图统计（10,001 桶、0.1 ms 精度）：`wakes`、`submitted`、`busy`、`fps`、`p95_ms` 与 `cpu_ms_per_frame` |
 | `GLIDE_DOCK_FRAME_STATS=posted` | 仅 Debug | 开启统计并禁用 `TrackMouseEvent`，供固定轨迹投递 `WM_MOUSEMOVE` / `WM_MOUSELEAVE` 压测 |
 
@@ -261,3 +261,14 @@ cargo run --locked -p glide-dock -- --render-preview preview
 
 - 三档均达成目标，静止后 2 秒观察期零动画唤醒；Release 构建在三种层级 × 毛玻璃开关 6 种组合下通过 `125% → 150% → 125%` DPI 切换与独立进程点击穿透验收。
 - Windows 10 1809+ 实机兼容验收持续跟进中。
+
+#### 2026-12-19 渲染与动效微基准对比（v0.6.6 → v0.6.7）
+
+命令：`cargo test --locked -p dock-render --release -- --ignored --nocapture perf_baseline_microbench`（500 次迭代，DPI 1.25）：
+
+| 图标数量 | 窗口尺寸 | `motion_ms`（旧 → 新） | `render_ms`（旧 → 新） | `total_ms`（旧 → 新） | 总耗时变化 |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 10 | 1010×235 | 0.004 → 0.002 | 1.387 → 0.681 | 1.393 → 0.684 | **−50.9%** |
+| 30 | 2660×235 | 0.011 → 0.003 | 3.827 → 1.913 | 3.842 → 1.919 | **−50.1%** |
+| 60 | 5135×235 | 0.018 → 0.006 | 8.667 → 3.875 | 8.692 → 3.886 | **−55.3%** |
+| 100 | 8435×235 | 0.035 → 0.009 | 13.485 → 6.530 | 13.536 → 6.545 | **−51.6%** |

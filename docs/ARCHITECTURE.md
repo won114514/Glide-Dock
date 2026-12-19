@@ -10,7 +10,7 @@ Glide-Dock 面向 Windows 10 1809+ / Windows 11 x64，围绕五项核心工程�
 
 1. **按需启用、低常驻内存**：主程序空栏起步，不主动扫盘；设置中心（`glide-settings.exe`）按需拉起、关闭即退出；空闲期无常驻动画定时器，并采用 `5 s` + `15 s` 两阶段缓存与工作集回收；后台工作线程按需延迟初始化 STA COM 并在闲置后主动卸载未用库。
 2. **纯算法与系统边界分层**：`dock-core`、`dock-storage`、`dock-render` 保持零 `unsafe` 且无 Windows API 依赖，可在任意单元测试与离屏渲染环境独立验证。
-3. **单一配置写者**：只有主进程 `glide-dock.exe` 有权写入 `config.json`（300 ms 防抖 + 原子替换）；设置进程仅通过带 PID 校验的 `WM_COPYDATA` 上报变更，消除多进程写竞争。
+3. **单一配置写者**：只有主进程 `glide-dock.exe` 有权写入 `config.json`（300 ms 防抖后交由惰性单写者线程 `ConfigWriter` 原子替换，内容未变直接跳过落盘与 `.bak` 覆盖）；设置进程仅通过带 PID 与会话令牌校验的 `WM_COPYDATA` 上报变更，消除多进程写竞争。
 4. **可降级、不断流**：GPU 加速（D3D11 + Direct2D + DirectComposition）默认为可选开关（`appearance.gpu_acceleration = false`），开启后任一阶段异常均可单向无感回退至 `tiny-skia` CPU 渲染；毛玻璃不可用时回退主题渐变；Low Integrity 下 UWP 激活失败时回退 `shell:AppsFolder\`。
 5. **最小权限与可验证安全边界**：所有外部下载经由白名单 HTTPS WinHTTP 客户端与流式 SHA-256 校验；安装器/卸载器在普通权限启动，仅目标目录或计划任务需要系统权限时按需提权，并在失败时基于文件与注册表快照回滚。
 
@@ -72,7 +72,7 @@ flowchart TD
 | `app` | `glide-dock.exe` | 系统胶水 + D3D11/D2D/DComp 边界 | `main`、`wndproc`、`render_loop`、`guard`、`launcher`、`font_manager`、`text`、`preview`、`presenter/{mod,gpu,d2d,mask}`、`update/{mod,provider,storage}`、`app/{mod,input,items,menu,tray_menu,render,settings,diagnostics,frame_stats}` |
 | `settings-ui` | `glide-settings.exe` | 仅 `main.rs`（DPI）与 `ipc.rs`（Win32 消息窗） | `main`、`ipc`、`settings_window`、`font_manager_window`、`update_window`、`notice`、`fonts`、`preview` 与 `ui/*.slint`（6 页设置 + `FontManagerWindow` + `UpdateWindow` + `NoticeDialog`） |
 | `installer` | `glide-setup` (`Setup.exe`) | 仅 `main.rs`、`engine/{mod,shortcuts,validation}.rs` | `main`、`elevation`、`version`、`flow_tests`、`engine/{mod,apps,install,uninstall,registry,shortcuts,validation}` + `installer/ui/` |
-| `uninstaller` | `glide-uninstall` | 与 `installer` 共享源码，裁剪安装逻辑 | `uninstaller/Cargo.toml` 指向 `../installer/src/main.rs`，仅暴露 4 个卸载 Tauri 命令 |
+| `uninstaller` | `glide-uninstall` | 与 `installer` 共享源码，裁剪安装逻辑 | `uninstaller/Cargo.toml` 指向 `../installer/src/main.rs`，仅暴露 5 个卸载 Tauri 命令 |
 
 ---
 
@@ -107,10 +107,10 @@ sequenceDiagram
     Settings->>Dock: WM_COPYDATA (COPYDATA_UI_MAGIC=0x47445549): RegisterUiWindow(ipc_hwnd)
     Dock->>Dock: SettingsHost 校验发送方 PID == 子进程 PID 且载荷 <= 1 MiB
     loop 实时双向同步
-        Settings->>Settings: 发送线程合并连续 SettingsCommand::Apply
+        Settings->>Settings: 发送线程合并连续 SettingsCommand::Apply（约 16ms 窗口）
         Settings->>Dock: WM_COPYDATA: SettingsCommand (Apply / RefreshDiagnostics / CheckForUpdates / DownloadUpdate / ...)
-        Dock->>Dock: DockConfig::normalize() + 重排重绘 + 300ms 防抖写入 config.json
-        Dock->>Settings: WM_COPYDATA: DockToUiEvent::UpdateSettings / UpdateWindow / UpdateNotice
+        Dock->>Dock: DockConfig::normalize() + 精确字段应用 + 300ms 防抖异步落盘
+        Dock->>Settings: WM_COPYDATA (异步合并 SettingsEventSender): DockToUiEvent::UpdateSettings / UpdateWindow / UpdateNotice
     end
     Note over Settings: 仅在「诊断与维护」(页 4) 打开时启用 2s 轮询定时器；切换至「关于」(页 5) 触发单次静默检查
     alt 用户关闭所有设置、更新、字体管理与通知窗口，或 Dock 退出被 500ms 看门狗发现
@@ -151,7 +151,7 @@ flowchart TD
     WUpdate -->|"WM_APP_SETTINGS_COMMAND (WM_APP+7)"| WndProc
     WFont -->|"WM_APP_FONT_MANAGE (WM_APP+10)"| WndProc
 
-    Hook["WindowTracker (UI 线程 SetWinEventHook)\nEVENT_OBJECT_CREATE..HIDE"] -->|"WM_APP_WINDOW_EVENT (WM_APP+2)\n经 TIMER_RUNNING 80ms 防抖"| WndProc
+    Hook["WindowTracker (UI 线程 SetWinEventHook)\nEVENT_OBJECT_CREATE..HIDE"] -->|"WM_APP_WINDOW_EVENT (WM_APP+2)\nAtomicBool 合并 + 80ms 防抖"| WndProc
 ```
 
 ### 自定义 `WM_APP` 消息与定时器一览
@@ -193,8 +193,8 @@ flowchart LR
 
     subgraph Presenter["app/src/presenter/DockPresenter"]
         Gate{"gpu_acceleration == true\n且 !gpu_blocked\n且 RENDERER != cpu ?"}
-        CPU["CPU 路径 (默认)\ntiny-skia 光栅化复用 Canvas\n→ LayeredSurface::present()\n(UpdateLayeredWindow)"]
-        GPU["GPU 路径 (可选)\nD3D11 + Direct2D (D2dPainter)\n→ DXGI Flip-Sequential SwapChain\n→ DirectComposition Visual"]
+        CPU["CPU 路径 (默认)\ntiny-skia 脏区域擦除复用 Canvas\n→ LayeredSurface::present_dirty()\n(UpdateLayeredWindowIndirect)"]
+        GPU["GPU 路径 (可选)\nD3D11 + Direct2D (D2dPainter)\n优先 R8G8B8A8_UNORM 直传\n→ DXGI Flip-Sequential SwapChain\n→ DirectComposition Visual"]
         Mask["InputMask 增量扫描行差分\n→ UpdateLayeredWindowIndirect\n写入 alpha=1 命中区 / alpha=0 穿透区"]
         Glass["GlassBackdrop (底层独立 HWND)\nWUC HostBackdropBrush + D2D1GaussianBlur + Saturation\nfrosted(18·DPI) / crystal(6·DPI)，其余走无边框半透或纯透明热区"]
     end
@@ -205,8 +205,8 @@ flowchart LR
     Hits --> Mask
     GPU --> Mask
     GPU -.->|"初始化 / Present / 附着 / WM_PAINT 设备丢失失败\n置 gpu_blocked = true 并立即 CPU 重绘"| CPU
-    Glass -.->|"Z 序紧贴主 Dock 下方"| GPU
-    Glass -.->|"Z 序紧贴主 Dock 下方"| CPU
+    Glass -.->|"DeferWindowPos 统一置序于主 Dock 下方\n异常即停用并限时恢复"| GPU
+    Glass -.->|"DeferWindowPos 统一置序于主 Dock 下方\n异常即停用并限时恢复"| CPU
 ```
 
 ### GPU/CPU 回退与两阶段空闲回收状态机
@@ -230,48 +230,50 @@ stateDiagram-v2
 | 所属模块 | 缓存结构 | 上限 / 策略 | 清理时机 |
 | --- | --- | --- | --- |
 | `dock-render` | `RenderCaches::menu_backdrops` | `2`（FIFO） | 5 s 阶段清空 |
-| `dock-render` | `RenderCaches::raster` | `32`（FIFO，文本条 + 128×128 占位图） | 5 s 阶段 / 字体切换清空 |
-| `dock-render` | `RenderCaches::layout` | `64`（FIFO，省略文本与测宽） | 5 s 阶段 / 字体切换清空 |
-| `dock-render` | `Renderer::canvas` | `1`（主帧像素缓冲） | 仅 15 s 深度回收释放 |
-| `dock-render` | `IconMap` | 默认 `64`（FIFO） | 图标刷新/重载时更新 |
+| `dock-render` | `RenderCaches::raster` | 文本条 + 占位图分开索引，字节与条目双重预算（stamp LRU） | 5 s 阶段 / 字体切换清空 |
+| `dock-render` | `RenderCaches::layout` | `64`（`Box<str>` 键，零分配命中，stamp LRU） | 5 s 阶段 / 字体切换清空 |
+| `dock-render` | `RenderCaches::shadows` | 位置与透明度无关裁剪遮罩（`ShadowKey`） | 5 s 阶段清空 |
+| `dock-render` | `Renderer::canvas` | `1`（主帧像素缓冲，支持局部脏区擦除） | 仅 15 s 深度回收释放 |
+| `dock-render` | `IconMap` | 条目 + 字节双重预算 + `Arc<Pixmap>` 共享 | 图标刷新/移除/重载时同步清理 |
 | `dock-platform-windows` | `TextRenderer` 文本格式缓存 | `16`（DirectWrite `IDWriteTextFormat`） | 字体变化重建 |
-| `dock-platform-windows` | `IconCache`（磁盘 `.gdi`） | `256` 触发裁剪至 `192`（按 mtime 淘汰） | 每 16 次写入自动巡检 |
+| `dock-platform-windows` | `IconCache`（磁盘 `.gdi`） | `256` 触发裁剪至 `192`（24h 惰性 mtime 刷新） | 每 16 次写入自动巡检 |
 | `app` (`d2d.rs`) | `D2dPainter::polygons` | `8`（FIFO） | 随 `GpuSurface` 生命周期 |
-| `app` (`d2d.rs`) | `D2dPainter::textures` | 按 `Weak<Pixmap>` 存活自动淘汰 | 每帧起始清理 + 5 s/15 s `trim()` |
-| `app` (`d2d.rs`) | `D2dPainter::{shadow_source, upload}` | 临时模糊源与 staging 缓冲（`> 64 KiB` 释放） | `trim()` 释放 + `IDXGIDevice3::Trim()` |
+| `app` (`d2d.rs`) | `D2dPainter::textures` | 按 `Weak<Pixmap>` 存活自动淘汰 | 每 64 帧巡检 + 5 s/15 s `trim()` |
+| `app` (`d2d.rs`) | `D2dPainter::{shadow_source, upload}` | 临时模糊源与 staging 缓冲（`256 KiB` 保留上限） | `trim()` 释放 + `IDXGIDevice3::Trim()` |
 
 ---
 
 ## 6. 图标提取与 `.gdi` 磁盘缓存架构
 
-为避免冷启动加载 Shell / WIC / 缩略图 DLL 拖慢首帧并抬高工作集，图标加载采用“UI 线程同步命中 `.gdi` 磁盘缓存 → 未命中交由延迟 COM 后台线程提取 → 闲置 2 秒卸载 COM 库”的三级策略。
+为避免主线程被磁盘读写或 Shell / WIC / 缩略图 DLL 阻塞，图标加载全面异步化：UI 线程仅向有界可合并队列派发请求，后台线程优先校验 `.gdi` 磁盘缓存，未命中再延迟初始化 COM 提取，闲置 2 秒卸载未用库。
 
 ```mermaid
 sequenceDiagram
     participant UI as DockApp (UI 线程)
-    participant Disk as IconCache (%LOCALAPPDATA%\Glide-Dock\icon-cache\*.gdi)
     participant Worker as IconService (glide-dock-icons 线程)
+    participant Disk as IconCache (%LOCALAPPDATA%\Glide-Dock\icon-cache\*.gdi)
     participant Shell as Shell COM (IShellItemImageFactory)
 
-    UI->>Disk: dispatch_icon_requests() 同步校验 48B GDIC 头 + 路径时间戳 + FNV-1a 校验
+    UI->>Worker: dispatch_icon_requests() 发送有界可合并 IconRequest(id, generation, paths, size)
+    Worker->>Worker: 跳过过期 generation
+    Worker->>Disk: 校验 48B GDIC 头 + 路径时间戳 + FNV-1a 校验（24h 惰性 mtime 刷新）
     alt 磁盘缓存命中 (且非强制刷新)
-        Disk-->>UI: 返回预乘 RGBA IconImage (首帧直接渲染，零 COM 初始化)
+        Disk-->>Worker: 返回预乘 RGBA IconImage（零 COM 初始化）
     else 未命中或已失效
-        UI->>Worker: 发送 IconRequest(id, generation, paths, size)
-        Worker->>Worker: 跳过过期 generation；首次 miss 才延迟初始化 ComGuard::sta()
-        Worker->>Shell: IShellItemImageFactory::GetImage → GetDIBits → 原地预乘归一化
+        Worker->>Worker: 首次 miss 才延迟初始化 ComGuard::sta()
+        Worker->>Shell: IShellItemImageFactory::GetImage → GetDIBits → 必要缩放与预乘归一化
         Shell-->>Worker: Premultiplied RGBA
         Worker->>Disk: 原子写 .tmp → rename .gdi（每 16 次写入超 256 项裁剪至 192）
-        Worker-->>UI: PostMessageW(WM_ICON_READY)
-        Note over Worker: 队列空闲 2 秒后调用 CoFreeUnusedLibrariesEx(0, 0) 卸载闲置 DLL
     end
+    Worker-->>UI: 合并唤醒 PostMessageW(WM_ICON_READY)
+    Note over Worker: 队列空闲 2 秒后调用 CoFreeUnusedLibrariesEx(0, 0) 卸载闲置 DLL
 ```
 
 ---
 
 ## 7. 配置持久化与 Schema 演进架构
 
-`crates/dock-storage` 负责 `config.json` 的读取、迁移、只读降级、损坏备份与原子落盘，严格运行在 `serde_json::Value` 之上以保留未知字段。
+`crates/dock-storage` 负责 `config.json` 的读取（硬上限 `MAX_CONFIG_FILE_BYTES = 4 MiB`）、迁移、只读降级、损坏备份、零克隆导出（`ConfigExportRef`）、前置校验导入与原子落盘（内容未变自动跳过写入及 `.bak` 覆盖），严格运行在 `serde_json::Value` 之上以保留未知字段。
 
 ```mermaid
 flowchart LR
@@ -329,8 +331,8 @@ flowchart TD
     UI["installer/ui (React 19 + Fluent UI v9 + Vite)\n构建至 target/installer-ui"] --> Tauri["Tauri 2 主进程 (installer/src/main.rs)\n严格 CSP / 禁刷新与右键 / 校验 Medium 完整性"]
 
     Tauri --> Mode{"编译模式\n#[cfg(glide_uninstaller)]?"}
-    Mode -->|"否: glide-setup\n11 个 Tauri 命令\n嵌入 payload.zip + 卸载程序"| EngineAll["完整引擎\n安装 / 升级 / 首次配置 / 云端字体 / 卸载"]
-    Mode -->|"是: glide-uninstall\n仅 4 个 Tauri 命令\n空嵌入载荷"| EngineUn["纯卸载引擎\n仅保留 setup_info / start_uninstall\noperation_status / finish_operation"]
+    Mode -->|"否: glide-setup\n12 个 Tauri 命令\n嵌入 payload.zip + 卸载程序"| EngineAll["完整引擎\n安装 / 升级 / 首次配置 / 云端字体 / 卸载\n（常驻 STA IconWorker + 会话应用缓存 + 载荷索引缓存）"]
+    Mode -->|"是: glide-uninstall\n仅 5 个 Tauri 命令\n空嵌入载荷"| EngineUn["纯卸载引擎\n仅保留 setup_info / start_uninstall\noperation_status / finish_operation / set_window_compact"]
 
     subgraph TxInstall["事务化安装 / 升级 (engine/install.rs)"]
         Lock["互斥锁 Local\\Glide-Dock.Setup.Operation\n+ validation.rs 路径/重解析点/容量校验"]
