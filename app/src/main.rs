@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 use dock_platform_windows::startup;
 use dock_platform_windows::{
     ComGuard, DOCK_WINDOW_CLASS, SingleInstance, SingleInstanceOutcome, create_layered_popup,
-    register_class, wait_for_desktop, wide,
+    register_class, wait_for_desktop_report, wide,
 };
 use dock_storage::ConfigStore;
 use windows::Win32::Foundation::{LPARAM, WPARAM};
@@ -260,15 +260,33 @@ fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
     };
 
     #[cfg(feature = "store")]
-    let logon = options.autostart || (!selftest && dock_platform_windows::desktop_starting());
+    let desktop_starting = !selftest && dock_platform_windows::desktop_starting();
+    #[cfg(feature = "store")]
+    let logon = options.autostart || desktop_starting;
+    #[cfg(not(feature = "store"))]
+    let desktop_starting = false;
     #[cfg(not(feature = "store"))]
     let logon = options.autostart;
+    let launch_reason = if selftest {
+        "selftest"
+    } else if options.autostart {
+        "autostart"
+    } else if desktop_starting {
+        "store_desktop_starting"
+    } else {
+        "manual"
+    };
     if logon && !selftest {
-        let start = Instant::now();
-        let ready = wait_for_desktop(Duration::from_secs(5));
+        let report = wait_for_desktop_report(Duration::from_secs(5));
         tracing::info!(
-            ready,
-            elapsed_ms = start.elapsed().as_millis(),
+            launch_reason,
+            ready = report.ready,
+            elapsed_ms = report.elapsed_ms,
+            samples = report.samples,
+            streak = report.streak,
+            resets = report.resets,
+            last_failure = report.last_failure.unwrap_or("none"),
+            dpi = report.dpi.unwrap_or(0),
             "autostart desktop readiness"
         );
     }
@@ -296,6 +314,7 @@ fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
             return Err(Box::new(error));
         }
     };
+    app.log_startup_header(launch_reason);
     let window = Box::new(DockWindowState::new(hwnd, app));
     unsafe {
         SetWindowLongPtrW(

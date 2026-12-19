@@ -221,6 +221,74 @@ pub enum DockZPlacement {
     Topmost,
 }
 
+/// Diagnostic snapshot describing the current Z-order and visibility state of
+/// the Dock window and its optional native glass backdrop.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StackSnapshot {
+    /// Whether the Dock window has `WS_EX_TOPMOST`.
+    pub dock_topmost: bool,
+    /// Whether the glass window has `WS_EX_TOPMOST`, when present.
+    pub glass_topmost: Option<bool>,
+    /// Whether the Dock window is currently visible.
+    pub dock_visible: bool,
+    /// Whether the glass window is currently visible, when present.
+    pub glass_visible: Option<bool>,
+    /// Whether `GetWindow(dock, GW_HWNDNEXT)` equals the glass window.
+    pub dock_next_is_glass: Option<bool>,
+    /// Whether `glass` currently sits above `dock` in Z-order or band.
+    pub glass_above_dock: Option<bool>,
+    /// Class name of the window immediately above `dock`.
+    pub dock_prev_class: String,
+    /// Class name of the window immediately below `dock`.
+    pub dock_next_class: String,
+}
+
+/// Returns `true` when `glass` is in a higher topmost band than `dock` or
+/// appears ahead of `dock` within the Z-order chain.
+#[must_use]
+pub fn is_glass_above_dock(dock: HWND, glass: HWND) -> bool {
+    if dock == glass || !is_window(dock) || !is_window(glass) {
+        return false;
+    }
+    let dock_top = is_topmost(dock);
+    let glass_top = is_topmost(glass);
+    if glass_top && !dock_top {
+        return true;
+    }
+    if !glass_top && dock_top {
+        return false;
+    }
+    let mut current = unsafe { GetWindow(dock, GW_HWNDPREV) }.ok();
+    for _ in 0..64 {
+        let Some(hwnd) = current else {
+            break;
+        };
+        if hwnd == glass {
+            return true;
+        }
+        current = unsafe { GetWindow(hwnd, GW_HWNDPREV) }.ok();
+    }
+    false
+}
+
+/// Captures a diagnostic snapshot of the Dock/Glass Z-order relationship.
+#[must_use]
+pub fn inspect_dock_stack(dock: HWND, glass: Option<HWND>) -> StackSnapshot {
+    let valid_glass = glass.filter(|&g| g != dock && is_window(g));
+    let prev = unsafe { GetWindow(dock, GW_HWNDPREV) }.ok();
+    let next = unsafe { GetWindow(dock, GW_HWNDNEXT) }.ok();
+    StackSnapshot {
+        dock_topmost: is_topmost(dock),
+        glass_topmost: valid_glass.map(is_topmost),
+        dock_visible: is_window(dock) && unsafe { IsWindowVisible(dock) }.as_bool(),
+        glass_visible: valid_glass.map(|g| unsafe { IsWindowVisible(g) }.as_bool()),
+        dock_next_is_glass: valid_glass.map(|g| next == Some(g)),
+        glass_above_dock: valid_glass.map(|g| is_glass_above_dock(dock, g)),
+        dock_prev_class: prev.map(window_class_name).unwrap_or_default(),
+        dock_next_class: next.map(window_class_name).unwrap_or_default(),
+    }
+}
+
 /// Returns `true` when `glass` is in the same topmost band as `dock`, stays
 /// visible whenever `dock` is visible, and sits immediately behind `dock`.
 #[must_use]

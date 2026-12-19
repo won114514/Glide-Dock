@@ -75,12 +75,13 @@ pub use surface::LayeredSurface;
 #[cfg(feature = "store")]
 pub use system::desktop_starting;
 pub use system::{
-    GUARD_STOP_EVENT, RunningWindowAction, SETUP_OPERATION_MUTEX, SingleInstance,
-    SingleInstanceOutcome, animations_enabled, focus_or_toggle_running_app, has_visible_window,
-    has_window_overlapping_rect, is_admin_approval_mode_enabled, is_builtin_admin_without_approval,
-    is_builtin_administrator, is_dock_occluded, is_elevated, is_foreground_fullscreen_on,
-    is_low_integrity, paths_match, prefers_light_theme, secure_random_hex, show_message,
-    trim_working_set, visible_window_paths, wait_for_desktop, windows_build,
+    DesktopReadinessReport, GUARD_STOP_EVENT, RunningWindowAction, SETUP_OPERATION_MUTEX,
+    SingleInstance, SingleInstanceOutcome, animations_enabled, focus_or_toggle_running_app,
+    has_visible_window, has_window_overlapping_rect, is_admin_approval_mode_enabled,
+    is_builtin_admin_without_approval, is_builtin_administrator, is_dock_occluded, is_elevated,
+    is_foreground_fullscreen_on, is_low_integrity, paths_match, prefers_light_theme,
+    secure_random_hex, show_message, trim_working_set, visible_window_paths, wait_for_desktop,
+    wait_for_desktop_report, windows_build,
 };
 pub use system_items::{
     SystemItem, SystemItemService, WM_APP_SYSTEM_ITEMS, known_system_items, pick_system_item,
@@ -94,14 +95,15 @@ pub use tracker::{
 };
 pub use tray::{TrayEvent, TrayIcon, WM_APP_TRAY};
 pub use window::{
-    DockZPlacement, HotkeyKeyboardSample, HotkeyRegistration, apply_dwm_window_chrome,
-    capture_mouse, copydata_payload, create_layered_popup, create_message_window, cursor_position,
-    focus_dock_window, foreground_window, is_desktop_or_taskbar_window, is_glass_immediately_below,
-    is_window, is_window_topmost, last_error, move_dock_and_glass, place_above_desktop,
-    place_dock_stack, raise_topmost, register_class, release_mouse, restore_foreground_window,
-    sample_hotkey_keyboard, screen_to_client, send_copydata_from, set_bounds, set_topmost,
-    set_window_activatable, set_window_input_region, set_window_visible, show_no_activate, wide,
-    window_class_name, window_process_id,
+    DockZPlacement, HotkeyKeyboardSample, HotkeyRegistration, StackSnapshot,
+    apply_dwm_window_chrome, capture_mouse, copydata_payload, create_layered_popup,
+    create_message_window, cursor_position, focus_dock_window, foreground_window,
+    inspect_dock_stack, is_desktop_or_taskbar_window, is_glass_above_dock,
+    is_glass_immediately_below, is_window, is_window_topmost, last_error, move_dock_and_glass,
+    place_above_desktop, place_dock_stack, raise_topmost, register_class, release_mouse,
+    restore_foreground_window, sample_hotkey_keyboard, screen_to_client, send_copydata_from,
+    set_bounds, set_topmost, set_window_activatable, set_window_input_region, set_window_visible,
+    show_no_activate, wide, window_class_name, window_process_id,
 };
 
 /// Window class name for the dock window.

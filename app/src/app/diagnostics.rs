@@ -25,7 +25,9 @@ use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE,
 };
 use windows::Win32::System::SystemInformation::{GetSystemInfo, SYSTEM_INFO};
-use windows::Win32::System::Threading::GetCurrentProcess;
+use windows::Win32::System::Threading::{
+    GR_GDIOBJECTS, GR_USEROBJECTS, GetCurrentProcess, GetGuiResources,
+};
 use windows::Win32::UI::WindowsAndMessaging::{GetShellWindow, GetWindowThreadProcessId};
 
 use super::DockApp;
@@ -136,14 +138,52 @@ fn format_memory_summary(snapshot: Option<ProcessMemorySnapshot>) -> String {
         return "不可用".into();
     };
     let ws_mib = snapshot.working_set as f64 / 1_048_576.0;
-    if let Some(private_ws) = snapshot.private_working_set {
-        let priv_mib = private_ws as f64 / 1_048_576.0;
-        format!("专用 {priv_mib:.1} MiB（工作集 {ws_mib:.1} MiB）")
-    } else if let Some(private_commit) = snapshot.private_commit {
-        let commit_mib = private_commit as f64 / 1_048_576.0;
-        format!("工作集 {ws_mib:.1} MiB（提交 {commit_mib:.1} MiB）")
-    } else {
-        format!("工作集 {ws_mib:.1} MiB")
+    match (snapshot.private_working_set, snapshot.private_commit) {
+        (Some(private_ws), Some(private_commit)) => {
+            let priv_mib = private_ws as f64 / 1_048_576.0;
+            let commit_mib = private_commit as f64 / 1_048_576.0;
+            format!("专用 {priv_mib:.1} MiB / 提交 {commit_mib:.1} MiB（工作集 {ws_mib:.1} MiB）")
+        }
+        (Some(private_ws), None) => {
+            let priv_mib = private_ws as f64 / 1_048_576.0;
+            format!("专用 {priv_mib:.1} MiB（工作集 {ws_mib:.1} MiB）")
+        }
+        (None, Some(private_commit)) => {
+            let commit_mib = private_commit as f64 / 1_048_576.0;
+            format!("工作集 {ws_mib:.1} MiB（提交 {commit_mib:.1} MiB）")
+        }
+        (None, None) => format!("工作集 {ws_mib:.1} MiB"),
+    }
+}
+
+#[cfg(any(debug_assertions, feature = "preview"))]
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct ProcessResourceMetrics {
+    pub(super) private_ws_kib: u64,
+    pub(super) private_commit_kib: u64,
+    pub(super) working_set_kib: u64,
+    pub(super) gdi_handles: u32,
+    pub(super) user_handles: u32,
+}
+
+#[cfg(any(debug_assertions, feature = "preview"))]
+pub(super) fn process_resource_metrics() -> ProcessResourceMetrics {
+    let snapshot = process_memory_snapshot();
+    let process = unsafe { GetCurrentProcess() };
+    ProcessResourceMetrics {
+        private_ws_kib: snapshot
+            .as_ref()
+            .and_then(|s| s.private_working_set)
+            .unwrap_or(0) as u64
+            / 1024,
+        private_commit_kib: snapshot
+            .as_ref()
+            .and_then(|s| s.private_commit)
+            .unwrap_or(0) as u64
+            / 1024,
+        working_set_kib: snapshot.as_ref().map_or(0, |s| s.working_set) as u64 / 1024,
+        gdi_handles: unsafe { GetGuiResources(process, GR_GDIOBJECTS) },
+        user_handles: unsafe { GetGuiResources(process, GR_USEROBJECTS) },
     }
 }
 
@@ -435,6 +475,12 @@ mod tests {
             working_set: 21 * 1_048_576,
             private_commit: Some(8 * 1_048_576),
         }));
-        assert_eq!(formatted, "专用 4.0 MiB（工作集 21.0 MiB）");
+        assert_eq!(formatted, "专用 4.0 MiB / 提交 8.0 MiB（工作集 21.0 MiB）");
+        let without_commit = format_memory_summary(Some(ProcessMemorySnapshot {
+            private_working_set: Some(4 * 1_048_576),
+            working_set: 21 * 1_048_576,
+            private_commit: None,
+        }));
+        assert_eq!(without_commit, "专用 4.0 MiB（工作集 21.0 MiB）");
     }
 }

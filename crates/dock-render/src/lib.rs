@@ -781,4 +781,113 @@ mod tests {
         });
         assert!(zero_opacity_frame.interactive_dock_backdrop.is_some());
     }
+
+    #[ignore]
+    #[test]
+    fn perf_baseline_microbench() {
+        use dock_core::geometry::Point;
+        use dock_core::{MotionEngine, MotionTuning};
+        use icons::IconMap;
+        use std::collections::BTreeSet;
+        use std::time::Instant;
+
+        const ITERATIONS: usize = 500;
+        for count in [10usize, 30, 60, 100] {
+            let mut config = DockConfig::default();
+            let mut icons = IconMap::new();
+            icons.set_capacity(count.max(16));
+            for index in 0..count {
+                let id = index as u32 + 1;
+                config.items.push(DockItem::application(
+                    id,
+                    format!("App {index}"),
+                    format!("C:\\Apps\\app{index}.exe"),
+                ));
+                let mut pm = Pixmap::new(96, 96).expect("icon");
+                pm.fill(Color::from_rgba8(
+                    ((index * 29) & 255) as u8,
+                    ((index * 53) & 255) as u8,
+                    200,
+                    255,
+                ));
+                icons.insert(id, pm);
+            }
+            let metrics = Metrics::new(&config.appearance, &config.behavior, &config.motion, 1.25);
+            let geometry = DockGeometry::with_items(&config.items, &metrics);
+            let mut motion =
+                MotionEngine::new(MotionTuning::new(&config.behavior, &config.motion, true));
+            let mut renderer = test_renderer();
+            let state = DockState::default();
+            let palette = Palette::dark();
+            let running = BTreeSet::new();
+            let mut snapshot = dock_core::MotionSnapshot::default();
+            let mut layout_buf = Vec::new();
+            let mut total_motion_ns = 0u128;
+            let mut total_prepare_ns = 0u128;
+            let mut total_render_ns = 0u128;
+            let center_y = geometry.dock_base.center().y;
+            let start_x = geometry.dock_base.left();
+            let width = geometry.dock_base.width.max(1.0);
+            for i in 0..ITERATIONS {
+                let t = i as f32 / 180.0;
+                let hovered = i % count;
+                let cursor = Point::new(
+                    start_x + (hovered as f32 + 0.5) / count as f32 * width,
+                    center_y,
+                );
+                motion.set_pointer(t, Some(cursor), Some(hovered));
+                let t0 = Instant::now();
+                snapshot = motion.update_reusing(
+                    t,
+                    1.0 / 180.0,
+                    &config.items,
+                    &geometry,
+                    &metrics,
+                    &running,
+                    snapshot,
+                );
+                let layout = FrameLayout::compute_reusing(
+                    &geometry,
+                    &metrics,
+                    &snapshot.layout_scales,
+                    layout_buf,
+                );
+                let t1 = Instant::now();
+                let frame = renderer.prepare_frame(&DockScene {
+                    config: &config,
+                    metrics: &metrics,
+                    geometry: &geometry,
+                    layout: &layout,
+                    animations: &snapshot.icons,
+                    state: &state,
+                    palette,
+                    icons: &icons,
+                    native_glass: false,
+                    tooltip_progress: 0.0,
+                    hover_progress: snapshot.hover_progress,
+                    error: None,
+                    error_progress: 0.0,
+                    drag: None,
+                });
+                let t2 = Instant::now();
+                let _ = renderer.render_frame_reusing(&frame);
+                let t3 = Instant::now();
+                renderer.recycle_frame(frame);
+                layout_buf = layout.icons;
+                total_motion_ns += t1.duration_since(t0).as_nanos();
+                total_prepare_ns += t2.duration_since(t1).as_nanos();
+                total_render_ns += t3.duration_since(t2).as_nanos();
+            }
+            let n = ITERATIONS as f64;
+            println!(
+                "BENCH items={count:3} dpi=1.25 win={}x{} motion_ms={:.3} prepare_ms={:.3} render_ms={:.3} total_ms={:.3}",
+                geometry.window.width.ceil() as u32,
+                geometry.window.height.ceil() as u32,
+                total_motion_ns as f64 / n / 1e6,
+                total_prepare_ns as f64 / n / 1e6,
+                total_render_ns as f64 / n / 1e6,
+                (total_motion_ns + total_prepare_ns + total_render_ns) as f64 / n / 1e6,
+            );
+        }
+    }
 }

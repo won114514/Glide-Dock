@@ -1271,6 +1271,7 @@ impl DockApp {
             && pixmap.height() > 0
             && pixmap.pixels().iter().any(|pixel| pixel.alpha() > 0)
             && layout.icons.len() == self.config.items.len();
+        let resources = super::diagnostics::process_resource_metrics();
         tracing::info!(
             items = self.config.items.len(),
             width = pixmap.width(),
@@ -1278,6 +1279,11 @@ impl DockApp {
             dpi = self.monitor.dpi_scale,
             gpu = self.presenter.gpu_active(),
             ?submitted,
+            private_ws_kib = resources.private_ws_kib,
+            private_commit_kib = resources.private_commit_kib,
+            working_set_kib = resources.working_set_kib,
+            gdi_handles = resources.gdi_handles,
+            user_handles = resources.user_handles,
             frame_timer = self.frames.active(),
             tooltip_timer = self.tooltip_timer,
             save_timer = self.save_timer,

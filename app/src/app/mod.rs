@@ -410,6 +410,25 @@ impl DockApp {
         Ok(app)
     }
 
+    pub(crate) fn log_startup_header(&self, launch_reason: &str) {
+        tracing::info!(
+            version = env!("CARGO_PKG_VERSION"),
+            launch_reason,
+            os_build = windows_build(),
+            dpi = self.monitor.dpi_scale,
+            refresh_hz = self.monitor.refresh_hz,
+            layer = ?self.config.appearance.layer,
+            background_style = ?self.config.appearance.background_style,
+            auto_hide = self.config.behavior.auto_hide,
+            auto_hide_mode = ?self.config.behavior.auto_hide_mode,
+            gpu_acceleration = self.config.appearance.gpu_acceleration,
+            low_integrity = is_low_integrity(),
+            elevated = dock_platform_windows::is_elevated(),
+            items = self.config.items.len(),
+            "startup session initialized"
+        );
+    }
+
     /// At logon the tray is available while a smart-hide decision settles.
     pub fn present_and_show_initial(&mut self, logon: bool) {
         if self.window_visible || !self.persist {

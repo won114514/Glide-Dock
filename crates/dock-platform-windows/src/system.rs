@@ -56,16 +56,45 @@ struct DesktopSample {
     dpi: u32,
 }
 
-fn desktop_sample() -> Option<DesktopSample> {
+/// Structured summary returned by [`wait_for_desktop_report`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DesktopReadinessReport {
+    /// `true` when the desktop met the consecutive stability threshold before timeout.
+    pub ready: bool,
+    /// Total elapsed wall time in milliseconds.
+    pub elapsed_ms: u128,
+    /// Total number of readiness probes executed.
+    pub samples: u32,
+    /// Final consecutive matching sample streak.
+    pub streak: u8,
+    /// Number of times stability reset due to a missing or changed sample.
+    pub resets: u32,
+    /// Last probe failure reason, if any probe failed.
+    pub last_failure: Option<&'static str>,
+    /// Last observed effective horizontal DPI, when available.
+    pub dpi: Option<u32>,
+    /// Last observed primary monitor work area, when available.
+    pub work: Option<WorkArea>,
+}
+
+fn probe_desktop_sample() -> std::result::Result<DesktopSample, &'static str> {
     use windows::Win32::Graphics::Gdi::{
         GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
     };
     use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 
-    let desktop = crate::window::find_desktop_shell_view_host()?;
-    let tray = unsafe { FindWindowW(windows::core::w!("Shell_TrayWnd"), PCWSTR::null()) }.ok()?;
-    if !unsafe { DwmIsCompositionEnabled() }.ok()?.as_bool() {
-        return None;
+    let Some(desktop) = crate::window::find_desktop_shell_view_host() else {
+        return Err("desktop_host");
+    };
+    let Ok(tray) = (unsafe { FindWindowW(windows::core::w!("Shell_TrayWnd"), PCWSTR::null()) })
+    else {
+        return Err("taskbar");
+    };
+    if !unsafe { DwmIsCompositionEnabled() }
+        .ok()
+        .is_some_and(|enabled| enabled.as_bool())
+    {
+        return Err("dwm_disabled");
     }
     // The ordinary monitor query substitutes defaults on error. During logon
     // a fallback work area or DPI is not evidence of a stable desktop.
@@ -74,7 +103,9 @@ fn desktop_sample() -> Option<DesktopSample> {
         cbSize: std::mem::size_of::<MONITORINFO>() as u32,
         ..Default::default()
     };
-    unsafe { GetMonitorInfoW(monitor, &mut info) }.ok().ok()?;
+    if unsafe { GetMonitorInfoW(monitor, &mut info) }.ok().is_err() {
+        return Err("monitor_info");
+    }
     let RECT {
         left,
         top,
@@ -83,8 +114,16 @@ fn desktop_sample() -> Option<DesktopSample> {
     } = info.rcWork;
     let mut dpi = 0;
     let mut dpi_y = 0;
-    unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut dpi_y) }.ok()?;
-    (left < right && top < bottom && dpi > 0 && dpi_y > 0).then_some(DesktopSample {
+    if unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut dpi_y) }.is_err()
+        || dpi == 0
+        || dpi_y == 0
+    {
+        return Err("dpi");
+    }
+    if left >= right || top >= bottom {
+        return Err("empty_work_area");
+    }
+    Ok(DesktopSample {
         desktop,
         tray,
         work: WorkArea {
@@ -97,44 +136,116 @@ fn desktop_sample() -> Option<DesktopSample> {
     })
 }
 
+#[cfg(feature = "store")]
+fn desktop_sample() -> Option<DesktopSample> {
+    probe_desktop_sample().ok()
+}
+
 #[derive(Default)]
 struct DesktopStability {
     previous: Option<DesktopSample>,
     consecutive: u8,
+    resets: u32,
 }
 
 impl DesktopStability {
     fn observe(&mut self, sample: Option<DesktopSample>) -> bool {
+        let had_streak = self.consecutive > 0;
         self.consecutive = match sample {
-            None => 0,
+            None => {
+                if had_streak {
+                    self.resets = self.resets.saturating_add(1);
+                }
+                0
+            }
             Some(_) if sample == self.previous => self.consecutive.saturating_add(1),
-            Some(_) => 1,
+            Some(_) => {
+                if had_streak {
+                    self.resets = self.resets.saturating_add(1);
+                }
+                1
+            }
         };
         self.previous = sample;
         self.consecutive >= 3
     }
 }
 
-/// Waits for three identical valid Explorer, taskbar, DWM, work area and
-/// DPI samples 100 ms apart. A zero timeout requests a single readiness probe.
+/// Waits for consecutive identical valid Explorer, taskbar, DWM, work area and
+/// DPI samples 100 ms apart and returns a structured readiness report.
 #[must_use]
-pub fn wait_for_desktop(timeout: Duration) -> bool {
+pub fn wait_for_desktop_report(timeout: Duration) -> DesktopReadinessReport {
+    let start = Instant::now();
     if timeout.is_zero() {
-        return desktop_sample().is_some();
+        let probe = probe_desktop_sample();
+        let (ready, last_failure, dpi, work) = match probe {
+            Ok(sample) => (true, None, Some(sample.dpi), Some(sample.work)),
+            Err(reason) => (false, Some(reason), None, None),
+        };
+        return DesktopReadinessReport {
+            ready,
+            elapsed_ms: start.elapsed().as_millis(),
+            samples: 1,
+            streak: u8::from(ready),
+            resets: 0,
+            last_failure,
+            dpi,
+            work,
+        };
     }
     let mut stability = DesktopStability::default();
-    let start = Instant::now();
+    let mut samples = 0u32;
+    let mut last_failure = None;
+    let mut last_dpi = None;
+    let mut last_work = None;
     let period = Duration::from_millis(100);
     loop {
-        if stability.observe(desktop_sample()) {
-            return true;
+        samples = samples.saturating_add(1);
+        let sample = match probe_desktop_sample() {
+            Ok(sample) => {
+                last_dpi = Some(sample.dpi);
+                last_work = Some(sample.work);
+                Some(sample)
+            }
+            Err(reason) => {
+                last_failure = Some(reason);
+                None
+            }
+        };
+        if stability.observe(sample) {
+            return DesktopReadinessReport {
+                ready: true,
+                elapsed_ms: start.elapsed().as_millis(),
+                samples,
+                streak: stability.consecutive,
+                resets: stability.resets,
+                last_failure,
+                dpi: last_dpi,
+                work: last_work,
+            };
         }
         let remaining = timeout.saturating_sub(start.elapsed());
         if remaining.is_zero() {
-            return false;
+            return DesktopReadinessReport {
+                ready: false,
+                elapsed_ms: start.elapsed().as_millis(),
+                samples,
+                streak: stability.consecutive,
+                resets: stability.resets,
+                last_failure,
+                dpi: last_dpi,
+                work: last_work,
+            };
         }
         std::thread::sleep(remaining.min(period));
     }
+}
+
+/// Waits for consecutive identical valid Explorer, taskbar, DWM, work area and
+/// DPI samples 100 ms apart. A zero timeout requests a single readiness probe.
+#[must_use]
+pub fn wait_for_desktop(timeout: Duration) -> bool {
+    wait_for_desktop_report(timeout).ready
 }
 
 /// Store startup tasks have no command-line flag. Treat a missing shell or
