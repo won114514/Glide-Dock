@@ -48,7 +48,7 @@ pub use fonts::{
     load_font_catalog, merge_catalog_with_installed, parse_cloud_font_catalog,
     pick_local_font_files, resolve_font_files, resolve_font_files_from, save_cached_cloud_catalog,
 };
-pub use glass::{GlassBackdrop, GlassSpec, WM_APP_GLASS_Z_DRIFT};
+pub use glass::{GlassBackdrop, GlassSpec, WM_APP_GLASS_Z_DRIFT, clear_glass_z_drift_pending};
 pub use icon_cache::IconCache;
 pub use icons::{IconImage, IconResult, IconService, WM_ICON_READY, extract_icon};
 pub use monitor::{
@@ -95,10 +95,10 @@ pub use tracker::{
 };
 pub use tray::{TrayEvent, TrayIcon, WM_APP_TRAY};
 pub use window::{
-    DockZPlacement, HotkeyKeyboardSample, HotkeyRegistration, StackSnapshot,
+    DockZPlacement, HotkeyKeyboardSample, HotkeyRegistration, StackPlacementResult, StackSnapshot,
     apply_dwm_window_chrome, capture_mouse, copydata_payload, create_layered_popup,
     create_message_window, cursor_position, focus_dock_window, foreground_window,
-    inspect_dock_stack, is_desktop_or_taskbar_window, is_glass_above_dock,
+    hide_dock_and_glass, inspect_dock_stack, is_desktop_or_taskbar_window, is_glass_above_dock,
     is_glass_immediately_below, is_window, is_window_topmost, last_error, move_dock_and_glass,
     place_above_desktop, place_dock_stack, raise_topmost, register_class, release_mouse,
     restore_foreground_window, sample_hotkey_keyboard, screen_to_client, send_copydata_from,

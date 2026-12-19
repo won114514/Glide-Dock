@@ -52,7 +52,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     HTTRANSPARENT, IsWindowVisible, MA_NOACTIVATE, PostMessageW, SW_HIDE, SW_SHOWNOACTIVATE,
     SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW, SetWindowLongPtrW, SetWindowPos, ShowWindow,
     WINDOW_EX_STYLE, WINDOWPOS, WM_ERASEBKGND, WM_MOUSEACTIVATE, WM_NCHITTEST, WM_PAINT,
-    WM_WINDOWPOSCHANGED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
+    WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::{BOOL, GUID, HSTRING, IUnknown, Interface, PCWSTR, Result, implement};
 use windows_numerics::Vector2;
@@ -112,6 +113,36 @@ unsafe extern "system" {
     ) -> windows::core::HRESULT;
 }
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Suppresses self-triggered [`WM_APP_GLASS_Z_DRIFT`] posts while
+/// `place_dock_stack` is executing an atomic batch.
+static SUPPRESS_Z_DRIFT: AtomicBool = AtomicBool::new(false);
+/// Coalesces concurrent [`WM_APP_GLASS_Z_DRIFT`] posts until handled.
+static Z_DRIFT_POSTED: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn set_z_drift_suppressed(suppressed: bool) {
+    SUPPRESS_Z_DRIFT.store(suppressed, Ordering::Release);
+}
+
+/// Clears the coalescing latch after the Dock processes [`WM_APP_GLASS_Z_DRIFT`].
+pub fn clear_glass_z_drift_pending() {
+    Z_DRIFT_POSTED.store(false, Ordering::Release);
+}
+
+fn post_z_drift_coalesced(dock: HWND) {
+    if Z_DRIFT_POSTED
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok()
+    {
+        let posted =
+            unsafe { PostMessageW(Some(dock), WM_APP_GLASS_Z_DRIFT, WPARAM(0), LPARAM(0)) };
+        if posted.is_err() {
+            Z_DRIFT_POSTED.store(false, Ordering::Release);
+        }
+    }
+}
+
 unsafe extern "system" fn glass_wndproc(
     hwnd: HWND,
     msg: u32,
@@ -128,22 +159,48 @@ unsafe extern "system" fn glass_wndproc(
             let _ = unsafe { EndPaint(hwnd, &paint) };
             LRESULT(0)
         }
+        WM_WINDOWPOSCHANGING => {
+            let wp = lparam.0 as *mut WINDOWPOS;
+            if !wp.is_null() {
+                let raw_dock = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) };
+                if raw_dock != 0 {
+                    let dock = HWND(raw_dock as *mut c_void);
+                    if crate::window::is_window(dock) && !unsafe { IsWindowVisible(dock) }.as_bool()
+                    {
+                        // Never allow the backdrop window to enter visibility independently
+                        // while the Dock window itself is hidden.
+                        unsafe {
+                            (*wp).flags.0 &= !SWP_SHOWWINDOW.0;
+                        }
+                    }
+                }
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
         WM_WINDOWPOSCHANGED => {
             let wp = lparam.0 as *const WINDOWPOS;
             if !wp.is_null() {
                 let flags = unsafe { (*wp).flags };
-                if (flags.0 & SWP_NOZORDER.0) == 0 || (flags.0 & SWP_SHOWWINDOW.0) != 0 {
-                    let raw_dock = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) };
-                    if raw_dock != 0 {
-                        let dock = HWND(raw_dock as *mut c_void);
-                        if crate::window::is_window(dock)
-                            && unsafe { IsWindowVisible(dock) }.as_bool()
-                            && unsafe { IsWindowVisible(hwnd) }.as_bool()
-                            && !crate::window::is_glass_immediately_below(dock, hwnd)
+                let raw_dock = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) };
+                if raw_dock != 0 {
+                    let dock = HWND(raw_dock as *mut c_void);
+                    if crate::window::is_window(dock) {
+                        let dock_visible = unsafe { IsWindowVisible(dock) }.as_bool();
+                        let glass_visible = unsafe { IsWindowVisible(hwnd) }.as_bool();
+                        if glass_visible && !dock_visible {
+                            unsafe {
+                                let _ = ShowWindow(hwnd, SW_HIDE);
+                            }
+                            post_z_drift_coalesced(dock);
+                        } else if !SUPPRESS_Z_DRIFT.load(Ordering::Acquire)
+                            && ((flags.0 & SWP_NOZORDER.0) == 0
+                                || (flags.0 & SWP_SHOWWINDOW.0) != 0)
+                            && dock_visible
+                            && glass_visible
+                            && (!crate::window::is_glass_immediately_below(dock, hwnd)
+                                || crate::window::is_glass_above_dock(dock, hwnd))
                         {
-                            let _ = unsafe {
-                                PostMessageW(Some(dock), WM_APP_GLASS_Z_DRIFT, WPARAM(0), LPARAM(0))
-                            };
+                            post_z_drift_coalesced(dock);
                         }
                     }
                 }
@@ -697,8 +754,17 @@ impl GlassBackdrop {
                 .is_ok_and(|enabled| enabled.as_bool())
             && self._target.Root().is_ok()
             && self._root.Opacity().is_ok()
+            && self.outer_clip_geom.Size().is_ok()
+            && self.geometry.Size().is_ok()
             && self.backdrop.Brush().is_ok()
             && self.tint.Color().is_ok()
+    }
+
+    /// Performs a stricter composition check (including `DwmFlush`) on DWM or
+    /// power-resume notifications so healthy backdrops are not torn down.
+    #[must_use]
+    pub fn is_composition_healthy(&self) -> bool {
+        self.is_valid() && unsafe { DwmFlush() }.is_ok()
     }
 
     /// Window handle, for diagnostics.

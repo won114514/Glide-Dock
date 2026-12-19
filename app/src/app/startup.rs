@@ -1,25 +1,34 @@
-//! Bounded logon checks. Idle docks need no permanent composition poll.
+//! Bounded logon and post-shell stabilization checks. Idle docks need no
+//! permanent composition poll.
 use std::time::{Duration, Instant};
 
 use dock_core::models::AutoHideMode;
+use dock_platform_windows::StackPlacementResult;
 use windows::Win32::UI::WindowsAndMessaging::SetTimer;
 
 use super::{DockApp, TIMER_STARTUP};
 
-const SAMPLE_MS: u32 = 150;
-const SMART_STABLE_SAMPLES: u8 = 3;
-const SMART_SETTLE_TIMEOUT: Duration = Duration::from_millis(1_500);
-const STARTUP_WINDOW: Duration = Duration::from_secs(6);
+const SAMPLE_MS: u32 = 100;
+const SMART_STABLE_SAMPLES: u8 = 5;
+const SMART_SETTLE_TIMEOUT: Duration = Duration::from_millis(2_000);
+const STARTUP_WINDOW: Duration = Duration::from_secs(18);
+const POST_SHELL_WINDOW: Duration = Duration::from_secs(8);
+const STABLE_MONITORS_NEEDED: u8 = 4;
+const POST_SHELL_STABLE_NEEDED: u8 = 3;
 const RETRY_DELAYS_MS: [u32; 4] = [100, 300, 1_000, 3_000];
 const DIAG_LOG_COOLDOWN: Duration = Duration::from_millis(500);
 
 #[derive(Default)]
 pub(super) struct Startup {
     started: Option<Instant>,
+    monitor_deadline: Option<Duration>,
+    healthy_needed: u8,
+    healthy_streak: u8,
     pending_hide: Option<bool>,
     hide_streak: u8,
     samples: u8,
-    waiting: bool,
+    waiting_smart_hide: bool,
+    waiting_reveal_retry: bool,
     retries: usize,
     last_diag_log: Option<Instant>,
     pub(super) displayed: bool,
@@ -27,11 +36,12 @@ pub(super) struct Startup {
 
 impl Startup {
     pub(super) fn diagnosing(&self) -> bool {
-        self.started.is_some_and(|t| t.elapsed() < STARTUP_WINDOW)
+        let window = self.monitor_deadline.unwrap_or(STARTUP_WINDOW);
+        self.started.is_some_and(|t| t.elapsed() < window)
     }
 
     pub(super) fn waiting(&self) -> bool {
-        self.waiting
+        self.waiting_smart_hide || self.waiting_reveal_retry
     }
 
     fn stable(&mut self, hide: bool) -> bool {
@@ -46,6 +56,22 @@ impl Startup {
             || self
                 .started
                 .is_none_or(|start| start.elapsed() >= SMART_SETTLE_TIMEOUT)
+    }
+
+    fn observe_health(&mut self, healthy: bool) -> bool {
+        if healthy {
+            self.healthy_streak = self.healthy_streak.saturating_add(1);
+        } else {
+            self.healthy_streak = 0;
+        }
+        self.healthy_needed > 0 && self.healthy_streak >= self.healthy_needed
+    }
+
+    pub(super) fn begin_post_shell_monitor(&mut self) {
+        self.started = Some(Instant::now());
+        self.monitor_deadline = Some(POST_SHELL_WINDOW);
+        self.healthy_needed = POST_SHELL_STABLE_NEEDED;
+        self.healthy_streak = 0;
     }
 
     pub(super) fn allow_diag_log(&mut self) -> bool {
@@ -72,11 +98,23 @@ impl DockApp {
 
     pub(super) fn start_initial_display(&mut self, logon: bool) {
         self.startup.started = logon.then(Instant::now);
+        self.startup.monitor_deadline = logon.then_some(STARTUP_WINDOW);
+        self.startup.healthy_needed = if logon { STABLE_MONITORS_NEEDED } else { 0 };
+        self.startup.healthy_streak = 0;
         self.startup.pending_hide = None;
         self.startup.hide_streak = 0;
         self.startup.samples = 0;
-        self.startup.waiting = true;
+        self.startup.waiting_smart_hide = true;
+        self.startup.waiting_reveal_retry = false;
         self.on_startup_tick();
+    }
+
+    pub(super) fn begin_post_shell_monitor(&mut self) {
+        if self.shutdown_done || !self.persist || self.startup.waiting() {
+            return;
+        }
+        self.startup.begin_post_shell_monitor();
+        self.schedule_startup(1_000);
     }
 
     pub(super) fn on_startup_tick(&mut self) {
@@ -84,17 +122,26 @@ impl DockApp {
         if self.shutdown_done {
             return;
         }
-        let logon = self.startup.diagnosing();
-        if self.startup.waiting {
-            let smart = logon
-                && self.config.behavior.auto_hide
-                && self.config.behavior.auto_hide_mode == AutoHideMode::Smart;
-            let hide = smart && self.should_auto_hide();
-            if smart && !self.startup.stable(hide) && self.schedule_startup(SAMPLE_MS) {
+        let monitoring = self.startup.diagnosing();
+        if self.startup.waiting_smart_hide {
+            let auto_hide = self.config.behavior.auto_hide;
+            let always_hide =
+                auto_hide && self.config.behavior.auto_hide_mode == AutoHideMode::Always;
+            let smart = auto_hide && self.config.behavior.auto_hide_mode == AutoHideMode::Smart;
+            let hide = if always_hide {
+                true
+            } else if smart {
+                self.should_auto_hide()
+            } else {
+                false
+            };
+            if smart && monitoring && !self.startup.stable(hide) && self.schedule_startup(SAMPLE_MS)
+            {
                 return;
             }
             if smart {
                 tracing::info!(
+                    logon = monitoring,
                     initial_hide = hide,
                     samples = self.startup.samples,
                     streak = self.startup.hide_streak,
@@ -105,7 +152,7 @@ impl DockApp {
                     "startup smart auto-hide settled"
                 );
             }
-            self.startup.waiting = false;
+            self.startup.waiting_smart_hide = false;
             if hide || self.manual_hidden {
                 self.finish_hide();
             } else if !self.reveal_window() {
@@ -119,16 +166,63 @@ impl DockApp {
                     self.stop_frames();
                 }
             }
-        } else if logon {
+        } else if self.startup.waiting_reveal_retry {
+            self.startup.waiting_reveal_retry = false;
+            if self.manual_hidden || self.dock_hidden && self.startup.displayed {
+                return;
+            }
+            if !self.reveal_window() {
+                return;
+            }
+            self.sync_auto_hide_state();
+            self.sync_edge_poll_timer();
+            if self.reveal_spring.value() < 0.999 {
+                self.animate();
+            } else if !self.frames.active() {
+                self.stop_frames();
+            }
+        } else if monitoring {
             if self.window_visible && self.presenter.recover_on_paint() {
                 self.animate();
             }
+            let glass_wanted = self
+                .config
+                .appearance
+                .background_style
+                .uses_native_backdrop();
+            let glass_before = self.native_glass;
             self.check_glass_health(false);
             self.refresh_display_mode_state(false);
+            let glass_healthy = !self.window_visible
+                || !glass_wanted
+                || self.glass_failed
+                || (self.native_glass
+                    && glass_before
+                    && self.glass.as_ref().is_some_and(|g| {
+                        g.is_valid()
+                            && dock_platform_windows::is_glass_immediately_below(
+                                self.hwnd,
+                                g.hwnd(),
+                            )
+                    }));
+            if self.startup.observe_health(glass_healthy) {
+                self.startup.started = None;
+                self.startup.monitor_deadline = None;
+                tracing::info!(
+                    visible = self.window_visible,
+                    hidden = self.dock_hidden,
+                    gpu = self.presenter.gpu_active(),
+                    glass = self.native_glass,
+                    healthy_streak = self.startup.healthy_streak,
+                    "startup stabilization finished early"
+                );
+                return;
+            }
         }
-        if logon {
+        if self.startup.diagnosing() {
             self.schedule_startup(1_000);
         } else if self.startup.started.take().is_some() {
+            self.startup.monitor_deadline = None;
             tracing::info!(
                 visible = self.window_visible,
                 hidden = self.dock_hidden,
@@ -141,15 +235,19 @@ impl DockApp {
 
     /// The HWNDs remain hidden while we submit and install their input bounds.
     pub(super) fn reveal_window(&mut self) -> bool {
-        self.startup.waiting = false;
+        self.startup.waiting_smart_hide = false;
+        self.startup.waiting_reveal_retry = false;
         self.dock_hidden = false;
         self.ensure_native_glass();
         self.apply_window_slide_position();
-        let ready = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.stage_frame()))
-            .unwrap_or_else(|_| {
-                tracing::error!("panic preparing Dock frame");
-                false
-            });
+        let ready = self.geometry.window.width >= 1.0
+            && self.geometry.window.height >= 1.0
+            && std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.stage_frame()))
+                .unwrap_or_else(|_| {
+                    tracing::error!("panic preparing Dock frame");
+                    false
+                })
+            && self.input_region.is_some();
         if !ready {
             self.dock_hidden = true;
             if let Some(glass) = &self.glass {
@@ -160,14 +258,14 @@ impl DockApp {
             self.stop_frames();
             if let Some(&delay) = RETRY_DELAYS_MS.get(self.startup.retries) {
                 self.startup.retries += 1;
-                self.startup.waiting = self.schedule_startup(delay);
+                self.startup.waiting_reveal_retry = self.schedule_startup(delay);
                 tracing::warn!(
                     retry = self.startup.retries,
                     delay_ms = delay,
                     "first frame not ready; keeping Dock hidden for retry"
                 );
             }
-            if !self.startup.waiting {
+            if !self.startup.waiting_reveal_retry {
                 tracing::error!("Dock reveal deferred until the next user or shell event");
             }
             return false;
@@ -176,12 +274,16 @@ impl DockApp {
         self.startup.retries = 0;
         self.window_visible = true;
         self.dock_dirty = false;
-        self.apply_dock_stack(true, true);
+        let stack = self.apply_dock_stack(true, true);
+        if stack == StackPlacementResult::GlassOrderFailed {
+            self.degrade_glass_to_fallback("reveal_z_order_failed");
+        }
         if self.startup.allow_diag_log() {
             tracing::info!(
                 hidden = false,
                 gpu = self.presenter.gpu_active(),
                 glass = self.native_glass,
+                ?stack,
                 "Dock visibility changed"
             );
         }
@@ -194,9 +296,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn startup_waits_for_three_matching_overlap_samples_but_is_bounded() {
+    fn startup_waits_for_five_matching_overlap_samples_but_is_bounded() {
         let mut state = Startup {
             started: Some(Instant::now()),
+            monitor_deadline: Some(STARTUP_WINDOW),
             ..Startup::default()
         };
         // Oscillating overlap during logon must not settle early.
@@ -204,9 +307,11 @@ mod tests {
         assert!(!state.stable(false));
         assert!(!state.stable(true));
         assert!(!state.stable(true));
+        assert!(!state.stable(true));
+        assert!(!state.stable(true));
         assert!(state.stable(true));
-        assert_eq!(state.samples, 5);
-        assert_eq!(state.hide_streak, 3);
+        assert_eq!(state.samples, 7);
+        assert_eq!(state.hide_streak, 5);
 
         // Once the settle timeout expires, even a brand-new reading settles immediately.
         state.started = Some(Instant::now() - SMART_SETTLE_TIMEOUT);
@@ -218,9 +323,28 @@ mod tests {
     }
 
     #[test]
+    fn startup_health_monitor_exits_early_only_after_consecutive_healthy_ticks() {
+        let mut state = Startup {
+            started: Some(Instant::now()),
+            monitor_deadline: Some(STARTUP_WINDOW),
+            healthy_needed: STABLE_MONITORS_NEEDED,
+            ..Startup::default()
+        };
+        assert!(!state.observe_health(true));
+        assert!(!state.observe_health(true));
+        assert!(!state.observe_health(false));
+        assert_eq!(state.healthy_streak, 0);
+        assert!(!state.observe_health(true));
+        assert!(!state.observe_health(true));
+        assert!(!state.observe_health(true));
+        assert!(state.observe_health(true));
+    }
+
+    #[test]
     fn startup_diagnostic_logging_is_rate_limited() {
         let mut state = Startup {
             started: Some(Instant::now()),
+            monitor_deadline: Some(STARTUP_WINDOW),
             ..Startup::default()
         };
         assert!(state.allow_diag_log());

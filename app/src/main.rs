@@ -439,7 +439,7 @@ fn message_loop(window: &DockWindowState) {
     let mut message = MSG::default();
     let app = &window.app;
     loop {
-        window.apply_display_change();
+        window.drain_deferred_events();
         // No DockApp borrow may span a call that dispatches window messages.
         let wait_handle = app.borrow().frame_wait_handle();
         if let Some(timer) = wait_handle {

@@ -176,7 +176,7 @@ impl DockApp {
         }
     }
 
-    fn restore_tray_after_taskbar(&mut self) {
+    pub(super) fn restore_tray_after_taskbar(&mut self) {
         self.reset_tray_retry();
         let Some(tray) = self.tray.as_mut() else {
             return;

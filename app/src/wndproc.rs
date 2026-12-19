@@ -3,40 +3,98 @@
 use std::cell::{Cell, RefCell};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
+use dock_platform_windows::{WM_APP_GLASS_Z_DRIFT, wide};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DefWindowProcW, GWLP_USERDATA, GetWindowLongPtrW, PostMessageW, SPI_SETWORKAREA,
-    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_NULL, WM_SETTINGCHANGE,
+    DefWindowProcW, GWLP_USERDATA, GetWindowLongPtrW, PostMessageW, RegisterWindowMessageW,
+    SPI_SETWORKAREA, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_NULL, WM_PAINT, WM_SETTINGCHANGE,
+    WM_WINDOWPOSCHANGED,
 };
+use windows::core::PCWSTR;
 
 use crate::app::DockApp;
+
+const WM_DWMCOMPOSITIONCHANGED: u32 = 0x031E;
+const WM_POWERBROADCAST: u32 = 0x0218;
+const PBT_APMRESUMESUSPEND: usize = 0x0007;
+const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
 
 pub(crate) struct DockWindowState {
     pub(crate) app: RefCell<DockApp>,
     hwnd: HWND,
+    taskbar_created_msg: u32,
     display_changed: Cell<bool>,
+    dwm_changed: Cell<bool>,
+    taskbar_created: Cell<bool>,
+    z_drift_pending: Cell<bool>,
+    paint_recovery_pending: Cell<bool>,
+    setting_changed: Cell<bool>,
+    power_resumed: Cell<bool>,
 }
 
 impl DockWindowState {
     pub(crate) fn new(hwnd: HWND, app: DockApp) -> Self {
+        let name = wide("TaskbarCreated");
+        let taskbar_created_msg =
+            unsafe { RegisterWindowMessageW(PCWSTR::from_raw(name.as_ptr())) };
         Self {
             app: RefCell::new(app),
             hwnd,
+            taskbar_created_msg,
             display_changed: Cell::new(false),
+            dwm_changed: Cell::new(false),
+            taskbar_created: Cell::new(false),
+            z_drift_pending: Cell::new(false),
+            paint_recovery_pending: Cell::new(false),
+            setting_changed: Cell::new(false),
+            power_resumed: Cell::new(false),
         }
     }
 
-    fn queue_display_change(&self) {
-        if !self.display_changed.replace(true) {
+    fn wake(&self) {
+        let _ = unsafe { PostMessageW(Some(self.hwnd), WM_NULL, WPARAM(0), LPARAM(0)) };
+    }
+
+    fn queue_flag(&self, flag: &Cell<bool>) {
+        if !flag.replace(true) {
             // Sent messages can arrive while GetMessage is waiting for a
             // queued message. Post a wake so the outer loop runs again.
-            let _ = unsafe { PostMessageW(Some(self.hwnd), WM_NULL, WPARAM(0), LPARAM(0)) };
+            self.wake();
         }
     }
 
-    pub(crate) fn apply_display_change(&self) {
-        if self.display_changed.take() {
-            self.app.borrow_mut().on_display_changed();
+    pub(crate) fn drain_deferred_events(&self) {
+        let display = self.display_changed.take();
+        let dwm = self.dwm_changed.take();
+        let taskbar = self.taskbar_created.take();
+        let z_drift = self.z_drift_pending.take();
+        let paint_recovery = self.paint_recovery_pending.take();
+        let setting = self.setting_changed.take();
+        let resumed = self.power_resumed.take();
+        if !(display || dwm || taskbar || z_drift || paint_recovery || setting || resumed) {
+            return;
+        }
+        let mut app = self.app.borrow_mut();
+        if taskbar {
+            app.on_taskbar_created();
+        }
+        if dwm {
+            app.on_dwm_changed();
+        }
+        if resumed {
+            app.on_power_resumed();
+        }
+        if display {
+            app.on_display_changed();
+        }
+        if setting {
+            app.on_setting_changed();
+        }
+        if paint_recovery {
+            app.on_deferred_paint_recovery();
+        }
+        if z_drift {
+            app.on_deferred_z_drift();
         }
     }
 }
@@ -54,18 +112,47 @@ pub unsafe extern "system" fn dock_wndproc(
     }
 
     let window = unsafe { &*pointer };
-    if hwnd == window.hwnd
-        && (matches!(msg, WM_DPICHANGED | WM_DISPLAYCHANGE)
-            || (msg == WM_SETTINGCHANGE && wparam.0 == SPI_SETWORKAREA.0 as usize))
-    {
-        // A resize or presentation can synchronously reenter this procedure.
-        // Record display changes outside the app borrow, then resample the
-        // monitor once the outer handler has returned.
-        window.queue_display_change();
-        return LRESULT(0);
+    if hwnd == window.hwnd {
+        // Record shell, display, composition and power events outside the app
+        // borrow so synchronous Win32 broadcasts during SetWindowPos/DwmFlush
+        // or Shell_NotifyIconW are never dropped.
+        if matches!(msg, WM_DPICHANGED | WM_DISPLAYCHANGE)
+            || (msg == WM_SETTINGCHANGE && wparam.0 == SPI_SETWORKAREA.0 as usize)
+        {
+            window.queue_flag(&window.display_changed);
+            return LRESULT(0);
+        }
+        if msg == WM_DWMCOMPOSITIONCHANGED {
+            window.queue_flag(&window.dwm_changed);
+            return LRESULT(0);
+        }
+        if window.taskbar_created_msg != 0 && msg == window.taskbar_created_msg {
+            window.queue_flag(&window.taskbar_created);
+            return LRESULT(0);
+        }
+        if msg == WM_POWERBROADCAST
+            && matches!(wparam.0, PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND)
+        {
+            window.queue_flag(&window.power_resumed);
+            return LRESULT(1);
+        }
     }
 
     let Ok(mut app) = window.app.try_borrow_mut() else {
+        if hwnd == window.hwnd {
+            match msg {
+                WM_WINDOWPOSCHANGED | WM_APP_GLASS_Z_DRIFT => {
+                    window.queue_flag(&window.z_drift_pending);
+                }
+                WM_PAINT => {
+                    window.queue_flag(&window.paint_recovery_pending);
+                }
+                WM_SETTINGCHANGE => {
+                    window.queue_flag(&window.setting_changed);
+                }
+                _ => {}
+            }
+        }
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
     };
     let outcome = catch_unwind(AssertUnwindSafe(|| {

@@ -48,12 +48,16 @@ pub const GUARD_STOP_EVENT: &str = r"Local\Glide-Dock.Guard.Stop";
 /// Named Win32 mutex acquired exclusively while Setup or Uninstall is mutating an install tree.
 pub const SETUP_OPERATION_MUTEX: &str = r"Local\Glide-Dock.Setup.Operation";
 
+const DESKTOP_STABLE_SAMPLES: u8 = 6;
+
 #[derive(Clone, Copy, PartialEq)]
 struct DesktopSample {
     desktop: HWND,
     tray: HWND,
+    screen: WorkArea,
     work: WorkArea,
     dpi: u32,
+    dpi_y: u32,
 }
 
 /// Structured summary returned by [`wait_for_desktop_report`].
@@ -90,6 +94,9 @@ fn probe_desktop_sample() -> std::result::Result<DesktopSample, &'static str> {
     else {
         return Err("taskbar");
     };
+    if !unsafe { IsWindowVisible(tray) }.as_bool() {
+        return Err("taskbar_hidden");
+    }
     if !unsafe { DwmIsCompositionEnabled() }
         .ok()
         .is_some_and(|enabled| enabled.as_bool())
@@ -106,12 +113,18 @@ fn probe_desktop_sample() -> std::result::Result<DesktopSample, &'static str> {
     if unsafe { GetMonitorInfoW(monitor, &mut info) }.ok().is_err() {
         return Err("monitor_info");
     }
-    let RECT {
-        left,
-        top,
-        right,
-        bottom,
-    } = info.rcWork;
+    let screen = WorkArea {
+        left: info.rcMonitor.left,
+        top: info.rcMonitor.top,
+        right: info.rcMonitor.right,
+        bottom: info.rcMonitor.bottom,
+    };
+    let work = WorkArea {
+        left: info.rcWork.left,
+        top: info.rcWork.top,
+        right: info.rcWork.right,
+        bottom: info.rcWork.bottom,
+    };
     let mut dpi = 0;
     let mut dpi_y = 0;
     if unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut dpi_y) }.is_err()
@@ -120,19 +133,25 @@ fn probe_desktop_sample() -> std::result::Result<DesktopSample, &'static str> {
     {
         return Err("dpi");
     }
-    if left >= right || top >= bottom {
+    if work.left >= work.right || work.top >= work.bottom {
         return Err("empty_work_area");
+    }
+    if screen.left >= screen.right
+        || screen.top >= screen.bottom
+        || work.left < screen.left
+        || work.top < screen.top
+        || work.right > screen.right
+        || work.bottom > screen.bottom
+    {
+        return Err("invalid_monitor_rect");
     }
     Ok(DesktopSample {
         desktop,
         tray,
-        work: WorkArea {
-            left,
-            top,
-            right,
-            bottom,
-        },
+        screen,
+        work,
         dpi,
+        dpi_y,
     })
 }
 
@@ -167,7 +186,7 @@ impl DesktopStability {
             }
         };
         self.previous = sample;
-        self.consecutive >= 3
+        self.consecutive >= DESKTOP_STABLE_SAMPLES
     }
 }
 
@@ -795,6 +814,7 @@ fn normal_app_window_bounds(hwnd: HWND, excluded: &[HWND]) -> Option<WorkArea> {
         || unsafe { IsIconic(hwnd) }.as_bool()
         || is_window_cloaked(hwnd)
         || is_desktop_or_taskbar_window(hwnd)
+        || crate::window::is_shell_surface(hwnd)
     {
         return None;
     }
@@ -1089,6 +1109,13 @@ mod tests {
             desktop: HWND(1 as _),
             tray: HWND(2 as _),
             dpi: 96,
+            dpi_y: 96,
+            screen: WorkArea {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1080,
+            },
             work: WorkArea {
                 left: 0,
                 top: 0,
@@ -1105,9 +1132,12 @@ mod tests {
         sample.work.bottom -= 20;
         assert!(!stable.observe(Some(sample)));
         sample.dpi = 120;
-        assert!(!stable.observe(Some(sample)));
-        assert!(!stable.observe(Some(sample)));
+        sample.dpi_y = 120;
+        for _ in 1..DESKTOP_STABLE_SAMPLES {
+            assert!(!stable.observe(Some(sample)));
+        }
         assert!(stable.observe(Some(sample)));
+        assert!(stable.resets >= 4);
         sample.desktop = HWND(4 as _);
         assert!(!stable.observe(Some(sample)));
     }

@@ -304,14 +304,11 @@ impl RestartPolicy {
     }
 }
 
-fn spawn_dock(config: Option<&Path>, autostart: bool) -> std::io::Result<std::process::Child> {
+fn spawn_dock(config: Option<&Path>, _autostart: bool) -> std::io::Result<std::process::Child> {
     let executable = std::env::current_exe()?;
     let mut command = Command::new(executable);
     if let Some(config) = config {
         command.arg("--config").arg(config);
-    }
-    if autostart {
-        command.arg("--autostart");
     }
     command
         .env(GUARD_ENV, "1")

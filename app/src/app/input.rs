@@ -10,11 +10,12 @@ use dock_core::models::{AutoHideMode, DockLayer, ItemKind, is_recycle_bin_target
 use dock_core::settings_ipc::{COPYDATA_UI_MAGIC, MAX_COPYDATA_BYTES};
 use dock_core::state::{DragSession, MenuTarget};
 use dock_platform_windows::{
-    DockZPlacement, DropPayload, GlassBackdrop, WM_APP_DISPLAY_STATE, WM_APP_FOREGROUND_CHANGED,
-    WM_APP_GLASS_Z_DRIFT, WM_APP_LAUNCH_RESULT, WM_APP_RECYCLE_RESULT, WM_APP_STORE_APPS,
-    WM_APP_SYSTEM_ITEMS, WM_APP_WINDOW_EVENT, WM_ICON_READY, WM_PATHS_RESOLVED, WorkArea,
-    animations_enabled, capture_mouse, copydata_payload, cursor_position, focus_dock_window,
-    foreground_window, has_window_overlapping_rect, is_desktop_or_taskbar_window, is_dock_occluded,
+    DockZPlacement, DropPayload, GlassBackdrop, StackPlacementResult, WM_APP_DISPLAY_STATE,
+    WM_APP_FOREGROUND_CHANGED, WM_APP_GLASS_Z_DRIFT, WM_APP_LAUNCH_RESULT, WM_APP_RECYCLE_RESULT,
+    WM_APP_STORE_APPS, WM_APP_SYSTEM_ITEMS, WM_APP_WINDOW_EVENT, WM_ICON_READY, WM_PATHS_RESOLVED,
+    WorkArea, animations_enabled, capture_mouse, clear_glass_z_drift_pending, copydata_payload,
+    cursor_position, focus_dock_window, foreground_window, has_window_overlapping_rect,
+    is_desktop_or_taskbar_window, is_dock_occluded, is_glass_above_dock,
     is_glass_immediately_below, parse_drop, place_dock_stack, release_mouse,
     restore_foreground_window, screen_to_client,
 };
@@ -199,11 +200,7 @@ impl DockApp {
                 }
             }
             WM_SETTINGCHANGE => {
-                self.system_animations = animations_enabled();
-                self.apply_motion_config();
-                self.on_theme_changed();
-                self.settings.sync_system_theme();
-                self.animate();
+                self.on_setting_changed();
                 LRESULT(0)
             }
             WM_ERASEBKGND => LRESULT(1),
@@ -285,12 +282,13 @@ impl DockApp {
                 unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
             }
             WM_APP_GLASS_Z_DRIFT => {
+                clear_glass_z_drift_pending();
                 self.glass_z_sync_queued = false;
                 self.repair_glass_z_order();
                 LRESULT(0)
             }
             WM_DWMCOMPOSITIONCHANGED => {
-                self.on_shell_changed();
+                self.on_dwm_changed();
                 LRESULT(0)
             }
             WM_QUERYENDSESSION => {
@@ -349,8 +347,8 @@ impl DockApp {
         self.apply_dock_stack(force_z, false);
     }
 
-    pub(super) fn apply_dock_stack(&mut self, force_z: bool, show: bool) {
-        self.apply_dock_stack_excluding(force_z, show, None);
+    pub(super) fn apply_dock_stack(&mut self, force_z: bool, show: bool) -> StackPlacementResult {
+        self.apply_dock_stack_excluding(force_z, show, None)
     }
 
     pub(super) fn apply_dock_stack_excluding(
@@ -358,9 +356,9 @@ impl DockApp {
         force_z: bool,
         show: bool,
         extra_excluded: Option<HWND>,
-    ) {
+    ) -> StackPlacementResult {
         if !self.window_visible {
-            return;
+            return StackPlacementResult::Verified;
         }
         let placement = self.desired_placement();
         let glass = self
@@ -373,8 +371,9 @@ impl DockApp {
         if let Some(hwnd) = extra_excluded {
             excluded.push(hwnd);
         }
-        place_dock_stack(self.hwnd, glass, menu, placement, force_z, show, &excluded);
+        let result = place_dock_stack(self.hwnd, glass, menu, placement, force_z, show, &excluded);
         self.layer_placement = placement;
+        result
     }
 
     fn queue_glass_z_sync(&mut self) {
@@ -390,11 +389,10 @@ impl DockApp {
         if !self.window_visible || !self.native_glass {
             return;
         }
-        if self
-            .glass
-            .as_ref()
-            .is_none_or(|g| is_glass_immediately_below(self.hwnd, g.hwnd()))
-        {
+        let Some(glass_hwnd) = self.glass.as_ref().map(GlassBackdrop::hwnd) else {
+            return;
+        };
+        if is_glass_immediately_below(self.hwnd, glass_hwnd) {
             self.glass_z_repair_streak = 0;
             return;
         }
@@ -409,16 +407,69 @@ impl DockApp {
         }
         self.last_glass_z_repair = Some(now);
         if self.glass_z_repair_streak > GLASS_Z_REPAIR_BURST_LIMIT {
-            if self.glass_z_repair_streak == GLASS_Z_REPAIR_BURST_LIMIT + 1 {
-                tracing::warn!("glass Z-order repair burst limit reached");
-                self.on_display_state_event();
-            }
+            self.degrade_glass_to_fallback("z_order_repair_burst_limit");
             return;
         }
         if self.glass_z_repair_streak == 1 {
-            tracing::info!("repairing glass Z-order");
+            tracing::info!(
+                above = is_glass_above_dock(self.hwnd, glass_hwnd),
+                "repairing glass Z-order"
+            );
         }
-        self.apply_dock_stack(false, false);
+        let placed = self.apply_dock_stack(false, false);
+        if placed == StackPlacementResult::GlassOrderFailed
+            || is_glass_above_dock(self.hwnd, glass_hwnd)
+        {
+            self.degrade_glass_to_fallback("z_order_repair_failed");
+        }
+    }
+
+    pub(crate) fn on_setting_changed(&mut self) {
+        self.system_animations = animations_enabled();
+        self.apply_motion_config();
+        self.on_theme_changed();
+        self.settings.sync_system_theme();
+        self.animate();
+    }
+
+    pub(crate) fn on_dwm_changed(&mut self) {
+        // Avoid tearing down a healthy composition tree on benign DWM notifications.
+        let healthy = self
+            .glass
+            .as_ref()
+            .is_none_or(GlassBackdrop::is_composition_healthy);
+        if !healthy {
+            self.shell_changed = true;
+        }
+        self.shell_z_pending = true;
+        self.begin_post_shell_monitor();
+        self.on_display_state_event();
+    }
+
+    pub(crate) fn on_taskbar_created(&mut self) {
+        self.restore_tray_after_taskbar();
+        self.begin_post_shell_monitor();
+    }
+
+    pub(crate) fn on_power_resumed(&mut self) {
+        tracing::info!("system resumed from sleep; validating GPU, glass, and Z-order");
+        self.shell_changed = true;
+        self.monitor_changed = true;
+        self.shell_z_pending = true;
+        self.begin_post_shell_monitor();
+        self.flush_display_events();
+    }
+
+    pub(crate) fn on_deferred_paint_recovery(&mut self) {
+        if self.window_visible && self.presenter.recover_on_paint() {
+            self.animate();
+        }
+    }
+
+    pub(crate) fn on_deferred_z_drift(&mut self) {
+        clear_glass_z_drift_pending();
+        self.glass_z_sync_queued = false;
+        self.repair_glass_z_order();
     }
 
     pub(super) fn on_shell_changed(&mut self) {
@@ -435,6 +486,9 @@ impl DockApp {
         let shell = std::mem::take(&mut self.shell_changed);
         let monitor = std::mem::take(&mut self.monitor_changed);
         let force = std::mem::take(&mut self.shell_z_pending);
+        if (monitor || shell) && self.window_visible && self.presenter.recover_on_paint() {
+            self.animate();
+        }
         if monitor || shell {
             self.device_profile.take();
             self.update_monitor();
@@ -497,16 +551,19 @@ impl DockApp {
         // Only force an anchor scan on shell changes, band changes or a
         // throttled topmost check. Ordinary calls still repair a split pair.
         let now = Instant::now();
+        let cooldown_ready = self
+            .last_stack_check
+            .is_none_or(|last| now.duration_since(last) >= GLASS_Z_REPAIR_WINDOW);
         let force_z = next_placement != prev_placement
-            || (force_shell_z && next_placement != DockZPlacement::Normal)
-            || (next_placement == DockZPlacement::Topmost
-                && self
-                    .last_stack_check
-                    .is_none_or(|last| now.duration_since(last) >= GLASS_Z_REPAIR_WINDOW));
+            || (force_shell_z && next_placement != DockZPlacement::Normal && cooldown_ready)
+            || (next_placement == DockZPlacement::Topmost && cooldown_ready);
         if force_z {
             self.last_stack_check = Some(now);
         }
-        self.apply_dock_layer_with_force(force_z);
+        let stack = self.apply_dock_stack(force_z, false);
+        if stack == StackPlacementResult::GlassOrderFailed && self.native_glass {
+            self.degrade_glass_to_fallback("display_mode_z_order_failed");
+        }
         self.sync_edge_poll_timer();
     }
 
@@ -940,6 +997,7 @@ impl DockApp {
         if entering {
             self.begin_hover();
             self.sync_auto_hide_state();
+            self.apply_dock_layer();
         }
 
         if let Some(mut drag) = self.state.drag.take() {
@@ -985,7 +1043,6 @@ impl DockApp {
             self.animate();
         }
         self.motion.set_pointer(self.now(), Some(point), hovered);
-        self.apply_dock_layer();
         self.animate();
     }
 

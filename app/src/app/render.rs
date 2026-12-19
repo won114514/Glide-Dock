@@ -8,10 +8,11 @@ use dock_core::layout::{DockGeometry, FrameLayout, Metrics};
 use dock_core::models::{DockItem, ItemKind, LaunchType};
 use dock_core::theme::ResolvedTheme;
 use dock_platform_windows::{
-    DockZPlacement, GlassBackdrop, GlassSpec, MonitorMetrics, cursor_position, foreground_window,
-    is_remote_path, metrics_for_window, move_dock_and_glass, paths_match, place_dock,
-    release_mouse, restore_foreground_window, set_bounds, set_window_input_region,
-    set_window_visible, trim_working_set, visible_window_paths,
+    DockZPlacement, GlassBackdrop, GlassSpec, MonitorMetrics, StackPlacementResult,
+    cursor_position, foreground_window, hide_dock_and_glass, inspect_dock_stack, is_remote_path,
+    metrics_for_window, move_dock_and_glass, paths_match, place_dock, release_mouse,
+    restore_foreground_window, set_bounds, set_window_input_region, trim_working_set,
+    visible_window_paths,
 };
 use dock_render::{DockFrame, DockScene, DragVisual};
 use windows::Win32::Foundation::{HANDLE, RECT};
@@ -248,6 +249,31 @@ impl DockApp {
         }
     }
 
+    /// Immediately hides and discards a misbehaving glass backdrop, repainting
+    /// the translucent fallback and scheduling a bounded recovery attempt.
+    pub(super) fn degrade_glass_to_fallback(&mut self, reason: &'static str) {
+        let snapshot = inspect_dock_stack(self.hwnd, self.glass.as_ref().map(GlassBackdrop::hwnd));
+        tracing::warn!(
+            reason,
+            ?snapshot,
+            retry = self.glass_retry_index,
+            "degrading native glass to painted fallback backdrop"
+        );
+        if let Some(glass) = self.glass.take() {
+            glass.set_visible(false);
+        }
+        self.native_glass = false;
+        self.glass_z_sync_queued = false;
+        self.glass_z_repair_streak = 0;
+        if self.window_visible {
+            if !self.stage_frame() {
+                self.animate_background();
+            }
+            self.apply_dock_stack(false, false);
+        }
+        self.schedule_glass_retry();
+    }
+
     pub(super) fn rebuild_glass(&mut self, invalidate: bool) {
         let spec = self.glass_spec();
         let old = if invalidate || self.glass.as_ref().is_some_and(|g| !g.is_valid()) {
@@ -261,30 +287,52 @@ impl DockApp {
         }
         self.native_glass = self.glass.is_some();
         if self.native_glass {
-            self.reset_glass_retry();
             self.update_native_glass();
-        } else {
-            self.schedule_glass_retry();
+            if let Some(glass) = &self.glass {
+                glass.flush();
+            }
         }
+        let mut stack_ok = true;
         if self.window_visible && (self.native_glass || old.is_some()) {
             if self.stage_frame() {
-                self.apply_dock_stack_excluding(
+                let placed = self.apply_dock_stack_excluding(
                     true,
                     self.native_glass,
                     old.as_ref().map(GlassBackdrop::hwnd),
                 );
+                if self.native_glass && placed == StackPlacementResult::GlassOrderFailed {
+                    stack_ok = false;
+                }
             } else {
+                // Keep the previous valid backdrop attached when the new frame
+                // cannot be staged; otherwise fall back to painted translucency.
                 self.glass = old;
                 self.native_glass = self.glass.as_ref().is_some_and(GlassBackdrop::is_valid);
                 if !self.native_glass {
                     self.schedule_glass_retry();
+                } else {
+                    self.animate_background();
                 }
-                self.animate_background();
+                tracing::warn!(
+                    invalidate,
+                    native = self.native_glass,
+                    retry = self.glass_retry_index,
+                    "glass backdrop staging failed"
+                );
+                return;
             }
+        }
+        if self.native_glass && stack_ok {
+            self.reset_glass_retry();
+        } else if !stack_ok {
+            self.degrade_glass_to_fallback("rebuild_z_order_failed");
+        } else {
+            self.schedule_glass_retry();
         }
         tracing::info!(
             invalidate,
             native = self.native_glass,
+            stack_ok,
             retry = self.glass_retry_index,
             "glass backdrop prepared"
         );
@@ -364,11 +412,16 @@ impl DockApp {
             .background_style
             .uses_native_backdrop()
         {
+            self.native_glass = false;
+            self.glass_failed = false;
+            // Paint the replacement translucent backdrop before hiding and
+            // dropping the native glass HWND so the transition has no blank frame.
+            if self.window_visible {
+                let _ = self.stage_frame();
+            }
             if let Some(glass) = self.glass.take() {
                 glass.set_visible(false);
             }
-            self.native_glass = false;
-            self.glass_failed = false;
             return;
         }
         self.glass_failed = false;
@@ -836,12 +889,9 @@ impl DockApp {
         self.state.pressed = None;
         self.state.keyboard_focused = false;
         self.state.keyboard_selected = None;
-        if let Some(glass) = &self.glass {
-            glass.set_visible(false);
-        }
         self.reset_glass_retry();
         self.native_glass = false;
-        set_window_visible(self.hwnd, false);
+        hide_dock_and_glass(self.hwnd, self.glass.as_ref().map(GlassBackdrop::hwnd));
         self.dock_dirty = false;
         self.layer_placement = DockZPlacement::Desktop;
         self.click_prev_foreground = None;

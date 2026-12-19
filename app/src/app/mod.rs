@@ -71,7 +71,7 @@ const RECYCLE_POLL_MS: u32 = 5_000;
 const CACHE_TRIM_DELAY_MS: u32 = 5_000;
 const IDLE_TRIM_DELAY_MS: u32 = 15_000;
 const EDGE_POLL_MS: u32 = 100;
-const DISPLAY_SYNC_DEBOUNCE_MS: u32 = 100;
+const DISPLAY_SYNC_DEBOUNCE_MS: u32 = 180;
 const EDGE_DWELL_SECS: f32 = 0.10;
 const EDGE_WAKE_GRACE_SECS: f32 = 0.45;
 const EDGE_REWAKE_COOLDOWN_SECS: f32 = 0.28;
@@ -429,21 +429,21 @@ impl DockApp {
         );
     }
 
-    /// At logon the tray is available while a smart-hide decision settles.
+    /// Installs the tray before revealing the Dock so shell events during startup
+    /// are never missed while the initial reveal and smart-hide decision settle.
     pub fn present_and_show_initial(&mut self, logon: bool) {
         if self.window_visible || !self.persist {
             return;
         }
         self.sync_window_activatable();
         self.sync_recycle_poll_timer();
-        self.start_initial_display(logon);
-
         let tray = TrayIcon::install(self.hwnd);
         let installed = tray.is_installed();
         self.tray = Some(tray);
         if !installed {
             self.schedule_tray_retry();
         }
+        self.start_initial_display(logon);
         self.check_startup_privilege_notice();
     }
 

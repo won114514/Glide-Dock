@@ -30,10 +30,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetCursorPos, GetForegroundWindow, GetWindow, GetWindowLongPtrW, GetWindowThreadProcessId,
     HDWP, HICON, HWND_MESSAGE, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, IsIconic, IsWindow,
     IsWindowVisible, LoadCursorW, RegisterClassW, SMTO_ABORTIFHUNG, SMTO_BLOCK, SW_HIDE,
-    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
-    SendMessageTimeoutW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    WINDOW_EX_STYLE, WINDOW_STYLE, WM_COPYDATA, WNDCLASS_STYLES, WNDCLASSW, WNDPROC, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    SW_SHOWNOACTIVATE, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SWP_SHOWWINDOW, SendMessageTimeoutW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_COPYDATA, WNDCLASS_STYLES, WNDCLASSW, WNDPROC,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{BOOL, PCWSTR};
 
@@ -289,8 +289,34 @@ pub fn inspect_dock_stack(dock: HWND, glass: Option<HWND>) -> StackSnapshot {
     }
 }
 
-/// Returns `true` when `glass` is in the same topmost band as `dock`, stays
-/// visible whenever `dock` is visible, and sits immediately behind `dock`.
+/// Outcome of placing the Dock/Glass/Menu window stack.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StackPlacementResult {
+    /// Window band, visibility, and Dock-above-Glass ordering were verified.
+    Verified,
+    /// Glass could not be kept strictly behind the Dock; it was hidden so the
+    /// caller can degrade cleanly to the painted fallback backdrop.
+    GlassOrderFailed,
+}
+
+struct GlassZSuppressGuard;
+
+impl GlassZSuppressGuard {
+    fn enter() -> Self {
+        crate::glass::set_z_drift_suppressed(true);
+        Self
+    }
+}
+
+impl Drop for GlassZSuppressGuard {
+    fn drop(&mut self) {
+        crate::glass::set_z_drift_suppressed(false);
+    }
+}
+
+/// Returns `true` when `glass` is in the same topmost band as `dock`, matches
+/// `dock` visibility (never visible while `dock` is hidden), and sits
+/// immediately behind `dock`.
 #[must_use]
 pub fn is_glass_immediately_below(dock: HWND, glass: HWND) -> bool {
     if dock == glass || !is_window(dock) || !is_window(glass) {
@@ -299,18 +325,74 @@ pub fn is_glass_immediately_below(dock: HWND, glass: HWND) -> bool {
     if is_topmost(dock) != is_topmost(glass) {
         return false;
     }
-    if unsafe { IsWindowVisible(dock) }.as_bool() && !unsafe { IsWindowVisible(glass) }.as_bool() {
+    let dock_visible = unsafe { IsWindowVisible(dock) }.as_bool();
+    let glass_visible = unsafe { IsWindowVisible(glass) }.as_bool();
+    if dock_visible != glass_visible {
         return false;
     }
     unsafe { GetWindow(dock, GW_HWNDNEXT) }.ok() == Some(glass)
+}
+
+fn is_window_below_skipping_invisible(upper: HWND, lower: HWND) -> bool {
+    if upper == lower || !is_window(upper) || !is_window(lower) {
+        return false;
+    }
+    let mut current = unsafe { GetWindow(upper, GW_HWNDNEXT) }.ok();
+    for _ in 0..64 {
+        let Some(hwnd) = current else {
+            break;
+        };
+        if hwnd == lower {
+            return true;
+        }
+        if unsafe { IsWindowVisible(hwnd) }.as_bool() {
+            return false;
+        }
+        current = unsafe { GetWindow(hwnd, GW_HWNDNEXT) }.ok();
+    }
+    false
+}
+
+/// Atomically hides the Dock and its optional glass backdrop. Falls back to
+/// hiding `glass` first so the backdrop never lingers visible alone.
+pub fn hide_dock_and_glass(dock: HWND, glass: Option<HWND>) {
+    let _guard = GlassZSuppressGuard::enter();
+    let valid_glass = glass.filter(|&g| g != dock && is_window(g));
+    let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER | SWP_HIDEWINDOW;
+    let count = if valid_glass.is_some() { 2 } else { 1 };
+    if let Ok(mut hdwp) = unsafe { BeginDeferWindowPos(count) } {
+        let mut ok = true;
+        if let Some(g) = valid_glass {
+            match unsafe { DeferWindowPos(hdwp, g, None, 0, 0, 0, 0, flags) } {
+                Ok(updated) => hdwp = updated,
+                Err(_) => ok = false,
+            }
+        }
+        if ok
+            && let Ok(updated) = unsafe { DeferWindowPos(hdwp, dock, None, 0, 0, 0, 0, flags) }
+            && unsafe { EndDeferWindowPos(updated) }.is_ok()
+        {
+            return;
+        }
+    }
+    if let Some(g) = valid_glass {
+        unsafe {
+            let _ = ShowWindow(g, SW_HIDE);
+        }
+    }
+    if is_window(dock) {
+        unsafe {
+            let _ = ShowWindow(dock, SW_HIDE);
+        }
+    }
 }
 
 /// Atomically updates Z-order (and optional initial visibility) for the dock
 /// window, optional frosted-glass backdrop, and optional open context menu.
 ///
 /// Always keeps `glass` immediately beneath `dock` in the same Z band, never
-/// placing `glass` above `dock`, and short-circuits with zero `SetWindowPos`
-/// calls when the stack already matches the desired band and adjacency.
+/// placing `glass` above `dock`, and returns [`StackPlacementResult::GlassOrderFailed`]
+/// (with `glass` hidden) if ordering cannot be verified.
 pub fn place_dock_stack(
     dock: HWND,
     glass: Option<HWND>,
@@ -319,13 +401,14 @@ pub fn place_dock_stack(
     force_z: bool,
     show: bool,
     excluded: &[HWND],
-) {
+) -> StackPlacementResult {
+    let _guard = GlassZSuppressGuard::enter();
     let glass = glass.filter(|&g| g != dock && is_window(g));
     let menu = menu.filter(|&m| m != dock && Some(m) != glass && is_window(m));
 
     let matches = !show && stack_matches(dock, glass, menu, placement);
     if matches && !force_z {
-        return;
+        return StackPlacementResult::Verified;
     }
 
     let z_flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
@@ -335,8 +418,6 @@ pub fn place_dock_stack(
             || glass.is_some_and(|g| !is_topmost(g))
             || menu.is_some_and(|m| !is_topmost(m));
         if needs_promote {
-            // Promote bottom-to-top using HWND_TOPMOST first; passing a concrete
-            // shell HWND does not reliably promote a non-topmost window across bands.
             promote_stack_to_topmost(dock, glass, menu, z_flags);
         }
 
@@ -350,40 +431,51 @@ pub fn place_dock_stack(
         };
         let top_win = menu.unwrap_or(dock);
         if matches && !any_anchor_below(top_win, &anchors) {
-            return;
+            return StackPlacementResult::Verified;
         }
         let mut anchored = false;
         for anchor in anchors {
             if anchor == top_win || anchor == dock || Some(anchor) == glass {
                 continue;
             }
-            let placed = unsafe { SetWindowPos(top_win, Some(anchor), 0, 0, 0, 0, z_flags) }
-                .is_ok()
+            let mut batch: Vec<(HWND, HWND)> = Vec::with_capacity(3);
+            batch.push((top_win, anchor));
+            if let Some(_m) = menu {
+                batch.push((dock, top_win));
+            }
+            if let Some(g) = glass {
+                batch.push((g, dock));
+            }
+            let placed = apply_z_batch(&batch, z_flags)
                 && is_topmost(top_win)
-                && unsafe { GetWindow(anchor, GW_HWNDNEXT) }.ok() == Some(top_win);
+                && is_window_below_skipping_invisible(anchor, top_win);
             if placed {
-                if let Some(m) = menu {
-                    set_z_with_flags(dock, m, z_flags);
-                }
-                if let Some(g) = glass {
-                    set_z_with_flags(g, dock, z_flags);
-                }
                 anchored = true;
                 break;
             }
         }
-        if !anchored && (force_z || show || !is_topmost(dock)) {
+        if !anchored && !is_topmost(dock) {
             promote_stack_to_topmost(dock, glass, menu, z_flags);
-        } else if let Some(g) = glass
+        } else if !anchored
+            && let Some(g) = glass
             && unsafe { GetWindow(dock, GW_HWNDNEXT) }.ok() != Some(g)
         {
-            set_z_with_flags(g, dock, z_flags);
+            // Keep the Dock below shell surfaces rather than fighting them with
+            // another HWND_TOPMOST promotion when anchors reject cross-band pinning.
+            let _ = set_z_with_flags(g, dock, z_flags);
         }
-        if let Some(g) = glass {
-            enforce_glass_below_dock(dock, g, placement);
+        let glass_ok = glass.is_none_or(|g| enforce_glass_below_dock(dock, g, placement));
+        let vis_result =
+            finish_stack_visibility(dock, glass.filter(|_| glass_ok), menu, placement, show);
+        if !glass_ok {
+            if let Some(g) = glass {
+                unsafe {
+                    let _ = ShowWindow(g, SW_HIDE);
+                }
+            }
+            return StackPlacementResult::GlassOrderFailed;
         }
-        finish_stack_visibility(dock, glass, menu, placement, show);
-        return;
+        return vis_result;
     }
 
     if placement == DockZPlacement::Normal {
@@ -398,13 +490,20 @@ pub fn place_dock_stack(
             demote_stack_from_topmost(dock, glass, z_flags);
         }
         if let Some(m) = menu {
-            set_z_with_flags(m, HWND_TOPMOST, z_flags);
+            let _ = set_z_with_flags(m, HWND_TOPMOST, z_flags);
         }
-        if let Some(g) = glass {
-            enforce_glass_below_dock(dock, g, placement);
+        let glass_ok = glass.is_none_or(|g| enforce_glass_below_dock(dock, g, placement));
+        let vis_result =
+            finish_stack_visibility(dock, glass.filter(|_| glass_ok), menu, placement, show);
+        if !glass_ok {
+            if let Some(g) = glass {
+                unsafe {
+                    let _ = ShowWindow(g, SW_HIDE);
+                }
+            }
+            return StackPlacementResult::GlassOrderFailed;
         }
-        finish_stack_visibility(dock, glass, menu, placement, show);
-        return;
+        return vis_result;
     }
 
     // Transitioning out of HWND_TOPMOST requires HWND_NOTOPMOST before placing
@@ -420,19 +519,19 @@ pub fn place_dock_stack(
             && glass.is_none_or(|g| unsafe { GetWindow(dock, GW_HWNDNEXT) }.ok() == Some(g));
         if already_anchored {
             if let Some(m) = menu {
-                set_z_with_flags(m, HWND_TOPMOST, z_flags);
+                let _ = set_z_with_flags(m, HWND_TOPMOST, z_flags);
             }
             placed = true;
             break;
         }
-        // Move `dock` behind `candidate` first and immediately attach `glass`
-        // beneath `dock` so `glass` can never sit orphaned above `dock`.
-        if unsafe { SetWindowPos(dock, Some(candidate), 0, 0, 0, 0, z_flags) }.is_ok() {
-            if let Some(g) = glass {
-                set_z_with_flags(g, dock, z_flags);
-            }
+        let mut batch: Vec<(HWND, HWND)> = Vec::with_capacity(2);
+        batch.push((dock, candidate));
+        if let Some(g) = glass {
+            batch.push((g, dock));
+        }
+        if apply_z_batch(&batch, z_flags) {
             if let Some(m) = menu {
-                set_z_with_flags(m, HWND_TOPMOST, z_flags);
+                let _ = set_z_with_flags(m, HWND_TOPMOST, z_flags);
             }
             placed = true;
             break;
@@ -440,19 +539,34 @@ pub fn place_dock_stack(
     }
 
     if !placed {
-        set_z_with_flags(dock, HWND_NOTOPMOST, z_flags);
+        let mut batch: Vec<(HWND, HWND)> = Vec::with_capacity(2);
+        batch.push((dock, HWND_NOTOPMOST));
         if let Some(g) = glass {
-            set_z_with_flags(g, dock, z_flags);
+            batch.push((g, dock));
+        }
+        if !apply_z_batch(&batch, z_flags) {
+            let _ = set_z_with_flags(dock, HWND_NOTOPMOST, z_flags);
+            if let Some(g) = glass {
+                let _ = set_z_with_flags(g, dock, z_flags);
+            }
         }
         if let Some(m) = menu {
-            set_z_with_flags(m, HWND_TOPMOST, z_flags);
+            let _ = set_z_with_flags(m, HWND_TOPMOST, z_flags);
         }
     }
 
-    if let Some(g) = glass {
-        enforce_glass_below_dock(dock, g, placement);
+    let glass_ok = glass.is_none_or(|g| enforce_glass_below_dock(dock, g, placement));
+    let vis_result =
+        finish_stack_visibility(dock, glass.filter(|_| glass_ok), menu, placement, show);
+    if !glass_ok {
+        if let Some(g) = glass {
+            unsafe {
+                let _ = ShowWindow(g, SW_HIDE);
+            }
+        }
+        return StackPlacementResult::GlassOrderFailed;
     }
-    finish_stack_visibility(dock, glass, menu, placement, show);
+    vis_result
 }
 
 /// Atomically repositions the dock window and (when active) its frosted glass
@@ -506,7 +620,7 @@ pub fn move_dock_and_glass(
                 }
             }
             Err(_) => {
-                let _ = unsafe { EndDeferWindowPos(hdwp) };
+                // A failed DeferWindowPos already releases `hdwp`.
             }
         }
     }
@@ -574,7 +688,9 @@ fn stack_matches(
         if is_topmost(g) != topmost {
             return false;
         }
-        if unsafe { IsWindowVisible(dock) }.as_bool() && !unsafe { IsWindowVisible(g) }.as_bool() {
+        let dock_visible = unsafe { IsWindowVisible(dock) }.as_bool();
+        let glass_visible = unsafe { IsWindowVisible(g) }.as_bool();
+        if dock_visible != glass_visible {
             return false;
         }
         if unsafe { GetWindow(dock, GW_HWNDNEXT) }.ok() != Some(g) {
@@ -614,32 +730,51 @@ fn promote_stack_to_topmost(
     menu: Option<HWND>,
     z_flags: windows::Win32::UI::WindowsAndMessaging::SET_WINDOW_POS_FLAGS,
 ) {
+    // Always place `dock` into HWND_TOPMOST before attaching `glass` directly
+    // below `dock` so `glass` is never promoted above `dock` in fallback paths.
     let mut batch: Vec<(HWND, HWND)> = Vec::with_capacity(3);
-    if let Some(g) = glass {
-        batch.push((g, HWND_TOPMOST));
-    }
-    batch.push((dock, HWND_TOPMOST));
     if let Some(m) = menu {
         batch.push((m, HWND_TOPMOST));
+        batch.push((dock, m));
+    } else {
+        batch.push((dock, HWND_TOPMOST));
+    }
+    if let Some(g) = glass {
+        batch.push((g, dock));
     }
     if !apply_z_batch(&batch, z_flags) {
         for &(hwnd, insert_after) in &batch {
-            set_z_with_flags(hwnd, insert_after, z_flags);
+            let _ = set_z_with_flags(hwnd, insert_after, z_flags);
         }
     }
-    // On a newly created hidden window, Win32 can ignore an initial `HWND_TOPMOST`
-    // call before the window has been placed in the Z-order chain; pulsing via
-    // `HWND_NOTOPMOST` forces the band transition.
-    if batch.iter().any(|&(hwnd, _)| !is_topmost(hwnd)) {
-        for &(hwnd, _) in &batch {
-            if !is_topmost(hwnd) {
-                set_z_with_flags(hwnd, HWND_NOTOPMOST, z_flags);
-            }
+    // On a newly created hidden window, Win32 can ignore an initial relative
+    // placement before the window has entered the topmost band; pulse via
+    // `HWND_NOTOPMOST` -> `HWND_TOPMOST` on `dock` first, then `glass` behind it.
+    let missing_topmost = !is_topmost(dock)
+        || glass.is_some_and(|g| !is_topmost(g))
+        || menu.is_some_and(|m| !is_topmost(m));
+    if missing_topmost {
+        if let Some(g) = glass
+            && !is_topmost(g)
+        {
+            let _ = set_z_with_flags(g, HWND_NOTOPMOST, z_flags);
         }
-        if !apply_z_batch(&batch, z_flags) {
-            for (hwnd, insert_after) in batch {
-                set_z_with_flags(hwnd, insert_after, z_flags);
+        if !is_topmost(dock) {
+            let _ = set_z_with_flags(dock, HWND_NOTOPMOST, z_flags);
+            let _ = set_z_with_flags(dock, HWND_TOPMOST, z_flags);
+        }
+        if let Some(m) = menu {
+            if !is_topmost(m) {
+                let _ = set_z_with_flags(m, HWND_NOTOPMOST, z_flags);
             }
+            let _ = set_z_with_flags(m, HWND_TOPMOST, z_flags);
+            let _ = set_z_with_flags(dock, m, z_flags);
+        }
+        if let Some(g) = glass {
+            if !is_topmost(g) {
+                let _ = set_z_with_flags(g, HWND_TOPMOST, z_flags);
+            }
+            let _ = set_z_with_flags(g, dock, z_flags);
         }
     }
 }
@@ -650,48 +785,59 @@ fn demote_stack_from_topmost(
     z_flags: windows::Win32::UI::WindowsAndMessaging::SET_WINDOW_POS_FLAGS,
 ) {
     let mut batch: Vec<(HWND, HWND)> = Vec::with_capacity(2);
-    if let Some(g) = glass {
-        batch.push((g, HWND_NOTOPMOST));
-    }
     batch.push((dock, HWND_NOTOPMOST));
+    if let Some(g) = glass {
+        batch.push((g, dock));
+    }
     if !apply_z_batch(&batch, z_flags) {
-        for &(hwnd, insert_after) in &batch {
-            set_z_with_flags(hwnd, insert_after, z_flags);
+        let _ = set_z_with_flags(dock, HWND_NOTOPMOST, z_flags);
+        if let Some(g) = glass {
+            let _ = set_z_with_flags(g, HWND_NOTOPMOST, z_flags);
+            let _ = set_z_with_flags(g, dock, z_flags);
         }
+    }
+    if let Some(g) = glass
+        && is_topmost(g)
+    {
+        let _ = set_z_with_flags(g, HWND_NOTOPMOST, z_flags);
+        let _ = set_z_with_flags(g, dock, z_flags);
     }
 }
 
-fn enforce_glass_below_dock(dock: HWND, glass: HWND, placement: DockZPlacement) {
+fn enforce_glass_below_dock(dock: HWND, glass: HWND, placement: DockZPlacement) -> bool {
     if is_topmost(glass) == is_topmost(dock)
+        && !is_glass_above_dock(dock, glass)
         && unsafe { GetWindow(dock, GW_HWNDNEXT) }.ok() == Some(glass)
     {
-        return;
+        return true;
     }
     let z_flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
     if is_topmost(glass) != is_topmost(dock) {
         if is_topmost(dock) {
-            set_z_with_flags(glass, dock, z_flags);
+            let _ = set_z_with_flags(glass, dock, z_flags);
             if !is_topmost(glass) {
                 promote_stack_to_topmost(dock, Some(glass), None, z_flags);
             }
         } else {
-            set_z_with_flags(glass, HWND_NOTOPMOST, z_flags);
-            set_z_with_flags(glass, dock, z_flags);
+            let _ = set_z_with_flags(glass, HWND_NOTOPMOST, z_flags);
+            let _ = set_z_with_flags(glass, dock, z_flags);
         }
     }
     if unsafe { GetWindow(dock, GW_HWNDNEXT) }.ok() != Some(glass) {
-        set_z_with_flags(glass, dock, z_flags);
+        let _ = set_z_with_flags(glass, dock, z_flags);
     }
     let next = unsafe { GetWindow(dock, GW_HWNDNEXT) }.ok();
-    if is_topmost(glass) != is_topmost(dock) || next != Some(glass) {
+    let above = is_glass_above_dock(dock, glass);
+    let ok = is_topmost(glass) == is_topmost(dock) && !above && next == Some(glass);
+    if !ok {
+        let snapshot = inspect_dock_stack(dock, Some(glass));
         tracing::warn!(
             ?placement,
-            dock_topmost = is_topmost(dock),
-            glass_topmost = is_topmost(glass),
-            next_matches = (next == Some(glass)),
+            ?snapshot,
             "could not enforce glass immediately below dock"
         );
     }
+    ok
 }
 
 fn finish_stack_visibility(
@@ -700,37 +846,55 @@ fn finish_stack_visibility(
     menu: Option<HWND>,
     placement: DockZPlacement,
     show: bool,
-) {
+) -> StackPlacementResult {
     if show {
+        // Show `dock` before `glass` in fallback paths so glass never flashes alone.
         let mut show_batch = Vec::with_capacity(3);
+        show_batch.push(dock);
         if let Some(g) = glass {
             show_batch.push(g);
         }
-        show_batch.push(dock);
         if let Some(m) = menu {
             show_batch.push(m);
         }
         show_batch_no_z(&show_batch);
-        if let Some(g) = glass {
-            enforce_glass_below_dock(dock, g, placement);
+        if let Some(g) = glass
+            && !enforce_glass_below_dock(dock, g, placement)
+        {
+            unsafe {
+                let _ = ShowWindow(g, SW_HIDE);
+            }
+            return StackPlacementResult::GlassOrderFailed;
         }
-    } else if let Some(g) = glass
-        && unsafe { IsWindowVisible(dock) }.as_bool()
-        && !unsafe { IsWindowVisible(g) }.as_bool()
-    {
-        unsafe {
-            let _ = SetWindowPos(
-                g,
-                Some(dock),
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
-            );
+    } else if let Some(g) = glass {
+        let dock_visible = unsafe { IsWindowVisible(dock) }.as_bool();
+        let glass_visible = unsafe { IsWindowVisible(g) }.as_bool();
+        if dock_visible && !glass_visible {
+            let placed = unsafe {
+                SetWindowPos(
+                    g,
+                    Some(dock),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                )
+            }
+            .is_ok();
+            if !placed || !enforce_glass_below_dock(dock, g, placement) {
+                unsafe {
+                    let _ = ShowWindow(g, SW_HIDE);
+                }
+                return StackPlacementResult::GlassOrderFailed;
+            }
+        } else if !dock_visible && glass_visible {
+            unsafe {
+                let _ = ShowWindow(g, SW_HIDE);
+            }
         }
-        enforce_glass_below_dock(dock, g, placement);
     }
+    StackPlacementResult::Verified
 }
 
 fn show_batch_no_z(windows_list: &[HWND]) {
@@ -762,10 +926,8 @@ fn set_z_with_flags(
     hwnd: HWND,
     insert_after: HWND,
     flags: windows::Win32::UI::WindowsAndMessaging::SET_WINDOW_POS_FLAGS,
-) {
-    unsafe {
-        let _ = SetWindowPos(hwnd, Some(insert_after), 0, 0, 0, 0, flags);
-    }
+) -> bool {
+    unsafe { SetWindowPos(hwnd, Some(insert_after), 0, 0, 0, 0, flags) }.is_ok()
 }
 
 fn find_desktop_candidates(excluded: &[HWND]) -> Vec<HWND> {
@@ -879,7 +1041,7 @@ const SHELL_SURFACE_CLASSES: [&str; 6] = [
     "XamlExplorerHostIslandWindow",
 ];
 
-fn is_shell_surface(hwnd: HWND) -> bool {
+pub(crate) fn is_shell_surface(hwnd: HWND) -> bool {
     let mut buffer = [0u16; 64];
     let len = unsafe { GetClassNameW(hwnd, &mut buffer) }.max(0) as usize;
     if len == 0 {
@@ -1769,5 +1931,44 @@ mod tests {
             &[taskbar, flyout]
         ));
         assert!(needs_topmost_reanchor(&[glass, flyout], &[taskbar, flyout]));
+    }
+
+    #[test]
+    fn hide_dock_and_glass_and_above_check_work_together() {
+        let class_name = format!("GlideDock.HideAndAboveTest.{}", std::process::id());
+        let instance = register_class(&class_name, Some(test_wndproc)).expect("register class");
+        let dock = create_layered_popup(instance, &class_name, "DockTest", 40, 20).expect("dock");
+        let glass =
+            create_layered_popup(instance, &class_name, "GlassTest", 40, 20).expect("glass");
+        let excluded = [dock, glass];
+        let z_flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+
+        unsafe {
+            let _ = SetWindowPos(dock, Some(HWND_NOTOPMOST), 0, 0, 0, 0, z_flags);
+            let _ = SetWindowPos(glass, Some(HWND_TOPMOST), 0, 0, 0, 0, z_flags);
+        }
+        assert!(is_glass_above_dock(dock, glass));
+
+        let placed = place_dock_stack(
+            dock,
+            Some(glass),
+            None,
+            DockZPlacement::Topmost,
+            true,
+            true,
+            &excluded,
+        );
+        assert_eq!(placed, StackPlacementResult::Verified);
+        assert!(!is_glass_above_dock(dock, glass));
+        assert!(is_glass_immediately_below(dock, glass));
+
+        hide_dock_and_glass(dock, Some(glass));
+        assert!(!unsafe { IsWindowVisible(dock) }.as_bool());
+        assert!(!unsafe { IsWindowVisible(glass) }.as_bool());
+
+        unsafe {
+            let _ = DestroyWindow(glass);
+            let _ = DestroyWindow(dock);
+        }
     }
 }
