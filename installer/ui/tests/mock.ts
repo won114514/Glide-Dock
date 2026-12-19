@@ -11,6 +11,7 @@ export interface MockOptions {
   holdOperation?: boolean;
   failedOperation?: boolean;
   scopeDelay?: number;
+  appIconsDelay?: number;
   browseResponses?: { path?: string | null; error?: string; delay?: number }[];
   fontCatalogResponses?: { fonts?: any[]; error?: string; tag?: string; source?: string; delay?: number }[];
 }
@@ -69,6 +70,7 @@ export function setupMock(options: MockOptions = {}) {
         return response?.path === undefined ? 'D:\\我的应用\\Glide-Dock' : response.path;
       }
       if (command === 'app_icons') {
+        if (options.appIconsDelay) await sleep(options.appIconsDelay);
         const colors = ['#0067c0', '#0f766e', '#6d28d9', '#c2410c', '#be185d'];
         const icons: Record<string, string> = {};
         for (const [idx, path] of (args.paths ?? []).entries()) {

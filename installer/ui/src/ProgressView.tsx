@@ -1,8 +1,10 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Checkmark16Regular, CheckmarkCircle48Regular } from '@fluentui/react-icons';
 import { BrandMark } from './BrandMark';
 import { FeedbackBanner } from './FeedbackBanner';
 import type { Mode } from './backend';
+import { createSmoothProgress, stepSmoothProgress } from './progressSmoothing';
+import type { SmoothProgressState } from './progressSmoothing';
 import type { InstallerState } from './useInstaller';
 
 const STEP_COPY: Record<Mode, readonly string[]> = {
@@ -39,7 +41,67 @@ export function OperationStageView({
   onResumeFeedbackAutoDismiss: () => void;
 }) {
   const isComplete = s.complete;
-  const fillPercent = Math.max(0, Math.min(100, s.displayProgress));
+  const smoothRef = useRef<SmoothProgressState>(createSmoothProgress(0));
+  const [displayProgress, setDisplayProgress] = useState(0);
+
+  smoothRef.current.reported = Math.max(smoothRef.current.reported, s.reportedProgress);
+  if (s.completing) {
+    smoothRef.current.completing = true;
+  }
+
+  const reducedMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false;
+
+  useEffect(() => {
+    if (s.phase !== 'running') {
+      if (isComplete) {
+        smoothRef.current.displayed = 100;
+        smoothRef.current.reported = 100;
+        smoothRef.current.completing = true;
+        setDisplayProgress(100);
+      } else {
+        smoothRef.current = createSmoothProgress(0);
+        setDisplayProgress(0);
+      }
+      return;
+    }
+
+    if (reducedMotion) {
+      return;
+    }
+
+    let rafId = 0;
+    let lastTime = performance.now();
+    const tick = (now: number) => {
+      const dt = (now - lastTime) / 1000;
+      lastTime = now;
+      const next = stepSmoothProgress(smoothRef.current, dt, { hasToken: s.hasToken, reducedMotion: false });
+      if (next !== smoothRef.current.displayed) {
+        smoothRef.current.displayed = next;
+        setDisplayProgress(next);
+      }
+      if (smoothRef.current.completing && next >= 100) {
+        s.notifySmoothComplete();
+        return;
+      }
+      rafId = window.requestAnimationFrame(tick);
+    };
+    rafId = window.requestAnimationFrame(tick);
+    return () => window.cancelAnimationFrame(rafId);
+  }, [s.phase, s.hasToken, isComplete, reducedMotion, s.notifySmoothComplete]);
+
+  useEffect(() => {
+    if (s.phase !== 'running' || !reducedMotion) {
+      return;
+    }
+    const next = stepSmoothProgress(smoothRef.current, 0, { hasToken: s.hasToken, reducedMotion: true });
+    smoothRef.current.displayed = next;
+    setDisplayProgress(next);
+    if (smoothRef.current.completing && next >= 100) {
+      s.notifySmoothComplete();
+    }
+  }, [s.phase, s.hasToken, s.reportedProgress, s.completing, reducedMotion, s.notifySmoothComplete]);
+
+  const fillPercent = Math.max(0, Math.min(100, displayProgress));
   const percent = Math.round(fillPercent);
   const runningTitle = s.mode === 'uninstall'
     ? '正在卸载 Glide-Dock'

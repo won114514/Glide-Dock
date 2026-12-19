@@ -43,6 +43,27 @@ pub struct ConfigExport {
     pub settings: Option<SettingsValues>,
 }
 
+/// Borrowing view of [`ConfigExport`] used when serializing without cloning [`DockConfig`].
+#[derive(Debug, Serialize)]
+pub struct ConfigExportRef<'a> {
+    /// Must equal [`EXPORT_FORMAT`].
+    pub format: &'a str,
+    /// Which payload is present.
+    pub kind: ConfigExportKind,
+    /// Configuration schema version at export time.
+    pub schema_version: u32,
+    /// Application version that produced the file.
+    pub app_version: &'a str,
+    /// Unix seconds when the file was written.
+    pub exported_at_unix: u64,
+    /// Present for [`ConfigExportKind::Full`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub config: Option<&'a DockConfig>,
+    /// Present for [`ConfigExportKind::Settings`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub settings: Option<SettingsValues>,
+}
+
 impl ConfigExport {
     /// Checks the envelope is self-consistent before its payload is trusted.
     ///

@@ -329,6 +329,13 @@ impl DockApp {
     }
 
     pub(super) fn settings_diagnostics_view(&mut self) -> SettingsDiagnosticsView {
+        self.settings_diagnostics_view_with_report(true)
+    }
+
+    pub(super) fn settings_diagnostics_view_with_report(
+        &mut self,
+        include_report: bool,
+    ) -> SettingsDiagnosticsView {
         let static_info = self.static_diagnostics.get_or_insert_with(|| {
             let exe_path = std::env::current_exe()
                 .map(|path| path.display().to_string())
@@ -462,31 +469,35 @@ impl DockApp {
         } else {
             "tiny-skia CPU".to_string()
         };
-        let report = format!(
-            "版本：{}\n设备型号：{}\n操作系统：{}\nCPU / 内存：{}\n显卡：{}\n显示器：{}\n当前渲染引擎：{}\n进程 ID：{}\n内存占用：{}\n中文字体：{}\n英文字体：{}\n运行权限：{}\nExplorer 进程 ID：{}\n守护进程：{}\nUAC：{}\n开机启动：{}\n呼出快捷键：{}\n开始菜单快捷方式：{}\n兼容性标记：{}\n程序路径：{}\n配置文件：{}\n日志目录：{}\n",
-            version,
-            device_model,
-            os_version,
-            cpu_memory,
-            gpu_name,
-            displays,
-            renderer_mode,
-            pid,
-            memory,
-            dock_zh_desc,
-            dock_en_desc,
-            privilege,
-            explorer_pid_str,
-            guard,
-            uac,
-            startup,
-            self.toggle_hotkey_status.status,
-            shortcut,
-            compatibility,
-            executable,
-            config,
-            log_dir_str
-        );
+        let report = if include_report {
+            format!(
+                "版本：{}\n设备型号：{}\n操作系统：{}\nCPU / 内存：{}\n显卡：{}\n显示器：{}\n当前渲染引擎：{}\n进程 ID：{}\n内存占用：{}\n中文字体：{}\n英文字体：{}\n运行权限：{}\nExplorer 进程 ID：{}\n守护进程：{}\nUAC：{}\n开机启动：{}\n呼出快捷键：{}\n开始菜单快捷方式：{}\n兼容性标记：{}\n程序路径：{}\n配置文件：{}\n日志目录：{}\n",
+                version,
+                device_model,
+                os_version,
+                cpu_memory,
+                gpu_name,
+                displays,
+                renderer_mode,
+                pid,
+                memory,
+                dock_zh_desc,
+                dock_en_desc,
+                privilege,
+                explorer_pid_str,
+                guard,
+                uac,
+                startup,
+                self.toggle_hotkey_status.status,
+                shortcut,
+                compatibility,
+                executable,
+                config,
+                log_dir_str
+            )
+        } else {
+            String::new()
+        };
         SettingsDiagnosticsView {
             version,
             pid,

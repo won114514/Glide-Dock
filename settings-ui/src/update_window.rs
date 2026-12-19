@@ -75,19 +75,47 @@ pub(crate) fn create_update_window(
 }
 
 pub(crate) fn apply_update_window_view(window: &UpdateWindow, view: &SettingsUpdateView) {
-    window.set_current_version(view.current_version.clone().into());
-    window.set_latest_version(view.latest_version.clone().into());
-    window.set_source(view.source.clone().into());
-    window.set_installer_size_text(format_byte_size(view.installer_size).into());
-    window.set_status(view.status.clone().into());
-    window.set_error(view.error.clone().into());
-    window.set_release_notes(view.release_notes.clone().into());
-    window.set_downloading(view.downloading);
-    window.set_ready(view.ready);
-    window.set_launching(view.launching);
-    window.set_can_cancel(view.can_cancel);
-    window.set_has_partial(view.has_partial);
-    window.set_progress(view.progress as f32 / 100.0);
+    if window.get_current_version().as_str() != view.current_version {
+        window.set_current_version(view.current_version.as_str().into());
+    }
+    if window.get_latest_version().as_str() != view.latest_version {
+        window.set_latest_version(view.latest_version.as_str().into());
+    }
+    if window.get_source().as_str() != view.source {
+        window.set_source(view.source.as_str().into());
+    }
+    let size_text = format_byte_size(view.installer_size);
+    if window.get_installer_size_text().as_str() != size_text {
+        window.set_installer_size_text(size_text.into());
+    }
+    if window.get_status().as_str() != view.status {
+        window.set_status(view.status.as_str().into());
+    }
+    if window.get_error().as_str() != view.error {
+        window.set_error(view.error.as_str().into());
+    }
+    if window.get_release_notes().as_str() != view.release_notes {
+        window.set_release_notes(view.release_notes.as_str().into());
+    }
+    if window.get_downloading() != view.downloading {
+        window.set_downloading(view.downloading);
+    }
+    if window.get_ready() != view.ready {
+        window.set_ready(view.ready);
+    }
+    if window.get_launching() != view.launching {
+        window.set_launching(view.launching);
+    }
+    if window.get_can_cancel() != view.can_cancel {
+        window.set_can_cancel(view.can_cancel);
+    }
+    if window.get_has_partial() != view.has_partial {
+        window.set_has_partial(view.has_partial);
+    }
+    let progress = view.progress as f32 / 100.0;
+    if (window.get_progress() - progress).abs() > f32::EPSILON {
+        window.set_progress(progress);
+    }
 }
 
 pub(crate) fn show_update_window(
@@ -141,12 +169,25 @@ pub(crate) fn sync_update_window_appearance(
     appearance: &UpdateWindowAppearance<'_>,
     nudge_relayout: bool,
 ) {
-    window.set_theme(appearance.theme_id.into());
-    window.set_accent(appearance.accent_id.into());
-    window.set_system_dark(appearance.system_dark);
-    window.set_system_animations(animations_enabled());
-    window.set_motion_enabled(appearance.motion_enabled);
-    window.set_respect_reduced_motion(appearance.respect_reduced_motion);
+    if window.get_theme().as_str() != appearance.theme_id {
+        window.set_theme(appearance.theme_id.into());
+    }
+    if window.get_accent().as_str() != appearance.accent_id {
+        window.set_accent(appearance.accent_id.into());
+    }
+    if window.get_system_dark() != appearance.system_dark {
+        window.set_system_dark(appearance.system_dark);
+    }
+    let animations = animations_enabled();
+    if window.get_system_animations() != animations {
+        window.set_system_animations(animations);
+    }
+    if window.get_motion_enabled() != appearance.motion_enabled {
+        window.set_motion_enabled(appearance.motion_enabled);
+    }
+    if window.get_respect_reduced_motion() != appearance.respect_reduced_motion {
+        window.set_respect_reduced_motion(appearance.respect_reduced_motion);
+    }
     if nudge_relayout {
         window.set_font_family("".into());
         let weak = window.as_weak();
@@ -156,7 +197,7 @@ pub(crate) fn sync_update_window_appearance(
                 window.set_font_family(family.into());
             }
         });
-    } else {
+    } else if window.get_font_family().as_str() != appearance.font_family {
         window.set_font_family(appearance.font_family.into());
     }
 }

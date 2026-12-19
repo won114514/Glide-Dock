@@ -99,6 +99,42 @@ pub fn remove_worker_copy(copy: &Path) {
     let _ = fs::remove_dir(directory);
 }
 
+/// Asks Windows to delete the relocated `%TEMP%` uninstaller copy and its
+/// parent directory on the next reboot (best-effort; requires elevation).
+pub fn schedule_delete_on_reboot(copy: &Path) {
+    use windows::Win32::Storage::FileSystem::{MOVEFILE_DELAY_UNTIL_REBOOT, MoveFileExW};
+    use windows::core::PCWSTR;
+
+    let Some(directory) = copy.parent() else {
+        return;
+    };
+    if copy.file_name().is_none_or(|name| name != WORKER_FILE_NAME)
+        || directory
+            .file_name()
+            .is_none_or(|name| !name.to_string_lossy().starts_with("Glide-Dock-Uninstall-"))
+    {
+        return;
+    }
+    let copy_wide = dock_platform_windows::wide(&copy.to_string_lossy());
+    let dir_wide = dock_platform_windows::wide(&directory.to_string_lossy());
+    // SAFETY: both buffers are valid NUL-terminated UTF-16 strings kept alive across the calls.
+    unsafe {
+        if MoveFileExW(
+            PCWSTR(copy_wide.as_ptr()),
+            PCWSTR::null(),
+            MOVEFILE_DELAY_UNTIL_REBOOT,
+        )
+        .is_ok()
+        {
+            let _ = MoveFileExW(
+                PCWSTR(dir_wide.as_ptr()),
+                PCWSTR::null(),
+                MOVEFILE_DELAY_UNTIL_REBOOT,
+            );
+        }
+    }
+}
+
 pub fn elevate_startup_task(action: LogonTaskAction) -> io::Result<()> {
     elevate_startup_task_with(action, &std::env::current_exe()?, &|copy, arguments| {
         dock_platform_windows::process::run_elevated(copy, arguments).map_err(|error| {

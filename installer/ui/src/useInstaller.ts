@@ -1,8 +1,6 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { invoke, setupWindow } from './backend';
 import type { DestinationCheck, FontCatalogResponse, FontOption, Mode, OperationStatus, Page, RouteMode, Scope, SetupInfo, SetupSubPage, StartupMode, Theme } from './backend';
-import { createSmoothProgress, stepSmoothProgress } from './progressSmoothing';
-import type { SmoothProgressState } from './progressSmoothing';
 
 export type FeedbackIntent = 'info' | 'success' | 'warning' | 'error';
 export type AppSourceFilter = 'all' | 'start' | 'desktop';
@@ -37,7 +35,7 @@ export function useInstaller() {
   const [query, setQuery] = useState('');
   const [appSourceFilter, setAppSourceFilter] = useState<AppSourceFilter>('all');
   const [appIcons, setAppIcons] = useState<Record<string, string>>({});
-  const requestedIconsRef = useRef<Set<string>>(new Set());
+  const iconStatusRef = useRef<Map<string, 'idle' | 'loading' | 'loaded' | 'failed'>>(new Map());
   const [fonts, setFonts] = useState<FontOption[]>([]);
   const [fontCatalogTag, setFontCatalogTag] = useState('');
   const [fontCatalogSource, setFontCatalogSource] = useState('');
@@ -59,7 +57,8 @@ export function useInstaller() {
   const [browsing, setBrowsing] = useState(false);
   const browsingRef = useRef(false);
   const [token, setToken] = useState<string | null>(null);
-  const [displayProgress, setDisplayProgress] = useState(0);
+  const [reportedProgress, setReportedProgress] = useState(0);
+  const [completing, setCompleting] = useState(false);
   const [phase, setPhase] = useState<'idle' | 'running' | 'complete' | 'failed'>('idle');
   const [launchOnFinish, setLaunchOnFinish] = useState(true);
   const [launching, setLaunching] = useState(false);
@@ -67,7 +66,7 @@ export function useInstaller() {
   const launchingRef = useRef(false);
   const disposedRef = useRef(false);
   const transitionTimers = useRef<Set<number>>(new Set());
-  const smoothRef = useRef<SmoothProgressState>(createSmoothProgress(0));
+  const smoothCompleteRef = useRef(false);
   const finishWaitersRef = useRef<(() => void)[]>([]);
   const autoStarted = useRef(false);
   const scopeRequest = useRef(0);
@@ -84,8 +83,13 @@ export function useInstaller() {
     }
     setFeedbackExiting(false);
     setFeedbackPaused(false);
-    setFeedbackState(next);
+    setFeedbackState(prev => (prev.message === next.message && prev.intent === next.intent ? prev : next));
   }
+
+  const notifySmoothComplete = useCallback(() => {
+    smoothCompleteRef.current = true;
+    finishWaitersRef.current.splice(0).forEach(resolve => resolve());
+  }, []);
 
   useEffect(() => {
     return () => {
@@ -180,53 +184,22 @@ export function useInstaller() {
   }, [info, mode, phase, checking, destination.valid, canInstall]);
 
   useEffect(() => {
-    if (phase !== 'running') return;
-    let rafId = 0;
-    let lastTime = performance.now();
-    const hasToken = token !== null;
-    const reduced = prefersReducedMotion();
-
-    if (reduced) {
-      const next = stepSmoothProgress(smoothRef.current, 0, { hasToken, reducedMotion: true });
-      smoothRef.current.displayed = next;
-      setDisplayProgress(next);
-      if (smoothRef.current.completing && next >= 100) {
-        finishWaitersRef.current.splice(0).forEach(resolve => resolve());
-      }
-      return;
-    }
-
-    const tick = (now: number) => {
-      const dt = (now - lastTime) / 1000;
-      lastTime = now;
-      const next = stepSmoothProgress(smoothRef.current, dt, { hasToken, reducedMotion: false });
-      if (next !== smoothRef.current.displayed) {
-        smoothRef.current.displayed = next;
-        setDisplayProgress(next);
-      }
-      if (smoothRef.current.completing && next >= 100) {
-        finishWaitersRef.current.splice(0).forEach(resolve => resolve());
-        return;
-      }
-      rafId = window.requestAnimationFrame(tick);
-    };
-
-    rafId = window.requestAnimationFrame(tick);
-    return () => window.cancelAnimationFrame(rafId);
-  }, [phase, token]);
-
-  useEffect(() => {
     if (!token) return;
     let cancelled = false;
     let timer: number | undefined;
     const waitForSmoothCompletion = () => {
-      if (prefersReducedMotion() || smoothRef.current.displayed >= 100) {
-        smoothRef.current.displayed = 100;
-        setDisplayProgress(100);
+      if (prefersReducedMotion() || smoothCompleteRef.current) {
+        smoothCompleteRef.current = true;
         return Promise.resolve();
       }
       return new Promise<void>(resolve => {
-        finishWaitersRef.current.push(resolve);
+        const fallbackId = window.setTimeout(() => {
+          resolve();
+        }, 2000);
+        finishWaitersRef.current.push(() => {
+          window.clearTimeout(fallbackId);
+          resolve();
+        });
       });
     };
     const poll = async () => {
@@ -235,9 +208,9 @@ export function useInstaller() {
         if (cancelled) return;
         const percent = status.phase === 'complete' ? 100 : Math.min(99, Math.max(lastProgress.current, status.percent));
         lastProgress.current = percent;
-        smoothRef.current.reported = Math.max(smoothRef.current.reported, percent);
+        setReportedProgress(percent);
         if (status.phase === 'complete') {
-          smoothRef.current.completing = true;
+          setCompleting(true);
         }
         setFeedback({ message: status.message, intent: status.phase === 'failed' ? 'error' : status.warnings?.length ? 'warning' : status.phase === 'complete' ? 'success' : 'info' });
         if (status.phase === 'running') {
@@ -268,8 +241,9 @@ export function useInstaller() {
           return;
         }
         if (status.phase === 'failed') {
-          setDisplayProgress(0);
-          smoothRef.current = createSmoothProgress(0);
+          setReportedProgress(0);
+          setCompleting(false);
+          smoothCompleteRef.current = false;
           void invoke('set_window_compact', { compact: false }).catch(() => {});
         }
       } catch (error) {
@@ -419,49 +393,73 @@ export function useInstaller() {
     });
   }
   const normalizedQuery = query.trim().toLocaleLowerCase();
-  const visibleApps = (info?.apps ?? [])
-    .map((app, index) => ({ app, index }))
-    .filter(({ app }) => {
-      if (appSourceFilter === 'desktop' && !app.source.includes('桌面')) return false;
-      if (appSourceFilter === 'start' && app.source.includes('桌面')) return false;
-      return (app.name + ' ' + app.source).toLocaleLowerCase().includes(normalizedQuery);
-    });
+  const visibleApps = useMemo(
+    () => (info?.apps ?? [])
+      .map((app, index) => ({ app, index }))
+      .filter(({ app }) => {
+        if (appSourceFilter === 'desktop' && !app.source.includes('桌面')) return false;
+        if (appSourceFilter === 'start' && app.source.includes('桌面')) return false;
+        return (app.name + ' ' + app.source).toLocaleLowerCase().includes(normalizedQuery);
+      }),
+    [info?.apps, appSourceFilter, normalizedQuery],
+  );
   function selectVisible() { setSelected(previous => new Set([...previous, ...visibleApps.map(({ index }) => index)])); }
 
   useEffect(() => {
-    if (!info || mode !== 'install' || !info.apps.length) return;
+    if (!info || mode !== 'install' || page !== 'setup' || subPage !== 'apps' || !info.apps.length) return;
     let cancelled = false;
-    const prioritized = [
-      ...visibleApps.map(({ app }) => app.path),
-      ...info.apps.map(app => app.path),
-    ];
+    const statusMap = iconStatusRef.current;
     const pendingPaths: string[] = [];
     const seen = new Set<string>();
-    for (const p of prioritized) {
-      if (!p || seen.has(p) || requestedIconsRef.current.has(p)) continue;
+    for (const { app } of visibleApps) {
+      const p = app.path;
+      if (!p || seen.has(p)) continue;
+      const status = statusMap.get(p) ?? 'idle';
+      if (status !== 'idle') continue;
       seen.add(p);
       pendingPaths.push(p);
     }
     if (!pendingPaths.length) return;
 
+    const revertLoading = (paths: string[]) => {
+      for (const p of paths) {
+        if (statusMap.get(p) === 'loading') statusMap.set(p, 'idle');
+      }
+    };
+
     const loadBatches = async () => {
-      for (let i = 0; i < pendingPaths.length; i += 24) {
+      for (let i = 0; i < pendingPaths.length; i += 12) {
         if (cancelled) return;
-        const batch = pendingPaths.slice(i, i + 24);
-        batch.forEach(p => requestedIconsRef.current.add(p));
+        const batch = pendingPaths.slice(i, i + 12);
+        batch.forEach(p => statusMap.set(p, 'loading'));
         try {
           const loaded = await invoke<Record<string, string>>('app_icons', { paths: batch });
-          if (!cancelled && loaded && Object.keys(loaded).length) {
-            setAppIcons(previous => ({ ...previous, ...loaded }));
+          if (cancelled) {
+            revertLoading(batch);
+            return;
+          }
+          const additions: Record<string, string> = {};
+          for (const p of batch) {
+            const url = loaded?.[p];
+            if (url) {
+              statusMap.set(p, 'loaded');
+              additions[p] = url;
+            } else {
+              statusMap.set(p, 'failed');
+            }
+          }
+          if (Object.keys(additions).length) {
+            setAppIcons(previous => ({ ...previous, ...additions }));
           }
         } catch {
-          // Keep fallback initials cleanly if icon extraction is unavailable.
+          revertLoading(batch);
+          if (cancelled) return;
         }
       }
     };
     void loadBatches();
     return () => { cancelled = true; };
-  }, [info, mode, page, subPage, query, appSourceFilter]);
+  }, [info, mode, page, subPage, visibleApps]);
 
   async function refreshFonts(route: RouteMode = fontRouteMode) {
     const request = ++fontRequestRef.current;
@@ -503,15 +501,21 @@ export function useInstaller() {
     });
   }
   const normalizedFontQuery = fontQuery.trim().toLocaleLowerCase();
-  const visibleFonts = fonts.filter(font => {
-    if (fontLangFilter === 'zh' && font.language === 'en') return false;
-    if (fontLangFilter === 'en' && font.language === 'zh') return false;
-    const langLabel = font.language === 'zh' ? '中文' : font.language === 'en' ? '英文' : '中英';
-    return (font.name + ' ' + font.id + ' ' + langLabel).toLocaleLowerCase().includes(normalizedFontQuery);
-  });
-  const selectedFontsBytes = fonts.reduce(
-    (sum, font) => (selectedFonts.has(font.id) ? sum + (font.archive_bytes ?? 0) : sum),
-    0,
+  const visibleFonts = useMemo(
+    () => fonts.filter(font => {
+      if (fontLangFilter === 'zh' && font.language === 'en') return false;
+      if (fontLangFilter === 'en' && font.language === 'zh') return false;
+      const langLabel = font.language === 'zh' ? '中文' : font.language === 'en' ? '英文' : '中英';
+      return (font.name + ' ' + font.id + ' ' + langLabel).toLocaleLowerCase().includes(normalizedFontQuery);
+    }),
+    [fonts, fontLangFilter, normalizedFontQuery],
+  );
+  const selectedFontsBytes = useMemo(
+    () => fonts.reduce(
+      (sum, font) => (selectedFonts.has(font.id) ? sum + (font.archive_bytes ?? 0) : sum),
+      0,
+    ),
+    [fonts, selectedFonts],
   );
   function selectRecommendedFonts() {
     setSelectedFonts(previous => new Set([...previous, ...fonts.filter(font => font.bundled).map(font => font.id)]));
@@ -524,9 +528,12 @@ export function useInstaller() {
     if (busyRef.current || !info) return;
     busyRef.current = true;
     setPending(true);
-    setDisplayProgress(0);
+    setReportedProgress(0);
+    setCompleting(false);
+    smoothCompleteRef.current = false;
     lastProgress.current = 0;
-    smoothRef.current = createSmoothProgress(0);
+    iconStatusRef.current.clear();
+    setAppIcons({});
     const initialMessage = operationMode === 'uninstall'
       ? '正在准备卸载…'
       : scope === 'all-users'
@@ -556,8 +563,9 @@ export function useInstaller() {
       busyRef.current = false;
       setExitingChrome(false);
       setPhase('failed');
-      setDisplayProgress(0);
-      smoothRef.current = createSmoothProgress(0);
+      setReportedProgress(0);
+      setCompleting(false);
+      smoothCompleteRef.current = false;
       void invoke('set_window_compact', { compact: false }).catch(() => {});
       setFeedback({ message: errorText(error), intent: 'error' });
     } finally {
@@ -634,7 +642,8 @@ export function useInstaller() {
   return {
     info, loadError, mode, page, subPage, furthestPage, scope, installPath, destination, checking, theme, startupEnabled,
     startupMode, desktopShortcut, selected, query, appSourceFilter, setAppSourceFilter,
-    uninstallOpen, deletePersonalData, feedback, feedbackExiting, dismissFeedback, setFeedbackPaused, busy, exitingChrome, browsing, complete, isAutoUpdate, launchOnFinish, launching, displayProgress, phase, visibleApps, appIcons,
+    uninstallOpen, deletePersonalData, feedback, feedbackExiting, dismissFeedback, setFeedbackPaused, busy, exitingChrome, browsing, complete, isAutoUpdate, launchOnFinish, launching,
+    hasToken: token !== null, reportedProgress, completing, notifySmoothComplete, phase, visibleApps, appIcons,
     fonts, fontCatalogTag, fontCatalogSource, fontsLoading, fontsError, fontRouteMode, selectedFontsBytes,
     selectedFonts, setSelectedFonts, fontQuery, setFontQuery, fontLangFilter, setFontLangFilter, visibleFonts,
     toggleFont, selectRecommendedFonts, selectVisibleFonts, refreshFonts, changeFontRoute,

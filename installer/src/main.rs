@@ -49,12 +49,66 @@ const PRODUCT_TITLE: &str = if UNINSTALL_ONLY {
     "Glide-Dock 安装程序"
 };
 
+#[cfg(not(glide_uninstaller))]
+type IconBatchJob = (
+    Vec<String>,
+    tauri::async_runtime::Sender<HashMap<String, String>>,
+);
+
+#[cfg(not(glide_uninstaller))]
+struct IconWorker {
+    tx: Mutex<std::sync::mpsc::Sender<IconBatchJob>>,
+}
+
+#[cfg(not(glide_uninstaller))]
+impl IconWorker {
+    fn spawn() -> Option<Self> {
+        let (tx, rx) = std::sync::mpsc::channel::<IconBatchJob>();
+        std::thread::Builder::new()
+            .name("glide-setup-app-icons".into())
+            .spawn(move || {
+                let _com = dock_platform_windows::ComGuard::sta();
+                while let Ok((paths, reply)) = rx.recv() {
+                    let mut result = HashMap::with_capacity(paths.len());
+                    for path in paths {
+                        if let Ok(image) = dock_platform_windows::extract_icon(&path, 64) {
+                            let url = image.to_png_data_url();
+                            if !url.is_empty() {
+                                result.insert(path, url);
+                            }
+                        }
+                    }
+                    let _ = reply.blocking_send(result);
+                }
+            })
+            .ok()?;
+        Some(Self { tx: Mutex::new(tx) })
+    }
+
+    async fn extract(&self, paths: Vec<String>) -> HashMap<String, String> {
+        let (reply_tx, mut reply_rx) = tauri::async_runtime::channel(1);
+        let sent = self
+            .tx
+            .lock()
+            .ok()
+            .is_some_and(|tx| tx.send((paths, reply_tx)).is_ok());
+        if !sent {
+            return HashMap::new();
+        }
+        reply_rx.recv().await.unwrap_or_default()
+    }
+}
+
 struct Session {
     mode: &'static str,
     auto_update: bool,
     existing: Option<InstallRecord>,
     operation: Mutex<Option<String>>,
     resize_generation: AtomicU64,
+    #[cfg(not(glide_uninstaller))]
+    cached_apps: Mutex<Option<Vec<RecommendedApp>>>,
+    #[cfg(not(glide_uninstaller))]
+    icon_worker: OnceLock<IconWorker>,
 }
 
 #[cfg(not(glide_uninstaller))]
@@ -167,6 +221,10 @@ fn main() {
         existing,
         operation: Mutex::new(None),
         resize_generation: AtomicU64::new(0),
+        #[cfg(not(glide_uninstaller))]
+        cached_apps: Mutex::new(None),
+        #[cfg(not(glide_uninstaller))]
+        icon_worker: OnceLock::new(),
     };
 
     let builder = tauri::Builder::default().manage(session);
@@ -633,6 +691,7 @@ fn run_from_temporary_copy(args: &[String]) -> io::Result<()> {
         remove_worker_copy(&copy);
         return Err(io::Error::other(format!("无法重新打开安装向导：{error}")));
     }
+    elevation::schedule_delete_on_reboot(&copy);
     Ok(())
 }
 
@@ -674,7 +733,11 @@ fn setup_info(session: State<'_, Session>) -> Result<SetupInfo, String> {
         checks: engine::check_environment(),
         #[cfg(not(glide_uninstaller))]
         apps: if session.mode == "install" {
-            engine::scan_installed_apps()
+            let scanned = engine::scan_installed_apps();
+            if let Ok(mut guard) = session.cached_apps.lock() {
+                *guard = Some(scanned.clone());
+            }
+            scanned
         } else {
             Vec::new()
         },
@@ -847,24 +910,14 @@ async fn app_icons(
     if unique.is_empty() {
         return Ok(HashMap::new());
     }
-    let (sender, mut receiver) = tauri::async_runtime::channel(1);
-    std::thread::Builder::new()
-        .name("glide-setup-app-icons".into())
-        .spawn(move || {
-            let _com = dock_platform_windows::ComGuard::sta();
-            let mut result = HashMap::with_capacity(unique.len());
-            for path in unique {
-                if let Ok(image) = dock_platform_windows::extract_icon(&path, 64) {
-                    let url = image.to_png_data_url();
-                    if !url.is_empty() {
-                        result.insert(path, url);
-                    }
-                }
-            }
-            let _ = sender.blocking_send(result);
-        })
-        .map_err(|error| format!("无法提取应用图标：{error}"))?;
-    Ok(receiver.recv().await.unwrap_or_default())
+    let Some(worker) = session.icon_worker.get().or_else(|| {
+        let spawned = IconWorker::spawn()?;
+        let _ = session.icon_worker.set(spawned);
+        session.icon_worker.get()
+    }) else {
+        return Err("无法启动图标提取线程。".into());
+    };
+    Ok(worker.extract(unique).await)
 }
 
 #[cfg(not(glide_uninstaller))]
@@ -913,7 +966,12 @@ fn start_install(
     engine::ensure_update_allowed(&options).map_err(|error| error.to_string())?;
     let target = engine::resolve_install_target(&options).map_err(|error| error.to_string())?;
     engine::validate_capacity(&target).map_err(|error| error.to_string())?;
-    let allowed_apps = engine::scan_installed_apps();
+    let allowed_apps = session
+        .cached_apps
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone())
+        .unwrap_or_else(engine::scan_installed_apps);
     options.selected_apps.retain(|selected| {
         allowed_apps.iter().any(|allowed| {
             allowed.name == selected.name && same_path(&allowed.path, &selected.path)
@@ -1010,6 +1068,7 @@ fn start_operation_with(
     )
     .map_err(|error| error.to_string())?;
     let token = format!("{}-{}", std::process::id(), unique_nanos());
+    sweep_stale_status_files(Some(&token));
     write_status(
         &token,
         OperationStatus {
@@ -1144,6 +1203,7 @@ fn finish_operation(token: String, session: State<'_, Session>) -> Result<(), St
         return Err("安装操作仍在进行。".into());
     }
     fs::remove_file(status_path(&token)).map_err(|error| error.to_string())?;
+    sweep_stale_status_files(None);
     *active = None;
     Ok(())
 }
@@ -1404,6 +1464,39 @@ fn status_path(token: &str) -> PathBuf {
     status_dir().join(format!("Glide-Dock-Setup-{token}.json"))
 }
 
+const STALE_STATUS_MAX_AGE: Duration = Duration::from_secs(24 * 3600);
+
+fn sweep_stale_status_files(keep_token: Option<&str>) {
+    let Ok(entries) = fs::read_dir(status_dir()) else {
+        return;
+    };
+    let keep_json = keep_token.map(|t| format!("Glide-Dock-Setup-{t}.json"));
+    let keep_tmp = keep_token.map(|t| format!("Glide-Dock-Setup-{t}.tmp"));
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.starts_with("Glide-Dock-Setup-")
+            || !(name_str.ends_with(".json") || name_str.ends_with(".tmp"))
+        {
+            continue;
+        }
+        if keep_json.as_deref() == Some(name_str) || keep_tmp.as_deref() == Some(name_str) {
+            continue;
+        }
+        let stale = entry
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .ok()
+            .and_then(|modified| modified.elapsed().ok())
+            .is_some_and(|elapsed| elapsed > STALE_STATUS_MAX_AGE);
+        if stale {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
 fn write_status(token: &str, status: OperationStatus) -> io::Result<()> {
     if !valid_token(token) {
         return Err(io::Error::new(
@@ -1478,6 +1571,10 @@ mod routing_tests {
             existing: None,
             operation: Mutex::new(None),
             resize_generation: AtomicU64::new(0),
+            #[cfg(not(glide_uninstaller))]
+            cached_apps: Mutex::new(None),
+            #[cfg(not(glide_uninstaller))]
+            icon_worker: OnceLock::new(),
         };
         let source = std::env::current_exe().unwrap();
         let before = fs::metadata(&source).unwrap().len();
@@ -1530,6 +1627,10 @@ mod routing_tests {
                 existing: None,
                 operation: Mutex::new(None),
                 resize_generation: AtomicU64::new(0),
+                #[cfg(not(glide_uninstaller))]
+                cached_apps: Mutex::new(None),
+                #[cfg(not(glide_uninstaller))]
+                icon_worker: OnceLock::new(),
             };
             let request = request(scope);
             let elevated = request.needs_elevation(already_elevated);
@@ -1565,6 +1666,10 @@ mod routing_tests {
             existing: None,
             operation: Mutex::new(None),
             resize_generation: AtomicU64::new(0),
+            #[cfg(not(glide_uninstaller))]
+            cached_apps: Mutex::new(None),
+            #[cfg(not(glide_uninstaller))]
+            icon_worker: OnceLock::new(),
         };
         let captured = std::cell::RefCell::new(String::new());
         let error = start_operation_with(

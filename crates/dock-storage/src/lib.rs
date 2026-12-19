@@ -9,13 +9,13 @@
 #![warn(missing_docs)]
 
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use dock_core::settings_ipc::SettingsValues;
-use dock_core::{CONFIG_VERSION, ConfigExport, ConfigExportKind, DockConfig, EXPORT_FORMAT};
+use dock_core::{CONFIG_VERSION, ConfigExportKind, ConfigExportRef, DockConfig, EXPORT_FORMAT};
 use serde_json::Value;
 
 /// Distinguishes concurrent/temporal save temp files within one process.
@@ -26,6 +26,32 @@ const MAX_CORRUPT_BACKUPS: usize = 3;
 
 /// Maximum number of `config.json.import-*.json` pre-import backups retained.
 const MAX_IMPORT_BACKUPS: usize = 3;
+
+/// Hard maximum configuration or import file size (4 MiB).
+pub const MAX_CONFIG_FILE_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Reads a file up to `max_bytes`, failing cleanly if it exceeds the limit.
+fn read_bounded(path: &Path, max_bytes: u64) -> Result<Vec<u8>, std::io::Error> {
+    let file = fs::File::open(path)?;
+    if let Ok(meta) = file.metadata()
+        && meta.len() > max_bytes
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("file exceeds maximum size of {max_bytes} bytes"),
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("file exceeds maximum size of {max_bytes} bytes"),
+        ));
+    }
+    Ok(bytes)
+}
 
 /// Whether a failed rename is worth another attempt rather than a guaranteed repeat.
 ///
@@ -127,10 +153,11 @@ impl ConfigStore {
             });
         }
 
-        let bytes = fs::read(&self.path).map_err(|error| StorageError::Io {
-            path: self.path.clone(),
-            source: error,
-        })?;
+        let bytes =
+            read_bounded(&self.path, MAX_CONFIG_FILE_BYTES).map_err(|error| StorageError::Io {
+                path: self.path.clone(),
+                source: error,
+            })?;
 
         let value: Value = match serde_json::from_slice(&bytes) {
             Ok(value) => value,
@@ -163,7 +190,7 @@ impl ConfigStore {
                         "config.json has a non-integer version; opening read-only".to_string();
                     tracing::warn!(path = %self.path.display(), "configuration version is invalid");
                     warnings.push(message);
-                    let config = parse_ignoring_version(&value);
+                    let config = parse_ignoring_version(value);
                     return Ok(LoadOutcome {
                         config,
                         warnings,
@@ -178,7 +205,7 @@ impl ConfigStore {
                     "config.json has a non-integer version; opening read-only".to_string();
                 tracing::warn!(path = %self.path.display(), "configuration version is invalid");
                 warnings.push(message);
-                let config = parse_ignoring_version(&value);
+                let config = parse_ignoring_version(value);
                 return Ok(LoadOutcome {
                     config,
                     warnings,
@@ -280,8 +307,20 @@ impl ConfigStore {
     pub fn save(&self, config: &DockConfig) -> Result<(), StorageError> {
         let bytes = serialize_config(config)?;
 
-        // Keep a single rolling backup of the last good config for manual rollback.
         if self.path.is_file() {
+            let unchanged = fs::metadata(&self.path)
+                .is_ok_and(|meta| meta.len() == bytes.len() as u64)
+                && read_bounded(&self.path, MAX_CONFIG_FILE_BYTES)
+                    .is_ok_and(|existing| existing == bytes);
+            if unchanged {
+                tracing::debug!(
+                    path = %self.path.display(),
+                    bytes = bytes.len(),
+                    "configuration unchanged; skipped write"
+                );
+                return Ok(());
+            }
+            // Keep a single rolling backup of the last good config for manual rollback.
             let _ = fs::copy(&self.path, self.path.with_extension("json.bak"));
         }
 
@@ -466,16 +505,16 @@ pub fn export_config(
     app_version: &str,
     path: &Path,
 ) -> Result<(), StorageError> {
-    let envelope = ConfigExport {
-        format: EXPORT_FORMAT.to_string(),
+    let envelope = ConfigExportRef {
+        format: EXPORT_FORMAT,
         kind,
         schema_version: CONFIG_VERSION,
-        app_version: app_version.to_string(),
+        app_version,
         exported_at_unix: SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|duration| duration.as_secs())
             .unwrap_or(0),
-        config: (kind == ConfigExportKind::Full).then(|| config.clone()),
+        config: (kind == ConfigExportKind::Full).then_some(config),
         settings: (kind == ConfigExportKind::Settings).then(|| SettingsValues::from_config(config)),
     };
     let mut bytes = serde_json::to_vec_pretty(&envelope)
@@ -493,61 +532,111 @@ pub fn export_config(
 /// configuration. A bare `config.json` (or its `.bak`) is accepted as a full
 /// backup, but only when it actually carries an `items` array.
 pub fn read_import(path: &Path) -> Result<ImportedConfig, StorageError> {
-    let bytes = fs::read(path).map_err(|error| StorageError::Io {
-        path: path.to_path_buf(),
-        source: error,
+    let bytes = read_bounded(path, MAX_CONFIG_FILE_BYTES).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::InvalidData {
+            StorageError::InvalidExport("配置文件超过 4 MiB 大小限制".to_string())
+        } else {
+            StorageError::Io {
+                path: path.to_path_buf(),
+                source: error,
+            }
+        }
     })?;
-    let root: Value = serde_json::from_slice(&bytes)
+    let mut root: Value = serde_json::from_slice(&bytes)
         .map_err(|error| StorageError::InvalidExport(format!("不是有效的 JSON：{error}")))?;
-    if !root.is_object() {
+    let Some(root_obj) = root.as_object_mut() else {
         return Err(StorageError::InvalidExport(
             "配置根节点必须是 JSON 对象".to_string(),
         ));
-    }
+    };
 
-    let (kind, payload, version) = if root.get("format").is_some() {
-        let envelope: ConfigExport = serde_json::from_value(root)
-            .map_err(|error| StorageError::InvalidExport(format!("导出文件结构无效：{error}")))?;
-        envelope.validate().map_err(StorageError::InvalidExport)?;
-        if envelope.schema_version > CONFIG_VERSION {
-            return Err(StorageError::UnsupportedVersion(envelope.schema_version));
+    let (kind, payload, version) = if root_obj.contains_key("format") {
+        let format = root_obj
+            .get("format")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                StorageError::InvalidExport("导出文件结构无效：format 必须是字符串".to_string())
+            })?;
+        if format != EXPORT_FORMAT {
+            return Err(StorageError::InvalidExport(
+                "不是 Glide-Dock 配置文件".to_string(),
+            ));
         }
-        match envelope.kind {
+        let kind_value = root_obj.remove("kind").ok_or_else(|| {
+            StorageError::InvalidExport("导出文件结构无效：缺少 kind".to_string())
+        })?;
+        let kind: ConfigExportKind = serde_json::from_value(kind_value)
+            .map_err(|error| StorageError::InvalidExport(format!("导出文件结构无效：{error}")))?;
+        let schema_version = root_obj
+            .get("schema_version")
+            .and_then(Value::as_u64)
+            .filter(|v| *v <= u64::from(u32::MAX))
+            .map(|v| v as u32)
+            .ok_or_else(|| {
+                StorageError::InvalidExport(
+                    "导出文件结构无效：缺少有效的 schema_version".to_string(),
+                )
+            })?;
+        if schema_version > CONFIG_VERSION {
+            return Err(StorageError::UnsupportedVersion(schema_version));
+        }
+        match kind {
             ConfigExportKind::Full => {
-                let config = envelope
-                    .config
-                    .ok_or_else(|| StorageError::InvalidExport("缺少配置内容".to_string()))?;
-                let version = config.version;
-                let payload = serde_json::to_value(config)
-                    .map_err(|error| StorageError::Serialize(error.to_string()))?;
-                (ConfigExportKind::Full, payload, version)
+                let Some(config_value) = root_obj.remove("config") else {
+                    return Err(StorageError::InvalidExport(
+                        "完整备份文件缺少配置内容".to_string(),
+                    ));
+                };
+                if !config_value.is_object() {
+                    return Err(StorageError::InvalidExport(
+                        "导出文件结构无效：config 必须是 JSON 对象".to_string(),
+                    ));
+                }
+                let version = match config_value.get("version") {
+                    None => 0,
+                    Some(v) => v
+                        .as_u64()
+                        .filter(|ver| *ver <= u64::from(u32::MAX))
+                        .map(|ver| ver as u32)
+                        .ok_or_else(|| {
+                            StorageError::InvalidExport(
+                                "导出文件结构无效：config.version 无效".to_string(),
+                            )
+                        })?,
+                };
+                (ConfigExportKind::Full, config_value, version)
             }
             ConfigExportKind::Settings => {
-                let values = envelope
-                    .settings
-                    .ok_or_else(|| StorageError::InvalidExport("缺少设置内容".to_string()))?;
+                let Some(mut settings_value) = root_obj.remove("settings") else {
+                    return Err(StorageError::InvalidExport(
+                        "设置导出文件缺少设置内容".to_string(),
+                    ));
+                };
+                let Some(object) = settings_value.as_object_mut() else {
+                    return Err(StorageError::InvalidExport(
+                        "导出文件结构无效：settings 必须是 JSON 对象".to_string(),
+                    ));
+                };
                 // Present the four sections in DockConfig shape so the entire
                 // historical migration chain applies without being rewritten.
-                let mut object = serde_json::to_value(&values)
-                    .map_err(|error| StorageError::Serialize(error.to_string()))?
-                    .as_object()
-                    .cloned()
-                    .unwrap_or_default();
-                object.insert("version".to_string(), Value::from(envelope.schema_version));
-                (
-                    ConfigExportKind::Settings,
-                    Value::Object(object),
-                    envelope.schema_version,
-                )
+                object.insert("version".to_string(), Value::from(schema_version));
+                (ConfigExportKind::Settings, settings_value, schema_version)
             }
         }
     } else {
-        if !root.get("items").is_some_and(Value::is_array) {
+        if !root_obj.get("items").is_some_and(Value::is_array) {
             return Err(StorageError::InvalidExport(
                 "不是 Glide-Dock 配置文件（既无导出标记也无 items）".to_string(),
             ));
         }
-        let version = root.get("version").and_then(Value::as_u64).unwrap_or(0) as u32;
+        let version = match root_obj.get("version") {
+            None => 0,
+            Some(v) => v
+                .as_u64()
+                .filter(|ver| *ver <= u64::from(u32::MAX))
+                .map(|ver| ver as u32)
+                .ok_or_else(|| StorageError::InvalidExport("配置版本字段无效".to_string()))?,
+        };
         (ConfigExportKind::Full, root, version)
     };
 
@@ -663,12 +752,11 @@ pub fn icon_cache_dir() -> PathBuf {
 /// Parses a configuration whose `version` field is unusable, preserving every
 /// other field. The in-memory version is normalized to the current schema; the
 /// file itself is never written because the load is read-only.
-fn parse_ignoring_version(value: &Value) -> DockConfig {
-    let mut sanitized = value.clone();
-    if let Some(object) = sanitized.as_object_mut() {
+fn parse_ignoring_version(mut value: Value) -> DockConfig {
+    if let Some(object) = value.as_object_mut() {
         object.remove("version");
     }
-    let mut config: DockConfig = serde_json::from_value(sanitized).unwrap_or_default();
+    let mut config: DockConfig = serde_json::from_value(value).unwrap_or_default();
     config.version = CONFIG_VERSION;
     config.normalize();
     config
@@ -1549,5 +1637,53 @@ mod tests {
                 "{permanent:?} will not change within the backoff window"
             );
         }
+    }
+
+    #[test]
+    fn save_skips_write_when_bytes_match_and_preserves_bak() {
+        let (store, dir) = temp_store("skip-noop-save");
+        fs::create_dir_all(&dir).expect("mkdir");
+        let mut config = DockConfig::default();
+        config
+            .items
+            .push(dock_core::DockItem::application(1, "A", "C:\\a.exe"));
+        store.save(&config).expect("first save");
+        config
+            .items
+            .push(dock_core::DockItem::application(2, "B", "C:\\b.exe"));
+        store.save(&config).expect("second save");
+        let bak = store.path().with_extension("json.bak");
+        let bak_before = fs::read(&bak).expect("read bak");
+        let modified_before = fs::metadata(store.path())
+            .and_then(|m| m.modified())
+            .expect("mtime");
+        std::thread::sleep(Duration::from_millis(20));
+        store.save(&config).expect("identical save");
+        let modified_after = fs::metadata(store.path())
+            .and_then(|m| m.modified())
+            .expect("mtime after");
+        assert_eq!(
+            modified_before, modified_after,
+            "unchanged config skips write"
+        );
+        assert_eq!(fs::read(&bak).expect("read bak after"), bak_before);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn read_bounded_and_read_import_reject_oversized_files() {
+        let (_, dir) = temp_store("oversized");
+        fs::create_dir_all(&dir).expect("mkdir");
+        let path = dir.join("huge.json");
+        let file = fs::File::create(&path).expect("create");
+        file.set_len(MAX_CONFIG_FILE_BYTES + 1).expect("grow");
+        drop(file);
+        let err = read_import(&path).expect_err("must reject oversized import");
+        assert!(matches!(err, StorageError::InvalidExport(_)));
+        let load_err = ConfigStore::new(&path)
+            .load()
+            .expect_err("must reject oversized config");
+        assert!(matches!(load_err, StorageError::Io { .. }));
+        let _ = fs::remove_dir_all(dir);
     }
 }

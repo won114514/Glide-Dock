@@ -11,7 +11,7 @@ use dock_core::fonts::{
 };
 use dock_core::settings_ipc::SettingsFontManageView;
 use dock_platform_windows::fonts::{find_font_by_id, resolve_font_files};
-use slint::ComponentHandle;
+use slint::{ComponentHandle, Model};
 
 use crate::{FontCatalogItem, FontManagerWindow, NoticeDialog, SettingsWindow};
 
@@ -52,6 +52,13 @@ impl FontCatalogLists {
             en_ids,
             en_labels,
         }
+    }
+
+    pub(crate) fn same_entries(&self, other: &Self) -> bool {
+        self.zh_ids == other.zh_ids
+            && self.zh_labels == other.zh_labels
+            && self.en_ids == other.en_ids
+            && self.en_labels == other.en_labels
     }
 
     fn zh_model(&self) -> slint::ModelRc<slint::SharedString> {
@@ -316,9 +323,18 @@ pub(crate) fn apply_font_pickers_to_settings_window(
 ) {
     window.set_font_zh_labels(lists.zh_model());
     window.set_font_en_labels(lists.en_model());
-    window.set_font_zh_index(lists.zh_index(window.get_dock_font().as_str()));
-    window.set_font_en_index(lists.en_index(window.get_dock_font_en().as_str()));
-    window.set_installed_fonts_summary(installed_fonts_summary(catalog).into());
+    let zh_idx = lists.zh_index(window.get_dock_font().as_str());
+    if window.get_font_zh_index() != zh_idx {
+        window.set_font_zh_index(zh_idx);
+    }
+    let en_idx = lists.en_index(window.get_dock_font_en().as_str());
+    if window.get_font_en_index() != en_idx {
+        window.set_font_en_index(en_idx);
+    }
+    let summary = installed_fonts_summary(catalog);
+    if window.get_installed_fonts_summary().as_str() != summary {
+        window.set_installed_fonts_summary(summary.into());
+    }
 }
 
 pub(crate) fn apply_font_catalog_to_font_manager(
@@ -377,10 +393,39 @@ pub(crate) fn apply_font_catalog_to_font_manager(
             }
         })
         .collect();
-    window.set_items(Rc::new(slint::VecModel::from(rows)).into());
-    window.set_selected_install_count(selected_install_count);
-    window.set_selected_remove_count(selected_remove_count);
-    window.set_selected_install_size(format_byte_size(selected_install_bytes).into());
+    let existing = window.get_items();
+    if let Some(model) = existing
+        .as_any()
+        .downcast_ref::<slint::VecModel<FontCatalogItem>>()
+    {
+        let common = model.row_count().min(rows.len());
+        for (idx, row) in rows.iter().take(common).enumerate() {
+            if model.row_data(idx).as_ref() != Some(row) {
+                model.set_row_data(idx, row.clone());
+            }
+        }
+        if rows.len() > common {
+            for row in rows.into_iter().skip(common) {
+                model.push(row);
+            }
+        } else {
+            while model.row_count() > common {
+                model.remove(model.row_count() - 1);
+            }
+        }
+    } else {
+        window.set_items(Rc::new(slint::VecModel::from(rows)).into());
+    }
+    if window.get_selected_install_count() != selected_install_count {
+        window.set_selected_install_count(selected_install_count);
+    }
+    if window.get_selected_remove_count() != selected_remove_count {
+        window.set_selected_remove_count(selected_remove_count);
+    }
+    let size_text = format_byte_size(selected_install_bytes);
+    if window.get_selected_install_size().as_str() != size_text {
+        window.set_selected_install_size(size_text.into());
+    }
 }
 
 pub(crate) fn apply_font_manage_view_to_font_manager(
@@ -388,19 +433,40 @@ pub(crate) fn apply_font_manage_view_to_font_manager(
     view: &SettingsFontManageView,
     surface_errors: bool,
 ) {
-    window.set_busy(view.busy);
-    window.set_active_id(view.active_id.clone().into());
-    window.set_progress(view.progress as f32 / 100.0);
-    window.set_status(view.status.clone().into());
-    window.set_requires_uac(view.requires_uac);
-    window.set_can_cancel(view.can_cancel);
-    window.set_catalog_loading(view.catalog_loading);
-    window.set_catalog_tag(view.catalog_tag.clone().into());
-    window.set_catalog_source(view.catalog_source.clone().into());
-    window.set_catalog_error(view.catalog_error.clone().into());
+    if window.get_busy() != view.busy {
+        window.set_busy(view.busy);
+    }
+    if window.get_active_id().as_str() != view.active_id {
+        window.set_active_id(view.active_id.as_str().into());
+    }
+    let progress = view.progress as f32 / 100.0;
+    if (window.get_progress() - progress).abs() > f32::EPSILON {
+        window.set_progress(progress);
+    }
+    if window.get_status().as_str() != view.status {
+        window.set_status(view.status.as_str().into());
+    }
+    if window.get_requires_uac() != view.requires_uac {
+        window.set_requires_uac(view.requires_uac);
+    }
+    if window.get_can_cancel() != view.can_cancel {
+        window.set_can_cancel(view.can_cancel);
+    }
+    if window.get_catalog_loading() != view.catalog_loading {
+        window.set_catalog_loading(view.catalog_loading);
+    }
+    if window.get_catalog_tag().as_str() != view.catalog_tag {
+        window.set_catalog_tag(view.catalog_tag.as_str().into());
+    }
+    if window.get_catalog_source().as_str() != view.catalog_source {
+        window.set_catalog_source(view.catalog_source.as_str().into());
+    }
+    if window.get_catalog_error().as_str() != view.catalog_error {
+        window.set_catalog_error(view.catalog_error.as_str().into());
+    }
     if surface_errors {
         if !view.error.is_empty() {
-            window.set_error_toast(view.error.clone().into());
+            window.set_error_toast(view.error.as_str().into());
         } else if !view.catalog_error.is_empty() && !view.catalog_loading {
             window.set_error_toast(format!("获取云端目录失败：{}", view.catalog_error).into());
         }

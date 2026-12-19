@@ -1232,14 +1232,16 @@ impl DockApp {
                 }
             }
             SettingsCommand::RefreshDiagnostics => {
-                self.invalidate_static_diagnostics();
-                let diagnostics_view = self.settings_diagnostics_view();
+                // Keep cached static diagnostics intact for the 2s live poll
+                // and skip formatting the clipboard report string until copied.
+                let diagnostics_view = self.settings_diagnostics_view_with_report(false);
                 self.settings.update(SettingsUpdate {
                     diagnostics_view: Some(diagnostics_view),
                     ..Default::default()
                 });
             }
             SettingsCommand::CopyDiagnostics => {
+                self.invalidate_static_diagnostics();
                 let diagnostics_view = self.settings_diagnostics_view();
                 match copy_diagnostics(self.hwnd, &diagnostics_view.report) {
                     Ok(()) => self.settings.update(SettingsUpdate {
@@ -1388,15 +1390,8 @@ impl DockApp {
 
     /// Replaces the configuration from a user-picked export file.
     fn import_config(&mut self, path: &str) {
-        // Flush pending edits first: the backup must capture the current state,
-        // and the debounce timer must not write the old config back afterwards.
-        self.save_now();
-        if let Err(error) = self.store.backup_for_import() {
-            let msg = format!("无法备份当前配置，已取消导入：{error}");
-            self.set_error(msg.clone());
-            self.notify_settings(msg, false);
-            return;
-        }
+        // Validate the import file before flushing or rotating backup slots so
+        // rejected files leave the existing backups and config untouched.
         let imported = match dock_storage::read_import(Path::new(path)) {
             Ok(imported) => imported,
             Err(error) => {
@@ -1406,6 +1401,15 @@ impl DockApp {
                 return;
             }
         };
+        // Flush pending edits first: the backup must capture the current state,
+        // and the debounce timer must not write the old config back afterwards.
+        self.save_now();
+        if let Err(error) = self.store.backup_for_import() {
+            let msg = format!("无法备份当前配置，已取消导入：{error}");
+            self.set_error(msg.clone());
+            self.notify_settings(msg, false);
+            return;
+        }
         let kind = imported.kind;
         match imported.kind {
             ConfigExportKind::Full => {

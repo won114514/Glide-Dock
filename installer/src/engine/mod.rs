@@ -231,7 +231,19 @@ pub fn ensure_update_allowed(options: &InstallOptions) -> io::Result<()> {
 }
 
 #[cfg(not(glide_uninstaller))]
-pub(super) fn inspect_payload() -> zip::result::ZipResult<PayloadInfo> {
+pub(super) fn inspect_payload() -> Result<PayloadInfo, String> {
+    #[cfg(all(test, not(glide_uninstaller)))]
+    if flow_tests::sandbox_active() {
+        return inspect_payload_uncached().map_err(|error| error.to_string());
+    }
+    static CACHE: std::sync::OnceLock<Result<PayloadInfo, String>> = std::sync::OnceLock::new();
+    CACHE
+        .get_or_init(|| inspect_payload_uncached().map_err(|error| error.to_string()))
+        .clone()
+}
+
+#[cfg(not(glide_uninstaller))]
+fn inspect_payload_uncached() -> zip::result::ZipResult<PayloadInfo> {
     let mut archive = ZipArchive::new(Cursor::new(payload_bytes()))?;
     let mut files = 0usize;
     let mut bytes = 0u64;

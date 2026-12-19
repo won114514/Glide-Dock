@@ -2,6 +2,8 @@
 
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use dock_core::LockRecover;
 use dock_core::settings_ipc::{
@@ -21,6 +23,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 const UI_IPC_CLASS: &str = "Glide-Dock.SettingsIpc";
 const TIMER_WATCH_DOCK: usize = 1;
 const WATCH_DOCK_MS: u32 = 500;
+const APPLY_COALESCE_WINDOW: Duration = Duration::from_millis(16);
 
 static IPC_OWNER_HWND: OnceLock<isize> = OnceLock::new();
 static IPC_CLOSE_PENDING: OnceLock<Arc<Mutex<Option<isize>>>> = OnceLock::new();
@@ -77,19 +80,44 @@ pub(crate) fn send_command_blocking(command: SettingsCommand) -> bool {
     .is_ok()
 }
 
-pub(crate) fn spawn_ipc_threads(dock_hwnd: isize) -> Sender<SettingsCommand> {
+pub(crate) struct IpcThreads {
+    sender: Option<JoinHandle<()>>,
+    listener: Option<JoinHandle<()>>,
+}
+
+impl IpcThreads {
+    /// Closes the IPC window and joins both background IPC threads cleanly so
+    /// queued commands (including `UiClosed`) are delivered before exit.
+    pub(crate) fn shutdown(mut self) {
+        close_ipc_window();
+        if let Some(handle) = self.listener.take() {
+            let _ = handle.join();
+        }
+        if let Some(handle) = self.sender.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+pub(crate) fn spawn_ipc_threads(dock_hwnd: isize) -> (Sender<SettingsCommand>, IpcThreads) {
     let (cmd_tx, cmd_rx) = mpsc::channel::<SettingsCommand>();
     let (ipc_hwnd_tx, ipc_hwnd_rx) = mpsc::sync_channel::<isize>(1);
 
     // Off-thread WM_COPYDATA sender so rapid slider drags never block or deadlock UI rendering.
     // Consecutive `Apply` commands are coalesced: only the newest slider state matters.
-    std::thread::spawn(move || run_command_sender(dock_hwnd, cmd_rx, ipc_hwnd_rx));
+    let sender = std::thread::spawn(move || run_command_sender(dock_hwnd, cmd_rx, ipc_hwnd_rx));
 
     // Dedicated message-only IPC listener receiving live updates from glide-dock.exe.
     let listener_commands = cmd_tx.clone();
-    std::thread::spawn(move || run_ipc_listener(listener_commands, ipc_hwnd_tx));
+    let listener = std::thread::spawn(move || run_ipc_listener(listener_commands, ipc_hwnd_tx));
 
-    cmd_tx
+    (
+        cmd_tx,
+        IpcThreads {
+            sender: Some(sender),
+            listener: Some(listener),
+        },
+    )
 }
 
 fn run_command_sender(
@@ -111,7 +139,28 @@ fn run_command_sender(
                 Err(_) => break,
             },
         };
-        let (command, next) = coalesce_apply(command, || cmd_rx.try_recv().ok());
+        let (mut command, mut next) = coalesce_apply(command, || cmd_rx.try_recv().ok());
+        // Hold rapid `Apply` bursts briefly (~1 frame) so slider drags send one
+        // coalesced update instead of flooding WM_COPYDATA and relayouts.
+        if next.is_none()
+            && let SettingsCommand::Apply(ref mut latest) = command
+        {
+            let deadline = Instant::now() + APPLY_COALESCE_WINDOW;
+            while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+                if remaining.is_zero() {
+                    break;
+                }
+                match cmd_rx.recv_timeout(remaining) {
+                    Ok(SettingsCommand::Apply(newer)) => *latest = newer,
+                    Ok(other) => {
+                        next = Some(other);
+                        break;
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => break,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            }
+        }
         carried = next;
         let frame = SettingsCommandFrame {
             token: IPC_SESSION_TOKEN.get().cloned().unwrap_or_default(),

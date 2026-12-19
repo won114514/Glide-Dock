@@ -154,6 +154,20 @@ test('app search and selection preserve choices across wizard navigation', async
   await expect(page.locator('#app-list').getByRole('checkbox', { checked: true })).toHaveCount(0);
 });
 
+test('app icon loading recovers after search cancels an in-flight batch', async ({ page }) => {
+  await open(page, { appIconsDelay: 250 });
+  await preferences(page);
+  await page.locator('#subtab-apps').click();
+  await expect(page.locator('#apps-page')).toBeVisible();
+  // Cancel the initial in-flight batch by changing the search filter before it resolves.
+  await page.locator('#app-search').fill('示例应用 17');
+  await expect(page.locator('#app-list').getByRole('checkbox')).toHaveCount(1);
+  await expect(page.locator('#app-list .app-icon-img')).toHaveCount(1);
+  // Clear search and verify every previously cancelled icon retries and finishes loading.
+  await page.locator('#app-search').fill('');
+  await expect(page.locator('#app-list .app-icon-img')).toHaveCount(18, { timeout: 5000 });
+});
+
 test('optional font selection preserves choices across wizard navigation and submits IDs', async ({ page }) => {
   await open(page); await preferences(page);
   await page.locator('#subtab-fonts').click();

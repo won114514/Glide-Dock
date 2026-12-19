@@ -266,19 +266,31 @@ impl UiAppState {
     }
 }
 
+/// Hard maximum bootstrap JSON payload read from stdin (1 MiB).
+const MAX_BOOTSTRAP_BYTES: u64 = 1024 * 1024;
+
 pub(crate) fn on_settings_closed() {
     UI_STATE.with_borrow_mut(|slot| {
         if let Some(state) = slot.as_mut() {
             state.stop_hotkey_recording();
-            let _ = state.commands.send(SettingsCommand::SuspendHotkeys(false));
             state.settings_open = false;
             if let Some(fm) = state.font_manager_window.as_ref() {
+                settings_window::invalidate_slint_window_chrome(fm.window());
                 let _ = fm.hide();
             }
             state.font_manager_open = false;
             state.sync_live_timer();
             state.maybe_quit_if_all_closed();
         }
+    });
+    let _ = slint::invoke_from_event_loop(|| {
+        UI_STATE.with_borrow_mut(|slot| {
+            if let Some(state) = slot.as_mut()
+                && !state.font_manager_open
+            {
+                state.font_manager_window = None;
+            }
+        });
     });
 }
 
@@ -362,8 +374,21 @@ pub(crate) fn on_font_manager_closed() {
     UI_STATE.with_borrow_mut(|slot| {
         if let Some(state) = slot.as_mut() {
             state.font_manager_open = false;
+            if let Some(fm) = state.font_manager_window.as_ref() {
+                settings_window::invalidate_slint_window_chrome(fm.window());
+            }
             state.maybe_quit_if_all_closed();
         }
+    });
+    // Drop the hidden popup outside winit's close callback to free Slint/GPU memory safely.
+    let _ = slint::invoke_from_event_loop(|| {
+        UI_STATE.with_borrow_mut(|slot| {
+            if let Some(state) = slot.as_mut()
+                && !state.font_manager_open
+            {
+                state.font_manager_window = None;
+            }
+        });
     });
 }
 
@@ -480,8 +505,20 @@ pub(crate) fn on_update_window_closed() {
     UI_STATE.with_borrow_mut(|slot| {
         if let Some(state) = slot.as_mut() {
             state.update_window_open = false;
+            if let Some(uw) = state.update_window.as_ref() {
+                settings_window::invalidate_slint_window_chrome(uw.window());
+            }
             state.maybe_quit_if_all_closed();
         }
+    });
+    let _ = slint::invoke_from_event_loop(|| {
+        UI_STATE.with_borrow_mut(|slot| {
+            if let Some(state) = slot.as_mut()
+                && !state.update_window_open
+            {
+                state.update_window = None;
+            }
+        });
     });
 }
 
@@ -555,7 +592,6 @@ pub(crate) fn on_hotkey_recording_changed(active: bool) {
         };
         if !active {
             state.stop_hotkey_recording();
-            let _ = state.commands.send(SettingsCommand::SuspendHotkeys(false));
             return;
         }
 
@@ -774,8 +810,15 @@ fn main() -> ExitCode {
     let _com = ComGuard::sta();
 
     let mut boot_bytes = Vec::new();
-    if let Err(error) = std::io::stdin().read_to_end(&mut boot_bytes) {
+    if let Err(error) = std::io::stdin()
+        .take(MAX_BOOTSTRAP_BYTES.saturating_add(1))
+        .read_to_end(&mut boot_bytes)
+    {
         eprintln!("failed to read bootstrap payload: {error}");
+        return ExitCode::FAILURE;
+    }
+    if boot_bytes.len() as u64 > MAX_BOOTSTRAP_BYTES {
+        eprintln!("bootstrap payload exceeds {MAX_BOOTSTRAP_BYTES} bytes");
         return ExitCode::FAILURE;
     }
     let boot: UiBootstrap = match serde_json::from_slice(&boot_bytes) {
@@ -789,20 +832,20 @@ fn main() -> ExitCode {
     let dock_hwnd_arg = parse_dock_hwnd(&args).unwrap_or(boot.dock_hwnd);
     ipc::init_ipc_globals(dock_hwnd_arg, boot.session_token.clone());
 
-    let font_catalog: Arc<[FontCatalogEntry]> = if boot.available_fonts.is_empty() {
+    let lazy_fonts = matches!(boot.mode, UiLaunchMode::Update | UiLaunchMode::Notice(_));
+    let font_catalog: Arc<[FontCatalogEntry]> = if boot.available_fonts.is_empty() && !lazy_fonts {
         Arc::from(load_font_catalog())
     } else {
         Arc::from(boot.available_fonts)
     };
     let font_lists = Arc::new(FontCatalogLists::from_catalog(&font_catalog));
     let font_manager = Arc::new(FontManager::new(Arc::clone(&font_catalog)));
-    let lazy_fonts = matches!(boot.mode, UiLaunchMode::Update | UiLaunchMode::Notice(_));
     let resolved_fonts = font_manager.apply_pair_with_mode(
         boot.values.appearance.dock_font.as_id(),
         boot.values.appearance.dock_font_en.as_id(),
         lazy_fonts,
     );
-    let cmd_tx = ipc::spawn_ipc_threads(dock_hwnd_arg);
+    let (cmd_tx, ipc_threads) = ipc::spawn_ipc_threads(dock_hwnd_arg);
 
     let latest_values = Arc::new(Mutex::new(boot.values.clone()));
     let mut state = UiAppState {
@@ -912,16 +955,20 @@ fn main() -> ExitCode {
         *slot = Some(state);
     });
 
-    if let Err(error) = slint::run_event_loop_until_quit() {
-        eprintln!("settings UI event loop error: {error}");
-        return ExitCode::FAILURE;
-    }
+    let exit_code = match slint::run_event_loop_until_quit() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("settings UI event loop error: {error}");
+            ExitCode::FAILURE
+        }
+    };
     UI_STATE.with_borrow_mut(|slot| {
         if let Some(state) = slot.take() {
             let _ = state.commands.send(SettingsCommand::UiClosed);
         }
     });
-    ExitCode::SUCCESS
+    ipc_threads.shutdown();
+    exit_code
 }
 
 #[cfg(any(debug_assertions, feature = "preview"))]
@@ -973,18 +1020,30 @@ pub(crate) fn handle_dock_event(event: DockToUiEvent) {
         };
         match event {
             DockToUiEvent::CloseUi => {
-                if let Some(window) = state.settings.as_ref() {
+                state.stop_hotkey_recording();
+                state.live_timer.stop();
+                state.live_timer_running = false;
+                state.settings_open = false;
+                state.font_manager_open = false;
+                state.update_window_open = false;
+                state.notice_open = false;
+                if let Some(window) = state.settings.take() {
+                    settings_window::invalidate_slint_window_chrome(window.window());
                     let _ = window.hide();
                 }
-                if let Some(fm) = state.font_manager_window.as_ref() {
+                if let Some(fm) = state.font_manager_window.take() {
+                    settings_window::invalidate_slint_window_chrome(fm.window());
                     let _ = fm.hide();
                 }
-                if let Some(uw) = state.update_window.as_ref() {
+                if let Some(uw) = state.update_window.take() {
+                    settings_window::invalidate_slint_window_chrome(uw.window());
                     let _ = uw.hide();
                 }
-                if let Some(dialog) = state.notice.as_ref() {
+                if let Some(dialog) = state.notice.take() {
+                    settings_window::invalidate_slint_window_chrome(dialog.window());
                     let _ = dialog.hide();
                 }
+                ipc::close_ipc_window();
                 let _ = slint::quit_event_loop();
             }
             DockToUiEvent::UpdateSettings(update) => {
@@ -1004,13 +1063,21 @@ pub(crate) fn handle_dock_event(event: DockToUiEvent) {
                 if let Some(catalog) = update.available_fonts.take() {
                     let catalog: Arc<[FontCatalogEntry]> = Arc::from(catalog);
                     catalog_updated = true;
+                    let old_installed = state.font_catalog.iter().filter(|e| e.installed).count();
+                    let new_installed = catalog.iter().filter(|e| e.installed).count();
+                    let new_lists = FontCatalogLists::from_catalog(&catalog);
+                    let lists_changed = !new_lists.same_entries(&state.font_lists);
                     state.font_catalog = Arc::clone(&catalog);
                     state
                         .selected_font_ids
                         .retain(|id| catalog.iter().any(|entry| &entry.id == id));
-                    state.font_lists = Arc::new(FontCatalogLists::from_catalog(&catalog));
+                    if lists_changed {
+                        state.font_lists = Arc::new(new_lists);
+                    }
                     state.font_manager.update_catalog(Arc::clone(&catalog));
-                    if let Some(window) = state.settings.as_ref() {
+                    if let Some(window) = state.settings.as_ref()
+                        && (lists_changed || old_installed != new_installed)
+                    {
                         apply_font_pickers_to_settings_window(window, &catalog, &state.font_lists);
                     }
                     if let Some(fm) = state.font_manager_window.as_ref() {

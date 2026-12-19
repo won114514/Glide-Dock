@@ -22,7 +22,7 @@ pub mod sync;
 pub mod theme;
 
 pub use animation::{ScalarSpring, Spring, StepOutcome};
-pub use config_export::{ConfigExport, ConfigExportKind, EXPORT_FORMAT};
+pub use config_export::{ConfigExport, ConfigExportKind, ConfigExportRef, EXPORT_FORMAT};
 pub use events::DockCommand;
 pub use fonts::{
     CloudFontCatalog, DEFAULT_BUNDLED_FONT_ID, FOLLOW_ZH_FONT_ID, FontCatalogEntry, FontLanguage,

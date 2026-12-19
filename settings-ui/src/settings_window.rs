@@ -1,5 +1,7 @@
 //! SettingsWindow construction, bidirectional Slint state mapping, and action callbacks.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
@@ -16,7 +18,7 @@ use dock_core::theme::{AccentColor, ThemeMode};
 use dock_core::{ConfigExportKind, FontCatalogEntry, LockRecover};
 use dock_platform_windows::{
     HotkeyKeyboardSample, animations_enabled, apply_dwm_window_chrome, metrics_for_window,
-    pick_open_path, pick_save_path, prefers_light_theme,
+    pick_open_path, pick_save_path,
 };
 use slint::ComponentHandle;
 use slint::winit_030::WinitWindowAccessor;
@@ -483,19 +485,53 @@ pub(crate) fn theme_mode_from_id(id: &str) -> ThemeMode {
     }
 }
 
-pub(crate) fn sync_slint_window_chrome(window: &slint::Window, dark: bool) {
-    // The native window only exists after show(), so the icon is set here rather
-    // than at component creation or WM_SETICON silently misses the HWND. Every
-    // DPI and theme change re-enters here too.
-    apply_window_icon(window);
+thread_local! {
+    static CHROME_CACHE: RefCell<HashMap<isize, (bool, u32)>> = RefCell::new(HashMap::new());
+}
+
+fn slint_raw_hwnd(window: &slint::Window) -> Option<isize> {
+    let mut raw = None;
     window.with_winit_window(|native| {
         use slint::winit_030::winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
         if let Ok(handle) = native.window_handle()
             && let RawWindowHandle::Win32(win32) = handle.as_raw()
         {
-            let hwnd = HWND(win32.hwnd.get() as *mut _);
-            apply_dwm_window_chrome(hwnd, true, dark, false);
+            raw = Some(win32.hwnd.get());
         }
+    });
+    raw
+}
+
+pub(crate) fn invalidate_slint_window_chrome(window: &slint::Window) {
+    if let Some(raw) = slint_raw_hwnd(window) {
+        CHROME_CACHE.with_borrow_mut(|cache| {
+            cache.remove(&raw);
+        });
+    }
+}
+
+pub(crate) fn sync_slint_window_chrome(window: &slint::Window, dark: bool) {
+    // The native window only exists after show(), so the icon is set here rather
+    // than at component creation or WM_SETICON silently misses the HWND. Skip
+    // redundant `WM_SETICON` / `DwmSetWindowAttribute` calls when `(dark, dpi)`
+    // is unchanged for this HWND.
+    let Some(raw) = slint_raw_hwnd(window) else {
+        return;
+    };
+    let hwnd = HWND(raw as *mut _);
+    let dpi = {
+        let value = unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd) };
+        if value == 0 { 96 } else { value }
+    };
+    let already_applied =
+        CHROME_CACHE.with_borrow(|cache| cache.get(&raw).copied() == Some((dark, dpi)));
+    if already_applied {
+        return;
+    }
+    apply_window_icon(window);
+    apply_dwm_window_chrome(hwnd, true, dark, false);
+    CHROME_CACHE.with_borrow_mut(|cache| {
+        cache.insert(raw, (dark, dpi));
     });
 }
 
@@ -529,7 +565,10 @@ pub(crate) fn apply_settings_update(
     update: SettingsUpdate,
     font_lists: &FontCatalogLists,
 ) -> bool {
-    if let Some(dark) = update.system_dark {
+    let sync_chrome = update.show || update.values.is_some() || update.system_dark.is_some();
+    if let Some(dark) = update.system_dark
+        && window.get_system_dark() != dark
+    {
         window.set_system_dark(dark);
     }
     if let Some(err) = update.error
@@ -541,8 +580,13 @@ pub(crate) fn apply_settings_update(
         apply_diagnostics_view(window, &diagnostics_view);
     }
     if let Some((enabled, mode)) = update.startup {
-        window.set_startup_enabled(enabled);
-        window.set_startup_mode(mode.as_id().into());
+        if window.get_startup_enabled() != enabled {
+            window.set_startup_enabled(enabled);
+        }
+        let mode_id = mode.as_id();
+        if window.get_startup_mode().as_str() != mode_id {
+            window.set_startup_mode(mode_id.into());
+        }
     }
     if let Some(update_view) = update.update_view {
         apply_update_view(window, &update_view);
@@ -551,12 +595,17 @@ pub(crate) fn apply_settings_update(
     if let Some(values) = update.values {
         populate_values(window, &values, font_lists);
     }
-    window.set_system_animations(animations_enabled());
-    let dark = is_dark_mode(
-        theme_mode_from_id(window.get_theme().as_str()),
-        window.get_system_dark(),
-    );
-    sync_slint_window_chrome(window.window(), dark);
+    let animations = animations_enabled();
+    if window.get_system_animations() != animations {
+        window.set_system_animations(animations);
+    }
+    if sync_chrome {
+        let dark = is_dark_mode(
+            theme_mode_from_id(window.get_theme().as_str()),
+            window.get_system_dark(),
+        );
+        sync_slint_window_chrome(window.window(), dark);
+    }
     if update.show {
         show_settings_window(window)
     } else {
@@ -565,47 +614,126 @@ pub(crate) fn apply_settings_update(
 }
 
 pub(crate) fn apply_update_view(window: &SettingsWindow, update: &SettingsUpdateView) {
-    window.set_update_managed(update.managed);
-    window.set_update_store(update.store);
-    window.set_update_checking(update.checking);
-    window.set_update_downloading(update.downloading);
-    window.set_update_ready(update.ready);
-    window.set_update_launching(update.launching);
-    window.set_update_progress(update.progress as f32 / 100.0);
-    window.set_update_message(update.status.clone().into());
-    window.set_update_version(update.latest_version.clone().into());
-    window.set_update_source(update.source.clone().into());
-    window.set_update_cnb_status(update.cnb_status.clone().into());
-    window.set_update_github_status(update.github_status.clone().into());
-    window.set_update_last_check(update.last_check_text.clone().into());
-    window.set_update_check_on_startup(update.check_on_startup);
-    window.set_update_check_interval_hours(update.check_interval_hours as i32);
-    window.set_update_notify_popup(update.notify_popup);
-    window.set_update_route_mode(update.route_mode.as_id().into());
+    if window.get_update_managed() != update.managed {
+        window.set_update_managed(update.managed);
+    }
+    if window.get_update_store() != update.store {
+        window.set_update_store(update.store);
+    }
+    if window.get_update_checking() != update.checking {
+        window.set_update_checking(update.checking);
+    }
+    if window.get_update_downloading() != update.downloading {
+        window.set_update_downloading(update.downloading);
+    }
+    if window.get_update_ready() != update.ready {
+        window.set_update_ready(update.ready);
+    }
+    if window.get_update_launching() != update.launching {
+        window.set_update_launching(update.launching);
+    }
+    let progress = update.progress as f32 / 100.0;
+    if (window.get_update_progress() - progress).abs() > f32::EPSILON {
+        window.set_update_progress(progress);
+    }
+    if window.get_update_message().as_str() != update.status {
+        window.set_update_message(update.status.as_str().into());
+    }
+    if window.get_update_version().as_str() != update.latest_version {
+        window.set_update_version(update.latest_version.as_str().into());
+    }
+    if window.get_update_source().as_str() != update.source {
+        window.set_update_source(update.source.as_str().into());
+    }
+    if window.get_update_cnb_status().as_str() != update.cnb_status {
+        window.set_update_cnb_status(update.cnb_status.as_str().into());
+    }
+    if window.get_update_github_status().as_str() != update.github_status {
+        window.set_update_github_status(update.github_status.as_str().into());
+    }
+    if window.get_update_last_check().as_str() != update.last_check_text {
+        window.set_update_last_check(update.last_check_text.as_str().into());
+    }
+    if window.get_update_check_on_startup() != update.check_on_startup {
+        window.set_update_check_on_startup(update.check_on_startup);
+    }
+    let interval = update.check_interval_hours as i32;
+    if window.get_update_check_interval_hours() != interval {
+        window.set_update_check_interval_hours(interval);
+    }
+    if window.get_update_notify_popup() != update.notify_popup {
+        window.set_update_notify_popup(update.notify_popup);
+    }
+    let route_id = update.route_mode.as_id();
+    if window.get_update_route_mode().as_str() != route_id {
+        window.set_update_route_mode(route_id.into());
+    }
 }
 
 pub(crate) fn apply_diagnostics_view(window: &SettingsWindow, view: &SettingsDiagnosticsView) {
-    window.set_diag_version(view.version.clone().into());
-    window.set_diag_pid(view.pid.clone().into());
-    window.set_diag_memory(view.memory.clone().into());
-    window.set_diag_privilege(view.privilege.clone().into());
-    window.set_diag_uac(view.uac.clone().into());
-    window.set_diag_guard(view.guard.clone().into());
-    window.set_diag_explorer_pid(view.explorer_pid.clone().into());
-    window.set_diag_startup(view.startup.clone().into());
-    window.set_diag_dock_zh_font(view.dock_zh_font.clone().into());
-    window.set_diag_dock_en_font(view.dock_en_font.clone().into());
-    window.set_diag_compatibility(view.compatibility.clone().into());
-    window.set_diag_shortcut(view.shortcut.clone().into());
-    window.set_diag_exe_path(view.exe_path.clone().into());
-    window.set_diag_config_path(view.config_path.clone().into());
-    window.set_diag_log_dir(view.log_dir.clone().into());
-    window.set_diag_device_model(view.device_model.clone().into());
-    window.set_diag_os_version(view.os_version.clone().into());
-    window.set_diag_cpu_memory(view.cpu_memory.clone().into());
-    window.set_diag_gpu_name(view.gpu_name.clone().into());
-    window.set_diag_displays(view.displays.clone().into());
-    window.set_diag_renderer_mode(view.renderer_mode.clone().into());
+    if window.get_diag_version().as_str() != view.version {
+        window.set_diag_version(view.version.as_str().into());
+    }
+    if window.get_diag_pid().as_str() != view.pid {
+        window.set_diag_pid(view.pid.as_str().into());
+    }
+    if window.get_diag_memory().as_str() != view.memory {
+        window.set_diag_memory(view.memory.as_str().into());
+    }
+    if window.get_diag_privilege().as_str() != view.privilege {
+        window.set_diag_privilege(view.privilege.as_str().into());
+    }
+    if window.get_diag_uac().as_str() != view.uac {
+        window.set_diag_uac(view.uac.as_str().into());
+    }
+    if window.get_diag_guard().as_str() != view.guard {
+        window.set_diag_guard(view.guard.as_str().into());
+    }
+    if window.get_diag_explorer_pid().as_str() != view.explorer_pid {
+        window.set_diag_explorer_pid(view.explorer_pid.as_str().into());
+    }
+    if window.get_diag_startup().as_str() != view.startup {
+        window.set_diag_startup(view.startup.as_str().into());
+    }
+    if window.get_diag_dock_zh_font().as_str() != view.dock_zh_font {
+        window.set_diag_dock_zh_font(view.dock_zh_font.as_str().into());
+    }
+    if window.get_diag_dock_en_font().as_str() != view.dock_en_font {
+        window.set_diag_dock_en_font(view.dock_en_font.as_str().into());
+    }
+    if window.get_diag_compatibility().as_str() != view.compatibility {
+        window.set_diag_compatibility(view.compatibility.as_str().into());
+    }
+    if window.get_diag_shortcut().as_str() != view.shortcut {
+        window.set_diag_shortcut(view.shortcut.as_str().into());
+    }
+    if window.get_diag_exe_path().as_str() != view.exe_path {
+        window.set_diag_exe_path(view.exe_path.as_str().into());
+    }
+    if window.get_diag_config_path().as_str() != view.config_path {
+        window.set_diag_config_path(view.config_path.as_str().into());
+    }
+    if window.get_diag_log_dir().as_str() != view.log_dir {
+        window.set_diag_log_dir(view.log_dir.as_str().into());
+    }
+    if window.get_diag_device_model().as_str() != view.device_model {
+        window.set_diag_device_model(view.device_model.as_str().into());
+    }
+    if window.get_diag_os_version().as_str() != view.os_version {
+        window.set_diag_os_version(view.os_version.as_str().into());
+    }
+    if window.get_diag_cpu_memory().as_str() != view.cpu_memory {
+        window.set_diag_cpu_memory(view.cpu_memory.as_str().into());
+    }
+    if window.get_diag_gpu_name().as_str() != view.gpu_name {
+        window.set_diag_gpu_name(view.gpu_name.as_str().into());
+    }
+    if window.get_diag_displays().as_str() != view.displays {
+        window.set_diag_displays(view.displays.as_str().into());
+    }
+    if window.get_diag_renderer_mode().as_str() != view.renderer_mode {
+        window.set_diag_renderer_mode(view.renderer_mode.as_str().into());
+    }
 }
 
 fn startup_choice_from_window(weak: &slint::Weak<SettingsWindow>) -> StartupChoice {
@@ -621,10 +749,20 @@ fn populate_dock_font_fields(
 ) {
     let zh = &values.appearance.dock_font;
     let en = &values.appearance.dock_font_en;
-    window.set_dock_font(zh.as_id().into());
-    window.set_dock_font_en(en.as_id().into());
-    window.set_font_zh_index(lists.zh_index(zh.as_id()));
-    window.set_font_en_index(lists.en_index(en.as_id()));
+    if window.get_dock_font().as_str() != zh.as_id() {
+        window.set_dock_font(zh.as_id().into());
+    }
+    if window.get_dock_font_en().as_str() != en.as_id() {
+        window.set_dock_font_en(en.as_id().into());
+    }
+    let zh_idx = lists.zh_index(zh.as_id());
+    if window.get_font_zh_index() != zh_idx {
+        window.set_font_zh_index(zh_idx);
+    }
+    let en_idx = lists.en_index(en.as_id());
+    if window.get_font_en_index() != en_idx {
+        window.set_font_en_index(en_idx);
+    }
 }
 
 pub(crate) fn populate_values(
@@ -635,48 +773,126 @@ pub(crate) fn populate_values(
     let appearance = &values.appearance;
     let behavior = &values.behavior;
     let motion = &values.motion;
-    window.set_system_dark(!prefers_light_theme());
-    window.set_system_animations(animations_enabled());
-    window.set_theme(theme_id(appearance.theme).into());
-    window.set_accent(appearance.accent.id().into());
-    window.set_layer(layer_id(appearance.layer).into());
+    // Preserve `system_dark` supplied by bootstrap/update instead of overwriting it.
+    let animations = animations_enabled();
+    if window.get_system_animations() != animations {
+        window.set_system_animations(animations);
+    }
+    let theme = theme_id(appearance.theme);
+    if window.get_theme().as_str() != theme {
+        window.set_theme(theme.into());
+    }
+    let accent = appearance.accent.id();
+    if window.get_accent().as_str() != accent {
+        window.set_accent(accent.into());
+    }
+    let layer = layer_id(appearance.layer);
+    if window.get_layer().as_str() != layer {
+        window.set_layer(layer.into());
+    }
     populate_dock_font_fields(window, values, lists);
-    window.set_icon_size(appearance.icon_size);
-    window.set_spacing(appearance.spacing);
-    window.set_dock_padding(appearance.padding);
-    window.set_corner_radius(appearance.corner_radius);
-    window.set_dock_opacity(appearance.opacity * 100.0);
-    window.set_background_style(appearance.background_style.id().into());
-    window.set_gpu_acceleration(appearance.gpu_acceleration);
-    window.set_edge_margin(appearance.edge_margin);
-    window.set_monitor_offset(values.monitor.offset);
-    window.set_magnification(behavior.magnification);
-    window.set_focus_running_window(behavior.focus_running_window);
-    window.set_launch_animation(behavior.launch_animation);
-    window.set_show_tooltips(behavior.show_tooltips);
-    window.set_show_running_indicator(behavior.show_running_indicator);
-    window.set_auto_hide(behavior.auto_hide);
-    window.set_auto_hide_mode(
-        match behavior.auto_hide_mode {
-            AutoHideMode::Always => "always",
-            AutoHideMode::Smart => "smart",
-        }
-        .into(),
-    );
-    window.set_auto_hide_delay_ms(behavior.auto_hide_delay_ms as i32);
-    window.set_edge_reveal(behavior.edge_reveal);
-    window.set_yield_to_fullscreen(behavior.yield_to_fullscreen);
-    window.set_locked(behavior.locked);
-    window.set_toggle_hotkey_enabled(behavior.toggle_hotkey.enabled);
-    window.set_toggle_hotkey_label(behavior.toggle_hotkey.format_label().into());
-    window.set_motion_enabled(motion.enabled);
-    window.set_respect_reduced_motion(motion.respect_reduced_motion);
-    window.set_hover_preset(motion.hover_preset.id().into());
-    window.set_launch_preset(motion.launch_preset.id().into());
-    window.set_max_scale(motion.max_scale);
-    window.set_range_slots(motion.range_slots);
-    window.set_hover_ms(motion.hover_ms as i32);
-    window.set_elasticity(motion.elasticity * 100.0);
+    if (window.get_icon_size() - appearance.icon_size).abs() > f32::EPSILON {
+        window.set_icon_size(appearance.icon_size);
+    }
+    if (window.get_spacing() - appearance.spacing).abs() > f32::EPSILON {
+        window.set_spacing(appearance.spacing);
+    }
+    if (window.get_dock_padding() - appearance.padding).abs() > f32::EPSILON {
+        window.set_dock_padding(appearance.padding);
+    }
+    if (window.get_corner_radius() - appearance.corner_radius).abs() > f32::EPSILON {
+        window.set_corner_radius(appearance.corner_radius);
+    }
+    let opacity_pct = appearance.opacity * 100.0;
+    if (window.get_dock_opacity() - opacity_pct).abs() > f32::EPSILON {
+        window.set_dock_opacity(opacity_pct);
+    }
+    let bg_id = appearance.background_style.id();
+    if window.get_background_style().as_str() != bg_id {
+        window.set_background_style(bg_id.into());
+    }
+    if window.get_gpu_acceleration() != appearance.gpu_acceleration {
+        window.set_gpu_acceleration(appearance.gpu_acceleration);
+    }
+    if (window.get_edge_margin() - appearance.edge_margin).abs() > f32::EPSILON {
+        window.set_edge_margin(appearance.edge_margin);
+    }
+    if (window.get_monitor_offset() - values.monitor.offset).abs() > f32::EPSILON {
+        window.set_monitor_offset(values.monitor.offset);
+    }
+    if window.get_magnification() != behavior.magnification {
+        window.set_magnification(behavior.magnification);
+    }
+    if window.get_focus_running_window() != behavior.focus_running_window {
+        window.set_focus_running_window(behavior.focus_running_window);
+    }
+    if window.get_launch_animation() != behavior.launch_animation {
+        window.set_launch_animation(behavior.launch_animation);
+    }
+    if window.get_show_tooltips() != behavior.show_tooltips {
+        window.set_show_tooltips(behavior.show_tooltips);
+    }
+    if window.get_show_running_indicator() != behavior.show_running_indicator {
+        window.set_show_running_indicator(behavior.show_running_indicator);
+    }
+    if window.get_auto_hide() != behavior.auto_hide {
+        window.set_auto_hide(behavior.auto_hide);
+    }
+    let auto_hide_mode = match behavior.auto_hide_mode {
+        AutoHideMode::Always => "always",
+        AutoHideMode::Smart => "smart",
+    };
+    if window.get_auto_hide_mode().as_str() != auto_hide_mode {
+        window.set_auto_hide_mode(auto_hide_mode.into());
+    }
+    let delay = behavior.auto_hide_delay_ms as i32;
+    if window.get_auto_hide_delay_ms() != delay {
+        window.set_auto_hide_delay_ms(delay);
+    }
+    if window.get_edge_reveal() != behavior.edge_reveal {
+        window.set_edge_reveal(behavior.edge_reveal);
+    }
+    if window.get_yield_to_fullscreen() != behavior.yield_to_fullscreen {
+        window.set_yield_to_fullscreen(behavior.yield_to_fullscreen);
+    }
+    if window.get_locked() != behavior.locked {
+        window.set_locked(behavior.locked);
+    }
+    if window.get_toggle_hotkey_enabled() != behavior.toggle_hotkey.enabled {
+        window.set_toggle_hotkey_enabled(behavior.toggle_hotkey.enabled);
+    }
+    let hotkey_label = behavior.toggle_hotkey.format_label();
+    if window.get_toggle_hotkey_label().as_str() != hotkey_label {
+        window.set_toggle_hotkey_label(hotkey_label.into());
+    }
+    if window.get_motion_enabled() != motion.enabled {
+        window.set_motion_enabled(motion.enabled);
+    }
+    if window.get_respect_reduced_motion() != motion.respect_reduced_motion {
+        window.set_respect_reduced_motion(motion.respect_reduced_motion);
+    }
+    let hover_id = motion.hover_preset.id();
+    if window.get_hover_preset().as_str() != hover_id {
+        window.set_hover_preset(hover_id.into());
+    }
+    let launch_id = motion.launch_preset.id();
+    if window.get_launch_preset().as_str() != launch_id {
+        window.set_launch_preset(launch_id.into());
+    }
+    if (window.get_max_scale() - motion.max_scale).abs() > f32::EPSILON {
+        window.set_max_scale(motion.max_scale);
+    }
+    if (window.get_range_slots() - motion.range_slots).abs() > f32::EPSILON {
+        window.set_range_slots(motion.range_slots);
+    }
+    let hover_ms = motion.hover_ms as i32;
+    if window.get_hover_ms() != hover_ms {
+        window.set_hover_ms(hover_ms);
+    }
+    let elasticity = motion.elasticity * 100.0;
+    if (window.get_elasticity() - elasticity).abs() > f32::EPSILON {
+        window.set_elasticity(elasticity);
+    }
 }
 
 pub(crate) fn values_from_window(
@@ -761,8 +977,12 @@ fn layer_id(layer: DockLayer) -> &'static str {
 
 pub(crate) fn apply_hotkey_statuses(window: &SettingsWindow, toggle: Option<&HotkeyStatusView>) {
     if let Some(status) = toggle {
-        window.set_toggle_hotkey_status(status.status.clone().into());
-        window.set_toggle_hotkey_active(status.active);
+        if window.get_toggle_hotkey_status().as_str() != status.status {
+            window.set_toggle_hotkey_status(status.status.as_str().into());
+        }
+        if window.get_toggle_hotkey_active() != status.active {
+            window.set_toggle_hotkey_active(status.active);
+        }
     }
 }
 

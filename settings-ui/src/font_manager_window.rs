@@ -178,11 +178,22 @@ pub(crate) fn sync_font_manager_appearance(
     font_family: &str,
     nudge_relayout: bool,
 ) {
-    window.set_theme(theme_id.into());
-    window.set_system_dark(system_dark);
-    window.set_system_animations(animations_enabled());
-    window.set_motion_enabled(motion_enabled);
-    window.set_respect_reduced_motion(respect_reduced_motion);
+    if window.get_theme().as_str() != theme_id {
+        window.set_theme(theme_id.into());
+    }
+    if window.get_system_dark() != system_dark {
+        window.set_system_dark(system_dark);
+    }
+    let animations = animations_enabled();
+    if window.get_system_animations() != animations {
+        window.set_system_animations(animations);
+    }
+    if window.get_motion_enabled() != motion_enabled {
+        window.set_motion_enabled(motion_enabled);
+    }
+    if window.get_respect_reduced_motion() != respect_reduced_motion {
+        window.set_respect_reduced_motion(respect_reduced_motion);
+    }
     if nudge_relayout {
         window.set_font_family("".into());
         let weak = window.as_weak();
@@ -192,7 +203,7 @@ pub(crate) fn sync_font_manager_appearance(
                 window.set_font_family(family.into());
             }
         });
-    } else {
+    } else if window.get_font_family().as_str() != font_family {
         window.set_font_family(font_family.into());
     }
 }

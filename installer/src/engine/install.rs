@@ -360,6 +360,7 @@ pub fn install_selected_fonts(
 fn extract_payload(destination: &Path, report: &mut impl FnMut(InstallProgress)) -> io::Result<()> {
     let mut archive = ZipArchive::new(Cursor::new(payload_bytes())).map_err(io::Error::other)?;
     let total = archive.file_names().count().max(1);
+    let mut buffer = vec![0_u8; 64 * 1024];
     for index in 0..archive.len() {
         let mut entry = archive.by_index(index).map_err(io::Error::other)?;
         let relative = payload_path(&entry).map_err(io::Error::other)?;
@@ -390,7 +391,6 @@ fn extract_payload(destination: &Path, report: &mut impl FnMut(InstallProgress))
         let mut file = File::create(&destination_path)?;
         let declared = entry.size();
         let mut copied = 0u64;
-        let mut buffer = vec![0_u8; 64 * 1024];
         loop {
             let bytes = entry.read(&mut buffer)?;
             if bytes == 0 {
