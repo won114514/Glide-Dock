@@ -52,8 +52,8 @@ pub struct DockScene<'a> {
 
     /// Tooltip fade progress in `0..=1`.
     pub tooltip_progress: f32,
-    /// Hover backdrop progress in `0..=1`.
-    pub hover_progress: f32,
+    /// First index in `config.items` represented by `layout.icons[0]` and `animations[0]`.
+    pub item_offset: usize,
     /// Transient error message.
     pub error: Option<&'a str>,
     /// Error bubble fade progress in `0..=1`.
@@ -150,17 +150,22 @@ fn draw_items(
 ) {
     let scale = scene.metrics.scale;
     let drag_index = scene.drag.filter(|drag| drag.active).map(|drag| drag.index);
-    for (index, item) in scene.config.items.iter().enumerate() {
-        let Some(base) = scene.layout.icons.get(index).copied() else {
+    let start = scene.item_offset.min(scene.config.items.len());
+    let end = start
+        .saturating_add(scene.layout.icons.len())
+        .min(scene.config.items.len());
+    for (slot, item) in scene.config.items[start..end].iter().enumerate() {
+        let global_index = start + slot;
+        let Some(base) = scene.layout.icons.get(slot).copied() else {
             break;
         };
-        if drag_index == Some(index) {
+        if drag_index == Some(global_index) {
             continue;
         }
-        let animation = scene.animations.get(index).copied().unwrap_or_default();
+        let animation = scene.animations.get(slot).copied().unwrap_or_default();
         let rect = animated_icon_rect(base, animation);
         frame.hit_shape(base, 0.0);
-        if scene.state.keyboard_focused && scene.state.keyboard_selected == Some(index) {
+        if scene.state.keyboard_focused && scene.state.keyboard_selected == Some(global_index) {
             let focus_rect = rect.inset(-4.0 * scale);
             let focus_radius = (focus_rect.width * 0.24).max(6.0 * scale);
             frame.fill_rounded(
@@ -445,7 +450,14 @@ fn draw_drag(
         frame.fill_rounded(bar, 2.0 * scale, scene.palette.accent);
     }
 
-    let Some(icon_rect) = scene.layout.icons.get(drag.index).copied() else {
+    let Some(slot) = drag
+        .index
+        .checked_sub(scene.item_offset)
+        .filter(|&slot| slot < scene.layout.icons.len())
+    else {
+        return;
+    };
+    let Some(icon_rect) = scene.layout.icons.get(slot).copied() else {
         return;
     };
     let size = icon_rect.width * 1.06;
@@ -537,7 +549,13 @@ fn draw_tooltip(
     if item.kind == dock_core::ItemKind::Separator {
         return;
     }
-    let Some(icon) = scene.layout.icons.get(index).copied() else {
+    let Some(slot) = index
+        .checked_sub(scene.item_offset)
+        .filter(|&slot| slot < scene.layout.icons.len())
+    else {
+        return;
+    };
+    let Some(icon) = scene.layout.icons.get(slot).copied() else {
         return;
     };
     let font_size = 13.5 * scale;

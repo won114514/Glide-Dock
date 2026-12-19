@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use dock_core::events::DockCommand;
 use dock_core::geometry::Point;
 use dock_core::layout::{insertion_index, insertion_index_excluding};
-use dock_core::models::{AutoHideMode, DockLayer, ItemKind, is_recycle_bin_target};
+use dock_core::models::{AutoHideMode, DockLayer, HoverPreset, ItemKind, is_recycle_bin_target};
 use dock_core::settings_ipc::{COPYDATA_UI_MAGIC, MAX_COPYDATA_BYTES};
 use dock_core::state::{DragSession, MenuTarget};
 use dock_platform_windows::{
@@ -30,8 +30,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     PostQuitMessage, SWP_NOZORDER, SWP_SHOWWINDOW, SetTimer, WA_INACTIVE, WINDOWPOS, WM_ACTIVATE,
     WM_CAPTURECHANGED, WM_CLOSE, WM_COPYDATA, WM_DESTROY, WM_DROPFILES, WM_ENDSESSION,
     WM_ERASEBKGND, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE,
-    WM_MOUSEMOVE, WM_NCHITTEST, WM_PAINT, WM_QUERYENDSESSION, WM_RBUTTONDOWN, WM_RBUTTONUP,
-    WM_SETTINGCHANGE, WM_TIMER, WM_WINDOWPOSCHANGED,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_PAINT, WM_QUERYENDSESSION, WM_RBUTTONDOWN,
+    WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WM_WINDOWPOSCHANGED,
 };
 
 const WM_DWMCOMPOSITIONCHANGED: u32 = 0x031E;
@@ -85,6 +85,11 @@ impl DockApp {
         match msg {
             WM_MOUSEMOVE => {
                 self.on_mouse_move(lparam);
+                LRESULT(0)
+            }
+            WM_MOUSEWHEEL => {
+                let delta = ((wparam.0 >> 16) as u16) as i16;
+                self.on_mouse_wheel(delta);
                 LRESULT(0)
             }
             WM_MOUSELEAVE => {
@@ -705,10 +710,13 @@ impl DockApp {
         let Some(index) = self.state.keyboard_selected else {
             return;
         };
-        if let Some(rect) = self.layout.icons.get(index).copied() {
+        let Some(slot) = self.to_visible_slot(index) else {
+            return;
+        };
+        if let Some(rect) = self.layout.icons.get(slot).copied() {
             self.state.hovered = Some(index);
             self.motion
-                .set_pointer(self.now(), Some(rect.center()), Some(index));
+                .set_pointer(self.now(), Some(rect.center()), Some(slot));
             if self.config.behavior.show_tooltips && !self.state.menu_open {
                 self.state.tooltip.index = Some(index);
                 self.tooltip_spring.set_target(1.0);
@@ -756,8 +764,9 @@ impl DockApp {
             }
         } else if vk == u32::from(VK_APPS.0) || (vk == u32::from(VK_F10.0) && key_down(VK_SHIFT)) {
             if let Some(idx) = self.state.keyboard_selected
+                && let Some(slot) = self.to_visible_slot(idx)
                 && let (Some(item), Some(rect)) =
-                    (self.config.items.get(idx), self.layout.icons.get(idx))
+                    (self.config.items.get(idx), self.layout.icons.get(slot))
             {
                 self.dispatch(DockCommand::OpenMenu {
                     target: MenuTarget::Item(item.id),
@@ -961,7 +970,38 @@ impl DockApp {
     }
 
     pub(super) fn hit_icon(&self, point: Point) -> Option<usize> {
-        self.layout.hit_icon(point)
+        self.layout
+            .hit_icon(point)
+            .map(|slot| self.viewport_offset + slot)
+    }
+
+    fn on_mouse_wheel(&mut self, delta: i16) {
+        if !self.items_overflow() || self.state.drag.is_some() || self.menu.is_some() {
+            return;
+        }
+        let max_offset = self
+            .config
+            .items
+            .len()
+            .saturating_sub(self.visible_item_count);
+        let step = 3usize;
+        let next = if delta > 0 {
+            self.viewport_offset.saturating_sub(step)
+        } else if delta < 0 {
+            (self.viewport_offset + step).min(max_offset)
+        } else {
+            return;
+        };
+        if next == self.viewport_offset {
+            return;
+        }
+        self.viewport_offset = next;
+        self.state.hovered = None;
+        self.state.tooltip.index = None;
+        self.motion.set_pointer(self.now(), self.state.cursor, None);
+        self.relayout_window(self.window_visible);
+        self.request_all_icons();
+        self.animate();
     }
 
     fn on_mouse_move(&mut self, lparam: LPARAM) {
@@ -1017,13 +1057,22 @@ impl DockApp {
                 let remove_threshold =
                     self.layout.dock.top() - DRAG_REMOVE_GAP_DIP * self.monitor.dpi_scale;
                 drag.removing = point.y < remove_threshold;
-                drag.insertion = insertion_index_excluding(&self.layout.icons, drag.from, point.x);
+                let from_slot = drag
+                    .from
+                    .saturating_sub(self.viewport_offset)
+                    .min(self.layout.icons.len().saturating_sub(1));
+                let ins_slot = insertion_index_excluding(&self.layout.icons, from_slot, point.x);
+                drag.insertion = self.viewport_offset + ins_slot;
                 if previous != (drag.active, drag.insertion, drag.removing) {
+                    let start = self.viewport_offset.min(self.config.items.len());
+                    let end = start
+                        .saturating_add(self.visible_item_count)
+                        .min(self.config.items.len());
                     self.drag_insertion_x = self.motion.set_drag_preview(
-                        &self.config.items,
+                        &self.config.items[start..end],
                         &self.geometry,
                         &self.metrics,
-                        Some((drag.from, drag.insertion, drag.removing)),
+                        Some((from_slot, ins_slot, drag.removing)),
                     );
                 }
                 self.state.drag = Some(drag);
@@ -1033,17 +1082,25 @@ impl DockApp {
             self.state.drag = Some(drag);
         }
 
+        let prev_hovered = self.state.hovered;
         let hovered = self.hit_icon(point);
-        if self.state.keyboard_selected.is_some() {
-            self.state.keyboard_selected = None;
-        }
-        if hovered != self.state.hovered {
+        let cleared_kbd = self.state.keyboard_selected.take().is_some();
+        let hovered_changed = hovered != prev_hovered;
+        if hovered_changed {
             self.state.hovered = hovered;
             self.reset_tooltip();
+        }
+        let local_hovered = hovered.and_then(|index| self.to_visible_slot(index));
+        self.motion
+            .set_pointer(self.now(), Some(point), local_hovered);
+        let continuous_preset = self.config.behavior.magnification
+            && matches!(
+                self.config.motion.hover_preset,
+                HoverPreset::GlideZoom | HoverPreset::Perspective
+            );
+        if entering || hovered_changed || cleared_kbd || continuous_preset {
             self.animate();
         }
-        self.motion.set_pointer(self.now(), Some(point), hovered);
-        self.animate();
     }
 
     fn begin_hover(&mut self) {
@@ -1145,7 +1202,10 @@ impl DockApp {
         if item.kind == ItemKind::Separator {
             return;
         }
-        let Some(icon) = self.layout.icons.get(index).copied() else {
+        let Some(slot) = self.to_visible_slot(index) else {
+            return;
+        };
+        let Some(icon) = self.layout.icons.get(slot).copied() else {
             return;
         };
         let item_id = item.id;
@@ -1179,8 +1239,16 @@ impl DockApp {
             self.drag_insertion_x = None;
             self.click_prev_foreground = None;
             self.prev_foreground = None;
-            self.motion
-                .set_drag(&self.config.items, &self.geometry, &self.metrics, None);
+            let start = self.viewport_offset.min(self.config.items.len());
+            let end = start
+                .saturating_add(self.visible_item_count)
+                .min(self.config.items.len());
+            self.motion.set_drag(
+                &self.config.items[start..end],
+                &self.geometry,
+                &self.metrics,
+                None,
+            );
             let remove_threshold =
                 self.layout.dock.top() - DRAG_REMOVE_GAP_DIP * self.monitor.dpi_scale;
             if point.y < remove_threshold {
@@ -1189,12 +1257,17 @@ impl DockApp {
                 self.animate();
                 return;
             }
-            let to = insertion_index_excluding(&self.layout.icons, drag.from, point.x);
+            let from_slot = drag
+                .from
+                .saturating_sub(self.viewport_offset)
+                .min(self.layout.icons.len().saturating_sub(1));
+            let to = self.viewport_offset
+                + insertion_index_excluding(&self.layout.icons, from_slot, point.x);
             if to != drag.from {
                 let base_width = self
                     .layout
                     .icons
-                    .get(drag.from)
+                    .get(from_slot)
                     .map_or(self.metrics.icon, |rect| rect.width.max(1.0));
                 let floating_size = base_width * 1.06;
                 let floating_x = point.x - drag.grab_dx * (floating_size / base_width);
@@ -1203,7 +1276,7 @@ impl DockApp {
             self.state.hovered = None;
             self.state.tooltip.index = None;
             self.animate();
-        } else if self.layout.hit_icon(point) == Some(drag.from) {
+        } else if self.hit_icon(point) == Some(drag.from) {
             self.motion.pointer_up(self.now(), drag.item_id);
             self.dispatch(DockCommand::Activate { id: drag.item_id });
             self.click_prev_foreground = None;
@@ -1289,7 +1362,7 @@ impl DockApp {
         }
         let at = payload
             .client_point
-            .map(|point| insertion_index(&self.layout.icons, point.x));
+            .map(|point| self.viewport_offset + insertion_index(&self.layout.icons, point.x));
         self.dispatch(DockCommand::AddPaths {
             paths: payload.paths,
             at,

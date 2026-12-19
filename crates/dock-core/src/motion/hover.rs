@@ -4,7 +4,7 @@
 //! The engine owns the springs; this module only computes targets and pure
 //! envelopes so every preset can be tested without a window.
 
-use crate::geometry::{Point, clamp01, lerp_unclamped, smoothstep};
+use crate::geometry::{Point, clamp01, smoothstep};
 use crate::layout::{DockGeometry, Metrics};
 use crate::motion::tuning::{ease_in_out_cubic, ease_out_cubic};
 
@@ -12,65 +12,6 @@ use crate::motion::tuning::{ease_in_out_cubic, ease_out_cubic};
 pub const MAX_TILT_DEG: f32 = 5.0;
 /// Bounce hover lift as a multiple of `(max_scale - 1)` DIP.
 pub const BOUNCE_LIFT_DIP: f32 = 10.0;
-
-/// A time-limited two-way envelope used by the hover backdrop.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) struct TimedEnvelope {
-    started: f32,
-    from: f32,
-    target: f32,
-    duration: f32,
-    active: bool,
-}
-
-impl Default for TimedEnvelope {
-    fn default() -> Self {
-        Self {
-            started: 0.0,
-            from: 0.0,
-            target: 0.0,
-            duration: 0.14,
-            active: false,
-        }
-    }
-}
-
-impl TimedEnvelope {
-    /// Starts a transition from the current value to `target`.
-    pub fn retarget(&mut self, now: f32, target: f32, duration: f32) {
-        let target = target.clamp(0.0, 1.0);
-        if self.active && (self.target - target).abs() < f32::EPSILON {
-            return;
-        }
-        self.from = self.value(now);
-        self.target = target;
-        self.duration = duration.max(0.001);
-        self.started = now;
-        self.active = true;
-    }
-
-    /// Current envelope value.
-    #[must_use]
-    pub fn value(&self, now: f32) -> f32 {
-        if !self.active {
-            return self.target;
-        }
-        let t = ((now - self.started) / self.duration).clamp(0.0, 1.0);
-        lerp_unclamped(self.from, self.target, ease_out_cubic(t))
-    }
-
-    /// Whether frames are still required.
-    #[must_use]
-    pub fn is_active(&self, now: f32) -> bool {
-        self.active && now - self.started < self.duration - 1e-4
-    }
-
-    /// Snaps to the target.
-    pub fn settle(&mut self) {
-        self.from = self.target;
-        self.active = false;
-    }
-}
 
 /// State of the travelling Wave preset.
 #[derive(Debug, Clone, PartialEq)]
@@ -93,12 +34,12 @@ impl Default for WaveState {
 }
 
 impl WaveState {
-    /// Starts a new wave at `anchor`.
-    pub fn trigger(&mut self, now: f32, anchor: usize, weights: Vec<f32>) {
+    /// Starts a new wave at `anchor`, reusing the weight buffer capacity.
+    pub fn trigger(&mut self, now: f32, anchor: usize) {
         self.started = now;
         self.anchor = Some(anchor);
         self.leaving_at = None;
-        self.weights = weights;
+        self.weights.clear();
     }
 
     /// Starts the decay of the current wave.
@@ -108,9 +49,12 @@ impl WaveState {
         }
     }
 
-    /// Resets to rest.
+    /// Resets to rest, keeping allocated buffer capacity.
     pub fn reset(&mut self) {
-        *self = Self::default();
+        self.started = 0.0;
+        self.anchor = None;
+        self.leaving_at = None;
+        self.weights.clear();
     }
 
     /// Ensures the cached weights match the current anchor and item count.
@@ -121,7 +65,7 @@ impl WaveState {
         if let Some(anchor) = anchor
             && (self.anchor != Some(anchor) || self.weights.len() != count)
         {
-            self.weights = wave_weights(anchor, count, range_slots);
+            fill_wave_weights(&mut self.weights, anchor, count, range_slots);
         }
     }
 
@@ -197,15 +141,23 @@ impl WaveState {
     }
 }
 
+/// Fills `out` with distance weights used by the Wave preset.
+pub(crate) fn fill_wave_weights(out: &mut Vec<f32>, anchor: usize, count: usize, range_slots: f32) {
+    let range = range_slots.max(0.5);
+    out.clear();
+    out.extend((0..count).map(|index| {
+        let distance = index.abs_diff(anchor) as f32;
+        smoothstep(clamp01(1.0 - distance / range))
+    }));
+}
+
 /// Distance weights used by the Wave preset.
+#[cfg(test)]
 #[must_use]
 pub fn wave_weights(anchor: usize, count: usize, range_slots: f32) -> Vec<f32> {
-    (0..count)
-        .map(|index| {
-            let distance = index.abs_diff(anchor) as f32;
-            smoothstep(clamp01(1.0 - distance / range_slots.max(0.5)))
-        })
-        .collect()
+    let mut out = Vec::new();
+    fill_wave_weights(&mut out, anchor, count, range_slots);
+    out
 }
 
 /// Glide Zoom / Wave distance weights around the pointer.
@@ -300,22 +252,10 @@ mod tests {
     }
 
     #[test]
-    fn timed_envelope_is_140ms_and_reversible() {
-        let mut envelope = TimedEnvelope::default();
-        envelope.retarget(0.0, 1.0, 0.180);
-        assert!((envelope.value(0.090) - 0.875).abs() < 0.01);
-        assert!((envelope.value(0.180) - 1.0).abs() < 0.001);
-        envelope.retarget(1.0, 0.0, 0.140);
-        assert!(envelope.is_active(1.010));
-        assert!(!envelope.is_active(1.140));
-        assert!((envelope.value(1.140) - 0.0).abs() < 0.001);
-    }
-
-    #[test]
     fn wave_delays_outer_icons() {
         let mut wave = WaveState::default();
-        let weights = wave_weights(2, 5, 2.6);
-        wave.trigger(0.0, 2, weights);
+        wave.trigger(0.0, 2);
+        wave.sync_weights(Some(2), 5, 2.6);
         let early = wave.sample(0.060, 1.45, 1.0, 5);
         let later = wave.sample(0.200, 1.45, 1.0, 5);
         assert!(early[2] > early[0]);
@@ -326,7 +266,8 @@ mod tests {
     #[test]
     fn wave_decays_after_leave() {
         let mut wave = WaveState::default();
-        wave.trigger(0.0, 2, wave_weights(2, 5, 2.6));
+        wave.trigger(0.0, 2);
+        wave.sync_weights(Some(2), 5, 2.6);
         wave.leave(0.300);
         let peak = wave.sample(0.300, 1.45, 1.0, 5)[2];
         let late = wave.sample(0.300 + 0.220, 1.45, 1.0, 5)[2];

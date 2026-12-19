@@ -212,6 +212,13 @@ impl LaunchState {
         (now - self.waiting_started).max(0.0)
     }
 
+    /// Remaining seconds before the waiting phase times out, when waiting.
+    #[must_use]
+    pub fn waiting_remaining(&self, now: f32) -> Option<f32> {
+        (self.phase == LaunchPhase::Waiting)
+            .then(|| (WAIT_TIMEOUT_S - self.waiting_elapsed(now)).max(0.0))
+    }
+
     /// Whether this icon is currently in the waiting phase.
     #[must_use]
     #[cfg(test)]

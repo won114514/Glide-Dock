@@ -1067,7 +1067,7 @@ fn prepare_dock_sample(
         icons,
         native_glass,
         tooltip_progress: if sample.tooltip { 1.0 } else { 0.0 },
-        hover_progress: snapshot.hover_progress,
+        item_offset: 0,
         error: sample.error,
         error_progress: if sample.error.is_some() { 1.0 } else { 0.0 },
         drag,

@@ -21,7 +21,7 @@ pub mod state;
 pub mod sync;
 pub mod theme;
 
-pub use animation::{ScalarSpring, Spring};
+pub use animation::{ScalarSpring, Spring, StepOutcome};
 pub use config_export::{ConfigExport, ConfigExportKind, EXPORT_FORMAT};
 pub use events::DockCommand;
 pub use fonts::{
@@ -31,8 +31,9 @@ pub use fonts::{
 };
 pub use geometry::{Point, Rect, Size};
 pub use layout::{
-    DockGeometry, FrameLayout, Metrics, drag_preview_slot_centers, insertion_index,
-    insertion_index_excluding, insertion_x_excluding, tooltip_rect,
+    DockGeometry, FrameLayout, MAX_FRAME_EDGE, MAX_FRAME_PIXELS, Metrics,
+    drag_preview_slot_centers, frame_allocatable, insertion_index, insertion_index_excluding,
+    insertion_x_excluding, tooltip_rect,
 };
 pub use models::{
     Appearance, AutoHideMode, BackgroundStyle, Behavior, CONFIG_VERSION, DockConfig, DockFont,

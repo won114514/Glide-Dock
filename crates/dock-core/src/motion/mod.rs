@@ -33,8 +33,8 @@ pub use tuning::MotionTuning;
 
 use compose::{ComposeInput, compose};
 use hover::{
-    TimedEnvelope, WaveState, bounce_lift, fluid_hover_scale, glow_breathing,
-    perspective_target_at, pointer_in_band,
+    WaveState, bounce_lift, fluid_hover_scale, glow_breathing, perspective_target_at,
+    pointer_in_band,
 };
 use launch::{LaunchPhase, LaunchState, nudge_distance};
 use press::{PressAccent, PressFrame, PressState};
@@ -98,9 +98,11 @@ pub struct MotionSnapshot {
     pub layout_scales: Vec<f32>,
     /// Per-icon render transforms aligned with the item list.
     pub icons: Vec<IconMotion>,
-    /// Hover backdrop progress in `0..=1`.
-    pub hover_progress: f32,
-    /// `true` while any channel still needs frames.
+    /// `true` when any channel changed on this tick (including the final settle frame).
+    pub changed: bool,
+    /// Earliest discrete deadline (seconds from now) when no continuous loop is running.
+    pub next_deadline_s: Option<f32>,
+    /// `true` while any channel still needs continuous frames.
     pub active: bool,
 }
 
@@ -140,8 +142,9 @@ pub struct MotionEngine {
     cursor: Option<Point>,
     hovered: Option<usize>,
     glow_started: f32,
-    envelope: TimedEnvelope,
     wave: WaveState,
+    was_wave_active: bool,
+    had_active_channel: bool,
     magnification: MagnificationController,
     nudges_scratch: Vec<f32>,
     wave_scales_scratch: Vec<f32>,
@@ -157,8 +160,9 @@ impl MotionEngine {
             cursor: None,
             hovered: None,
             glow_started: 0.0,
-            envelope: TimedEnvelope::default(),
             wave: WaveState::default(),
+            was_wave_active: false,
+            had_active_channel: false,
             magnification: MagnificationController::new(),
             nudges_scratch: Vec::new(),
             wave_scales_scratch: Vec::new(),
@@ -171,10 +175,11 @@ impl MotionEngine {
         self.tuning = tuning;
         if preset_changed {
             self.wave.reset();
+            self.was_wave_active = false;
             if self.tuning.hover_preset == HoverPreset::Wave
                 && let Some(index) = self.hovered
             {
-                self.wave.trigger(now, index, Vec::new());
+                self.wave.trigger(now, index);
             }
             self.glow_started = now;
         }
@@ -193,7 +198,7 @@ impl MotionEngine {
     pub fn clear_interactions(&mut self) {
         self.cursor = None;
         self.hovered = None;
-        self.envelope = TimedEnvelope::default();
+        self.was_wave_active = false;
         self.magnification.reset();
         self.settle_all();
     }
@@ -211,16 +216,10 @@ impl MotionEngine {
         if let Some(index) = hovered {
             self.glow_started = now;
             if wave_preset {
-                self.wave.trigger(now, index, Vec::new());
+                self.wave.trigger(now, index);
             }
-            self.envelope
-                .retarget(now, 1.0, self.tuning.hover_s.max(0.001));
-        } else {
-            if wave_preset {
-                self.wave.leave(now);
-            }
-            self.envelope
-                .retarget(now, 0.0, self.tuning.exit_s.max(0.001));
+        } else if wave_preset {
+            self.wave.leave(now);
         }
     }
 
@@ -487,7 +486,8 @@ impl MotionEngine {
         snapshot.layout_scales.resize(items.len(), 1.0);
         snapshot.icons.clear();
         snapshot.icons.resize(items.len(), IconMotion::default());
-        snapshot.hover_progress = 0.0;
+        snapshot.changed = false;
+        snapshot.next_deadline_s = None;
         snapshot.active = false;
         self.sync_items(items);
         if self.hovered.is_some_and(|index| index >= items.len()) {
@@ -541,13 +541,22 @@ impl MotionEngine {
             self.magnification.reset();
         }
         let classic_active = classic && self.magnification.is_active();
-
-        let mut active = self.envelope.is_active(now) || classic_active;
+        let mut active = classic_active;
+        let mut changed = self.magnification.last_changed();
+        let mut next_deadline_s: Option<f32> = None;
         for item in items {
             let Some(state) = self.items.get_mut(&item.id) else {
                 continue;
             };
             if item.kind == ItemKind::Separator {
+                if state.hover_scale.value != 1.0
+                    || state.hover_lift.value != 0.0
+                    || state.tilt_x.value != 0.0
+                    || state.tilt_y.value != 0.0
+                    || state.glow.value != 0.0
+                {
+                    changed = true;
+                }
                 state.hover_scale.set_target(1.0);
                 state.hover_scale.settle();
                 state.hover_lift.set_target(0.0);
@@ -560,37 +569,87 @@ impl MotionEngine {
                 state.glow.settle();
             }
             if !classic {
-                active |= state
-                    .hover_scale
-                    .step(dt, self.tuning.stiffness, self.tuning.damping);
+                let out =
+                    state
+                        .hover_scale
+                        .step_outcome(dt, self.tuning.stiffness, self.tuning.damping);
+                active |= out.active;
+                changed |= out.changed;
             }
-            active |= state
-                .hover_lift
-                .step(dt, self.tuning.bounce_stiffness, self.tuning.damping);
-            active |= state
-                .tilt_x
-                .step(dt, self.tuning.perspective_stiffness, self.tuning.damping);
-            active |= state
-                .tilt_y
-                .step(dt, self.tuning.perspective_stiffness, self.tuning.damping);
-            active |= state
-                .glow
-                .step(dt, self.tuning.stiffness, self.tuning.damping.max(0.85));
-            active |= state.drag_offset_x.step(dt, 560.0, 0.86);
-            state.launch.advance(now, running.contains(&item.id));
+            let out = state.hover_lift.step_outcome(
+                dt,
+                self.tuning.bounce_stiffness,
+                self.tuning.damping,
+            );
+            active |= out.active;
+            changed |= out.changed;
+            let out = state.tilt_x.step_outcome(
+                dt,
+                self.tuning.perspective_stiffness,
+                self.tuning.damping,
+            );
+            active |= out.active;
+            changed |= out.changed;
+            let out = state.tilt_y.step_outcome(
+                dt,
+                self.tuning.perspective_stiffness,
+                self.tuning.damping,
+            );
+            active |= out.active;
+            changed |= out.changed;
+            let out =
+                state
+                    .glow
+                    .step_outcome(dt, self.tuning.stiffness, self.tuning.damping.max(0.85));
+            active |= out.active;
+            changed |= out.changed;
+            let out = state.drag_offset_x.step_outcome(dt, 560.0, 0.86);
+            active |= out.active;
+            changed |= out.changed;
+            let launch_transitioned = state.launch.advance(now, running.contains(&item.id));
+            changed |= launch_transitioned;
             if !self.tuning.launch_enabled {
+                let prev_phase = state.launch.phase();
                 state.launch.skip_animation(now);
+                if state.launch.phase() != prev_phase {
+                    changed = true;
+                }
             }
-            active |= state.launch.is_active() || state.press.is_active(now);
+            if state.launch.phase() == LaunchPhase::Waiting && self.tuning.reduced {
+                if let Some(rem) = state.launch.waiting_remaining(now) {
+                    next_deadline_s = Some(next_deadline_s.map_or(rem, |prev| prev.min(rem)));
+                }
+            } else if state.launch.is_active() {
+                active = true;
+                changed = true;
+            }
+            if state.press.is_active(now) {
+                active = true;
+                changed = true;
+            }
         }
         if wave_preset {
-            active |= self.wave.is_active(now, self.tuning.time_scale);
+            let wave_active = self.wave.is_active(now, self.tuning.time_scale);
+            if wave_active {
+                active = true;
+                changed = true;
+            } else if self.was_wave_active {
+                changed = true;
+            }
+            self.was_wave_active = wave_active;
+        } else if self.was_wave_active {
+            self.was_wave_active = false;
+            changed = true;
         }
         if self.tuning.hover_preset == HoverPreset::Glow
             && self.tuning.hover_enabled
-            && hovered.is_some()
+            && !self.tuning.reduced
+            && hovered
+                .and_then(|index| items.get(index))
+                .is_some_and(|item| !matches!(item.kind, ItemKind::Separator | ItemKind::Widget))
         {
             active = true;
+            changed = true;
         }
 
         self.nudges_scratch.clear();
@@ -634,8 +693,13 @@ impl MotionEngine {
             );
         }
 
-        snapshot.hover_progress = self.envelope.value(now).clamp(0.0, 1.0);
+        if self.had_active_channel && !active {
+            changed = true;
+        }
+        self.had_active_channel = active;
         snapshot.active = active;
+        snapshot.changed = changed;
+        snapshot.next_deadline_s = next_deadline_s;
         let classic_scales = if classic {
             Some(self.magnification.scales())
         } else {
@@ -715,8 +779,8 @@ impl MotionEngine {
             item.drag_offset_x.settle();
             item.press.reset();
         }
-        self.envelope.settle();
         self.wave.reset();
+        self.was_wave_active = false;
     }
 
     fn neutral_snapshot(
@@ -728,10 +792,17 @@ impl MotionEngine {
         mut snapshot: MotionSnapshot,
     ) -> MotionSnapshot {
         self.magnification.reset();
+        let mut changed = self.magnification.last_changed() || self.had_active_channel;
+        self.had_active_channel = false;
+        let mut next_deadline_s: Option<f32> = None;
         for item in items {
             if let Some(state) = self.items.get_mut(&item.id) {
-                state.launch.advance(now, running.contains(&item.id));
+                changed |= state.launch.advance(now, running.contains(&item.id));
+                let prev_phase = state.launch.phase();
                 state.launch.skip_animation(now);
+                if state.launch.phase() != prev_phase {
+                    changed = true;
+                }
             }
         }
         for (index, item) in items.iter().enumerate() {
@@ -739,9 +810,11 @@ impl MotionEngine {
                 continue;
             };
             if state.launch.phase() == LaunchPhase::Waiting {
-                // Keep a bounded frame timer alive so the 12 s timeout can
-                // clear a static waiting dot in reduced-motion mode.
-                snapshot.active = true;
+                // Report the remaining wait timeout as a one-shot deadline so
+                // reduced-motion mode renders at 0 FPS instead of running a 12 s loop.
+                if let Some(rem) = state.launch.waiting_remaining(now) {
+                    next_deadline_s = Some(next_deadline_s.map_or(rem, |prev| prev.min(rem)));
+                }
             }
             let launch_frame = state.launch.frame(now, metrics);
             let status = status_frame(&state.launch, false, true, now);
@@ -758,6 +831,8 @@ impl MotionEngine {
                 max_offset_px: MAX_OFFSET_DIP * metrics.scale,
             });
         }
+        snapshot.changed = changed;
+        snapshot.next_deadline_s = next_deadline_s;
         snapshot
     }
 
@@ -843,9 +918,14 @@ impl MotionEngine {
                 }
                 HoverPreset::Glow => {
                     state.hover_scale.set_target(1.0);
-                    state
-                        .glow
-                        .set_target(if hovered == Some(index) { 1.0 } else { 0.0 });
+                    let target = if hovered == Some(index)
+                        && !matches!(item.kind, ItemKind::Separator | ItemKind::Widget)
+                    {
+                        1.0
+                    } else {
+                        0.0
+                    };
+                    state.glow.set_target(target);
                 }
                 HoverPreset::Perspective => {
                     state.hover_scale.set_target(1.0);
@@ -1546,5 +1626,72 @@ mod tests {
         );
         assert!((after_commit.icons[2].offset_x - 8.0).abs() < 0.01);
         assert!(after_commit.icons[0].offset_x.abs() < 1.5);
+    }
+
+    #[test]
+    fn reduced_motion_waiting_uses_deadline_instead_of_active_loop() {
+        let items = items(2);
+        let metrics = metrics();
+        let geometry = DockGeometry::new(items.len(), &metrics);
+        let tuning = MotionTuning::new(&Behavior::default(), &MotionConfig::default(), false);
+        let mut engine = MotionEngine::new(tuning);
+        engine.begin_launch(1.0, items[0].id, false);
+
+        let waiting = engine.update(1.0, 0.0, &items, &geometry, &metrics, &BTreeSet::new());
+        assert!(!waiting.active);
+        assert!(
+            waiting
+                .next_deadline_s
+                .is_some_and(|rem| rem > 11.0 && rem <= 12.1)
+        );
+        assert_eq!(waiting.icons[0].waiting_opacity, Some(0.75));
+
+        let expired = engine.update(13.1, 0.0, &items, &geometry, &metrics, &BTreeSet::new());
+        assert!(!expired.active);
+        assert!(expired.changed);
+        assert!(expired.next_deadline_s.is_none());
+        assert!(expired.icons[0].waiting_opacity.is_none());
+    }
+
+    #[test]
+    fn glow_stays_idle_on_separator_and_widget() {
+        let items = vec![
+            DockItem::separator(1),
+            DockItem::widget(2, "Start", "start"),
+            DockItem::application(3, "App".to_string(), "C:\\Apps\\app.exe".to_string()),
+        ];
+        let metrics = metrics();
+        let geometry = DockGeometry::with_items(&items, &metrics);
+        let mut engine = engine(HoverPreset::Glow, LaunchPreset::GlideLaunch, 3);
+        let empty = BTreeSet::new();
+
+        for (index, expect_active) in [(0, false), (1, false), (2, true)] {
+            let cursor = Point::new(
+                geometry.slot_centers_slice()[index],
+                geometry.content_base.center().y,
+            );
+            engine.set_pointer(0.0, Some(cursor), Some(index));
+            let snapshot = engine.update(0.0, 0.0, &items, &geometry, &metrics, &empty);
+            assert_eq!(snapshot.active, expect_active, "index={index}");
+        }
+    }
+
+    #[test]
+    fn final_settle_frame_reports_changed_true() {
+        let items = items(1);
+        let metrics = metrics();
+        let geometry = DockGeometry::new(items.len(), &metrics);
+        let id = items[0].id;
+        let mut tuning = tuning(HoverPreset::Bounce, LaunchPreset::GlideLaunch);
+        tuning.launch_enabled = false;
+        let mut engine = MotionEngine::new(tuning);
+        let running = BTreeSet::from([id]);
+
+        engine.pointer_down(0.0, id);
+        let active = engine.update(0.01, 0.01, &items, &geometry, &metrics, &running);
+        assert!(active.active);
+        let settled = engine.update(0.5, 0.016, &items, &geometry, &metrics, &running);
+        assert!(!settled.active);
+        assert!(settled.changed);
     }
 }

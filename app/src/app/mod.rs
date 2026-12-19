@@ -66,6 +66,8 @@ const TIMER_DISPLAY_SYNC: usize = 13;
 const TIMER_RECYCLE_POLL: usize = 14;
 const TIMER_GLASS_RETRY: usize = 15;
 const TIMER_STARTUP: usize = 16;
+const TIMER_LAUNCH_WAIT: usize = 17;
+const TIMER_GPU_RETRY: usize = 18;
 /// Interval for re-reading Recycle Bin contents while a bin entry is pinned.
 const RECYCLE_POLL_MS: u32 = 5_000;
 const CACHE_TRIM_DELAY_MS: u32 = 5_000;
@@ -116,6 +118,8 @@ pub struct DockApp {
     geometry: DockGeometry,
     layout: FrameLayout,
     layout_buffer: Vec<dock_core::Rect>,
+    viewport_offset: usize,
+    visible_item_count: usize,
     snapshot: dock_core::MotionSnapshot,
     drag_insertion_x: Option<f32>,
     motion: MotionEngine,
@@ -125,6 +129,7 @@ pub struct DockApp {
     error_spring: dock_core::ScalarSpring,
     menu_spring: dock_core::ScalarSpring,
     reveal_spring: dock_core::ScalarSpring,
+    dock_motion_active: bool,
     palette: Palette,
     theme: ResolvedTheme,
     active_dock_font: DockFont,
@@ -150,6 +155,9 @@ pub struct DockApp {
     auto_hide_timer: bool,
     edge_poll_timer: bool,
     display_sync_timer: bool,
+    launch_wait_timer: bool,
+    gpu_retry_timer: bool,
+    gpu_busy_streak: u8,
     startup: startup::Startup,
     shell_changed: bool,
     monitor_changed: bool,
@@ -271,6 +279,7 @@ impl DockApp {
             StartMenuStyle::Windows10
         });
 
+        let visible_item_count = config.items.len();
         let mut app = Self {
             hwnd,
             presenter,
@@ -284,6 +293,8 @@ impl DockApp {
             geometry,
             layout,
             layout_buffer: Vec::new(),
+            viewport_offset: 0,
+            visible_item_count,
             snapshot: Default::default(),
             drag_insertion_x: None,
             motion,
@@ -293,6 +304,7 @@ impl DockApp {
             error_spring: dock_core::ScalarSpring::new(0.0, 430.0, 0.86),
             menu_spring: dock_core::ScalarSpring::new(0.0, 540.0, 0.84),
             reveal_spring: dock_core::ScalarSpring::new(1.0, 480.0, 0.88),
+            dock_motion_active: false,
             palette,
             theme,
             active_dock_font: dock_font,
@@ -318,6 +330,9 @@ impl DockApp {
             auto_hide_timer: false,
             edge_poll_timer: false,
             display_sync_timer: false,
+            launch_wait_timer: false,
+            gpu_retry_timer: false,
+            gpu_busy_streak: 0,
             startup: startup::Startup::default(),
             shell_changed: false,
             monitor_changed: false,
@@ -474,6 +489,23 @@ impl DockApp {
 
     fn now(&self) -> f32 {
         self.animation_epoch.elapsed().as_secs_f32()
+    }
+
+    fn visible_items(&self) -> &[dock_core::DockItem] {
+        let start = self.viewport_offset.min(self.config.items.len());
+        let end = start
+            .saturating_add(self.visible_item_count)
+            .min(self.config.items.len());
+        &self.config.items[start..end]
+    }
+
+    fn to_visible_slot(&self, global_index: usize) -> Option<usize> {
+        let slot = global_index.checked_sub(self.viewport_offset)?;
+        (slot < self.visible_item_count && slot < self.layout.icons.len()).then_some(slot)
+    }
+
+    fn items_overflow(&self) -> bool {
+        self.config.items.len() > self.visible_item_count
     }
 
     fn motion_tuning(&self) -> MotionTuning {

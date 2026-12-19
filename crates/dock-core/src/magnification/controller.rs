@@ -4,7 +4,6 @@
 use crate::magnification::anchors::MagnificationAnchors;
 use crate::magnification::influence::target_scale;
 use crate::magnification::settings::MagnificationSettings;
-use crate::magnification::smoothing::exponential_step;
 
 /// Owns the current scale of every icon for the whole dock.
 ///
@@ -14,6 +13,7 @@ use crate::magnification::smoothing::exponential_step;
 pub struct MagnificationController {
     current: Vec<f32>,
     active: bool,
+    last_changed: bool,
 }
 
 impl MagnificationController {
@@ -25,6 +25,7 @@ impl MagnificationController {
 
     /// Resets every icon to 1.0 immediately.
     pub fn reset(&mut self) {
+        self.last_changed = self.current.iter().any(|&scale| scale != 1.0);
         self.current.fill(1.0);
         self.active = false;
     }
@@ -73,25 +74,49 @@ impl MagnificationController {
         } else {
             0.0
         };
+        let enter_alpha = if dt > 0.0 && settings.enter_tau.is_finite() && settings.enter_tau > 0.0
+        {
+            (1.0 - (-dt / settings.enter_tau).exp()).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let exit_alpha = if dt > 0.0 && settings.exit_tau.is_finite() && settings.exit_tau > 0.0 {
+            (1.0 - (-dt / settings.exit_tau).exp()).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         let mut active = false;
+        let mut changed = false;
         for (scale, anchor) in self.current.iter_mut().zip(anchors) {
+            let prev = *scale;
             let target = cursor_x.map_or(1.0, |x| {
                 target_scale(x, *anchor, settings.max_scale, settings.radius)
             });
-            let tau = if target > *scale {
-                settings.enter_tau
+            if prev.is_finite() && target.is_finite() && prev == target {
+                continue;
+            }
+            let next = if !prev.is_finite() || !target.is_finite() {
+                target
             } else {
-                settings.exit_tau
+                let alpha = if target > prev {
+                    enter_alpha
+                } else {
+                    exit_alpha
+                };
+                prev + alpha * (target - prev)
             };
-            let next = exponential_step(*scale, target, dt, tau);
             if (target - next).abs() <= 1e-5 {
                 *scale = target;
             } else {
                 *scale = next;
                 active = true;
             }
+            if *scale != prev {
+                changed = true;
+            }
         }
         self.active = active;
+        self.last_changed = changed;
         &self.current
     }
 
@@ -105,6 +130,12 @@ impl MagnificationController {
     #[must_use]
     pub fn is_active(&self) -> bool {
         self.active
+    }
+
+    /// Whether the most recent `update_slice` or `reset` modified any scale.
+    #[must_use]
+    pub fn last_changed(&self) -> bool {
+        self.last_changed
     }
 }
 

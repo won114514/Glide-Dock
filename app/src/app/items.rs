@@ -451,8 +451,7 @@ impl DockApp {
             return;
         }
         let old_positions: Vec<_> = self
-            .config
-            .items
+            .visible_items()
             .iter()
             .map(|item| item.id)
             .zip(self.geometry.slot_centers_slice().iter().copied())
@@ -464,15 +463,20 @@ impl DockApp {
         self.state.hovered =
             hovered_id.and_then(|id| self.config.items.iter().position(|item| item.id == id));
         self.relayout_window(self.window_visible);
+        let visible_start = self.viewport_offset.min(self.config.items.len());
+        let visible_end = visible_start
+            .saturating_add(self.visible_item_count)
+            .min(self.config.items.len());
         self.motion.commit_drag_positions(
             old_positions,
-            &self.config.items,
+            &self.config.items[visible_start..visible_end],
             &self.geometry,
             moved_id,
             dropped_center_x,
         );
+        let local_hovered = self.state.hovered.and_then(|i| self.to_visible_slot(i));
         self.motion
-            .set_pointer(self.now(), self.state.cursor, self.state.hovered);
+            .set_pointer(self.now(), self.state.cursor, local_hovered);
         self.mark_dirty();
         self.animate();
     }

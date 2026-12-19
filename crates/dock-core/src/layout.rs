@@ -12,6 +12,21 @@ use crate::models::{Appearance, Behavior, DockItem, ItemKind, MAX_HOVER_SCALE, M
 
 /// Width of the empty-state hint area, in DIP.
 pub const EMPTY_CONTENT_WIDTH_DIP: f32 = 286.0;
+/// Largest single frame edge accepted before refusing to allocate.
+pub const MAX_FRAME_EDGE: u32 = 16_384;
+/// Largest total frame pixel count (64 MiB of RGBA) accepted before refusing.
+pub const MAX_FRAME_PIXELS: u64 = 16_777_216;
+
+/// Guards against absurd frame dimensions aborting the process inside the
+/// allocator: a pathological item count must degrade to "no frame", not crash.
+#[must_use]
+pub fn frame_allocatable(width: u32, height: u32) -> bool {
+    width > 0
+        && height > 0
+        && width <= MAX_FRAME_EDGE
+        && height <= MAX_FRAME_EDGE
+        && u64::from(width) * u64::from(height) <= MAX_FRAME_PIXELS
+}
 
 /// Device-pixel metrics derived from the DIP configuration and the current DPI.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -125,27 +140,74 @@ impl Metrics {
         (dock_width + 2.0 * (self.shadow + self.slack)).max(440.0 * self.scale)
     }
 
-    /// Shrinks icon/gap/radius so the window fits `max_width`. The persisted
+    /// Maximum window width that stays within both [`MAX_FRAME_EDGE`] and
+    /// [`MAX_FRAME_PIXELS`] for the current window height.
+    #[must_use]
+    pub fn max_allocatable_width(&self) -> f32 {
+        let height = self.window_height().ceil().max(1.0) as u64;
+        let by_pixels = (MAX_FRAME_PIXELS / height).min(u64::from(MAX_FRAME_EDGE));
+        by_pixels.saturating_sub(1).max(1) as f32
+    }
+
+    /// Maximum number of items that fit inside `max_width` (and within frame
+    /// allocation limits) without shrinking icons below 16 DIP.
+    #[must_use]
+    pub fn max_visible_items(&self, max_width: f32) -> usize {
+        if !max_width.is_finite() || max_width <= 0.0 {
+            return 1;
+        }
+        let min_icon = 16.0 * self.scale;
+        let base_icon = self.icon.max(min_icon);
+        let ratio = (min_icon / base_icon).min(1.0);
+        let gap = (self.gap * ratio).max(0.0);
+        let old_extra = (self.max_factor - 1.0) * self.icon;
+        let headroom_reserve = (self.headroom - old_extra).max(8.0 * self.scale);
+        let extra = (self.max_factor - 1.0) * min_icon;
+        let headroom = extra + headroom_reserve;
+        let influence = (2.0 * self.range_slots + 1.0).min(9.0);
+        let slack = extra * influence * 0.5 + 8.0 * self.scale;
+        let min_height = (self.shadow + headroom + min_icon + 2.0 * self.padding + self.shadow)
+            .ceil()
+            .max(1.0) as u64;
+        let pixel_cap = (MAX_FRAME_PIXELS / min_height).min(u64::from(MAX_FRAME_EDGE));
+        let cap = max_width.min(pixel_cap.saturating_sub(1).max(1) as f32);
+        let overhead = 2.0 * (self.shadow + slack + self.padding);
+        let usable = (cap - overhead).max(0.0);
+        let slot = (min_icon + gap).max(1.0);
+        ((usable + gap) / slot).floor().max(1.0) as usize
+    }
+
+    /// Shrinks icon/gap/radius/headroom so the window fits `max_width` and stays
+    /// within [`MAX_FRAME_EDGE`] / [`MAX_FRAME_PIXELS`]. The persisted
     /// configuration is untouched; this is a display-time fit for tiny screens
     /// or very large configured icon counts.
     pub fn fit_to_width(&mut self, max_width: f32, item_count: usize) {
         if item_count == 0 || !max_width.is_finite() || max_width <= 0.0 {
             return;
         }
-        for _ in 0..4 {
+        let old_extra = (self.max_factor - 1.0) * self.icon;
+        let headroom_reserve = (self.headroom - old_extra).max(8.0 * self.scale);
+        let influence = (2.0 * self.range_slots + 1.0).min(9.0);
+        for _ in 0..8 {
+            let cap = max_width.min(self.max_allocatable_width());
             let width = self.window_width(item_count);
-            if width <= max_width {
+            if width <= cap {
                 return;
             }
-            let ratio = (max_width / width).clamp(0.5, 0.99);
-            self.icon = (self.icon * ratio).max(16.0 * self.scale);
+            let ratio = (cap / width).clamp(0.5, 0.99);
+            let next_icon = (self.icon * ratio).max(16.0 * self.scale);
+            let shrunk = next_icon < self.icon - f32::EPSILON;
+            self.icon = next_icon;
             self.gap *= ratio;
             self.radius *= ratio;
             self.separator_width *= ratio;
             self.separator_gap *= ratio;
             let extra = (self.max_factor - 1.0) * self.icon;
-            let influence = (2.0 * self.range_slots + 1.0).min(9.0);
+            self.headroom = extra + headroom_reserve;
             self.slack = extra * influence * 0.5 + 8.0 * self.scale;
+            if !shrunk && self.gap < 0.05 {
+                return;
+            }
         }
     }
 
@@ -1086,5 +1148,44 @@ mod tests {
         assert!(remove_gap.is_none());
         assert!(remove_targets[1] < geometry.slot_centers_slice()[1]);
         assert!(remove_targets[3] < geometry.slot_centers_slice()[3]);
+    }
+
+    #[test]
+    fn fit_to_width_recomputes_headroom_and_limits_500_items() {
+        for dpi in [1.0f32, 1.25, 2.0, 4.0] {
+            let mut m = Metrics::new(
+                &Appearance::default(),
+                &Behavior::default(),
+                &MotionConfig::default(),
+                dpi,
+            );
+            let orig_headroom = m.headroom;
+            let work_width = 1920.0 * dpi;
+            let visible = m.max_visible_items(work_width);
+            assert!((1..=500).contains(&visible), "dpi={dpi} visible={visible}");
+            m.fit_to_width(work_width, visible);
+            assert!(
+                m.headroom <= orig_headroom + 0.01,
+                "dpi={dpi} headroom did not shrink: {orig_headroom} -> {}",
+                m.headroom
+            );
+            let w = m.window_width(visible).ceil().max(1.0) as u32;
+            let h = m.window_height().ceil().max(1.0) as u32;
+            assert!(
+                frame_allocatable(w, h),
+                "dpi={dpi} visible={visible} frame={w}x{h} exceeds limits"
+            );
+        }
+
+        // Shrinking a wide dock must also shrink headroom proportionally.
+        let mut narrow = Metrics::new(
+            &Appearance::default(),
+            &Behavior::default(),
+            &MotionConfig::default(),
+            1.25,
+        );
+        let before = narrow.headroom;
+        narrow.fit_to_width(700.0, 20);
+        assert!(narrow.headroom < before);
     }
 }

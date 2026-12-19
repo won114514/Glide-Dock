@@ -26,20 +26,7 @@ use tiny_skia::{BlendMode, Color, FilterQuality, Pixmap, PixmapPaint, Transform}
 
 use crate::cache::RenderCaches;
 
-/// Largest single frame edge accepted before refusing to allocate.
-const MAX_FRAME_EDGE: u32 = 16_384;
-/// Largest total frame pixel count (64 MiB of RGBA) accepted before refusing.
-const MAX_FRAME_PIXELS: u64 = 16_777_216;
-
-/// Guards against absurd frame dimensions aborting the process inside the
-/// allocator: a pathological item count must degrade to "no frame", not crash.
-fn frame_allocatable(width: u32, height: u32) -> bool {
-    width > 0
-        && height > 0
-        && width <= MAX_FRAME_EDGE
-        && height <= MAX_FRAME_EDGE
-        && u64::from(width) * u64::from(height) <= MAX_FRAME_PIXELS
-}
+pub use dock_core::layout::{MAX_FRAME_EDGE, MAX_FRAME_PIXELS, frame_allocatable};
 
 /// The Glide-Dock renderer. Owns the active text backend and render caches.
 pub struct Renderer {
@@ -346,7 +333,7 @@ mod tests {
             icons: &NoIcons,
             native_glass: false,
             tooltip_progress: 0.0,
-            hover_progress: 0.0,
+            item_offset: 0,
             error: None,
             error_progress: 0.0,
             drag: None,
@@ -413,7 +400,7 @@ mod tests {
             icons: &NoIcons,
             native_glass: false,
             tooltip_progress: 0.0,
-            hover_progress: 0.0,
+            item_offset: 0,
             error: None,
             error_progress: 0.0,
             drag: None,
@@ -490,7 +477,7 @@ mod tests {
             icons: &NoIcons,
             native_glass: false,
             tooltip_progress: 0.0,
-            hover_progress: 0.0,
+            item_offset: 0,
             error: None,
             error_progress: 0.0,
             drag: None,
@@ -606,7 +593,7 @@ mod tests {
             icons: &NoIcons,
             native_glass: false,
             tooltip_progress: 1.0,
-            hover_progress: 0.0,
+            item_offset: 0,
             error: None,
             error_progress: 0.0,
             drag: None,
@@ -640,7 +627,7 @@ mod tests {
             icons: &NoIcons,
             native_glass: false,
             tooltip_progress: 0.0,
-            hover_progress: 0.0,
+            item_offset: 0,
             error: None,
             error_progress: 0.0,
             drag: None,
@@ -673,7 +660,7 @@ mod tests {
             icons: &NoIcons,
             native_glass: false,
             tooltip_progress: 0.0,
-            hover_progress: 0.0,
+            item_offset: 0,
             error: None,
             error_progress: 0.0,
             drag: None,
@@ -705,7 +692,7 @@ mod tests {
             icons: &NoIcons,
             native_glass: false,
             tooltip_progress: 0.0,
-            hover_progress: 0.0,
+            item_offset: 0,
             error: None,
             error_progress: 0.0,
             drag: None,
@@ -736,7 +723,7 @@ mod tests {
             icons: &NoIcons,
             native_glass: false,
             tooltip_progress: 0.0,
-            hover_progress: 0.0,
+            item_offset: 0,
             error: None,
             error_progress: 0.0,
             drag: None,
@@ -774,7 +761,7 @@ mod tests {
             icons: &NoIcons,
             native_glass: false,
             tooltip_progress: 0.0,
-            hover_progress: 0.0,
+            item_offset: 0,
             error: None,
             error_progress: 0.0,
             drag: None,
@@ -864,7 +851,7 @@ mod tests {
                     icons: &icons,
                     native_glass: false,
                     tooltip_progress: 0.0,
-                    hover_progress: snapshot.hover_progress,
+                    item_offset: 0,
                     error: None,
                     error_progress: 0.0,
                     drag: None,

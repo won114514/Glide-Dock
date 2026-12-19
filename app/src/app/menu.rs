@@ -247,7 +247,9 @@ impl DockApp {
         }
         let scale = self.monitor.dpi_scale;
         let insert_at = match target {
-            MenuTarget::Background => Some(insertion_index(&self.layout.icons, point.x)),
+            MenuTarget::Background => {
+                Some(self.viewport_offset + insertion_index(&self.layout.icons, point.x))
+            }
             MenuTarget::Item(_) => None,
         };
         let entries = self.build_menu_entries(target);
@@ -268,7 +270,8 @@ impl DockApp {
                 .items
                 .iter()
                 .position(|item| item.id == id)
-                .and_then(|index| self.layout.icons.get(index).copied()),
+                .and_then(|index| self.to_visible_slot(index))
+                .and_then(|slot| self.layout.icons.get(slot).copied()),
             MenuTarget::Background => None,
         };
         let anchor_x = item_rect.map_or(point.x, |icon| icon.center().x);
@@ -352,22 +355,14 @@ impl DockApp {
         self.tooltip_spring.set_target(0.0);
         self.kill_timer(TIMER_TOOLTIP);
         self.tooltip_timer = false;
-        match target {
-            MenuTarget::Item(id) => {
-                if let Some(index) = self.config.items.iter().position(|item| item.id == id) {
-                    self.state.hovered = Some(index);
-                }
-            }
-            MenuTarget::Background => {
-                self.state.hovered = None;
-            }
-        }
+        self.state.hovered = None;
+        self.motion.set_pointer(self.now(), None, None);
         self.kill_timer(TIMER_MENU);
         unsafe {
             let _ = SetTimer(Some(self.hwnd), TIMER_MENU, MENU_POLL_MS, None);
         }
         self.apply_dock_layer();
-        self.animate();
+        self.animate_menu();
     }
 
     fn update_menu_hover(&mut self, point: Point) {

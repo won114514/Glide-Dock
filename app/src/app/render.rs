@@ -21,15 +21,34 @@ use windows::Win32::UI::WindowsAndMessaging::{KillTimer, SetTimer};
 use super::{
     CACHE_TRIM_DELAY_MS, DockApp, EDGE_POLL_MS, EDGE_WAKE_GRACE_SECS, ERROR_LIFETIME_MS,
     IDLE_TRIM_DELAY_MS, TIMER_AUTO_HIDE, TIMER_CACHE_TRIM, TIMER_DISPLAY_SYNC, TIMER_EDGE_POLL,
-    TIMER_ERROR, TIMER_GLASS_RETRY, TIMER_IDLE_TRIM, TIMER_MENU, TIMER_RECYCLE_POLL, TIMER_RUNNING,
-    TIMER_SAVE, TIMER_STARTUP, TIMER_TOOLTIP, TIMER_TRAY_RETRY, TOOLTIP_DELAY_MS, icon_to_pixmap,
-    palette_for, resolve_theme,
+    TIMER_ERROR, TIMER_GLASS_RETRY, TIMER_GPU_RETRY, TIMER_IDLE_TRIM, TIMER_LAUNCH_WAIT,
+    TIMER_MENU, TIMER_RECYCLE_POLL, TIMER_RUNNING, TIMER_SAVE, TIMER_STARTUP, TIMER_TOOLTIP,
+    TIMER_TRAY_RETRY, TOOLTIP_DELAY_MS, icon_to_pixmap, palette_for, resolve_theme,
 };
 
 pub(super) const GLASS_RETRY_DELAYS_MS: [u32; 5] = [1_000, 2_000, 4_000, 8_000, 15_000];
 
 pub(super) fn glass_retry_delay(index: usize) -> Option<u32> {
     GLASS_RETRY_DELAYS_MS.get(index).copied()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum GpuBusyAction {
+    RetryNextFrame,
+    CheckDeviceAndBackoffMs(u32),
+    BackoffMs(u32),
+    FallbackCpu,
+}
+
+pub(super) fn gpu_busy_action(streak: u8) -> GpuBusyAction {
+    match streak {
+        0..=3 => GpuBusyAction::RetryNextFrame,
+        4 => GpuBusyAction::CheckDeviceAndBackoffMs(16),
+        5 => GpuBusyAction::BackoffMs(33),
+        6 => GpuBusyAction::BackoffMs(66),
+        7 => GpuBusyAction::BackoffMs(120),
+        _ => GpuBusyAction::FallbackCpu,
+    }
 }
 use super::frame_stats::FrameOutcome;
 use crate::presenter::Submission;
@@ -77,22 +96,55 @@ impl DockApp {
             self.monitor.dpi_scale,
         );
         let available_width = (monitor.work.width() as f32 - 2.0 * metrics.shadow).max(1.0);
-        if metrics.window_width(self.config.items.len()) > available_width {
-            metrics.fit_to_width(available_width, self.config.items.len());
+        let max_visible = metrics.max_visible_items(available_width);
+        let total_items = self.config.items.len();
+        if total_items > max_visible {
+            self.visible_item_count = max_visible;
+            self.viewport_offset = self
+                .viewport_offset
+                .min(total_items.saturating_sub(max_visible));
             tracing::warn!(
-                icons = self.config.items.len(),
-                available_width,
+                total_items,
+                visible = max_visible,
+                offset = self.viewport_offset,
+                "dock item count exceeds single-frame capacity; enabling viewport scrolling"
+            );
+        } else {
+            self.visible_item_count = total_items;
+            self.viewport_offset = 0;
+        }
+        let fit_count = self.visible_item_count;
+        let max_cap = available_width.min(metrics.max_allocatable_width());
+        if metrics.window_width(fit_count) > max_cap {
+            metrics.fit_to_width(max_cap, fit_count);
+            tracing::warn!(
+                icons = fit_count,
+                available_width = max_cap,
                 "dock does not fit the work area; icons were shrunk for display"
             );
         }
         self.metrics = metrics;
-        self.geometry = DockGeometry::with_items(&self.config.items, &self.metrics);
-        if let Some(drag) = self.state.drag.as_ref().filter(|drag| drag.active) {
+        let start = self.viewport_offset;
+        let end = start
+            .saturating_add(self.visible_item_count)
+            .min(total_items);
+        let visible_slice = &self.config.items[start..end];
+        self.geometry = DockGeometry::with_items(visible_slice, &self.metrics);
+        if let Some(drag) = self.state.drag.as_ref().filter(|drag| drag.active)
+            && let Some(from_slot) = drag
+                .from
+                .checked_sub(start)
+                .filter(|&s| s < visible_slice.len())
+        {
+            let ins_slot = drag
+                .insertion
+                .saturating_sub(start)
+                .min(visible_slice.len().saturating_sub(1));
             self.drag_insertion_x = self.motion.set_drag_preview(
-                &self.config.items,
+                visible_slice,
                 &self.geometry,
                 &self.metrics,
-                Some((drag.from, drag.insertion, drag.removing)),
+                Some((from_slot, ins_slot, drag.removing)),
             );
         }
         let width = self.geometry.window.width.ceil().max(1.0) as u32;
@@ -432,10 +484,14 @@ impl DockApp {
 
     fn update_motion_layout(&mut self, dt: f32) -> (MotionSnapshot, FrameLayout) {
         let now = self.now();
+        let start = self.viewport_offset.min(self.config.items.len());
+        let end = start
+            .saturating_add(self.visible_item_count)
+            .min(self.config.items.len());
         let snapshot = self.motion.update_reusing(
             now,
             dt,
-            &self.config.items,
+            &self.config.items[start..end],
             &self.geometry,
             &self.metrics,
             &self.state.running,
@@ -479,7 +535,7 @@ impl DockApp {
             icons: &self.icons,
             native_glass: self.native_glass,
             tooltip_progress: self.tooltip_spring.value(),
-            hover_progress: snapshot.hover_progress,
+            item_offset: self.viewport_offset.min(self.config.items.len()),
             error: self.error_message.as_deref(),
             error_progress: self.error_spring.value(),
             drag,
@@ -638,19 +694,46 @@ impl DockApp {
         let prev_error = self.error_message.is_some();
         let prev_reveal = self.reveal_spring.value();
         let delta = self.frames.begin_frame(Instant::now());
+        let tooltip_out = self.tooltip_spring.step_outcome(delta);
+        let error_out = self.error_spring.step_outcome(delta);
+        let menu_out = self.menu_spring.step_outcome(delta);
+        let reveal_out = self.reveal_spring.step_outcome(delta);
+        let menu_only_frame = !self.dock_dirty
+            && !self.dock_motion_active
+            && !tooltip_out.changed
+            && !tooltip_out.active
+            && !error_out.changed
+            && !error_out.active
+            && !reveal_out.changed
+            && !reveal_out.active
+            && (menu_out.changed || menu_out.active || self.menu.is_some());
+        if menu_only_frame {
+            self.finish_menu_if_closed();
+            self.present_menu();
+            if let Some(stats) = &mut self.frame_stats {
+                stats.record(FrameOutcome::MenuOnly);
+            }
+            if menu_out.active {
+                self.frames.continue_frames();
+            } else {
+                self.stop_frames();
+            }
+            return;
+        }
         let (snapshot, layout) = self.update_motion_layout(delta);
-        let tooltip_moving = self.tooltip_spring.step(delta);
-        let error_moving = self.error_spring.step(delta);
-        let menu_moving = self.menu_spring.step(delta);
-        let reveal_moving = self.reveal_spring.step(delta);
+        self.dock_motion_active = snapshot.active;
+        self.sync_launch_wait_timer(snapshot.next_deadline_s, snapshot.active);
         let reveal_changed =
-            reveal_moving || (prev_reveal - self.reveal_spring.value()).abs() > f32::EPSILON;
+            reveal_out.changed || (prev_reveal - self.reveal_spring.value()).abs() > f32::EPSILON;
         if reveal_changed && self.window_visible {
             self.apply_window_slide_position();
         }
+        let clipped_away = self
+            .current_clip_bottom()
+            .is_some_and(|bottom| bottom <= self.geometry.dock_base.top());
         if !self.dock_hidden
             && self.reveal_spring.spring.target <= 0.0
-            && self.reveal_spring.value() <= 0.02
+            && (self.reveal_spring.value() <= 0.02 || clipped_away)
         {
             self.reveal_spring.settle();
             self.layout_buffer = layout.icons;
@@ -659,10 +742,10 @@ impl DockApp {
             return;
         }
         let animating = snapshot.active
-            || tooltip_moving
-            || error_moving
-            || menu_moving
-            || (reveal_moving && !self.dock_hidden);
+            || tooltip_out.active
+            || error_out.active
+            || menu_out.active
+            || (reveal_out.active && !self.dock_hidden);
 
         if self.tooltip_spring.value() <= 0.01 && self.state.hovered.is_none() {
             self.state.tooltip.index = None;
@@ -670,6 +753,73 @@ impl DockApp {
         if self.error_spring.value() <= 0.01 && self.error_spring.spring.target <= 0.0 {
             self.error_message = None;
         }
+        self.finish_menu_if_closed();
+
+        let dock_changed = std::mem::take(&mut self.dock_dirty)
+            || snapshot.changed
+            || snapshot.active
+            || tooltip_out.changed
+            || error_out.changed
+            || reveal_out.changed
+            || self.state.tooltip.index != prev_tooltip
+            || self.error_message.is_some() != prev_error;
+        let outcome = if dock_changed {
+            FrameOutcome::Dock(self.present(&snapshot, layout, false))
+        } else {
+            self.layout_buffer = layout.icons;
+            self.present_menu();
+            FrameOutcome::MenuOnly
+        };
+        self.snapshot = snapshot;
+        if let Some(stats) = &mut self.frame_stats {
+            stats.record(outcome);
+        }
+        match outcome {
+            FrameOutcome::Dock(Submission::Busy) => {
+                self.dock_dirty = true;
+                self.gpu_busy_streak = self.gpu_busy_streak.saturating_add(1);
+                match gpu_busy_action(self.gpu_busy_streak) {
+                    GpuBusyAction::RetryNextFrame => {
+                        self.frames.continue_frames();
+                    }
+                    GpuBusyAction::CheckDeviceAndBackoffMs(ms) => {
+                        if self.presenter.recover_on_paint() {
+                            self.clear_gpu_busy_backoff();
+                            self.frames.continue_frames();
+                        } else {
+                            self.schedule_gpu_retry(ms);
+                        }
+                    }
+                    GpuBusyAction::BackoffMs(ms) => {
+                        self.schedule_gpu_retry(ms);
+                    }
+                    GpuBusyAction::FallbackCpu => {
+                        self.presenter
+                            .force_cpu_fallback("GPU remained busy across consecutive retries");
+                        self.clear_gpu_busy_backoff();
+                        self.frames.continue_frames();
+                    }
+                }
+            }
+            FrameOutcome::Dock(Submission::Presented | Submission::Failed) => {
+                self.clear_gpu_busy_backoff();
+                if animating {
+                    self.frames.continue_frames();
+                } else {
+                    self.stop_frames();
+                }
+            }
+            _ => {
+                if animating {
+                    self.frames.continue_frames();
+                } else {
+                    self.stop_frames();
+                }
+            }
+        }
+    }
+
+    fn finish_menu_if_closed(&mut self) {
         let menu_finished =
             self.menu.as_ref().is_some_and(|menu| menu.closing) && self.menu_spring.value() <= 0.01;
         if menu_finished {
@@ -686,31 +836,43 @@ impl DockApp {
             self.apply_dock_layer();
             self.sync_edge_poll_timer();
         }
+    }
 
-        let dock_changed = std::mem::take(&mut self.dock_dirty)
-            || snapshot.active
-            || tooltip_moving
-            || error_moving
-            || reveal_changed
-            || self.state.tooltip.index != prev_tooltip
-            || self.error_message.is_some() != prev_error;
-        let outcome = if dock_changed {
-            FrameOutcome::Dock(self.present(&snapshot, layout, false))
-        } else {
-            self.layout_buffer = layout.icons;
-            self.present_menu();
-            FrameOutcome::MenuOnly
-        };
-        self.snapshot = snapshot;
-        let busy = matches!(outcome, FrameOutcome::Dock(Submission::Busy));
-        self.dock_dirty |= busy;
-        if let Some(stats) = &mut self.frame_stats {
-            stats.record(outcome);
+    fn sync_launch_wait_timer(&mut self, deadline_s: Option<f32>, continuous_active: bool) {
+        if continuous_active {
+            if self.launch_wait_timer {
+                self.kill_timer(TIMER_LAUNCH_WAIT);
+                self.launch_wait_timer = false;
+            }
+            return;
         }
-        if animating || busy {
+        if let Some(secs) = deadline_s {
+            let ms = (secs * 1000.0).ceil().clamp(16.0, 15_000.0) as u32;
+            let created = unsafe { SetTimer(Some(self.hwnd), TIMER_LAUNCH_WAIT, ms, None) };
+            self.launch_wait_timer = created != 0;
+        } else if self.launch_wait_timer {
+            self.kill_timer(TIMER_LAUNCH_WAIT);
+            self.launch_wait_timer = false;
+        }
+    }
+
+    fn schedule_gpu_retry(&mut self, delay_ms: u32) {
+        self.frames.stop();
+        let created = unsafe { SetTimer(Some(self.hwnd), TIMER_GPU_RETRY, delay_ms.max(1), None) };
+        self.gpu_retry_timer = created != 0;
+        if created == 0 {
+            self.presenter
+                .force_cpu_fallback("GPU retry timer unavailable");
+            self.clear_gpu_busy_backoff();
             self.frames.continue_frames();
-        } else {
-            self.stop_frames();
+        }
+    }
+
+    fn clear_gpu_busy_backoff(&mut self) {
+        self.gpu_busy_streak = 0;
+        if self.gpu_retry_timer {
+            self.kill_timer(TIMER_GPU_RETRY);
+            self.gpu_retry_timer = false;
         }
     }
 
@@ -798,6 +960,8 @@ impl DockApp {
             TIMER_GLASS_RETRY,
             TIMER_STARTUP,
             TIMER_RECYCLE_POLL,
+            TIMER_LAUNCH_WAIT,
+            TIMER_GPU_RETRY,
         ] {
             self.kill_timer(id);
         }
@@ -813,6 +977,10 @@ impl DockApp {
         self.display_sync_timer = false;
         self.glass_retry_timer = false;
         self.recycle_poll_timer = false;
+        self.launch_wait_timer = false;
+        self.gpu_retry_timer = false;
+        self.gpu_busy_streak = 0;
+        self.dock_motion_active = false;
         self.edge_dwell_since = None;
         self.tray_retry_index = 0;
         self.glass_retry_index = 0;
@@ -890,6 +1058,8 @@ impl DockApp {
         self.state.keyboard_focused = false;
         self.state.keyboard_selected = None;
         self.reset_glass_retry();
+        self.clear_gpu_busy_backoff();
+        self.dock_motion_active = false;
         self.native_glass = false;
         hide_dock_and_glass(self.hwnd, self.glass.as_ref().map(GlassBackdrop::hwnd));
         self.dock_dirty = false;
@@ -985,6 +1155,19 @@ impl DockApp {
             TIMER_STARTUP => self.on_startup_tick(),
             TIMER_TRAY_RETRY => self.on_tray_retry(),
             TIMER_GLASS_RETRY => self.on_glass_retry(),
+            TIMER_LAUNCH_WAIT => {
+                self.kill_timer(TIMER_LAUNCH_WAIT);
+                self.launch_wait_timer = false;
+                self.animate_background();
+            }
+            TIMER_GPU_RETRY => {
+                self.kill_timer(TIMER_GPU_RETRY);
+                self.gpu_retry_timer = false;
+                self.dock_dirty = true;
+                if self.window_visible {
+                    self.frames.start();
+                }
+            }
             TIMER_CACHE_TRIM => {
                 self.kill_timer(TIMER_CACHE_TRIM);
                 self.cache_trim_timer = false;
@@ -1124,9 +1307,19 @@ impl DockApp {
     }
 
     pub(super) fn request_all_icons(&mut self) -> bool {
-        let requests: Vec<(u32, Vec<String>)> = self
-            .config
-            .items
+        let len = self.config.items.len();
+        let (start, end) = if self.items_overflow() {
+            (
+                self.viewport_offset.saturating_sub(8),
+                self.viewport_offset
+                    .saturating_add(self.visible_item_count)
+                    .saturating_add(8)
+                    .min(len),
+            )
+        } else {
+            (0, len)
+        };
+        let requests: Vec<(u32, Vec<String>)> = self.config.items[start..end]
             .iter()
             .filter_map(|item| {
                 let paths = item_icon_paths(item);
@@ -1294,6 +1487,8 @@ impl DockApp {
             && !self.auto_hide_timer
             && !self.edge_poll_timer
             && !self.display_sync_timer
+            && !self.launch_wait_timer
+            && !self.gpu_retry_timer
             && !self.state.menu_open;
         let gpu_requested = self.config.appearance.gpu_acceleration;
         let mut submitted = self.presenter.present_before_show(
@@ -1320,7 +1515,7 @@ impl DockApp {
             && pixmap.width() > 0
             && pixmap.height() > 0
             && pixmap.pixels().iter().any(|pixel| pixel.alpha() > 0)
-            && layout.icons.len() == self.config.items.len();
+            && layout.icons.len() == self.visible_item_count;
         let resources = super::diagnostics::process_resource_metrics();
         tracing::info!(
             items = self.config.items.len(),
@@ -1368,4 +1563,24 @@ fn item_icon_paths(item: &DockItem) -> Vec<String> {
         }
     }
     paths
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{GpuBusyAction, gpu_busy_action};
+
+    #[test]
+    fn gpu_busy_backoff_progresses_and_caps_with_cpu_fallback() {
+        assert_eq!(gpu_busy_action(1), GpuBusyAction::RetryNextFrame);
+        assert_eq!(gpu_busy_action(3), GpuBusyAction::RetryNextFrame);
+        assert_eq!(
+            gpu_busy_action(4),
+            GpuBusyAction::CheckDeviceAndBackoffMs(16)
+        );
+        assert_eq!(gpu_busy_action(5), GpuBusyAction::BackoffMs(33));
+        assert_eq!(gpu_busy_action(6), GpuBusyAction::BackoffMs(66));
+        assert_eq!(gpu_busy_action(7), GpuBusyAction::BackoffMs(120));
+        assert_eq!(gpu_busy_action(8), GpuBusyAction::FallbackCpu);
+        assert_eq!(gpu_busy_action(50), GpuBusyAction::FallbackCpu);
+    }
 }

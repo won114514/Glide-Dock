@@ -1,7 +1,7 @@
 //! UI-thread swap chain and DirectComposition lifetime.
 
-use dock_render::DockFrame;
-use windows::Win32::Foundation::{E_FAIL, HMODULE, HWND};
+use dock_render::{DockFrame, frame_allocatable};
+use windows::Win32::Foundation::{CloseHandle, E_FAIL, HANDLE, HMODULE, HWND, WAIT_TIMEOUT};
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11CreateDevice, ID3D11Device,
@@ -16,9 +16,11 @@ use windows::Win32::Graphics::Dxgi::Common::{
 use windows::Win32::Graphics::Dxgi::{
     DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_WAS_STILL_DRAWING, DXGI_PRESENT_DO_NOT_WAIT,
     DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
-    DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIAdapter, IDXGIDevice,
-    IDXGIDevice1, IDXGIDevice3, IDXGIFactory2, IDXGIOutput, IDXGISurface, IDXGISwapChain1,
+    DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+    DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIAdapter, IDXGIDevice, IDXGIDevice1, IDXGIDevice3,
+    IDXGIFactory2, IDXGIOutput, IDXGISurface, IDXGISwapChain1, IDXGISwapChain2,
 };
+use windows::Win32::System::Threading::WaitForSingleObject;
 use windows::core::{Error, IUnknown, Interface, Result};
 
 use super::d2d::D2dPainter;
@@ -29,6 +31,9 @@ pub(super) struct GpuSurface {
     target: IDCompositionTarget,
     visual: IDCompositionVisual,
     swap_chain: IDXGISwapChain1,
+    swap_chain_flags: DXGI_SWAP_CHAIN_FLAG,
+    frame_latency_waitable: Option<HANDLE>,
+    waitable_slot_acquired: bool,
     painter: D2dPainter,
     size: (u32, u32),
     attached: bool,
@@ -58,6 +63,12 @@ impl GpuSurface {
         if fault == Some(TestFault::Init) {
             return Err(Error::new(E_FAIL, "injected GPU initialization failure"));
         }
+        if !frame_allocatable(width, height) {
+            return Err(Error::new(
+                E_FAIL,
+                "GPU frame dimensions exceed safe allocation limits",
+            ));
+        }
         // The single UI thread owns the D3D/D2D objects. No software D3D
         // fallback: using tiny-skia directly is the supported CPU path.
         unsafe {
@@ -79,7 +90,7 @@ impl GpuSurface {
             latency.SetMaximumFrameLatency(2)?;
             let adapter = dxgi.GetAdapter()?;
             let factory: IDXGIFactory2 = adapter.GetParent()?;
-            let description = DXGI_SWAP_CHAIN_DESC1 {
+            let mut description = DXGI_SWAP_CHAIN_DESC1 {
                 Width: width,
                 Height: height,
                 Format: DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -92,13 +103,33 @@ impl GpuSurface {
                 Scaling: DXGI_SCALING_STRETCH,
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
                 AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
+                Flags: DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0 as u32,
                 ..Default::default()
             };
-            let swap_chain = factory.CreateSwapChainForComposition(
-                &device,
-                &description,
-                None::<&IDXGIOutput>,
-            )?;
+            let (swap_chain, swap_chain_flags, frame_latency_waitable) = match factory
+                .CreateSwapChainForComposition(&device, &description, None::<&IDXGIOutput>)
+            {
+                Ok(chain) => {
+                    let flags =
+                        DXGI_SWAP_CHAIN_FLAG(DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0);
+                    let waitable = chain.cast::<IDXGISwapChain2>().ok().and_then(|chain2| {
+                        let _ = chain2.SetMaximumFrameLatency(2);
+                        let handle = chain2.GetFrameLatencyWaitableObject();
+                        (!handle.is_invalid() && !handle.0.is_null()).then_some(handle)
+                    });
+                    (chain, flags, waitable)
+                }
+                Err(error) => {
+                    tracing::debug!(%error, "waitable swap chain unavailable; falling back");
+                    description.Flags = 0;
+                    let chain = factory.CreateSwapChainForComposition(
+                        &device,
+                        &description,
+                        None::<&IDXGIOutput>,
+                    )?;
+                    (chain, DXGI_SWAP_CHAIN_FLAG(0), None)
+                }
+            };
             let mut painter = D2dPainter::new(&dxgi)?;
             painter.bind(&swap_chain.GetBuffer::<IDXGISurface>(0)?)?;
             // This device does not create DComp surfaces. Keeping it separate
@@ -122,6 +153,9 @@ impl GpuSurface {
                 target,
                 visual,
                 swap_chain,
+                swap_chain_flags,
+                frame_latency_waitable,
+                waitable_slot_acquired: false,
                 painter,
                 size: (width, height),
                 attached: false,
@@ -147,8 +181,35 @@ impl GpuSurface {
     /// Returns `false` on submission backpressure. The caller retains the
     /// latest scene and retries on its next scheduled frame.
     pub(super) fn present(&mut self, frame: &DockFrame) -> Result<bool> {
+        #[cfg(debug_assertions)]
+        {
+            // Check synthetic backpressure before acquiring the waitable semaphore
+            // so injected faults never starve the swap chain queue.
+            if self.fault == Some(TestFault::Busy) {
+                self.fault = None;
+                return Ok(false);
+            }
+            if self.fault == Some(TestFault::BusyAlways) {
+                return Ok(false);
+            }
+        }
+        if !self.waitable_slot_acquired
+            && let Some(waitable) = self.frame_latency_waitable
+        {
+            let status = unsafe { WaitForSingleObject(waitable, 0) };
+            if status == WAIT_TIMEOUT {
+                return Ok(false);
+            }
+            self.waitable_slot_acquired = true;
+        }
         let mut resized = false;
         if self.size != (frame.width, frame.height) {
+            if !frame_allocatable(frame.width, frame.height) {
+                return Err(Error::new(
+                    E_FAIL,
+                    "GPU frame dimensions exceed safe allocation limits",
+                ));
+            }
             self.check_device()?;
             self.painter.unbind();
             unsafe {
@@ -157,7 +218,7 @@ impl GpuSurface {
                     frame.width,
                     frame.height,
                     DXGI_FORMAT_UNKNOWN,
-                    DXGI_SWAP_CHAIN_FLAG(0),
+                    self.swap_chain_flags,
                 )?;
                 self.painter
                     .bind(&self.swap_chain.GetBuffer::<IDXGISurface>(0)?)?;
@@ -167,20 +228,11 @@ impl GpuSurface {
         }
         self.painter.draw(frame)?;
         #[cfg(debug_assertions)]
-        {
-            if self.submitted && self.fault == Some(TestFault::Present) {
-                return Err(Error::new(
-                    DXGI_ERROR_DEVICE_REMOVED,
-                    "injected GPU submission failure",
-                ));
-            }
-            if self.fault == Some(TestFault::Busy) {
-                self.fault = None;
-                return Ok(false);
-            }
-            if self.fault == Some(TestFault::BusyAlways) {
-                return Ok(false);
-            }
+        if self.submitted && self.fault == Some(TestFault::Present) {
+            return Err(Error::new(
+                DXGI_ERROR_DEVICE_REMOVED,
+                "injected GPU submission failure",
+            ));
         }
         // Queue the newest image for the compositor without blocking the UI
         // thread behind a full present queue or waiting for vertical blank.
@@ -189,6 +241,7 @@ impl GpuSurface {
             return Ok(false);
         }
         status.ok()?;
+        self.waitable_slot_acquired = false;
         if resized && self.attached {
             unsafe {
                 self.composition.Commit()?;
@@ -245,6 +298,11 @@ impl Drop for GpuSurface {
                 if let Err(error) = self.composition.Commit() {
                     tracing::debug!(%error, "could not commit GPU detach; releasing composition target");
                 }
+            }
+        }
+        if let Some(waitable) = self.frame_latency_waitable.take() {
+            unsafe {
+                let _ = CloseHandle(waitable);
             }
         }
     }

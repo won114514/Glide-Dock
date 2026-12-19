@@ -87,26 +87,21 @@ impl DockPresenter {
             }
         }
         if gpu_requested && let Some(gpu) = &mut self.gpu {
-            let submitted = gpu
-                .present(frame)
-                .map_err(|error| error.to_string())
-                .and_then(|submitted| {
-                    if submitted {
-                        self.input
-                            .present(&mut self.surface, frame)
-                            .map_err(|error| error.to_string())?;
-                        gpu.attach().map_err(|error| error.to_string())?;
-                    }
-                    Ok(submitted)
-                });
-            match submitted {
-                Ok(true) => return Submission::Presented,
+            let submitted = match gpu.present(frame) {
                 Ok(false) => return Submission::Busy,
+                Ok(true) => {
+                    if let Err(error) = self.input.present(&mut self.surface, frame) {
+                        tracing::warn!(%error, "layered input mask update failed; keeping GPU active");
+                        return Submission::Failed;
+                    }
+                    gpu.attach().map_err(|error| error.to_string())
+                }
+                Err(error) => Err(error.to_string()),
+            };
+            match submitted {
+                Ok(()) => return Submission::Presented,
                 Err(error) => {
-                    self.gpu_blocked = true;
-                    self.gpu_fallback_occurred = true;
-                    self.detach();
-                    tracing::warn!(%error, "GPU frame failed; repainting this HWND with tiny-skia");
+                    self.force_cpu_fallback(&format!("GPU frame failed: {error}"));
                 }
             }
         }
@@ -151,6 +146,13 @@ impl DockPresenter {
     pub(crate) fn detach(&mut self) {
         self.gpu = None;
         self.input = InputMask::default();
+    }
+
+    pub(crate) fn force_cpu_fallback(&mut self, reason: &str) {
+        self.gpu_blocked = true;
+        self.gpu_fallback_occurred = true;
+        self.detach();
+        tracing::warn!(reason, "switching this HWND to tiny-skia");
     }
 
     /// Releases transient GPU scratch buffers and trims DXGI driver caches

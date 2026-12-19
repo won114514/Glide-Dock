@@ -15,6 +15,15 @@ const POSITION_EPSILON: f32 = 0.001;
 /// Velocity tolerance for "settled".
 const VELOCITY_EPSILON: f32 = 0.01;
 
+/// Outcome of advancing a spring by one frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StepOutcome {
+    /// `true` when the spring value moved during this step (including snapping to target).
+    pub changed: bool,
+    /// `true` while the spring still needs subsequent animation frames.
+    pub active: bool,
+}
+
 /// A one dimensional damped spring.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Spring {
@@ -62,6 +71,19 @@ impl Spring {
     /// `stiffness` is the spring constant `k`, `damping` the damping ratio
     /// `zeta`. Returns `true` while the spring still needs frames.
     pub fn step(&mut self, dt: f32, stiffness: f32, damping: f32) -> bool {
+        self.step_outcome(dt, stiffness, damping).active
+    }
+
+    /// Advances the spring by `dt` seconds and reports both whether the value
+    /// changed (including the final settle snap) and whether more frames are needed.
+    pub fn step_outcome(&mut self, dt: f32, stiffness: f32, damping: f32) -> StepOutcome {
+        if self.value == self.target && self.velocity == 0.0 {
+            return StepOutcome {
+                changed: false,
+                active: false,
+            };
+        }
+        let prev = self.value;
         let dt = dt.clamp(0.0, MAX_FRAME_DT);
         let stiffness = stiffness.max(1.0);
         let damping = damping.clamp(0.05, 2.0);
@@ -80,7 +102,11 @@ impl Spring {
         if !self.value.is_finite() || !self.velocity.is_finite() || self.is_settled() {
             self.settle();
         }
-        !self.is_settled()
+        let active = !self.is_settled();
+        StepOutcome {
+            changed: self.value != prev,
+            active,
+        }
     }
 }
 
@@ -120,6 +146,11 @@ impl ScalarSpring {
     /// Advances the spring.
     pub fn step(&mut self, dt: f32) -> bool {
         self.spring.step(dt, self.stiffness, self.damping)
+    }
+
+    /// Advances the spring and reports whether the value changed and whether it remains active.
+    pub fn step_outcome(&mut self, dt: f32) -> StepOutcome {
+        self.spring.step_outcome(dt, self.stiffness, self.damping)
     }
 
     /// Returns `true` when at rest.
@@ -178,5 +209,34 @@ mod tests {
         }
         assert!(spring.is_settled());
         assert!((spring.value() - 1.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn step_outcome_fast_path_and_settle_frame() {
+        let mut spring = Spring::new(1.0);
+        let idle = spring.step_outcome(1.0 / 60.0, 560.0, 0.72);
+        assert_eq!(
+            idle,
+            StepOutcome {
+                changed: false,
+                active: false
+            }
+        );
+
+        spring.set_target(1.0005);
+        let settle = spring.step_outcome(1.0 / 60.0, 560.0, 0.72);
+        assert!(settle.changed);
+        assert!(!settle.active);
+        assert_eq!(spring.value, spring.target);
+        assert_eq!(spring.velocity, 0.0);
+
+        let after = spring.step_outcome(1.0 / 60.0, 560.0, 0.72);
+        assert_eq!(
+            after,
+            StepOutcome {
+                changed: false,
+                active: false
+            }
+        );
     }
 }
