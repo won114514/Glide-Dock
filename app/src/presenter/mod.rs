@@ -164,6 +164,12 @@ impl DockPresenter {
         }
     }
 
+    pub(crate) fn prune_dead_textures(&mut self) {
+        if let Some(gpu) = &mut self.gpu {
+            gpu.prune_dead_textures();
+        }
+    }
+
     pub(crate) fn trim_idle(&mut self, hidden: bool) {
         if hidden {
             self.surface.release_bitmap();

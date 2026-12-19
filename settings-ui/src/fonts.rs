@@ -111,11 +111,22 @@ pub(crate) struct FontManager {
     inner: Mutex<FontManagerState>,
 }
 
+/// Refuse to read absurdly large font files into memory inside the settings UI.
+const MAX_FONT_FILE_BYTES: u64 = 64 * 1024 * 1024;
+
+struct RegisteredFontInfo {
+    family_id: slint::fontique_012::fontique::FamilyId,
+    family_name: String,
+    files: Vec<String>,
+    total_bytes: u64,
+}
+
 struct FontManagerState {
     catalog: Arc<[FontCatalogEntry]>,
     collection: Option<slint::fontique_012::fontique::Collection>,
     default_hani_fallbacks: Vec<slint::fontique_012::fontique::FamilyId>,
-    registered: HashMap<String, (slint::fontique_012::fontique::FamilyId, String)>,
+    registered: HashMap<String, RegisteredFontInfo>,
+    registered_paths: HashSet<String>,
     active_fallback_family: Option<slint::fontique_012::fontique::FamilyId>,
 }
 
@@ -127,6 +138,7 @@ impl FontManager {
                 collection: None,
                 default_hani_fallbacks: Vec::new(),
                 registered: HashMap::new(),
+                registered_paths: HashSet::new(),
                 active_fallback_family: None,
             }),
         }
@@ -134,6 +146,14 @@ impl FontManager {
 
     pub(crate) fn update_catalog(&self, catalog: Arc<[FontCatalogEntry]>) {
         let mut state = self.inner.lock_recover();
+        state.registered.retain(|id, info| {
+            catalog.iter().any(|entry| {
+                entry.id == *id
+                    && entry.installed
+                    && entry.files == info.files
+                    && entry.total_bytes == info.total_bytes
+            })
+        });
         state.catalog = catalog;
     }
 
@@ -161,12 +181,21 @@ impl FontManager {
         entry: &FontCatalogEntry,
     ) -> Option<(slint::fontique_012::fontique::FamilyId, String)> {
         if let Some(cached) = state.registered.get(&entry.id) {
-            return Some(cached.clone());
+            return Some((cached.family_id, cached.family_name.clone()));
         }
         let collection = state.collection.as_mut()?;
         let paths = resolve_font_files(entry);
         let mut first_family = None;
         for path in paths {
+            let key = path.to_string_lossy().to_ascii_lowercase();
+            if state.registered_paths.contains(&key) {
+                continue;
+            }
+            if let Ok(meta) = std::fs::metadata(&path)
+                && meta.len() > MAX_FONT_FILE_BYTES
+            {
+                continue;
+            }
             let Ok(bytes) = std::fs::read(&path) else {
                 continue;
             };
@@ -174,6 +203,7 @@ impl FontManager {
                 slint::fontique_012::fontique::Blob::new(Arc::new(bytes)),
                 None,
             );
+            state.registered_paths.insert(key);
             if first_family.is_none() {
                 first_family = registered.first().map(|(fid, _)| *fid);
             }
@@ -183,17 +213,41 @@ impl FontManager {
             .family_name(fid)
             .map(str::to_string)
             .unwrap_or_else(|| entry.family.clone());
-        let info = (fid, family_name);
-        state.registered.insert(entry.id.clone(), info.clone());
-        Some(info)
+        let info = RegisteredFontInfo {
+            family_id: fid,
+            family_name: family_name.clone(),
+            files: entry.files.clone(),
+            total_bytes: entry.total_bytes,
+        };
+        state.registered.insert(entry.id.clone(), info);
+        Some((fid, family_name))
     }
 
     pub(crate) fn apply_pair(&self, requested_zh: &str, requested_en: &str) -> ResolvedFontPair {
+        self.apply_pair_with_mode(requested_zh, requested_en, false)
+    }
+
+    pub(crate) fn apply_pair_with_mode(
+        &self,
+        requested_zh: &str,
+        requested_en: &str,
+        lazy_only: bool,
+    ) -> ResolvedFontPair {
         use slint::fontique_012::fontique::{FallbackKey, Script};
 
         let zh_req = normalize_font_id(requested_zh);
         let en_req = normalize_en_font_id(requested_en);
         let mut state = self.inner.lock_recover();
+        let all_system =
+            zh_req == SYSTEM_FONT_ID && (en_req == SYSTEM_FONT_ID || en_req == FOLLOW_ZH_FONT_ID);
+        if lazy_only && all_system && state.collection.is_none() {
+            return ResolvedFontPair {
+                zh_id: SYSTEM_FONT_ID.to_string(),
+                en_id: en_req,
+                primary_family: "Segoe UI".to_string(),
+                fallback_changed: false,
+            };
+        }
         let has_collection = Self::ensure_collection(&mut state);
 
         let mut zh_id = SYSTEM_FONT_ID.to_string();

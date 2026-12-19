@@ -68,10 +68,12 @@ const TIMER_GLASS_RETRY: usize = 15;
 const TIMER_STARTUP: usize = 16;
 const TIMER_LAUNCH_WAIT: usize = 17;
 const TIMER_GPU_RETRY: usize = 18;
+const TIMER_LONG_HIDDEN_TRIM: usize = 19;
 /// Interval for re-reading Recycle Bin contents while a bin entry is pinned.
 const RECYCLE_POLL_MS: u32 = 5_000;
 const CACHE_TRIM_DELAY_MS: u32 = 5_000;
 const IDLE_TRIM_DELAY_MS: u32 = 15_000;
+const LONG_HIDDEN_TRIM_DELAY_MS: u32 = 60_000;
 const EDGE_POLL_MS: u32 = 100;
 const DISPLAY_SYNC_DEBOUNCE_MS: u32 = 180;
 const EDGE_DWELL_SECS: f32 = 0.10;
@@ -152,6 +154,8 @@ pub struct DockApp {
     tray_retry_timer: bool,
     cache_trim_timer: bool,
     idle_trim_timer: bool,
+    long_hidden_trim_timer: bool,
+    last_working_set_trim: Option<Instant>,
     auto_hide_timer: bool,
     edge_poll_timer: bool,
     display_sync_timer: bool,
@@ -327,6 +331,8 @@ impl DockApp {
             tray_retry_timer: false,
             cache_trim_timer: false,
             idle_trim_timer: false,
+            long_hidden_trim_timer: false,
+            last_working_set_trim: None,
             auto_hide_timer: false,
             edge_poll_timer: false,
             display_sync_timer: false,

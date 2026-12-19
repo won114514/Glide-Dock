@@ -9,7 +9,7 @@ use dock_core::models::{DockItem, ItemKind, LaunchType, is_recycle_bin_target};
 use dock_platform_windows::{
     RecycleAction, RecycleBinState, RecycleJob, ResolvedEntry, RunningWindowAction, WindowTracker,
     cursor_position, focus_or_toggle_running_app, is_remote_path, load_font_catalog, open_path,
-    open_start_menu, pick_store_app, pick_system_item, release_mouse, reveal, trim_working_set,
+    open_start_menu, pick_store_app, pick_system_item, release_mouse, reveal,
 };
 use dock_render::icons::IconMap;
 use dock_storage::LoadOutcome;
@@ -413,6 +413,10 @@ impl DockApp {
         };
         self.config.items.remove(index);
         self.icons.remove(id);
+        if let Some(service) = self.icon_service.get() {
+            service.cancel(id);
+        }
+        self.presenter.prune_dead_textures();
         self.state.running.remove(&id);
         self.state.unresolved.remove(&id);
         self.state.hovered = None;
@@ -703,9 +707,43 @@ impl DockApp {
     }
 
     pub(super) fn sync_dock_font(&mut self) {
+        self.sync_dock_font_force(false);
+    }
+
+    /// Switches to the system fallback renderer before uninstalling or
+    /// re-importing an active font so DirectWrite releases the file mapping.
+    pub(super) fn release_dock_font_for_ids(&mut self, ids: &[String]) {
+        let zh_hit = ids.iter().any(|id| id == self.active_dock_font.as_id());
+        let en_hit = ids.iter().any(|id| id == self.active_dock_font_en.as_id());
+        if !zh_hit && !en_hit {
+            return;
+        }
+        let next_zh = if zh_hit {
+            dock_core::models::DockFont::system()
+        } else {
+            self.active_dock_font.clone()
+        };
+        let next_en = if en_hit {
+            dock_core::models::DockFont::system()
+        } else {
+            self.active_dock_font_en.clone()
+        };
+        self.renderer
+            .set_text_backend(Arc::new(crate::text::NativeText::for_dock_fonts(
+                &next_zh,
+                &next_en,
+                &self.font_catalog,
+            )));
+        self.renderer.trim_caches();
+        self.presenter.trim();
+        self.active_dock_font = next_zh;
+        self.active_dock_font_en = next_en;
+    }
+
+    pub(super) fn sync_dock_font_force(&mut self, force: bool) {
         let next_zh = self.config.appearance.dock_font.clone();
         let next_en = self.config.appearance.dock_font_en.clone();
-        if next_zh == self.active_dock_font && next_en == self.active_dock_font_en {
+        if !force && next_zh == self.active_dock_font && next_en == self.active_dock_font_en {
             return;
         }
         self.close_menu_immediately();
@@ -723,11 +761,8 @@ impl DockApp {
             )));
         self.renderer.trim_caches();
         self.presenter.trim();
-        self.active_dock_font = next_zh.clone();
-        self.active_dock_font_en = next_en.clone();
-        if next_zh.is_system() && (next_en.is_system() || next_en.is_follow_zh()) {
-            trim_working_set();
-        }
+        self.active_dock_font = next_zh;
+        self.active_dock_font_en = next_en;
     }
 
     pub(super) fn open_config_dir(&mut self) {

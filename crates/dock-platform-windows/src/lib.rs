@@ -79,9 +79,9 @@ pub use system::{
     SingleInstance, SingleInstanceOutcome, animations_enabled, focus_or_toggle_running_app,
     has_visible_window, has_window_overlapping_rect, is_admin_approval_mode_enabled,
     is_builtin_admin_without_approval, is_builtin_administrator, is_dock_occluded, is_elevated,
-    is_foreground_fullscreen_on, is_low_integrity, paths_match, prefers_light_theme,
-    secure_random_hex, show_message, trim_working_set, visible_window_paths, wait_for_desktop,
-    wait_for_desktop_report, windows_build,
+    is_foreground_fullscreen_on, is_low_integrity, memory_load_percent, paths_match,
+    prefers_light_theme, secure_random_hex, show_message, trim_working_set, visible_window_paths,
+    wait_for_desktop, wait_for_desktop_report, windows_build,
 };
 pub use system_items::{
     SystemItem, SystemItemService, WM_APP_SYSTEM_ITEMS, known_system_items, pick_system_item,

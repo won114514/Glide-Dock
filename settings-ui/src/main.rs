@@ -796,9 +796,11 @@ fn main() -> ExitCode {
     };
     let font_lists = Arc::new(FontCatalogLists::from_catalog(&font_catalog));
     let font_manager = Arc::new(FontManager::new(Arc::clone(&font_catalog)));
-    let resolved_fonts = font_manager.apply_pair(
+    let lazy_fonts = matches!(boot.mode, UiLaunchMode::Update | UiLaunchMode::Notice(_));
+    let resolved_fonts = font_manager.apply_pair_with_mode(
         boot.values.appearance.dock_font.as_id(),
         boot.values.appearance.dock_font_en.as_id(),
+        lazy_fonts,
     );
     let cmd_tx = ipc::spawn_ipc_threads(dock_hwnd_arg);
 
@@ -915,7 +917,9 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
     UI_STATE.with_borrow_mut(|slot| {
-        *slot = None;
+        if let Some(state) = slot.take() {
+            let _ = state.commands.send(SettingsCommand::UiClosed);
+        }
     });
     ExitCode::SUCCESS
 }

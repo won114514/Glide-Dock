@@ -570,11 +570,15 @@ impl DockApp {
     }
 
     pub(super) fn close_menu_immediately(&mut self) {
+        let was_open = self.menu.is_some();
         self.park_menu_window();
         self.menu_right_down = false;
         self.menu_spring.spring.value = 0.0;
         self.menu_spring.spring.target = 0.0;
         self.apply_dock_layer();
+        if was_open && !self.frames.active() {
+            self.arm_idle_trim_timers();
+        }
     }
 
     pub(super) fn on_menu_timer(&mut self) {

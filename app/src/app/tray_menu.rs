@@ -6,7 +6,7 @@ use dock_core::state::{MenuAction, MenuEntry, MenuIcon};
 use dock_core::theme::ThemeMode;
 use dock_platform_windows::{
     LayeredSurface, TrayEvent, TrayIcon, create_layered_popup, cursor_position, metrics_for_point,
-    place_menu_bubble, register_class, trim_working_set,
+    place_menu_bubble, register_class,
 };
 use dock_render::MenuLayout;
 use tiny_skia::{FilterQuality, Pixmap, PixmapPaint, Transform};
@@ -528,8 +528,7 @@ impl DockApp {
             let _ = ReleaseCapture();
         }
         self.tray_menu = None;
-        self.renderer.trim_caches();
-        trim_working_set();
+        self.renderer.trim_auxiliary_caches();
     }
 
     fn on_tray_menu_move(&mut self, point: Point) {

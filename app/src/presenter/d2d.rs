@@ -158,6 +158,11 @@ impl D2dPainter {
 
     /// Releases transient scratch buffers and expired texture entries on idle
     /// while preserving live icon bitmaps, polygons, and cached dock shadow.
+    pub(super) fn prune_dead_textures(&mut self) {
+        self.textures
+            .retain(|_, texture| texture.source.strong_count() != 0);
+    }
+
     pub(super) fn trim(&mut self) {
         self.shadow_source = None;
         self.upload = Vec::new();

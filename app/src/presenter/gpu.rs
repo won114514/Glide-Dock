@@ -269,6 +269,10 @@ impl GpuSurface {
         self.painter.discard_textures();
     }
 
+    pub(super) fn prune_dead_textures(&mut self) {
+        self.painter.prune_dead_textures();
+    }
+
     pub(super) fn trim_deep(&mut self) {
         self.painter.trim_deep();
         if let Ok(dxgi3) = self.device.cast::<IDXGIDevice3>() {

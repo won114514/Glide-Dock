@@ -716,7 +716,7 @@ impl DockApp {
             self.config.normalize();
             let _ = self.store.save(&self.config);
         }
-        self.sync_dock_font();
+        self.sync_dock_font_force(true);
         let diagnostics_view = self.settings_diagnostics_view();
         self.settings.update(SettingsUpdate {
             values: Some(SettingsValues::from_config(&self.config)),
@@ -860,6 +860,7 @@ impl DockApp {
             }
             SettingsCommand::RemoveFont(id) => {
                 if let Some(entry) = find_catalog_entry(&self.font_catalog, &id).cloned() {
+                    self.release_dock_font_for_ids(std::slice::from_ref(&entry.id));
                     self.font_service().start_batch_remove(vec![entry]);
                 }
             }
@@ -877,6 +878,8 @@ impl DockApp {
                     .filter_map(|id| find_catalog_entry(&self.font_catalog, id).cloned())
                     .filter(|entry| entry.installed)
                     .collect();
+                let removed_ids: Vec<String> = entries.iter().map(|e| e.id.clone()).collect();
+                self.release_dock_font_for_ids(&removed_ids);
                 self.font_service().start_batch_remove(entries);
             }
             SettingsCommand::CancelFontManage => {
@@ -1035,6 +1038,21 @@ impl DockApp {
                 if self.hotkeys_suspended != suspended {
                     self.hotkeys_suspended = suspended;
                     self.sync_hotkeys(true);
+                }
+            }
+            SettingsCommand::UiClosed => {
+                self.settings.ui_hwnd = None;
+                self.settings.child = None;
+                self.settings.pending_events.clear();
+                if self.hotkeys_suspended {
+                    self.hotkeys_suspended = false;
+                    self.sync_hotkeys(false);
+                }
+                if !self.uses_custom_dock_fonts() {
+                    self.font_catalog = Vec::new();
+                }
+                if !self.frames.active() {
+                    self.arm_idle_trim_timers();
                 }
             }
         }

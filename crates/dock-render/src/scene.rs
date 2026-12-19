@@ -350,20 +350,21 @@ fn draw_icon(
             draw_badge(frame, rect);
         }
     } else {
-        // Missing/extracting icons are still reusable textures.
+        // Missing/extracting icons share visually identical bucketed placeholders.
+        let size = if rect.width <= 64.0 { 64u32 } else { 96u32 };
         let key = RasterKey::Placeholder {
-            id: item.id,
             kind: item.kind as u8,
-            label: item.label().to_owned(),
-            path: item.target_path.clone(),
+            monogram: icons::placeholder_monogram(item),
+            color_index: icons::placeholder_color_index(item),
+            size,
             unresolved,
         };
         if let Some(pixels) = caches.raster.get_or_render(key, || {
-            let mut pixels = Pixmap::new(128, 128)?;
+            let mut pixels = Pixmap::new(size, size)?;
             icons::draw_placeholder(
                 &mut pixels,
                 item,
-                Rect::new(0.0, 0.0, 128.0, 128.0),
+                Rect::new(0.0, 0.0, size as f32, size as f32),
                 text,
                 unresolved,
             );

@@ -575,6 +575,8 @@ pub enum SettingsCommand {
     QuitDock,
     /// Temporarily suspends or resumes global hotkeys while recording a shortcut.
     SuspendHotkeys(bool),
+    /// Notifies `glide-dock.exe` that the settings UI process is closing.
+    UiClosed,
 }
 
 /// Messages pushed from `glide-dock.exe` -> `glide-settings.exe` via `WM_COPYDATA`.

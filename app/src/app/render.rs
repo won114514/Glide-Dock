@@ -10,9 +10,9 @@ use dock_core::theme::ResolvedTheme;
 use dock_platform_windows::{
     DockZPlacement, GlassBackdrop, GlassSpec, MonitorMetrics, StackPlacementResult,
     cursor_position, foreground_window, hide_dock_and_glass, inspect_dock_stack, is_remote_path,
-    metrics_for_window, move_dock_and_glass, paths_match, place_dock, release_mouse,
-    restore_foreground_window, set_bounds, set_window_input_region, trim_working_set,
-    visible_window_paths,
+    memory_load_percent, metrics_for_window, move_dock_and_glass, paths_match, place_dock,
+    release_mouse, restore_foreground_window, set_bounds, set_window_input_region,
+    trim_working_set, visible_window_paths,
 };
 use dock_render::{DockFrame, DockScene, DragVisual};
 use windows::Win32::Foundation::{HANDLE, RECT};
@@ -20,10 +20,11 @@ use windows::Win32::UI::WindowsAndMessaging::{KillTimer, SetTimer};
 
 use super::{
     CACHE_TRIM_DELAY_MS, DockApp, EDGE_POLL_MS, EDGE_WAKE_GRACE_SECS, ERROR_LIFETIME_MS,
-    IDLE_TRIM_DELAY_MS, TIMER_AUTO_HIDE, TIMER_CACHE_TRIM, TIMER_DISPLAY_SYNC, TIMER_EDGE_POLL,
-    TIMER_ERROR, TIMER_GLASS_RETRY, TIMER_GPU_RETRY, TIMER_IDLE_TRIM, TIMER_LAUNCH_WAIT,
-    TIMER_MENU, TIMER_RECYCLE_POLL, TIMER_RUNNING, TIMER_SAVE, TIMER_STARTUP, TIMER_TOOLTIP,
-    TIMER_TRAY_RETRY, TOOLTIP_DELAY_MS, icon_to_pixmap, palette_for, resolve_theme,
+    IDLE_TRIM_DELAY_MS, LONG_HIDDEN_TRIM_DELAY_MS, TIMER_AUTO_HIDE, TIMER_CACHE_TRIM,
+    TIMER_DISPLAY_SYNC, TIMER_EDGE_POLL, TIMER_ERROR, TIMER_GLASS_RETRY, TIMER_GPU_RETRY,
+    TIMER_IDLE_TRIM, TIMER_LAUNCH_WAIT, TIMER_LONG_HIDDEN_TRIM, TIMER_MENU, TIMER_RECYCLE_POLL,
+    TIMER_RUNNING, TIMER_SAVE, TIMER_STARTUP, TIMER_TOOLTIP, TIMER_TRAY_RETRY, TOOLTIP_DELAY_MS,
+    icon_to_pixmap, palette_for, resolve_theme,
 };
 
 pub(super) const GLASS_RETRY_DELAYS_MS: [u32; 5] = [1_000, 2_000, 4_000, 8_000, 15_000];
@@ -884,6 +885,13 @@ impl DockApp {
 
     pub(super) fn stop_frames(&mut self) {
         self.frames.stop();
+        self.arm_idle_trim_timers();
+        if let Some(stats) = &mut self.frame_stats {
+            stats.finish(self.presenter.gpu_active());
+        }
+    }
+
+    pub(super) fn arm_idle_trim_timers(&mut self) {
         if !self.cache_trim_timer {
             let created =
                 unsafe { SetTimer(Some(self.hwnd), TIMER_CACHE_TRIM, CACHE_TRIM_DELAY_MS, None) };
@@ -894,9 +902,32 @@ impl DockApp {
                 unsafe { SetTimer(Some(self.hwnd), TIMER_IDLE_TRIM, IDLE_TRIM_DELAY_MS, None) };
             self.idle_trim_timer = created != 0;
         }
-        if let Some(stats) = &mut self.frame_stats {
-            stats.finish(self.presenter.gpu_active());
+        if (self.dock_hidden || !self.window_visible) && !self.long_hidden_trim_timer {
+            let created = unsafe {
+                SetTimer(
+                    Some(self.hwnd),
+                    TIMER_LONG_HIDDEN_TRIM,
+                    LONG_HIDDEN_TRIM_DELAY_MS,
+                    None,
+                )
+            };
+            self.long_hidden_trim_timer = created != 0;
         }
+    }
+
+    fn trim_working_set_if_allowed(&mut self) {
+        let pressure = memory_load_percent().is_some_and(|pct| pct >= 80);
+        if !(self.dock_hidden || !self.window_visible || pressure) {
+            return;
+        }
+        if self
+            .last_working_set_trim
+            .is_some_and(|last| last.elapsed() < std::time::Duration::from_secs(60))
+        {
+            return;
+        }
+        trim_working_set();
+        self.last_working_set_trim = Some(Instant::now());
     }
 
     fn cancel_idle_trim(&mut self) {
@@ -907,6 +938,10 @@ impl DockApp {
         if self.idle_trim_timer {
             self.kill_timer(TIMER_IDLE_TRIM);
             self.idle_trim_timer = false;
+        }
+        if self.long_hidden_trim_timer {
+            self.kill_timer(TIMER_LONG_HIDDEN_TRIM);
+            self.long_hidden_trim_timer = false;
         }
     }
 
@@ -961,6 +996,7 @@ impl DockApp {
             TIMER_RECYCLE_POLL,
             TIMER_LAUNCH_WAIT,
             TIMER_GPU_RETRY,
+            TIMER_LONG_HIDDEN_TRIM,
         ] {
             self.kill_timer(id);
         }
@@ -971,6 +1007,7 @@ impl DockApp {
         self.tray_retry_timer = false;
         self.cache_trim_timer = false;
         self.idle_trim_timer = false;
+        self.long_hidden_trim_timer = false;
         self.auto_hide_timer = false;
         self.edge_poll_timer = false;
         self.display_sync_timer = false;
@@ -998,6 +1035,9 @@ impl DockApp {
             self.reveal_spring.settle();
         }
         if was_hidden && !self.window_visible {
+            if self.icons.is_empty() && !self.config.items.is_empty() {
+                self.request_all_icons();
+            }
             if !self.reveal_window() {
                 return;
             }
@@ -1198,7 +1238,20 @@ impl DockApp {
                     }
                     self.renderer.trim_caches();
                     self.presenter.trim_idle(!self.window_visible);
-                    trim_working_set();
+                    self.trim_working_set_if_allowed();
+                }
+            }
+            TIMER_LONG_HIDDEN_TRIM => {
+                self.kill_timer(TIMER_LONG_HIDDEN_TRIM);
+                self.long_hidden_trim_timer = false;
+                if (self.dock_hidden || !self.window_visible)
+                    && !self.frames.active()
+                    && !self.state.menu_open
+                {
+                    self.icons.clear();
+                    self.renderer.trim_caches();
+                    self.presenter.trim_idle(true);
+                    self.trim_working_set_if_allowed();
                 }
             }
             TIMER_AUTO_HIDE => {
@@ -1261,7 +1314,14 @@ impl DockApp {
             }
             if let Some(image) = result.image {
                 if let Some(pixmap) = icon_to_pixmap(image) {
-                    self.icons.insert(result.item_id, pixmap);
+                    let source_key = self
+                        .config
+                        .items
+                        .iter()
+                        .find(|item| item.id == result.item_id)
+                        .and_then(item_icon_source_key);
+                    self.icons
+                        .insert_shared(result.item_id, source_key.as_deref(), pixmap);
                     changed = true;
                 }
             } else if let Some(error) = result.error {
@@ -1296,10 +1356,16 @@ impl DockApp {
 
     pub(super) fn desired_icon_size(metrics: &Metrics) -> u32 {
         let raw = (metrics.icon * metrics.max_factor).ceil() as u32;
-        if raw <= 96 {
+        if raw <= 64 {
+            64
+        } else if raw <= 96 {
             96
         } else if raw <= 128 {
             128
+        } else if raw <= 160 {
+            160
+        } else if raw <= 192 {
+            192
         } else {
             256
         }
@@ -1361,7 +1427,11 @@ impl DockApp {
                 && let Some(image) = cache.load(&paths, self.requested_icon_size)
                 && let Some(pixmap) = icon_to_pixmap(image)
             {
-                self.icons.insert(item_id, pixmap);
+                let source_key = paths
+                    .iter()
+                    .find(|p| !p.trim().is_empty())
+                    .map(|p| p.as_str());
+                self.icons.insert_shared(item_id, source_key, pixmap);
                 loaded = true;
                 continue;
             }
@@ -1488,6 +1558,7 @@ impl DockApp {
             && !self.display_sync_timer
             && !self.launch_wait_timer
             && !self.gpu_retry_timer
+            && !self.long_hidden_trim_timer
             && !self.state.menu_open;
         let gpu_requested = self.config.appearance.gpu_acceleration;
         let mut submitted = self.presenter.present_before_show(
@@ -1541,6 +1612,23 @@ impl DockApp {
     }
 }
 
+fn item_icon_source_key(item: &DockItem) -> Option<String> {
+    if item.kind == ItemKind::Separator || item.kind == ItemKind::Widget {
+        return None;
+    }
+    if item.launch_type == LaunchType::PackagedApp {
+        let aumid = item.target_path.trim();
+        (!aumid.is_empty()).then(|| format!("shell:AppsFolder\\{aumid}"))
+    } else if let Some(location) = &item.icon_location
+        && !location.trim().is_empty()
+    {
+        Some(location.clone())
+    } else {
+        let target = item.target_path.trim();
+        (!target.is_empty()).then(|| target.to_string())
+    }
+}
+
 fn item_icon_paths(item: &DockItem) -> Vec<String> {
     if item.kind == ItemKind::Separator || item.kind == ItemKind::Widget {
         return Vec::new();
@@ -1566,7 +1654,9 @@ fn item_icon_paths(item: &DockItem) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{GpuBusyAction, gpu_busy_action};
+    use super::{DockApp, GpuBusyAction, gpu_busy_action};
+    use dock_core::layout::Metrics;
+    use dock_core::models::{Appearance, Behavior, MotionConfig};
 
     #[test]
     fn gpu_busy_backoff_progresses_and_caps_with_cpu_fallback() {
@@ -1581,5 +1671,32 @@ mod tests {
         assert_eq!(gpu_busy_action(7), GpuBusyAction::BackoffMs(120));
         assert_eq!(gpu_busy_action(8), GpuBusyAction::FallbackCpu);
         assert_eq!(gpu_busy_action(50), GpuBusyAction::FallbackCpu);
+    }
+
+    #[test]
+    fn desired_icon_size_uses_fine_grained_buckets() {
+        for (icon_size, dpi, expected) in [
+            (40.0, 1.0, 64),
+            (48.0, 1.25, 96),
+            (48.0, 2.0, 160),
+            (64.0, 2.0, 192),
+            (96.0, 2.0, 256),
+        ] {
+            let appearance = Appearance {
+                icon_size,
+                ..Appearance::default()
+            };
+            let metrics = Metrics::new(
+                &appearance,
+                &Behavior::default(),
+                &MotionConfig::default(),
+                dpi,
+            );
+            assert_eq!(
+                DockApp::desired_icon_size(&metrics),
+                expected,
+                "icon={icon_size} dpi={dpi}"
+            );
+        }
     }
 }

@@ -157,6 +157,11 @@ impl TextLayoutCache {
     }
 }
 
+/// Maximum number of cached raster assets (text glyphs + placeholder tiles).
+const MAX_RASTER_ENTRIES: usize = 48;
+/// Maximum byte budget for cached raster assets (4 MiB RGBA).
+const MAX_RASTER_BYTES: usize = 4 * 1024 * 1024;
+
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(crate) enum RasterKey {
     Text {
@@ -166,10 +171,10 @@ pub(crate) enum RasterKey {
         weight: Weight,
     },
     Placeholder {
-        id: u32,
         kind: u8,
-        label: String,
-        path: String,
+        monogram: char,
+        color_index: u8,
+        size: u32,
         unresolved: bool,
     },
 }
@@ -177,7 +182,9 @@ pub(crate) enum RasterKey {
 pub(crate) struct RasterCache {
     assets: HashMap<RasterKey, Arc<Pixmap>>,
     order: VecDeque<RasterKey>,
-    capacity: usize,
+    total_bytes: usize,
+    max_entries: usize,
+    max_bytes: usize,
 }
 
 impl Default for RasterCache {
@@ -185,23 +192,14 @@ impl Default for RasterCache {
         Self {
             assets: HashMap::new(),
             order: VecDeque::new(),
-            capacity: 32,
+            total_bytes: 0,
+            max_entries: MAX_RASTER_ENTRIES,
+            max_bytes: MAX_RASTER_BYTES,
         }
     }
 }
 
 impl RasterCache {
-    /// Sizes the cache so a dock with many entries does not evict its own working
-    /// set within a single frame (placeholders are all live during icon load).
-    pub(crate) fn set_capacity(&mut self, capacity: usize) {
-        self.capacity = capacity.max(32);
-        while self.order.len() > self.capacity
-            && let Some(key) = self.order.pop_front()
-        {
-            self.assets.remove(&key);
-        }
-    }
-
     pub(crate) fn get_or_render(
         &mut self,
         key: RasterKey,
@@ -218,11 +216,22 @@ impl RasterCache {
             return Some(pixels);
         }
         let pixels = Arc::new(render()?);
-        while self.order.len() >= self.capacity
+        let added_bytes = (pixels.width() as usize)
+            .saturating_mul(pixels.height() as usize)
+            .saturating_mul(4);
+        while (self.order.len() >= self.max_entries
+            || (!self.order.is_empty()
+                && self.total_bytes.saturating_add(added_bytes) > self.max_bytes))
             && let Some(oldest) = self.order.pop_front()
         {
-            self.assets.remove(&oldest);
+            if let Some(removed) = self.assets.remove(&oldest) {
+                let bytes = (removed.width() as usize)
+                    .saturating_mul(removed.height() as usize)
+                    .saturating_mul(4);
+                self.total_bytes = self.total_bytes.saturating_sub(bytes);
+            }
         }
+        self.total_bytes = self.total_bytes.saturating_add(added_bytes);
         self.order.push_back(key.clone());
         self.assets.insert(key, Arc::clone(&pixels));
         Some(pixels)
@@ -231,6 +240,7 @@ impl RasterCache {
     pub(crate) fn clear(&mut self) {
         self.assets.clear();
         self.order.clear();
+        self.total_bytes = 0;
     }
 }
 
@@ -291,5 +301,42 @@ mod tests {
         let c = ShadowKey::new(100, 60, rect, 5.0, 3.0, 1.0, ThemeColor::rgba(0, 0, 0, 100));
         assert_ne!(a, b);
         assert_ne!(a, c);
+    }
+
+    #[test]
+    fn raster_cache_deduplicates_placeholders_and_bounds_bytes() {
+        let mut cache = RasterCache::default();
+        let key = RasterKey::Placeholder {
+            kind: 0,
+            monogram: 'A',
+            color_index: 2,
+            size: 64,
+            unresolved: false,
+        };
+        let first = cache
+            .get_or_render(key.clone(), || Pixmap::new(64, 64))
+            .expect("first");
+        let second = cache
+            .get_or_render(key, || panic!("expected placeholder cache hit"))
+            .expect("second");
+        assert!(Arc::ptr_eq(&first, &second));
+
+        // Force byte budget eviction with a tiny limit.
+        let mut bounded = RasterCache {
+            max_bytes: 16 * 16 * 4 * 2,
+            ..RasterCache::default()
+        };
+        for i in 0..4u8 {
+            let k = RasterKey::Placeholder {
+                kind: 0,
+                monogram: 'A',
+                color_index: i,
+                size: 16,
+                unresolved: false,
+            };
+            let _ = bounded.get_or_render(k, || Pixmap::new(16, 16));
+        }
+        assert!(bounded.total_bytes <= 16 * 16 * 4 * 2);
+        assert!(bounded.assets.len() <= 2);
     }
 }

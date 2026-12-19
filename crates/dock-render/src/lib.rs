@@ -91,11 +91,6 @@ impl Renderer {
     /// Builds the ordered draw commands and the input geometry once per frame.
     #[must_use]
     pub fn prepare_frame(&mut self, scene: &DockScene<'_>) -> DockFrame {
-        // Placeholders for every entry are live during async icon load; size the
-        // raster cache to the working set so it cannot evict itself mid-frame.
-        self.caches
-            .raster
-            .set_capacity(scene.config.items.len().saturating_mul(2));
         scene::prepare_dock_frame(
             &*self.text,
             &mut self.caches,

@@ -24,7 +24,9 @@ use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, REG_DWORD, RegCloseKey,
     RegOpenKeyExW, RegQueryValueExW,
 };
-use windows::Win32::System::SystemInformation::OSVERSIONINFOW;
+use windows::Win32::System::SystemInformation::{
+    GlobalMemoryStatusEx, MEMORYSTATUSEX, OSVERSIONINFOW,
+};
 use windows::Win32::System::Threading::{
     AttachThreadInput, CreateMutexW, GetCurrentProcess, GetCurrentThreadId, OpenProcess,
     OpenProcessToken, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -316,6 +318,18 @@ pub fn windows_build() -> u32 {
     } else {
         0
     }
+}
+
+/// Returns system physical memory load in `0..=100`, when available.
+#[must_use]
+pub fn memory_load_percent() -> Option<u32> {
+    let mut status = MEMORYSTATUSEX {
+        dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+        ..Default::default()
+    };
+    unsafe { GlobalMemoryStatusEx(&mut status) }
+        .ok()
+        .map(|()| status.dwMemoryLoad)
 }
 
 /// Trims unused resident pages from the current process working set.

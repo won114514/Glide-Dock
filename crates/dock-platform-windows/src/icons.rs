@@ -4,11 +4,12 @@
 //! shortcuts). The UI thread only submits requests and receives results through
 //! an `mpsc` channel plus a posted `WM_ICON_READY` message.
 
+use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -94,21 +95,96 @@ pub struct IconResult {
     pub error: Option<String>,
 }
 
+/// Maximum number of pending icon requests kept in the worker queue.
+const MAX_ICON_QUEUE: usize = 256;
+/// Hard upper bound for any extracted icon edge after downscaling.
+const MAX_EXTRACTED_ICON_EDGE: u32 = 512;
+
+struct IconQueueState {
+    pending: VecDeque<IconRequest>,
+    current_generation: u64,
+    closed: bool,
+}
+
+impl IconQueueState {
+    fn new() -> Self {
+        Self {
+            pending: VecDeque::new(),
+            current_generation: 0,
+            closed: false,
+        }
+    }
+
+    fn set_generation(&mut self, generation: u64) {
+        self.current_generation = generation;
+        self.pending.retain(|req| req.generation >= generation);
+    }
+
+    fn cancel(&mut self, item_id: u32) {
+        self.pending.retain(|req| req.item_id != item_id);
+    }
+
+    fn push(&mut self, request: IconRequest) {
+        if self.closed || request.generation < self.current_generation {
+            return;
+        }
+        if let Some(existing) = self
+            .pending
+            .iter_mut()
+            .find(|entry| entry.item_id == request.item_id)
+        {
+            // Keep the newest request (or preserve `force` if same generation).
+            if request.generation >= existing.generation {
+                let keep_force =
+                    request.force || (request.generation == existing.generation && existing.force);
+                *existing = IconRequest {
+                    force: keep_force,
+                    ..request
+                };
+            }
+            return;
+        }
+        while self.pending.len() >= MAX_ICON_QUEUE {
+            let current_gen = self.current_generation;
+            if let Some(pos) = self.pending.iter().position(|r| r.generation < current_gen) {
+                self.pending.remove(pos);
+            } else {
+                self.pending.pop_front();
+            }
+        }
+        self.pending.push_back(request);
+    }
+}
+
 /// Handle to the icon worker thread.
 pub struct IconService {
-    sender: Sender<IconRequest>,
+    queue: Arc<(Mutex<IconQueueState>, Condvar)>,
     receiver: Receiver<IconResult>,
-    current_generation: Arc<AtomicU64>,
+    notify_pending: Arc<AtomicBool>,
+}
+
+impl Drop for IconService {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.queue;
+        let mut state = match lock.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        state.closed = true;
+        state.pending.clear();
+        cvar.notify_all();
+    }
 }
 
 impl IconService {
     /// Spawns the worker backed by an optional disk cache directory.
     #[must_use]
     pub fn with_cache_dir(hwnd: HWND, cache_dir: Option<PathBuf>) -> Self {
-        let (request_sender, request_receiver) = mpsc::channel::<IconRequest>();
+        let queue = Arc::new((Mutex::new(IconQueueState::new()), Condvar::new()));
         let (result_sender, result_receiver) = mpsc::channel::<IconResult>();
-        let current_generation = Arc::new(AtomicU64::new(0));
-        let worker_generation = Arc::clone(&current_generation);
+        let notify_pending = Arc::new(AtomicBool::new(false));
+        let worker_queue = Arc::clone(&queue);
+        let worker_notify = Arc::clone(&notify_pending);
         let hwnd_value = hwnd.0 as isize;
         let spawn_result = thread::Builder::new()
             .name("glide-dock-icons".to_string())
@@ -119,36 +195,71 @@ impl IconService {
                 let mut com_idle_since: Option<Instant> = None;
                 loop {
                     // An STA must pump messages or Shell callbacks dispatched to
-                    // this apartment can deadlock while we block on the channel.
+                    // this apartment can deadlock while we block on the queue.
                     if com.is_some() {
                         pump_sta_messages();
                     }
-                    let request = if loaded_from_com {
-                        match request_receiver.recv_timeout(Duration::from_millis(50)) {
-                            Ok(req) => {
-                                com_idle_since = None;
-                                req
-                            }
-                            Err(RecvTimeoutError::Timeout) => {
-                                let idle_start = *com_idle_since.get_or_insert_with(Instant::now);
-                                if idle_start.elapsed() >= Duration::from_secs(2) {
-                                    unsafe {
-                                        CoFreeUnusedLibrariesEx(0, Some(0));
-                                    }
-                                    loaded_from_com = false;
-                                    com_idle_since = None;
+                    let (request, current_gen) = {
+                        let (lock, cvar) = &*worker_queue;
+                        let mut state = match lock.lock() {
+                            Ok(guard) => guard,
+                            Err(poisoned) => poisoned.into_inner(),
+                        };
+                        loop {
+                            if let Some(req) = state.pending.pop_front() {
+                                if req.generation < state.current_generation {
+                                    continue;
                                 }
-                                continue;
+                                com_idle_since = None;
+                                break (req, state.current_generation);
                             }
-                            Err(RecvTimeoutError::Disconnected) => break,
-                        }
-                    } else {
-                        match request_receiver.recv() {
-                            Ok(req) => req,
-                            Err(_) => break,
+                            if state.closed {
+                                return;
+                            }
+                            if loaded_from_com {
+                                let (next_state, wait) =
+                                    match cvar.wait_timeout(state, Duration::from_millis(50)) {
+                                        Ok(pair) => pair,
+                                        Err(poisoned) => poisoned.into_inner(),
+                                    };
+                                state = next_state;
+                                if wait.timed_out() && state.pending.is_empty() {
+                                    let idle_start =
+                                        *com_idle_since.get_or_insert_with(Instant::now);
+                                    if idle_start.elapsed() >= Duration::from_secs(2) {
+                                        drop(state);
+                                        unsafe {
+                                            CoFreeUnusedLibrariesEx(0, Some(0));
+                                        }
+                                        loaded_from_com = false;
+                                        com_idle_since = None;
+                                        break (
+                                            IconRequest {
+                                                item_id: 0,
+                                                paths: Vec::new(),
+                                                size: 0,
+                                                generation: 0,
+                                                force: false,
+                                            },
+                                            u64::MAX,
+                                        );
+                                    }
+                                    drop(state);
+                                    pump_sta_messages();
+                                    state = match lock.lock() {
+                                        Ok(guard) => guard,
+                                        Err(poisoned) => poisoned.into_inner(),
+                                    };
+                                }
+                            } else {
+                                state = match cvar.wait(state) {
+                                    Ok(guard) => guard,
+                                    Err(poisoned) => poisoned.into_inner(),
+                                };
+                            }
                         }
                     };
-                    if request.generation < worker_generation.load(Ordering::Acquire) {
+                    if request.size == 0 && current_gen == u64::MAX {
                         continue;
                     }
                     let (result, used_com) = process_request(&request, cache.as_ref(), &mut com);
@@ -156,14 +267,26 @@ impl IconService {
                         loaded_from_com = true;
                         com_idle_since = Some(Instant::now());
                     }
+                    let latest_gen = {
+                        let (lock, _) = &*worker_queue;
+                        match lock.lock() {
+                            Ok(guard) => guard.current_generation,
+                            Err(poisoned) => poisoned.into_inner().current_generation,
+                        }
+                    };
+                    if result.generation < latest_gen {
+                        continue;
+                    }
                     let _ = result_sender.send(result);
-                    unsafe {
-                        let _ = PostMessageW(
-                            Some(HWND(hwnd_value as *mut c_void)),
-                            WM_ICON_READY,
-                            WPARAM(0),
-                            LPARAM(0),
-                        );
+                    if !worker_notify.swap(true, Ordering::AcqRel) {
+                        unsafe {
+                            let _ = PostMessageW(
+                                Some(HWND(hwnd_value as *mut c_void)),
+                                WM_ICON_READY,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
+                        }
                     }
                 }
             });
@@ -171,22 +294,36 @@ impl IconService {
             tracing::error!(%error, "failed to spawn icon worker");
         }
         Self {
-            sender: request_sender,
+            queue,
             receiver: result_receiver,
-            current_generation,
+            notify_pending,
         }
     }
 
-    /// Updates the active configuration generation so queued stale requests can
-    /// be skipped by the worker before invoking Shell icon extraction.
+    /// Updates the active configuration generation and immediately drops stale
+    /// queued requests before invoking Shell icon extraction.
     pub fn set_generation(&self, generation: u64) {
-        self.current_generation.store(generation, Ordering::Release);
+        let (lock, _) = &*self.queue;
+        let mut state = match lock.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        state.set_generation(generation);
     }
 
-    /// Queues an icon extraction. Failures are silently ignored when the worker
-    /// has already exited; the renderer falls back to placeholder tiles.
+    /// Drops any queued extraction for `item_id`.
+    pub fn cancel(&self, item_id: u32) {
+        let (lock, _) = &*self.queue;
+        let mut state = match lock.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        state.cancel(item_id);
+    }
+
+    /// Queues an icon extraction, coalescing duplicate pending requests for the same item.
     pub fn request(&self, item_id: u32, paths: Vec<String>, size: u32, generation: u64) {
-        let _ = self.sender.send(IconRequest {
+        self.enqueue(IconRequest {
             item_id,
             paths,
             size,
@@ -197,7 +334,7 @@ impl IconService {
 
     /// Queues an extraction that ignores the disk cache, for state-driven icons.
     pub fn request_fresh(&self, item_id: u32, paths: Vec<String>, size: u32, generation: u64) {
-        let _ = self.sender.send(IconRequest {
+        self.enqueue(IconRequest {
             item_id,
             paths,
             size,
@@ -206,9 +343,20 @@ impl IconService {
         });
     }
 
-    /// Drains all completed results.
+    fn enqueue(&self, request: IconRequest) {
+        let (lock, cvar) = &*self.queue;
+        let mut state = match lock.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        state.push(request);
+        cvar.notify_one();
+    }
+
+    /// Drains all completed results and re-arms `WM_ICON_READY` coalescing.
     #[must_use]
     pub fn drain(&self) -> Vec<IconResult> {
+        self.notify_pending.store(false, Ordering::Release);
         self.receiver.try_iter().collect()
     }
 }
@@ -352,7 +500,8 @@ pub fn extract_icon(path: &str, size: u32) -> Result<IconImage> {
     }
     .map_err(|error| PlatformError::icon(&error))?;
 
-    let image = hbitmap_to_image(hbitmap);
+    let image = hbitmap_to_image(hbitmap)
+        .map(|img| downscale_if_oversized(img, size.clamp(1, MAX_EXTRACTED_ICON_EDGE)));
     unsafe {
         let _ = DeleteObject(HGDIOBJ(hbitmap.0));
     }
@@ -454,7 +603,65 @@ fn extract_icon_at(file: &str, index: i32, size: u32) -> Result<IconImage> {
         let _ = DestroyIcon(large);
         let _ = DestroyIcon(small);
     }
-    image
+    image.map(|img| downscale_if_oversized(img, size.clamp(1, MAX_EXTRACTED_ICON_EDGE)))
+}
+
+/// Downscales an oversized premultiplied-RGBA icon bitmap while preserving aspect
+/// ratio so Shell providers returning 1024 px bitmaps never bloat icon caches.
+fn downscale_if_oversized(image: IconImage, max_edge: u32) -> IconImage {
+    let max_edge = max_edge.max(1);
+    if image.width <= max_edge && image.height <= max_edge {
+        return image;
+    }
+    if image.width == 0 || image.height == 0 {
+        return image;
+    }
+    let scale = (max_edge as f32 / image.width.max(image.height) as f32).min(1.0);
+    let dst_w = ((image.width as f32 * scale).round() as u32).clamp(1, max_edge);
+    let dst_h = ((image.height as f32 * scale).round() as u32).clamp(1, max_edge);
+    let mut out = vec![0u8; (dst_w as usize) * (dst_h as usize) * 4];
+    let src_w = image.width as usize;
+    let src_h = image.height as usize;
+    for dy in 0..dst_h as usize {
+        let sy0 = dy * src_h / dst_h as usize;
+        let sy1 = ((dy + 1) * src_h)
+            .div_ceil(dst_h as usize)
+            .min(src_h)
+            .max(sy0 + 1);
+        for dx in 0..dst_w as usize {
+            let sx0 = dx * src_w / dst_w as usize;
+            let sx1 = ((dx + 1) * src_w)
+                .div_ceil(dst_w as usize)
+                .min(src_w)
+                .max(sx0 + 1);
+            let mut sum = [0u32; 4];
+            let mut count = 0u32;
+            for sy in sy0..sy1 {
+                for sx in sx0..sx1 {
+                    let off = (sy * src_w + sx) * 4;
+                    if off + 3 < image.rgba.len() {
+                        sum[0] += u32::from(image.rgba[off]);
+                        sum[1] += u32::from(image.rgba[off + 1]);
+                        sum[2] += u32::from(image.rgba[off + 2]);
+                        sum[3] += u32::from(image.rgba[off + 3]);
+                        count += 1;
+                    }
+                }
+            }
+            if let Some(cnt) = std::num::NonZeroU32::new(count) {
+                let dst = (dy * dst_w as usize + dx) * 4;
+                out[dst] = (sum[0] / cnt) as u8;
+                out[dst + 1] = (sum[1] / cnt) as u8;
+                out[dst + 2] = (sum[2] / cnt) as u8;
+                out[dst + 3] = (sum[3] / cnt) as u8;
+            }
+        }
+    }
+    IconImage {
+        width: dst_w,
+        height: dst_h,
+        rgba: out,
+    }
 }
 
 fn hbitmap_to_image(hbitmap: HBITMAP) -> Result<IconImage> {
@@ -1005,5 +1212,75 @@ mod tests {
         );
         assert_ne!(forced_result.image, Some(stale));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn queue_coalesces_cancels_drops_stale_generations_and_bounds_size() {
+        let mut q = IconQueueState::new();
+        q.set_generation(2);
+        q.push(IconRequest {
+            item_id: 1,
+            paths: vec!["old".into()],
+            size: 64,
+            generation: 1,
+            force: false,
+        });
+        assert!(q.pending.is_empty());
+
+        q.push(IconRequest {
+            item_id: 5,
+            paths: vec!["a".into()],
+            size: 64,
+            generation: 2,
+            force: true,
+        });
+        q.push(IconRequest {
+            item_id: 5,
+            paths: vec!["b".into()],
+            size: 96,
+            generation: 2,
+            force: false,
+        });
+        assert_eq!(q.pending.len(), 1);
+        assert_eq!(q.pending[0].size, 96);
+        assert!(q.pending[0].force);
+
+        q.cancel(5);
+        assert!(q.pending.is_empty());
+
+        for id in 0..(MAX_ICON_QUEUE as u32 + 40) {
+            q.push(IconRequest {
+                item_id: id,
+                paths: vec![format!("p{id}")],
+                size: 64,
+                generation: 2,
+                force: false,
+            });
+        }
+        assert_eq!(q.pending.len(), MAX_ICON_QUEUE);
+
+        q.set_generation(3);
+        assert!(q.pending.is_empty());
+    }
+
+    #[test]
+    fn downscale_shrinks_oversized_icons_preserving_aspect() {
+        let src = IconImage {
+            width: 512,
+            height: 256,
+            rgba: vec![200; 512 * 256 * 4],
+        };
+        let scaled = downscale_if_oversized(src, 128);
+        assert_eq!((scaled.width, scaled.height), (128, 64));
+        assert_eq!(scaled.rgba.len(), 128 * 64 * 4);
+        assert!(scaled.rgba.iter().all(|&b| b == 200));
+
+        let small = IconImage {
+            width: 64,
+            height: 64,
+            rgba: vec![42; 64 * 64 * 4],
+        };
+        let untouched = downscale_if_oversized(small.clone(), 128);
+        assert_eq!(untouched, small);
     }
 }

@@ -18,7 +18,7 @@ use crate::icons::IconImage;
 const MAGIC: [u8; 4] = *b"GDIC";
 const FORMAT_VERSION: u32 = 2;
 const HEADER_BYTES: usize = 48;
-const MAX_ICON_EDGE: u32 = 1024;
+const MAX_ICON_EDGE: u32 = 512;
 const FLAG_VIRTUAL: u32 = 1 << 0;
 /// Packaged (`shell:AppsFolder\...`) items have no stat-able file mtime, so we
 /// refresh them periodically in case a Store app updates its logo.

@@ -1,6 +1,8 @@
 //! Icon providers and generated placeholder tiles.
 
-use std::sync::Arc;
+use std::cell::Cell;
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::{Arc, Weak};
 
 use dock_core::Color as ThemeColor;
 use dock_core::Rect;
@@ -31,66 +33,150 @@ impl IconSource for NoIcons {
     }
 }
 
-/// An in-memory icon map used by preview mode and tests.
+/// Default byte budget for cached icon bitmaps (16 MiB of unique RGBA pixels).
+const DEFAULT_ICON_MAP_MAX_BYTES: usize = 16 * 1024 * 1024;
+/// Hard ceiling when growing the byte budget dynamically for large docks.
+const MAX_ICON_MAP_BYTES: usize = 32 * 1024 * 1024;
+
+struct IconEntry {
+    pixmap: Arc<Pixmap>,
+    last_used: Cell<u64>,
+}
+
+/// An in-memory icon map with dual count + unique-byte budgets, true LRU
+/// eviction, and source-key `Arc<Pixmap>` deduplication.
 pub struct IconMap {
-    icons: std::collections::HashMap<u32, Arc<Pixmap>>,
-    order: std::collections::VecDeque<u32>,
+    icons: HashMap<u32, IconEntry>,
+    source_pool: HashMap<(String, u32, u32), Weak<Pixmap>>,
+    tick: Cell<u64>,
     capacity: usize,
+    max_bytes: usize,
 }
 
 impl Default for IconMap {
     fn default() -> Self {
         Self {
-            icons: std::collections::HashMap::new(),
-            order: std::collections::VecDeque::new(),
+            icons: HashMap::new(),
+            source_pool: HashMap::new(),
+            tick: Cell::new(0),
             capacity: 64,
+            max_bytes: DEFAULT_ICON_MAP_MAX_BYTES,
         }
     }
 }
 
 impl IconMap {
-    /// Creates an empty map with the default capacity.
+    /// Creates an empty map with the default capacity and byte budget.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Sets the maximum number of retained icons. Icons are evicted in
-    /// insertion order; the dock keeps this at `max(64, item count)` so a
-    /// normal dock never loses a live icon.
+    /// Sets the maximum number of retained icons (minimum 1) and evicts LRU
+    /// entries beyond the count or unique-byte budget.
     pub fn set_capacity(&mut self, capacity: usize) {
         self.capacity = capacity.max(1);
-        while self.icons.len() > self.capacity {
-            let Some(oldest) = self.order.pop_front() else {
-                break;
-            };
-            self.icons.remove(&oldest);
-        }
+        let needed_bytes = self
+            .capacity
+            .saturating_mul(160 * 160 * 4)
+            .min(MAX_ICON_MAP_BYTES);
+        self.max_bytes = DEFAULT_ICON_MAP_MAX_BYTES.max(needed_bytes);
+        self.evict_over_budget(None);
     }
 
-    /// Inserts an icon for an item id.
+    /// Overrides the unique-byte budget (minimum 1 byte) and evicts LRU entries.
+    pub fn set_byte_budget(&mut self, max_bytes: usize) {
+        self.max_bytes = max_bytes.max(1);
+        self.evict_over_budget(None);
+    }
+
+    /// Inserts an icon for an item id without source-key deduplication.
     pub fn insert(&mut self, item_id: u32, pixmap: Pixmap) {
-        if self.icons.contains_key(&item_id) {
-            // Refresh eviction order so a recently updated icon is not evicted
-            // ahead of stale ones.
-            self.order.retain(|id| *id != item_id);
-            self.order.push_back(item_id);
-        } else {
-            while self.icons.len() >= self.capacity {
-                let Some(oldest) = self.order.pop_front() else {
-                    break;
-                };
-                self.icons.remove(&oldest);
+        self.insert_shared(item_id, None, pixmap);
+    }
+
+    /// Inserts an icon, sharing an existing `Arc<Pixmap>` when another live
+    /// item already cached the exact same `(source_key, width, height)`.
+    pub fn insert_shared(&mut self, item_id: u32, source_key: Option<&str>, pixmap: Pixmap) {
+        let width = pixmap.width();
+        let height = pixmap.height();
+        let shared = if let Some(key) = source_key.filter(|k| !k.is_empty()) {
+            let pool_key = (key.to_ascii_lowercase(), width, height);
+            if let Some(existing) = self.source_pool.get(&pool_key).and_then(Weak::upgrade) {
+                existing
+            } else {
+                let arc = Arc::new(pixmap);
+                self.source_pool.insert(pool_key, Arc::downgrade(&arc));
+                arc
             }
-            self.order.push_back(item_id);
+        } else {
+            Arc::new(pixmap)
+        };
+        let next = self.tick.get().wrapping_add(1);
+        self.tick.set(next);
+        self.icons.insert(
+            item_id,
+            IconEntry {
+                pixmap: shared,
+                last_used: Cell::new(next),
+            },
+        );
+        self.evict_over_budget(Some(item_id));
+        if self.source_pool.len() > self.icons.len().saturating_mul(2).max(16) {
+            self.source_pool.retain(|_, weak| weak.strong_count() != 0);
         }
-        self.icons.insert(item_id, Arc::new(pixmap));
     }
 
     /// Removes an icon.
     pub fn remove(&mut self, item_id: u32) -> Option<Arc<Pixmap>> {
-        self.order.retain(|id| *id != item_id);
-        self.icons.remove(&item_id)
+        let removed = self.icons.remove(&item_id).map(|entry| entry.pixmap);
+        if self.source_pool.len() > self.icons.len().saturating_mul(2).max(16) {
+            self.source_pool.retain(|_, weak| weak.strong_count() != 0);
+        }
+        removed
+    }
+
+    /// Retains only entries whose id is present in `keep`.
+    pub fn trim_to_ids(&mut self, keep: &BTreeSet<u32>) {
+        self.icons.retain(|id, _| keep.contains(id));
+        self.source_pool.retain(|_, weak| weak.strong_count() != 0);
+    }
+
+    /// Drops every cached icon and releases pooled weak references.
+    pub fn clear(&mut self) {
+        self.icons.clear();
+        self.source_pool.clear();
+    }
+
+    /// Returns total unique RGBA bytes held across cached icons (deduplicating shared `Arc`s).
+    #[must_use]
+    pub fn byte_size(&self) -> usize {
+        let mut seen = HashSet::with_capacity(self.icons.len());
+        let mut total = 0usize;
+        for entry in self.icons.values() {
+            let ptr = Arc::as_ptr(&entry.pixmap);
+            if seen.insert(ptr) {
+                total = total.saturating_add(pixmap_bytes(&entry.pixmap));
+            }
+        }
+        total
+    }
+
+    fn evict_over_budget(&mut self, protect: Option<u32>) {
+        while self.icons.len() > self.capacity
+            || (self.icons.len() > 1 && self.byte_size() > self.max_bytes)
+        {
+            let oldest = self
+                .icons
+                .iter()
+                .filter(|&(&id, _)| Some(id) != protect)
+                .min_by_key(|(_, entry)| entry.last_used.get())
+                .map(|(&id, _)| id);
+            let Some(oldest) = oldest else {
+                break;
+            };
+            self.icons.remove(&oldest);
+        }
     }
 
     /// Number of cached icons.
@@ -112,9 +198,19 @@ impl IconMap {
     }
 }
 
+fn pixmap_bytes(pixmap: &Pixmap) -> usize {
+    (pixmap.width() as usize)
+        .saturating_mul(pixmap.height() as usize)
+        .saturating_mul(4)
+}
+
 impl IconSource for IconMap {
     fn icon(&self, item: &DockItem) -> Option<Arc<Pixmap>> {
-        self.icons.get(&item.id).cloned()
+        let entry = self.icons.get(&item.id)?;
+        let next = self.tick.get().wrapping_add(1);
+        self.tick.set(next);
+        entry.last_used.set(next);
+        Some(Arc::clone(&entry.pixmap))
     }
 }
 
@@ -218,6 +314,10 @@ pub fn draw_placeholder(
 }
 
 fn placeholder_colors(item: &DockItem) -> GradientPair {
+    PLACEHOLDER_GRADIENTS[placeholder_color_index(item) as usize]
+}
+
+pub(crate) fn placeholder_color_index(item: &DockItem) -> u8 {
     let key = if item.target_path.is_empty() {
         item.display_name.as_str()
     } else {
@@ -228,7 +328,19 @@ fn placeholder_colors(item: &DockItem) -> GradientPair {
         hash ^= u32::from(*byte);
         hash = hash.wrapping_mul(16_777_619);
     }
-    PLACEHOLDER_GRADIENTS[(hash as usize) % PLACEHOLDER_GRADIENTS.len()]
+    ((hash as usize) % PLACEHOLDER_GRADIENTS.len()) as u8
+}
+
+pub(crate) fn placeholder_monogram(item: &DockItem) -> char {
+    match item.kind {
+        ItemKind::Application | ItemKind::Widget => item
+            .label()
+            .chars()
+            .find(|character| !character.is_whitespace())
+            .and_then(|c| c.to_uppercase().next())
+            .unwrap_or('?'),
+        _ => '\0',
+    }
 }
 
 fn draw_folder_glyph(pixmap: &mut Pixmap, rect: Rect, glyph_color: Color) {
@@ -354,5 +466,43 @@ mod tests {
             false,
         );
         assert!(pixmap.pixels().iter().any(|pixel| pixel.alpha() > 200));
+    }
+
+    #[test]
+    fn icon_map_respects_lru_touch_byte_budget_and_arc_sharing() {
+        let mut map = IconMap::new();
+        map.set_capacity(2);
+        let item1 = DockItem::application(1, "One", "C:\\one.exe");
+        map.insert(1, Pixmap::new(4, 4).expect("pixmap"));
+        map.insert(2, Pixmap::new(4, 4).expect("pixmap"));
+        // Touch item 1 so item 2 becomes the least recently used.
+        assert!(map.icon(&item1).is_some());
+        map.insert(3, Pixmap::new(4, 4).expect("pixmap"));
+        assert!(map.contains(1));
+        assert!(!map.contains(2));
+        assert!(map.contains(3));
+
+        // Shared source key reuses the same Arc and counts unique bytes once.
+        let mut shared = IconMap::new();
+        shared.set_capacity(10);
+        shared.set_byte_budget(4 * 4 * 4 * 2);
+        shared.insert_shared(1, Some("C:\\same.exe"), Pixmap::new(4, 4).expect("p"));
+        shared.insert_shared(2, Some("c:\\SAME.exe"), Pixmap::new(4, 4).expect("p"));
+        assert_eq!(shared.byte_size(), 4 * 4 * 4);
+        let a = shared.icon(&DockItem::application(1, "A", "a")).expect("a");
+        let b = shared.icon(&DockItem::application(2, "B", "b")).expect("b");
+        assert!(Arc::ptr_eq(&a, &b));
+
+        // Adding distinct icons beyond byte budget evicts LRU.
+        shared.insert_shared(3, Some("C:\\other.exe"), Pixmap::new(4, 4).expect("p"));
+        shared.insert_shared(4, Some("C:\\third.exe"), Pixmap::new(4, 4).expect("p"));
+        assert!(shared.byte_size() <= 4 * 4 * 4 * 2);
+
+        shared.trim_to_ids(&BTreeSet::from([4]));
+        assert_eq!(shared.len(), 1);
+        assert!(shared.contains(4));
+        shared.clear();
+        assert!(shared.is_empty());
+        assert_eq!(shared.byte_size(), 0);
     }
 }
