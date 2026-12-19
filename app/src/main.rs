@@ -62,7 +62,7 @@ fn main() -> std::process::ExitCode {
         }
     };
 
-    logging::init_session_logging();
+    logging::init_session_logging(!options.guard);
     let result = run(options);
     match result {
         Ok(()) => std::process::ExitCode::SUCCESS,

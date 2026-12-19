@@ -1,5 +1,6 @@
 //! Dock scene preparation: converts domain state and motion into a `DockFrame`.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use dock_core::layout::tooltip_rect;
@@ -8,7 +9,7 @@ use dock_core::theme::{Color as ThemeColor, Palette};
 use dock_core::{DockGeometry, DockItem, DockState, FrameLayout, IconMotion, Metrics, Point, Rect};
 use tiny_skia::{Pixmap, Transform};
 
-use crate::cache::{RasterKey, RenderCaches};
+use crate::cache::{PlaceholderKey, RenderCaches};
 use crate::frame::DockFrame;
 use crate::icons::{self, IconSource};
 use crate::painter;
@@ -352,14 +353,14 @@ fn draw_icon(
     } else {
         // Missing/extracting icons share visually identical bucketed placeholders.
         let size = if rect.width <= 64.0 { 64u32 } else { 96u32 };
-        let key = RasterKey::Placeholder {
+        let key = PlaceholderKey {
             kind: item.kind as u8,
             monogram: icons::placeholder_monogram(item),
             color_index: icons::placeholder_color_index(item),
             size,
             unresolved,
         };
-        if let Some(pixels) = caches.raster.get_or_render(key, || {
+        if let Some(pixels) = caches.raster.get_or_render_placeholder(key, || {
             let mut pixels = Pixmap::new(size, size)?;
             icons::draw_placeholder(
                 &mut pixels,
@@ -517,17 +518,17 @@ fn draw_drag(
 }
 
 /// Tooltip text, augmenting a pinned Recycle Bin with its live item count.
-fn tooltip_label(item: &DockItem, bin_count: Option<u64>) -> String {
+fn tooltip_label(item: &DockItem, bin_count: Option<u64>) -> Cow<'_, str> {
     if dock_core::is_recycle_bin_target(&item.target_path)
         && let Some(count) = bin_count
     {
-        return if count == 0 {
+        return Cow::Owned(if count == 0 {
             format!("{}（空）", item.label())
         } else {
             format!("{}（{count} 项）", item.label())
-        };
+        });
     }
-    item.label().to_string()
+    Cow::Borrowed(item.label())
 }
 
 fn draw_tooltip(
@@ -826,30 +827,28 @@ fn draw_cached_text_with_width(
         return;
     }
     let color_rgb = [color.r, color.g, color.b];
-    let key = RasterKey::Text {
-        text: text.to_owned(),
-        size: size.to_bits(),
-        color: color_rgb,
-        weight,
-    };
     // Allow room for glyph overhang and keep baselines on pixel boundaries.
     let pad = size.ceil() as u32;
-    if let Some(pixels) = caches.raster.get_or_render(key, || {
-        let width = measured_width
-            .unwrap_or_else(|| text_backend.measure(text, size, weight))
-            .ceil() as u32;
-        let mut pixels = Pixmap::new(width + 2 * pad, 3 * pad)?;
-        text_backend.draw(
-            &mut pixels,
-            text,
-            pad as f32,
-            (2 * pad) as f32,
-            size,
-            color.with_alpha(255),
-            weight,
-        );
-        Some(pixels)
-    }) {
+    if let Some(pixels) =
+        caches
+            .raster
+            .get_or_render_text(text, size.to_bits(), color_rgb, weight, || {
+                let width = measured_width
+                    .unwrap_or_else(|| text_backend.measure(text, size, weight))
+                    .ceil() as u32;
+                let mut pixels = Pixmap::new(width + 2 * pad, 3 * pad)?;
+                text_backend.draw(
+                    &mut pixels,
+                    text,
+                    pad as f32,
+                    (2 * pad) as f32,
+                    size,
+                    color.with_alpha(255),
+                    weight,
+                );
+                Some(pixels)
+            })
+    {
         let transform =
             Transform::from_translate(x.round() - pad as f32, baseline.round() - (2 * pad) as f32);
         frame.bitmap(pixels, transform, f32::from(color.a) / 255.0);

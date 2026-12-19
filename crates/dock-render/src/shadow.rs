@@ -53,6 +53,56 @@ pub fn shadow(
     }
 }
 
+/// Renders an unclipped, position- and alpha-independent soft shadow mask for a
+/// rounded rectangle of size `(shape_w, shape_h)`. The returned `x`/`y` are
+/// negative padding offsets relative to the destination rect's floored top-left
+/// corner so callers can translate and apply opacity at blit time.
+#[must_use]
+pub fn shadow_mask_cropped(
+    shape_w: f32,
+    shape_h: f32,
+    radius: f32,
+    blur: f32,
+    color_rgb: [u8; 3],
+) -> Option<CroppedShadow> {
+    if !shape_w.is_finite() || !shape_h.is_finite() || shape_w <= 0.0 || shape_h <= 0.0 {
+        return None;
+    }
+    let blur_radius = ((blur * 0.5).round() as usize).clamp(1, 64);
+    let pad = (blur_radius * 3 + 2) as f32;
+    let left = (-pad).floor() as i32;
+    let top = (-pad).floor() as i32;
+    let right = (shape_w + pad).ceil() as i32;
+    let bottom = (shape_h + pad).ceil() as i32;
+    if right <= left || bottom <= top {
+        return None;
+    }
+    let crop_w = (right - left) as u32;
+    let crop_h = (bottom - top) as u32;
+    let mut pixmap = Pixmap::new(crop_w, crop_h)?;
+    fill_rounded(
+        &mut pixmap,
+        Rect::new(-(left as f32), -(top as f32), shape_w, shape_h),
+        radius,
+        Color::from_rgba8(255, 255, 255, 255),
+    );
+    let mut alpha: Vec<u8> = pixmap.pixels().iter().map(|pixel| pixel.alpha()).collect();
+    box_blur(&mut alpha, crop_w as usize, crop_h as usize, blur_radius, 3);
+    finish_cropped_shadow(
+        PreparedShadowAlpha {
+            left,
+            top,
+            #[cfg(test)]
+            crop_w,
+            #[cfg(test)]
+            crop_h,
+            pixmap,
+            alpha,
+        },
+        ThemeColor::rgba(color_rgb[0], color_rgb[1], color_rgb[2], 255),
+    )
+}
+
 /// Renders a cropped soft shadow layer limited to the blurred bounding box of `value`.
 #[must_use]
 pub fn shadow_layer_cropped(

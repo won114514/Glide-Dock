@@ -4,7 +4,7 @@
 //! re-scans visible windows only when such an event arrives. Animation never
 //! polls process state to decide whether a launch succeeded.
 
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
@@ -26,6 +26,33 @@ pub const WM_APP_FOREGROUND_CHANGED: u32 = 0x8000 + 11;
 pub const WM_APP_DISPLAY_STATE: u32 = 0x8000 + 12;
 
 static NOTIFY_HWND: AtomicIsize = AtomicIsize::new(0);
+static WINDOW_EVENT_PENDING: AtomicBool = AtomicBool::new(false);
+static DISPLAY_EVENT_PENDING: AtomicBool = AtomicBool::new(false);
+static FOREGROUND_EVENT_PENDING: AtomicBool = AtomicBool::new(false);
+static LAST_FOREGROUND_HWND: AtomicIsize = AtomicIsize::new(0);
+
+/// Clears the coalescing latch for [`WM_APP_WINDOW_EVENT`] when the message is handled.
+pub fn clear_window_event_pending() {
+    WINDOW_EVENT_PENDING.store(false, Ordering::Release);
+}
+
+/// Clears the coalescing latch for [`WM_APP_DISPLAY_STATE`] when the message is handled.
+pub fn clear_display_event_pending() {
+    DISPLAY_EVENT_PENDING.store(false, Ordering::Release);
+}
+
+/// Clears the coalescing latch for [`WM_APP_FOREGROUND_CHANGED`] and returns the
+/// most recent foreground `HWND` observed by the WinEvent hook.
+#[must_use]
+pub fn take_pending_foreground_hwnd(fallback: HWND) -> HWND {
+    FOREGROUND_EVENT_PENDING.store(false, Ordering::Release);
+    let raw = LAST_FOREGROUND_HWND.load(Ordering::Acquire);
+    if raw != 0 {
+        HWND(raw as *mut _)
+    } else {
+        fallback
+    }
+}
 
 /// Owns the WinEvent hooks for the lifetime of the dock.
 pub struct WindowTracker {
@@ -41,6 +68,10 @@ impl WindowTracker {
     /// application state from the Win32 callback thread.
     #[must_use]
     pub fn install(notify: HWND) -> Option<Self> {
+        WINDOW_EVENT_PENDING.store(false, Ordering::Release);
+        DISPLAY_EVENT_PENDING.store(false, Ordering::Release);
+        FOREGROUND_EVENT_PENDING.store(false, Ordering::Release);
+        LAST_FOREGROUND_HWND.store(0, Ordering::Release);
         NOTIFY_HWND.store(notify.0 as isize, Ordering::SeqCst);
         let object_hook = unsafe {
             SetWinEventHook(
@@ -126,6 +157,10 @@ impl WindowTracker {
 impl Drop for WindowTracker {
     fn drop(&mut self) {
         NOTIFY_HWND.store(0, Ordering::SeqCst);
+        WINDOW_EVENT_PENDING.store(false, Ordering::Release);
+        DISPLAY_EVENT_PENDING.store(false, Ordering::Release);
+        FOREGROUND_EVENT_PENDING.store(false, Ordering::Release);
+        LAST_FOREGROUND_HWND.store(0, Ordering::Release);
         unsafe {
             for hook in [
                 self.object_hook,
@@ -155,19 +190,26 @@ unsafe extern "system" fn foreground_event(
     if notify == 0 {
         return;
     }
+    LAST_FOREGROUND_HWND.store(hwnd.0 as isize, Ordering::Release);
+    if FOREGROUND_EVENT_PENDING.swap(true, Ordering::AcqRel) {
+        return;
+    }
     let mut pid = 0u32;
     if !hwnd.0.is_null() {
         unsafe {
             GetWindowThreadProcessId(hwnd, Some(&mut pid));
         }
     }
-    unsafe {
-        let _ = PostMessageW(
+    let posted = unsafe {
+        PostMessageW(
             Some(HWND(notify as *mut _)),
             WM_APP_FOREGROUND_CHANGED,
             WPARAM(pid as usize),
             LPARAM(hwnd.0 as isize),
-        );
+        )
+    };
+    if posted.is_err() {
+        FOREGROUND_EVENT_PENDING.store(false, Ordering::Release);
     }
 }
 
@@ -202,13 +244,19 @@ unsafe extern "system" fn window_event(
     if pid == 0 {
         return;
     }
-    unsafe {
-        let _ = PostMessageW(
+    if WINDOW_EVENT_PENDING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let posted = unsafe {
+        PostMessageW(
             Some(HWND(notify as *mut _)),
             WM_APP_WINDOW_EVENT,
             WPARAM(pid as usize),
             LPARAM(0),
-        );
+        )
+    };
+    if posted.is_err() {
+        WINDOW_EVENT_PENDING.store(false, Ordering::Release);
     }
 }
 
@@ -225,13 +273,19 @@ unsafe extern "system" fn movesize_event(
     if notify == 0 {
         return;
     }
-    unsafe {
-        let _ = PostMessageW(
+    if DISPLAY_EVENT_PENDING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let posted = unsafe {
+        PostMessageW(
             Some(HWND(notify as *mut _)),
             WM_APP_DISPLAY_STATE,
             WPARAM(0),
             LPARAM(0),
-        );
+        )
+    };
+    if posted.is_err() {
+        DISPLAY_EVENT_PENDING.store(false, Ordering::Release);
     }
 }
 
@@ -259,12 +313,18 @@ unsafe extern "system" fn location_event(
     if notify == 0 {
         return;
     }
-    unsafe {
-        let _ = PostMessageW(
+    if DISPLAY_EVENT_PENDING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let posted = unsafe {
+        PostMessageW(
             Some(HWND(notify as *mut _)),
             WM_APP_DISPLAY_STATE,
             WPARAM(0),
             LPARAM(0),
-        );
+        )
+    };
+    if posted.is_err() {
+        DISPLAY_EVENT_PENDING.store(false, Ordering::Release);
     }
 }

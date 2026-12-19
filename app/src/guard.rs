@@ -162,7 +162,20 @@ pub fn run(
                 }
                 Err(error) => {
                     tracing::warn!(%error, attempt, "guard restart spawn failed; retrying");
-                    std::thread::sleep(std::time::Duration::from_millis(300 * (attempt + 1)));
+                    let backoff = std::time::Duration::from_millis(300 * (attempt + 1));
+                    let interrupted = match stop_signal.as_ref() {
+                        Some(signal) => signal.wait_timeout(backoff),
+                        None => {
+                            std::thread::sleep(backoff);
+                            false
+                        }
+                    };
+                    if interrupted || setup_operation_in_progress() {
+                        tracing::info!(
+                            "setup stop signal received during spawn retry; guard stopping"
+                        );
+                        return Ok(());
+                    }
                 }
             }
         }

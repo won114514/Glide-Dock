@@ -6,12 +6,14 @@ use dock_core::FontCatalogEntry;
 use dock_core::models::DockFont;
 use dock_core::settings_ipc::SettingsDiagnosticsView;
 use dock_platform_windows::{
-    SingleInstance, SingleInstanceOutcome, collect_device_profile, find_font_by_id, is_elevated,
-    is_low_integrity,
+    collect_device_profile, find_font_by_id, is_elevated, is_low_integrity,
     registry::Key,
     startup::{self, StartupMode},
+    wide,
 };
-use windows::Win32::Foundation::{HANDLE, HGLOBAL, HWND};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, HANDLE, HGLOBAL, HWND,
+};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
 };
@@ -26,13 +28,16 @@ use windows::Win32::System::Registry::{
 };
 use windows::Win32::System::SystemInformation::{GetSystemInfo, SYSTEM_INFO};
 use windows::Win32::System::Threading::{
-    GR_GDIOBJECTS, GR_USEROBJECTS, GetCurrentProcess, GetGuiResources,
+    GR_GDIOBJECTS, GR_USEROBJECTS, GetCurrentProcess, GetGuiResources, OpenMutexW,
+    SYNCHRONIZATION_ACCESS_RIGHTS,
 };
 use windows::Win32::UI::WindowsAndMessaging::{GetShellWindow, GetWindowThreadProcessId};
+use windows::core::PCWSTR;
 
 use super::DockApp;
 
 const GUARD_MUTEX_NAME: &str = r"Local\Glide-Dock.Guard";
+const SYNCHRONIZE_RIGHT: u32 = 0x0010_0000;
 const UAC_REGISTRY_KEY: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System";
 const APP_COMPAT_REGISTRY_KEY: &str =
     r"Software\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers";
@@ -79,7 +84,20 @@ struct ProcessMemorySnapshot {
     private_commit: Option<usize>,
 }
 
-fn process_memory_snapshot() -> Option<ProcessMemorySnapshot> {
+pub(super) struct StaticDiagnostics {
+    version: String,
+    pid: String,
+    exe_path: String,
+    config_path: String,
+    log_dir: String,
+    privilege: &'static str,
+    uac: String,
+    compatibility: String,
+    shortcut: String,
+    startup: String,
+}
+
+fn process_memory_snapshot(buffer: &mut Vec<usize>) -> Option<ProcessMemorySnapshot> {
     let process = unsafe { GetCurrentProcess() };
     let mut counters = PROCESS_MEMORY_COUNTERS_EX::default();
     unsafe {
@@ -90,7 +108,7 @@ fn process_memory_snapshot() -> Option<ProcessMemorySnapshot> {
         )
         .ok()?;
     }
-    let private_working_set = query_private_working_set_bytes(process);
+    let private_working_set = query_private_working_set_bytes(process, buffer);
     Some(ProcessMemorySnapshot {
         private_working_set,
         working_set: counters.WorkingSetSize,
@@ -98,17 +116,20 @@ fn process_memory_snapshot() -> Option<ProcessMemorySnapshot> {
     })
 }
 
-fn query_private_working_set_bytes(process: HANDLE) -> Option<usize> {
+fn query_private_working_set_bytes(process: HANDLE, buffer: &mut Vec<usize>) -> Option<usize> {
     let mut sys_info = SYSTEM_INFO::default();
     unsafe { GetSystemInfo(&mut sys_info) };
     let page_size = usize::try_from(sys_info.dwPageSize).ok()?.max(4096);
 
-    let mut capacity_entries = 16_384usize;
+    let mut capacity_entries = buffer.len().saturating_sub(1).max(16_384);
     for _ in 0..3 {
-        let header_size = std::mem::size_of::<usize>();
-        let block_size = std::mem::size_of::<usize>();
-        let byte_len = header_size + capacity_entries * block_size;
-        let mut buffer = vec![0usize; byte_len / std::mem::size_of::<usize>()];
+        let words = 1usize.checked_add(capacity_entries)?;
+        let byte_len = words.checked_mul(std::mem::size_of::<usize>())?;
+        if buffer.len() < words {
+            buffer.resize(words, 0);
+        } else {
+            buffer.truncate(words);
+        }
         let info = buffer.as_mut_ptr().cast::<PSAPI_WORKING_SET_INFORMATION>();
         let ok = unsafe { QueryWorkingSet(process, info.cast(), byte_len as u32) };
         let count = unsafe { (*info).NumberOfEntries };
@@ -131,6 +152,27 @@ fn query_private_working_set_bytes(process: HANDLE) -> Option<usize> {
         }
     }
     None
+}
+
+fn guard_mutex_status() -> &'static str {
+    let name = wide(GUARD_MUTEX_NAME);
+    match unsafe {
+        OpenMutexW(
+            SYNCHRONIZATION_ACCESS_RIGHTS(SYNCHRONIZE_RIGHT),
+            false,
+            PCWSTR(name.as_ptr()),
+        )
+    } {
+        Ok(handle) => {
+            unsafe {
+                let _ = CloseHandle(handle);
+            }
+            "运行中"
+        }
+        Err(error) if error.code() == ERROR_ACCESS_DENIED.to_hresult() => "运行中",
+        Err(error) if error.code() == ERROR_FILE_NOT_FOUND.to_hresult() => "未运行",
+        Err(_) => "无法读取",
+    }
 }
 
 fn format_memory_summary(snapshot: Option<ProcessMemorySnapshot>) -> String {
@@ -168,7 +210,8 @@ pub(super) struct ProcessResourceMetrics {
 
 #[cfg(any(debug_assertions, feature = "preview"))]
 pub(super) fn process_resource_metrics() -> ProcessResourceMetrics {
-    let snapshot = process_memory_snapshot();
+    let mut scratch = Vec::new();
+    let snapshot = process_memory_snapshot(&mut scratch);
     let process = unsafe { GetCurrentProcess() };
     ProcessResourceMetrics {
         private_ws_kib: snapshot
@@ -281,73 +324,91 @@ fn diagnostic_start_menu_shortcut() -> String {
 }
 
 impl DockApp {
-    pub(super) fn settings_diagnostics_view(&self) -> SettingsDiagnosticsView {
-        let executable = std::env::current_exe()
-            .map(|path| path.display().to_string())
-            .unwrap_or_else(|_| "不可用".into());
-        let config = self.store.path().display().to_string();
-        let memory = format_memory_summary(process_memory_snapshot());
-        let startup = startup::query(self.store.path().parent().unwrap_or_else(|| Path::new(".")))
-            .map(|state| {
-                if state.enabled {
-                    let executable = state
-                        .executable
-                        .as_deref()
-                        .map(|path| path.display().to_string())
-                        .unwrap_or_else(|| "目标路径未知".into());
-                    format!(
-                        "已启用（{}；{executable}）",
-                        startup_mode_label(state.preferred)
-                    )
-                } else {
-                    "未启用".into()
-                }
-            })
-            .unwrap_or_else(|error| format!("读取失败：{error}"));
-        let privilege = if is_low_integrity() {
-            "低完整性；拖放和配置写入可能受限"
-        } else if is_elevated() {
-            "管理员权限；拖入普通用户文件可能被 Windows 拦截"
-        } else {
-            "普通用户权限"
-        };
+    pub(super) fn invalidate_static_diagnostics(&mut self) {
+        self.static_diagnostics = None;
+    }
+
+    pub(super) fn settings_diagnostics_view(&mut self) -> SettingsDiagnosticsView {
+        let static_info = self.static_diagnostics.get_or_insert_with(|| {
+            let exe_path = std::env::current_exe()
+                .map(|path| path.display().to_string())
+                .unwrap_or_else(|_| "不可用".into());
+            let config_path = self.store.path().display().to_string();
+            let startup =
+                startup::query(self.store.path().parent().unwrap_or_else(|| Path::new(".")))
+                    .map(|state| {
+                        if state.enabled {
+                            let executable = state
+                                .executable
+                                .as_deref()
+                                .map(|path| path.display().to_string())
+                                .unwrap_or_else(|| "目标路径未知".into());
+                            format!(
+                                "已启用（{}；{executable}）",
+                                startup_mode_label(state.preferred)
+                            )
+                        } else {
+                            "未启用".into()
+                        }
+                    })
+                    .unwrap_or_else(|error| format!("读取失败：{error}"));
+            let privilege = if is_low_integrity() {
+                "低完整性；拖放和配置写入可能受限"
+            } else if is_elevated() {
+                "管理员权限；拖入普通用户文件可能被 Windows 拦截"
+            } else {
+                "普通用户权限"
+            };
+            let uac = diagnostic_dword(HKEY_LOCAL_MACHINE, UAC_REGISTRY_KEY, "EnableLUA")
+                .map_or_else(
+                    |error| format!("读取失败：{error}"),
+                    |value| match value {
+                        Some(1) => "已开启".into(),
+                        Some(0) => "已关闭".into(),
+                        Some(_) => "值异常".into(),
+                        None => "未配置".into(),
+                    },
+                );
+            StaticDiagnostics {
+                version: env!("CARGO_PKG_VERSION").to_string(),
+                pid: std::process::id().to_string(),
+                exe_path,
+                config_path,
+                log_dir: dock_storage::log_dir().display().to_string(),
+                privilege,
+                uac,
+                compatibility: diagnostic_executable_registry_value(),
+                shortcut: diagnostic_start_menu_shortcut(),
+                startup,
+            }
+        });
+        let executable = static_info.exe_path.clone();
+        let config = static_info.config_path.clone();
+        let startup = static_info.startup.clone();
+        let privilege = static_info.privilege;
+        let uac = static_info.uac.clone();
+        let compatibility = static_info.compatibility.clone();
+        let shortcut = static_info.shortcut.clone();
+        let version = static_info.version.clone();
+        let pid = static_info.pid.clone();
+        let log_dir_str = static_info.log_dir.clone();
+
+        let memory = format_memory_summary(process_memory_snapshot(&mut self.working_set_buf));
         let mut explorer_pid = 0;
         unsafe {
             let _ = GetWindowThreadProcessId(GetShellWindow(), Some(&mut explorer_pid));
         }
-        let guard = match SingleInstance::acquire_named(GUARD_MUTEX_NAME) {
-            SingleInstanceOutcome::Acquired(instance) => {
-                drop(instance);
-                "未运行"
-            }
-            SingleInstanceOutcome::AlreadyRunning => "运行中",
-            SingleInstanceOutcome::Failed(_) => "无法读取",
-        };
-        let uac = diagnostic_dword(HKEY_LOCAL_MACHINE, UAC_REGISTRY_KEY, "EnableLUA").map_or_else(
-            |error| format!("读取失败：{error}"),
-            |value| match value {
-                Some(1) => "已开启".into(),
-                Some(0) => "已关闭".into(),
-                Some(_) => "值异常".into(),
-                None => "未配置".into(),
-            },
-        );
-        let compatibility = diagnostic_executable_registry_value();
-        let shortcut = diagnostic_start_menu_shortcut();
-        let log_directory = dock_storage::log_dir();
+        let guard = guard_mutex_status();
         let (dock_zh_desc, dock_en_desc) = describe_dock_font_pair(
             &self.active_dock_font,
             &self.active_dock_font_en,
             &self.font_catalog,
         );
-        let version = env!("CARGO_PKG_VERSION").to_string();
-        let pid = std::process::id().to_string();
         let explorer_pid_str = if explorer_pid == 0 {
             "不可用".to_string()
         } else {
             explorer_pid.to_string()
         };
-        let log_dir_str = log_directory.display().to_string();
         let profile = self.device_profile.get_or_init(collect_device_profile);
         let device_model = match (profile.manufacturer.trim(), profile.device_model.trim()) {
             ("", "") => profile.device_name.clone(),
@@ -459,7 +520,8 @@ mod tests {
 
     #[test]
     fn memory_snapshot_reports_bounded_private_working_set() {
-        let snapshot = process_memory_snapshot().expect("process memory info");
+        let mut scratch = Vec::new();
+        let snapshot = process_memory_snapshot(&mut scratch).expect("process memory info");
         assert!(snapshot.working_set > 0);
         let private_ws = snapshot
             .private_working_set

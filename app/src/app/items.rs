@@ -1,6 +1,5 @@
 //! Dock command dispatch, item mutations, launching, persistence, and font sync.
 
-use std::path::Path;
 use std::sync::Arc;
 
 use dock_core::DockState;
@@ -17,7 +16,8 @@ use windows::Win32::UI::WindowsAndMessaging::{KillTimer, SetTimer};
 
 use super::{
     DockApp, RECYCLE_POLL_MS, RUNNING_DEBOUNCE_MS, SAVE_DEBOUNCE_MS, TIMER_RECYCLE_POLL,
-    TIMER_RUNNING, TIMER_SAVE, compute_unresolved, palette_for, resolve_theme,
+    TIMER_RUNNING, TIMER_SAVE, collect_existence_checks, compute_empty_unresolved, palette_for,
+    resolve_theme,
 };
 
 pub(super) fn insert_item_at(
@@ -57,6 +57,22 @@ impl DockApp {
             .request(paths, at);
     }
 
+    pub(super) fn schedule_unresolved_check(&mut self) {
+        self.unresolved_gen = self.unresolved_gen.wrapping_add(1);
+        self.state.unresolved = compute_empty_unresolved(&self.config);
+        if !self.persist {
+            return;
+        }
+        let checks = collect_existence_checks(&self.config);
+        if checks.is_empty() {
+            return;
+        }
+        let generation = self.unresolved_gen;
+        self.resolve_service
+            .get_or_init(|| super::ResolveService::spawn(self.hwnd))
+            .request_existence_check(generation, checks);
+    }
+
     pub(super) fn on_paths_resolved(&mut self) {
         let batches = self
             .resolve_service
@@ -67,6 +83,20 @@ impl DockApp {
             return;
         }
         for batch in batches {
+            if let Some((generation, results)) = batch.existence_results
+                && generation == self.unresolved_gen
+            {
+                let mut next = compute_empty_unresolved(&self.config);
+                for (id, exists) in results {
+                    if !exists {
+                        next.insert(id);
+                    }
+                }
+                if next != self.state.unresolved {
+                    self.state.unresolved = next;
+                    self.animate_background();
+                }
+            }
             self.apply_replacements(batch.replacements);
             self.add_resolved(batch.at, batch.entries);
         }
@@ -91,7 +121,7 @@ impl DockApp {
             return;
         }
         // The upgraded target may itself be absent on this machine.
-        self.state.unresolved = compute_unresolved(&self.config);
+        self.schedule_unresolved_check();
         self.request_icons_by_ids(&upgraded);
         self.mark_dirty();
         self.animate();
@@ -107,13 +137,10 @@ impl DockApp {
             .items
             .iter()
             .filter(|item| {
+                let trimmed = item.target_path.trim();
                 item.launch_type == LaunchType::Shortcut
-                    && item
-                        .target_path
-                        .trim()
-                        .to_ascii_lowercase()
-                        .ends_with(".lnk")
-                    && Path::new(item.target_path.trim()).is_file()
+                    && !is_remote_path(trimmed)
+                    && trimmed.to_ascii_lowercase().ends_with(".lnk")
             })
             .take(MAX_UPGRADES)
             .map(|item| (item.id, item.target_path.trim().to_string()))
@@ -268,6 +295,12 @@ impl DockApp {
     /// Periodic poll so deletes/empties performed outside the Dock still refresh
     /// the pinned bin icon and tooltip.
     pub(super) fn poll_recycle_bin(&mut self) {
+        if self.dock_hidden
+            || !self.window_visible
+            || (self.fullscreen_active && self.config.behavior.yield_to_fullscreen)
+        {
+            return;
+        }
         if self.recycle_bin_item_id().is_some() {
             self.recycle
                 .get_or_init(|| super::RecycleService::spawn(self.hwnd))
@@ -279,13 +312,17 @@ impl DockApp {
         let Some(state) = state else {
             return;
         };
+        let prev_empty = self.state.recycle_bin_count.map(|count| count == 0);
+        let next_empty = Some(state.item_count == 0);
         let changed = self.state.recycle_bin_count != Some(state.item_count);
         self.state.recycle_bin_count = Some(state.item_count);
-        if (changed || force)
-            && let Some(id) = self.recycle_bin_item_id()
-        {
-            self.request_icons_by_ids_forced(&[id]);
-            self.animate_background();
+        if let Some(id) = self.recycle_bin_item_id() {
+            if prev_empty != next_empty || force {
+                self.request_icons_by_ids_forced(&[id]);
+                self.animate_background();
+            } else if changed {
+                self.animate_background();
+            }
         }
     }
 
@@ -384,13 +421,6 @@ impl DockApp {
                 self.config.allocate_id()
             };
             item.id = id;
-            if item.launch_type != LaunchType::PackagedApp
-                && item.launch_type != LaunchType::ShellItem
-                && !is_remote_path(&item.target_path)
-                && !Path::new(&item.target_path).exists()
-            {
-                self.state.unresolved.insert(id);
-            }
             new_items.push(item);
             added.push(id);
         }
@@ -398,6 +428,7 @@ impl DockApp {
             return;
         }
         self.config.items.splice(start..start, new_items);
+        self.schedule_unresolved_check();
         self.state.hovered = None;
         self.state.tooltip.index = None;
         self.relayout_window(self.window_visible);
@@ -502,6 +533,7 @@ impl DockApp {
             }
             return;
         }
+        let mut known_confirmed = None;
         if item.kind == ItemKind::Application && self.config.behavior.focus_running_window {
             let toggle_foreground = self.click_prev_foreground.take().or(self.prev_foreground);
             match focus_or_toggle_running_app(
@@ -513,22 +545,30 @@ impl DockApp {
                     self.animate();
                     return;
                 }
-                RunningWindowAction::NotFound => {}
+                RunningWindowAction::NotFound => {
+                    known_confirmed = Some(false);
+                }
             }
         }
-        self.launch_new_window(id);
+        self.launch_new_window_with_confirmed(id, known_confirmed);
     }
 
     pub(super) fn launch_new_window(&mut self, id: u32) {
+        self.launch_new_window_with_confirmed(id, None);
+    }
+
+    fn launch_new_window_with_confirmed(&mut self, id: u32, known_confirmed: Option<bool>) {
         let Some(item) = self.config.items.iter().find(|item| item.id == id) else {
             return;
         };
         if item.kind == ItemKind::Separator || item.kind == ItemKind::Widget {
             return;
         }
-        let confirmed = item.kind != ItemKind::Application
-            || self.state.running.contains(&id)
-            || WindowTracker::has_visible_window(item.target_path.trim());
+        let confirmed = known_confirmed.unwrap_or_else(|| {
+            item.kind != ItemKind::Application
+                || self.state.running.contains(&id)
+                || WindowTracker::has_visible_window(item.target_path.trim())
+        });
         self.motion.begin_launch(self.now(), id, confirmed);
         self.launcher
             .get_or_init(|| crate::launcher::LauncherService::new(self.hwnd))
@@ -639,12 +679,22 @@ impl DockApp {
         }
     }
 
+    pub(super) fn save_async(&mut self) {
+        self.kill_timer(TIMER_SAVE);
+        self.save_timer = false;
+        if !self.persist || self.read_only {
+            return;
+        }
+        self.config_writer.enqueue(&self.config);
+    }
+
     pub(super) fn save_now(&mut self) {
         self.kill_timer(TIMER_SAVE);
         self.save_timer = false;
         if !self.persist || self.read_only {
             return;
         }
+        self.config_writer.flush();
         if let Err(error) = self.store.save(&self.config) {
             tracing::error!(%error, "failed to save configuration");
         }
@@ -674,7 +724,7 @@ impl DockApp {
         self.read_only = outcome.read_only;
         self.config = outcome.config;
         self.state = DockState::default();
-        self.state.unresolved = compute_unresolved(&self.config);
+        self.schedule_unresolved_check();
         self.motion.reset_items();
         self.apply_motion_config();
         self.icon_generation = self.icon_generation.wrapping_add(1);

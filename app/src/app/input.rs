@@ -13,11 +13,12 @@ use dock_platform_windows::{
     DockZPlacement, DropPayload, GlassBackdrop, StackPlacementResult, WM_APP_DISPLAY_STATE,
     WM_APP_FOREGROUND_CHANGED, WM_APP_GLASS_Z_DRIFT, WM_APP_LAUNCH_RESULT, WM_APP_RECYCLE_RESULT,
     WM_APP_STORE_APPS, WM_APP_SYSTEM_ITEMS, WM_APP_WINDOW_EVENT, WM_ICON_READY, WM_PATHS_RESOLVED,
-    WorkArea, animations_enabled, capture_mouse, clear_glass_z_drift_pending, copydata_payload,
-    cursor_position, focus_dock_window, foreground_window, has_window_overlapping_rect,
+    WorkArea, animations_enabled, capture_mouse, clear_display_event_pending,
+    clear_glass_z_drift_pending, clear_window_event_pending, copydata_payload, cursor_position,
+    focus_dock_window, foreground_window, has_window_overlapping_rect,
     is_desktop_or_taskbar_window, is_dock_occluded, is_glass_above_dock,
     is_glass_immediately_below, parse_drop, place_dock_stack, release_mouse,
-    restore_foreground_window, screen_to_client,
+    restore_foreground_window, screen_to_client, take_pending_foreground_hwnd,
 };
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, PAINTSTRUCT};
@@ -254,14 +255,17 @@ impl DockApp {
                 }
             }
             WM_APP_WINDOW_EVENT => {
+                clear_window_event_pending();
                 self.on_window_event();
                 LRESULT(0)
             }
             WM_APP_FOREGROUND_CHANGED => {
-                self.on_foreground_changed(HWND(lparam.0 as *mut c_void));
+                let foreground = take_pending_foreground_hwnd(HWND(lparam.0 as *mut c_void));
+                self.on_foreground_changed(foreground);
                 LRESULT(0)
             }
             WM_APP_DISPLAY_STATE => {
+                clear_display_event_pending();
                 self.on_display_state_event();
                 LRESULT(0)
             }
@@ -948,7 +952,9 @@ impl DockApp {
         if self.summoned && !self.state.keyboard_focused {
             return true;
         }
-        if !self.config.behavior.edge_reveal {
+        if !self.config.behavior.edge_reveal
+            || (self.fullscreen_active && self.config.behavior.yield_to_fullscreen)
+        {
             return false;
         }
         self.dock_hidden

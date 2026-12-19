@@ -456,41 +456,48 @@ impl FrameLayout {
 
         let centers = geometry.slot_centers_slice();
         let bottom = geometry.dock_base.bottom() - metrics.padding;
+        let mut all_unit = true;
         icons.extend((0..count).map(|index| {
             let base = geometry.slot_widths[index];
             let height = if base < geometry.icon {
                 metrics.icon
             } else {
-                base * scales[index].clamp(1.0, MAX_HOVER_SCALE)
+                let scale = scales[index].clamp(1.0, MAX_HOVER_SCALE);
+                if scale > 1.0 + f32::EPSILON {
+                    all_unit = false;
+                }
+                base * scale
             };
             let width = if base < geometry.icon { base } else { height };
             Rect::new(centers[index] - width / 2.0, bottom - height, width, height)
         }));
 
-        // Separators are immovable boundaries. The outside groups can use the
-        // window's slack, while each inside group uses the gaps at its edges.
-        let mut start = 0;
-        let mut left = metrics.shadow * 0.5;
-        for end in 0..=count {
-            if end < count && geometry.slot_widths[end] >= geometry.icon {
-                continue;
-            }
-            let right = icons
-                .get(end)
-                .map_or(geometry.window.width - metrics.shadow * 0.5, |icon| {
-                    icon.left()
-                });
-            reflow_group(
-                &mut icons[start..end],
-                &centers[start..end],
-                geometry.icon,
-                left,
-                right,
-                bottom,
-            );
-            if end < count {
-                left = icons[end].right();
-                start = end + 1;
+        if !all_unit {
+            // Separators are immovable boundaries. The outside groups can use the
+            // window's slack, while each inside group uses the gaps at its edges.
+            let mut start = 0;
+            let mut left = metrics.shadow * 0.5;
+            for end in 0..=count {
+                if end < count && geometry.slot_widths[end] >= geometry.icon {
+                    continue;
+                }
+                let right = icons
+                    .get(end)
+                    .map_or(geometry.window.width - metrics.shadow * 0.5, |icon| {
+                        icon.left()
+                    });
+                reflow_group(
+                    &mut icons[start..end],
+                    &centers[start..end],
+                    geometry.icon,
+                    left,
+                    right,
+                    bottom,
+                );
+                if end < count {
+                    left = icons[end].right();
+                    start = end + 1;
+                }
             }
         }
         Self {

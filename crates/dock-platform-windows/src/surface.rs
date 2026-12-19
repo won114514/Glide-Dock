@@ -24,6 +24,7 @@ pub struct LayeredSurface {
     width: u32,
     height: u32,
     input_mask_valid: bool,
+    cpu_frame_valid: bool,
 }
 
 // The surface is only used from the UI thread.
@@ -45,6 +46,7 @@ impl LayeredSurface {
             width: 0,
             height: 0,
             input_mask_valid: false,
+            cpu_frame_valid: false,
         })
     }
 
@@ -131,12 +133,132 @@ impl LayeredSurface {
         self.bits = bits.cast::<u8>();
         self.width = width;
         self.height = height;
+        self.input_mask_valid = false;
+        self.cpu_frame_valid = false;
         Ok(())
     }
 
     /// Copies a premultiplied RGBA pixmap into the DIB and presents it.
     pub fn present(&mut self, width: u32, height: u32, rgba: &[u8]) -> Result<()> {
         self.present_alpha(width, height, rgba, 255)
+    }
+
+    /// Copies only `dirty` from a premultiplied RGBA pixmap into the DIB and
+    /// presents it via `UpdateLayeredWindowIndirect`, falling back to a full
+    /// present when the surface is not yet initialized at `(width, height)`.
+    pub fn present_dirty(
+        &mut self,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+        dirty: Option<RECT>,
+    ) -> Result<()> {
+        let Some(rect) = dirty else {
+            return self.present_alpha(width, height, rgba, 255);
+        };
+        let expected = (width.max(1) as usize)
+            .saturating_mul(height.max(1) as usize)
+            .saturating_mul(4);
+        if rgba.len() < expected {
+            return Err(PlatformError::Win32(format!(
+                "surface buffer mismatch: need {expected} bytes, got {}",
+                rgba.len()
+            )));
+        }
+        if !self.cpu_frame_valid
+            || self.input_mask_valid
+            || self.bitmap.is_none()
+            || self.width != width.max(1)
+            || self.height != height.max(1)
+            || self.bits.is_null()
+        {
+            return self.present_alpha(width, height, rgba, 255);
+        }
+        let w = self.width as i32;
+        let h = self.height as i32;
+        let clamped = RECT {
+            left: rect.left.clamp(0, w),
+            top: rect.top.clamp(0, h),
+            right: rect.right.clamp(0, w),
+            bottom: rect.bottom.clamp(0, h),
+        };
+        if clamped.left >= clamped.right || clamped.top >= clamped.bottom {
+            return Ok(());
+        }
+        let dirty_area =
+            (clamped.right - clamped.left) as u64 * (clamped.bottom - clamped.top) as u64;
+        if dirty_area * 4 >= (self.width as u64 * self.height as u64) * 3 {
+            return self.present_alpha(width, height, rgba, 255);
+        }
+        let destination = unsafe { std::slice::from_raw_parts_mut(self.bits, expected) };
+        let stride = self.width as usize * 4;
+        let x0 = clamped.left as usize * 4;
+        let x1 = clamped.right as usize * 4;
+        for y in clamped.top as usize..clamped.bottom as usize {
+            let row = y * stride;
+            copy_rgba_to_bgra(
+                &rgba[row + x0..row + x1],
+                &mut destination[row + x0..row + x1],
+            );
+        }
+        let size = SIZE { cx: w, cy: h };
+        let source_point = POINT { x: 0, y: 0 };
+        let blend = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            BlendFlags: 0,
+            SourceConstantAlpha: 255,
+            AlphaFormat: AC_SRC_ALPHA as u8,
+        };
+        let info = UPDATELAYEREDWINDOWINFO {
+            cbSize: std::mem::size_of::<UPDATELAYEREDWINDOWINFO>() as u32,
+            psize: &size,
+            hdcSrc: self.memory_dc,
+            pptSrc: &source_point,
+            pblend: &blend,
+            dwFlags: ULW_ALPHA,
+            prcDirty: &clamped,
+            ..Default::default()
+        };
+        if unsafe { UpdateLayeredWindowIndirect(self.hwnd, &info) }.as_bool() {
+            Ok(())
+        } else {
+            self.present_alpha(width, height, rgba, 255)
+        }
+    }
+
+    /// Updates only the constant alpha (and optional screen position) of the
+    /// currently staged DIB without copying any pixels.
+    pub fn update_alpha_and_position(&mut self, opacity: u8, origin: Option<POINT>) -> Result<()> {
+        if self.bitmap.is_none() || !self.cpu_frame_valid || self.bits.is_null() {
+            return Err(PlatformError::Win32(
+                "surface has no staged CPU frame".to_string(),
+            ));
+        }
+        let size = SIZE {
+            cx: self.width as i32,
+            cy: self.height as i32,
+        };
+        let source_point = POINT { x: 0, y: 0 };
+        let blend = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            BlendFlags: 0,
+            SourceConstantAlpha: opacity,
+            AlphaFormat: AC_SRC_ALPHA as u8,
+        };
+        unsafe {
+            UpdateLayeredWindow(
+                self.hwnd,
+                None,
+                origin.as_ref().map(ptr::from_ref),
+                Some(&size as *const SIZE),
+                Some(self.memory_dc),
+                Some(&source_point as *const POINT),
+                COLORREF(0),
+                Some(&blend),
+                ULW_ALPHA,
+            )
+        }
+        .map_err(|error| PlatformError::win32(&error))
     }
 
     /// Copies a premultiplied RGBA pixmap into the DIB and presents it with
@@ -167,14 +289,7 @@ impl LayeredSurface {
         self.input_mask_valid = false;
         // tiny-skia stores RGBA; a 32bpp Windows DIB expects BGRA.
         let destination = unsafe { std::slice::from_raw_parts_mut(self.bits, expected) };
-        let (source_pixels, _) = rgba.as_chunks::<4>();
-        let (target_pixels, _) = destination.as_chunks_mut::<4>();
-        for (source, target) in source_pixels.iter().zip(target_pixels.iter_mut()) {
-            target[0] = source[2];
-            target[1] = source[1];
-            target[2] = source[0];
-            target[3] = source[3];
-        }
+        copy_rgba_to_bgra(rgba, destination);
 
         let size = SIZE {
             cx: self.width as i32,
@@ -187,7 +302,7 @@ impl LayeredSurface {
             SourceConstantAlpha: opacity,
             AlphaFormat: AC_SRC_ALPHA as u8,
         };
-        unsafe {
+        let result = unsafe {
             UpdateLayeredWindow(
                 self.hwnd,
                 None,
@@ -200,7 +315,9 @@ impl LayeredSurface {
                 ULW_ALPHA,
             )
         }
-        .map_err(|error| PlatformError::win32(&error))
+        .map_err(|error| PlatformError::win32(&error));
+        self.cpu_frame_valid = result.is_ok();
+        result
     }
 
     /// Updates the hit-test DIB beneath a DirectComposition visual. The edit
@@ -254,6 +371,7 @@ impl LayeredSurface {
             .ok()
             .map_err(|error| PlatformError::win32(&error));
         self.input_mask_valid = result.is_ok();
+        self.cpu_frame_valid = false;
         result
     }
 
@@ -275,6 +393,17 @@ impl LayeredSurface {
         self.width = 0;
         self.height = 0;
         self.input_mask_valid = false;
+        self.cpu_frame_valid = false;
+    }
+}
+
+fn copy_rgba_to_bgra(src: &[u8], dst: &mut [u8]) {
+    let (source_pixels, _) = src.as_chunks::<4>();
+    let (target_pixels, _) = dst.as_chunks_mut::<4>();
+    for (source, target) in source_pixels.iter().zip(target_pixels.iter_mut()) {
+        let px = u32::from_ne_bytes(*source);
+        let swapped = (px & 0xFF00_FF00) | ((px & 0x00FF_0000) >> 16) | ((px & 0x0000_00FF) << 16);
+        *target = swapped.to_ne_bytes();
     }
 }
 

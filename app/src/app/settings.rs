@@ -1,8 +1,12 @@
 //! Out-of-process settings window host, IPC dispatch, and settings mutations.
 
+use std::collections::VecDeque;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use dock_core::ConfigExportKind;
@@ -36,10 +40,248 @@ pub(super) struct SettingsHost {
     /// The dock window, passed as the sender of every `WM_COPYDATA`.
     owner: HWND,
     pending_events: Vec<DockToUiEvent>,
+    sender: Option<SettingsEventSender>,
     /// Random token authenticating IPC frames to/from the spawned settings process.
     session_token: String,
     /// Last time an intermediate update-progress view was pushed (throttle anchor).
     last_update_view_push: Option<Instant>,
+}
+
+struct SettingsSendTarget {
+    owner: isize,
+    ui: isize,
+    token: String,
+}
+
+struct SettingsSendState {
+    target: Option<SettingsSendTarget>,
+    queue: VecDeque<DockToUiEvent>,
+    stop: bool,
+}
+
+struct SettingsEventSender {
+    shared: Arc<(Mutex<SettingsSendState>, Condvar)>,
+    failed: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+fn merge_settings_update(target: &mut SettingsUpdate, next: SettingsUpdate) {
+    if next.error.is_some() {
+        target.error = next.error;
+    }
+    if next.tone.is_some() {
+        target.tone = next.tone;
+    }
+    if next.diagnostics_view.is_some() {
+        target.diagnostics_view = next.diagnostics_view;
+    }
+    if next.values.is_some() {
+        target.values = next.values;
+    }
+    if next.startup.is_some() {
+        target.startup = next.startup;
+    }
+    if next.available_fonts.is_some() {
+        target.available_fonts = next.available_fonts;
+    }
+    if next.font_manage.is_some() {
+        target.font_manage = next.font_manage;
+    }
+    if next.system_dark.is_some() {
+        target.system_dark = next.system_dark;
+    }
+    if next.update_view.is_some() {
+        target.update_view = next.update_view;
+    }
+    if next.toggle_hotkey_status.is_some() {
+        target.toggle_hotkey_status = next.toggle_hotkey_status;
+    }
+    target.show |= next.show;
+}
+
+fn enqueue_coalesced(queue: &mut VecDeque<DockToUiEvent>, event: DockToUiEvent) {
+    match event {
+        DockToUiEvent::UpdateSettings(next) => {
+            if let Some(DockToUiEvent::UpdateSettings(existing)) = queue
+                .iter_mut()
+                .rev()
+                .find(|item| matches!(item, DockToUiEvent::UpdateSettings(_)))
+            {
+                merge_settings_update(existing, *next);
+                return;
+            }
+            if queue.len() >= MAX_PENDING_EVENTS {
+                queue.pop_front();
+            }
+            queue.push_back(DockToUiEvent::UpdateSettings(next));
+        }
+        DockToUiEvent::UpdateWindow(next) => {
+            if let Some(DockToUiEvent::UpdateWindow(existing)) = queue
+                .iter_mut()
+                .rev()
+                .find(|item| matches!(item, DockToUiEvent::UpdateWindow(_)))
+            {
+                if next.view.is_some() {
+                    existing.view = next.view;
+                }
+                if next.theme.is_some() {
+                    existing.theme = next.theme;
+                }
+                if next.accent.is_some() {
+                    existing.accent = next.accent;
+                }
+                if next.system_dark.is_some() {
+                    existing.system_dark = next.system_dark;
+                }
+                existing.show |= next.show;
+                return;
+            }
+            if queue.len() >= MAX_PENDING_EVENTS {
+                queue.pop_front();
+            }
+            queue.push_back(DockToUiEvent::UpdateWindow(next));
+        }
+        DockToUiEvent::UpdateNotice(next) => {
+            if let Some(DockToUiEvent::UpdateNotice(existing)) = queue
+                .iter_mut()
+                .rev()
+                .find(|item| matches!(item, DockToUiEvent::UpdateNotice(_)))
+            {
+                if next.kind.is_some() {
+                    existing.kind = next.kind;
+                }
+                if next.theme.is_some() {
+                    existing.theme = next.theme;
+                }
+                if next.system_dark.is_some() {
+                    existing.system_dark = next.system_dark;
+                }
+                if next.feedback.is_some() {
+                    existing.feedback = next.feedback;
+                }
+                existing.show |= next.show;
+                return;
+            }
+            if queue.len() >= MAX_PENDING_EVENTS {
+                queue.pop_front();
+            }
+            queue.push_back(DockToUiEvent::UpdateNotice(next));
+        }
+        other => {
+            if queue.len() >= MAX_PENDING_EVENTS {
+                queue.pop_front();
+            }
+            queue.push_back(other);
+        }
+    }
+}
+
+impl SettingsEventSender {
+    fn spawn(target: SettingsSendTarget, initial: Vec<DockToUiEvent>) -> Option<Self> {
+        let mut queue = VecDeque::with_capacity(initial.len().min(MAX_PENDING_EVENTS));
+        for event in initial {
+            enqueue_coalesced(&mut queue, event);
+        }
+        let shared = Arc::new((
+            Mutex::new(SettingsSendState {
+                target: Some(target),
+                queue,
+                stop: false,
+            }),
+            Condvar::new(),
+        ));
+        let failed = Arc::new(AtomicBool::new(false));
+        let worker_shared = Arc::clone(&shared);
+        let worker_failed = Arc::clone(&failed);
+        let thread = std::thread::Builder::new()
+            .name("glide-dock-settings-ipc".to_string())
+            .spawn(move || {
+                let (lock, cvar) = &*worker_shared;
+                loop {
+                    let (owner, ui, token, event) = {
+                        let mut state = lock
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        while state.queue.is_empty() && !state.stop {
+                            state = cvar
+                                .wait(state)
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        }
+                        if state.stop {
+                            break;
+                        }
+                        let (owner, ui, token) = {
+                            let Some(target) = &state.target else {
+                                state.queue.clear();
+                                continue;
+                            };
+                            (
+                                HWND(target.owner as *mut _),
+                                HWND(target.ui as *mut _),
+                                target.token.clone(),
+                            )
+                        };
+                        let Some(event) = state.queue.pop_front() else {
+                            continue;
+                        };
+                        (owner, ui, token, event)
+                    };
+                    if !is_window(ui) {
+                        worker_failed.store(true, Ordering::Release);
+                        continue;
+                    }
+                    let frame = DockToUiEventFrame { token, event };
+                    if let Ok(payload) = serde_json::to_vec(&frame)
+                        && send_copydata_from(owner, ui, COPYDATA_UI_MAGIC, &payload).is_err()
+                    {
+                        worker_failed.store(true, Ordering::Release);
+                    }
+                }
+            })
+            .ok()?;
+        Some(Self {
+            shared,
+            failed,
+            thread: Some(thread),
+        })
+    }
+
+    fn enqueue(&self, event: DockToUiEvent) -> bool {
+        if self.failed.load(Ordering::Acquire) {
+            return false;
+        }
+        let (lock, cvar) = &*self.shared;
+        let mut state = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.stop {
+            return false;
+        }
+        enqueue_coalesced(&mut state.queue, event);
+        cvar.notify_one();
+        true
+    }
+
+    fn stop(&mut self) {
+        {
+            let (lock, cvar) = &*self.shared;
+            let mut state = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.stop = true;
+            state.queue.clear();
+            cvar.notify_all();
+        }
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for SettingsEventSender {
+    fn drop(&mut self) {
+        self.stop();
+    }
 }
 
 /// Maximum queued events awaiting UI window registration before dropping oldest.
@@ -122,8 +364,20 @@ struct SettingsEffect {
     reset_manual_hidden: bool,
     /// The background style changed and the glass state must be recomputed.
     refresh_glass: bool,
+    /// Backdrop tint, opacity, radius, or theme changed for the live glass window.
+    update_glass: bool,
+    /// Motion parameters or hover/launch enablement changed.
+    motion_changed: bool,
+    /// Theme mode or accent changed.
+    theme_changed: bool,
+    /// Fullscreen yield behavior changed.
+    refresh_fullscreen: bool,
+    /// Layer style changed (activatable window flag must be updated).
+    layer_style_changed: bool,
     /// Layer, fullscreen-yield, or auto-hide settings changed, requiring a Z-order refresh.
     layer_changed: bool,
+    /// Auto-hide or edge-reveal configuration changed.
+    auto_hide_changed: bool,
     /// Icon metrics or the monitor offset moved, so the window needs a new geometry.
     relayout: bool,
     /// A configuration section changed, so the file must be rewritten.
@@ -148,8 +402,10 @@ fn apply_values(
         || config.behavior != values.behavior
         || config.motion != values.motion
         || config.monitor != values.monitor;
+    let mut prev_geom_appearance = config.appearance.clone();
+    prev_geom_appearance.corner_radius = 0.0;
     let previous_layout_metrics = Metrics::new(
-        &config.appearance,
+        &prev_geom_appearance,
         &config.behavior,
         &config.motion,
         dpi_scale,
@@ -157,37 +413,64 @@ fn apply_values(
     let dpi_changed = (previous_metrics.scale - previous_layout_metrics.scale).abs() > f32::EPSILON;
     let previous_offset = config.monitor.offset;
     let previous_style = config.appearance.background_style;
+    let previous_opacity = config.appearance.opacity;
+    let previous_radius = config.appearance.corner_radius;
+    let previous_theme = config.appearance.theme;
+    let previous_accent = config.appearance.accent;
     let previous_layer = config.appearance.layer;
     let previous_auto_hide = config.behavior.auto_hide;
     let previous_auto_hide_mode = config.behavior.auto_hide_mode;
+    let previous_edge_reveal = config.behavior.edge_reveal;
     let previous_yield = config.behavior.yield_to_fullscreen;
     let previous_hotkey = config.behavior.toggle_hotkey.clone();
+    let previous_motion = config.motion.clone();
+    let previous_magnification = config.behavior.magnification;
     config.appearance = values.appearance;
     config.behavior = values.behavior;
     config.motion = values.motion;
     config.monitor = values.monitor;
+    let mut next_geom_appearance = config.appearance.clone();
+    next_geom_appearance.corner_radius = 0.0;
     let next_layout_metrics = Metrics::new(
-        &config.appearance,
+        &next_geom_appearance,
         &config.behavior,
         &config.motion,
         dpi_scale,
     );
     let hotkey_changed = config.behavior.toggle_hotkey != previous_hotkey;
-    let layer_changed = config.appearance.layer != previous_layer
+    let theme_changed =
+        config.appearance.theme != previous_theme || config.appearance.accent != previous_accent;
+    let refresh_glass = config.appearance.background_style != previous_style;
+    let update_glass = refresh_glass
+        || theme_changed
+        || (config.appearance.opacity - previous_opacity).abs() > f32::EPSILON
+        || (config.appearance.corner_radius - previous_radius).abs() > f32::EPSILON;
+    let layer_style_changed = config.appearance.layer != previous_layer;
+    let refresh_fullscreen = config.behavior.yield_to_fullscreen != previous_yield;
+    let layer_changed = layer_style_changed
         || config.behavior.auto_hide != previous_auto_hide
         || config.behavior.auto_hide_mode != previous_auto_hide_mode
-        || config.behavior.yield_to_fullscreen != previous_yield;
+        || refresh_fullscreen;
+    let auto_hide_changed = layer_changed || config.behavior.edge_reveal != previous_edge_reveal;
+    let motion_changed =
+        config.motion != previous_motion || config.behavior.magnification != previous_magnification;
     SettingsEffect {
         changed,
         release_drag: changed && config.behavior.locked,
         reset_manual_hidden: changed
-            && (config.appearance.layer != previous_layer
+            && (layer_style_changed
                 || config.behavior.auto_hide != previous_auto_hide
                 || config.behavior.auto_hide_mode != previous_auto_hide_mode
                 || config.behavior.toggle_hotkey.enabled != previous_hotkey.enabled
                 || !config.behavior.auto_hide),
-        refresh_glass: config.appearance.background_style != previous_style,
+        refresh_glass,
+        update_glass,
+        motion_changed,
+        theme_changed,
+        refresh_fullscreen,
+        layer_style_changed,
         layer_changed,
+        auto_hide_changed,
         relayout: dpi_changed
             || next_layout_metrics != previous_layout_metrics
             || (config.monitor.offset - previous_offset).abs() > f32::EPSILON,
@@ -309,10 +592,17 @@ impl SettingsHost {
             None => false,
         };
         if exited {
-            self.child = None;
-            self.ui_hwnd = None;
-            self.pending_events.clear();
+            self.clear_session();
         }
+    }
+
+    fn clear_session(&mut self) {
+        if let Some(mut sender) = self.sender.take() {
+            sender.stop();
+        }
+        self.child = None;
+        self.ui_hwnd = None;
+        self.pending_events.clear();
     }
 
     fn send_event(&mut self, event: DockToUiEvent) -> bool {
@@ -322,9 +612,14 @@ impl SettingsHost {
         }
         if let Some(hwnd) = self.ui_hwnd {
             if !is_window(hwnd) {
-                self.ui_hwnd = None;
-                self.child = None;
-                self.pending_events.clear();
+                self.clear_session();
+                return false;
+            }
+            if let Some(sender) = &self.sender {
+                if sender.enqueue(event) {
+                    return true;
+                }
+                self.clear_session();
                 return false;
             }
             let frame = DockToUiEventFrame {
@@ -336,9 +631,7 @@ impl SettingsHost {
                     if send_copydata_from(self.owner, hwnd, COPYDATA_UI_MAGIC, &payload).is_ok() {
                         return true;
                     }
-                    self.ui_hwnd = None;
-                    self.child = None;
-                    self.pending_events.clear();
+                    self.clear_session();
                     return false;
                 }
                 Err(_) => {
@@ -402,6 +695,9 @@ impl SettingsHost {
             .stdin(Stdio::piped())
             .spawn()?;
         let stdin = child.stdin.take();
+        if let Some(mut sender) = self.sender.take() {
+            sender.stop();
+        }
         self.child = Some(child);
         self.owner = ctx.owner;
         self.ui_hwnd = None;
@@ -426,16 +722,18 @@ impl SettingsHost {
         if self.child.is_none() || !is_window(ui_hwnd) {
             return;
         }
+        if let Some(mut sender) = self.sender.take() {
+            sender.stop();
+        }
         self.ui_hwnd = Some(ui_hwnd);
         let queued = std::mem::take(&mut self.pending_events);
-        for event in queued {
-            let frame = DockToUiEventFrame {
-                token: self.session_token.clone(),
-                event,
-            };
-            if let Ok(payload) = serde_json::to_vec(&frame) {
-                let _ = send_copydata_from(self.owner, ui_hwnd, COPYDATA_UI_MAGIC, &payload);
-            }
+        let target = SettingsSendTarget {
+            owner: self.owner.0 as isize,
+            ui: ui_hwnd.0 as isize,
+            token: self.session_token.clone(),
+        };
+        if let Some(sender) = SettingsEventSender::spawn(target, queued) {
+            self.sender = Some(sender);
         }
     }
 
@@ -492,11 +790,20 @@ impl SettingsHost {
     }
 
     pub(super) fn shutdown(&mut self) {
+        if let Some(mut sender) = self.sender.take() {
+            sender.stop();
+        }
         if let Some(hwnd) = self.ui_hwnd.take()
             && is_window(hwnd)
-            && let Ok(payload) = serde_json::to_vec(&DockToUiEvent::CloseUi)
+            && !self.session_token.is_empty()
         {
-            let _ = send_copydata_from(self.owner, hwnd, COPYDATA_UI_MAGIC, &payload);
+            let frame = DockToUiEventFrame {
+                token: self.session_token.clone(),
+                event: DockToUiEvent::CloseUi,
+            };
+            if let Ok(payload) = serde_json::to_vec(&frame) {
+                let _ = send_copydata_from(self.owner, hwnd, COPYDATA_UI_MAGIC, &payload);
+            }
         }
         self.pending_events.clear();
         if let Some(mut child) = self.child.take() {
@@ -642,6 +949,7 @@ impl DockApp {
         }
         self.font_catalog = load_font_catalog();
         self.font_service().refresh_catalog(false);
+        self.invalidate_static_diagnostics();
         self.updater.check_if_needed();
         let snapshot = self.updater.snapshot();
         if let Err(error) = self.dispatch_settings_ui(UiLaunchMode::Settings, &snapshot) {
@@ -924,6 +1232,7 @@ impl DockApp {
                 }
             }
             SettingsCommand::RefreshDiagnostics => {
+                self.invalidate_static_diagnostics();
                 let diagnostics_view = self.settings_diagnostics_view();
                 self.settings.update(SettingsUpdate {
                     diagnostics_view: Some(diagnostics_view),
@@ -1041,9 +1350,7 @@ impl DockApp {
                 }
             }
             SettingsCommand::UiClosed => {
-                self.settings.ui_hwnd = None;
-                self.settings.child = None;
-                self.settings.pending_events.clear();
+                self.settings.clear_session();
                 if self.hotkeys_suspended {
                     self.hotkeys_suspended = false;
                     self.sync_hotkeys(false);
@@ -1172,21 +1479,35 @@ impl DockApp {
             self.manual_hidden = false;
         }
         if effect.changed {
-            self.apply_motion_config();
-            self.theme = resolve_theme(self.config.appearance.theme);
-            self.palette = palette_for(&self.config, self.theme);
+            if effect.motion_changed {
+                self.apply_motion_config();
+            }
+            if effect.theme_changed {
+                self.theme = resolve_theme(self.config.appearance.theme);
+                self.palette = palette_for(&self.config, self.theme);
+            }
             if effect.refresh_glass {
                 self.refresh_glass_state();
             }
-            self.update_native_glass();
-            self.refresh_fullscreen_state();
-            self.sync_window_activatable();
-            self.apply_dock_layer_with_force(effect.layer_changed);
+            if effect.update_glass {
+                self.update_native_glass();
+            }
+            if effect.refresh_fullscreen {
+                self.refresh_fullscreen_state();
+            }
+            if effect.layer_style_changed {
+                self.sync_window_activatable();
+            }
+            if effect.layer_changed {
+                self.apply_dock_layer_with_force(true);
+            }
             if effect.sync_hotkeys {
                 self.sync_hotkeys(true);
             }
-            self.sync_auto_hide_state();
-            self.sync_edge_poll_timer();
+            if effect.auto_hide_changed {
+                self.sync_auto_hide_state();
+                self.sync_edge_poll_timer();
+            }
             self.sync_dock_font();
         } else if effect.sync_hotkeys {
             self.sync_hotkeys(true);
@@ -1209,6 +1530,7 @@ impl DockApp {
         };
         let state = startup::query(directory);
         let (error, enabled, mode) = startup_outcome(result, state, mode);
+        self.invalidate_static_diagnostics();
         let diagnostics_view = self.settings_diagnostics_view();
         let message = error.clone().unwrap_or_else(|| {
             if enabled {
@@ -1235,6 +1557,7 @@ impl DockApp {
         // Report the real registration state; the mode preference alone must
         // not make the switch look disabled.
         let enabled = startup::query(directory).is_ok_and(|state| state.enabled);
+        self.invalidate_static_diagnostics();
         let diagnostics_view = self.settings_diagnostics_view();
         let message = error.clone().unwrap_or_else(|| {
             format!(
@@ -1409,6 +1732,13 @@ mod tests {
         );
         assert!(effect.save);
         assert!(!effect.sync_hotkeys);
+
+        let mut rounded = SettingsValues::from_config(&config);
+        rounded.appearance.corner_radius = config.appearance.corner_radius + 4.0;
+        let effect = apply_values(&mut config.clone(), rounded, before, 1.0);
+        assert!(effect.update_glass);
+        assert!(!effect.relayout, "corner radius must not relayout the dock");
+        assert!(effect.save);
 
         // Same values, different DPI: the geometry changes under the dock,
         // without re-saving or re-registering hotkeys.

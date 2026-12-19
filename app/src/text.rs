@@ -92,17 +92,35 @@ fn map_weight(weight: Weight) -> TextWeight {
     }
 }
 
+fn build_gamma_lut(gamma: f32) -> [u8; 256] {
+    let mut lut = [0u8; 256];
+    let mut value = 0usize;
+    while value < 256 {
+        lut[value] = if value == 0 || value == 255 {
+            value as u8
+        } else {
+            ((value as f32 / 255.0).powf(gamma) * 255.0)
+                .round()
+                .clamp(0.0, 255.0) as u8
+        };
+        value += 1;
+    }
+    lut
+}
+
 /// Applies DirectWrite perceptual gamma adjustment so dark text on light surfaces
 /// keeps crisp Windows 11 stem thickness when composited into sRGB pixmaps.
 fn adjust_coverage(cov: u8, color: ThemeColor) -> u8 {
-    if cov == 0 || cov == 255 {
-        return cov;
-    }
+    static DARK_LUT: std::sync::LazyLock<[u8; 256]> =
+        std::sync::LazyLock::new(|| build_gamma_lut(0.72));
+    static LIGHT_LUT: std::sync::LazyLock<[u8; 256]> =
+        std::sync::LazyLock::new(|| build_gamma_lut(0.88));
     let luma = (u16::from(color.r) * 77 + u16::from(color.g) * 150 + u16::from(color.b) * 29) >> 8;
-    let gamma = if luma < 128 { 0.72_f32 } else { 0.88_f32 };
-    ((f32::from(cov) / 255.0).powf(gamma) * 255.0)
-        .round()
-        .clamp(0.0, 255.0) as u8
+    if luma < 128 {
+        DARK_LUT[usize::from(cov)]
+    } else {
+        LIGHT_LUT[usize::from(cov)]
+    }
 }
 
 impl TextBackend for NativeText {

@@ -383,29 +383,25 @@ impl DockApp {
     }
 
     fn rerender_menu(&mut self) {
-        let Some(menu) = self.menu.as_ref() else {
+        let Some(menu) = self.menu.as_mut() else {
             return;
         };
         if menu.closing {
             return;
         }
-        let entries = menu.entries.clone();
-        let layout = menu.layout.clone();
         let hovered = menu.hovered;
         let pressed = self.menu_pressed.filter(|entry| Some(*entry) == hovered);
         let Some(frame) = self.renderer.render_menu(&MenuScene {
-            entries: &entries,
-            layout: &layout,
+            entries: &menu.entries,
+            layout: &menu.layout,
             hovered,
             pressed,
             palette: self.palette,
         }) else {
             return;
         };
-        if let Some(menu) = self.menu.as_mut() {
-            menu.pixmap = Arc::new(frame.pixmap);
-            menu.dirty = true;
-        }
+        menu.pixmap = Arc::new(frame.pixmap);
+        menu.dirty = true;
         self.animate_menu();
     }
 
@@ -646,14 +642,30 @@ impl DockApp {
         let alpha = (opacity * 255.0).round() as u8;
         let slide_dir = if menu.flipped { -1 } else { 1 };
         let offset = ((1.0 - opacity) * 8.0 * self.monitor.dpi_scale).round() as i32 * slide_dir;
-        if offset != menu.last_offset {
+        let moved = offset != menu.last_offset;
+        let origin = POINT {
+            x: menu.screen_origin.x,
+            y: menu.screen_origin.y + offset,
+        };
+        if !menu.dirty && (menu.last_alpha != alpha || moved) {
+            let updated = menu
+                .pool
+                .surface
+                .update_alpha_and_position(alpha, moved.then_some(origin));
+            if updated.is_ok() {
+                menu.last_alpha = alpha;
+                menu.last_offset = offset;
+                return;
+            }
+        }
+        if moved {
             menu.last_offset = offset;
             unsafe {
                 let _ = SetWindowPos(
                     menu.pool.hwnd,
                     None,
-                    menu.screen_origin.x,
-                    menu.screen_origin.y + offset,
+                    origin.x,
+                    origin.y,
                     0,
                     0,
                     SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSIZE,

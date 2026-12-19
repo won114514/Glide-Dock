@@ -9,10 +9,10 @@ use dock_core::models::{DockItem, ItemKind, LaunchType};
 use dock_core::theme::ResolvedTheme;
 use dock_platform_windows::{
     DockZPlacement, GlassBackdrop, GlassSpec, MonitorMetrics, StackPlacementResult,
-    cursor_position, foreground_window, hide_dock_and_glass, inspect_dock_stack, is_remote_path,
-    memory_load_percent, metrics_for_window, move_dock_and_glass, paths_match, place_dock,
+    VisibleWindowIndex, cursor_position, foreground_window, hide_dock_and_glass,
+    inspect_dock_stack, memory_load_percent, metrics_for_window, move_dock_and_glass, place_dock,
     release_mouse, restore_foreground_window, set_bounds, set_window_input_region,
-    trim_working_set, visible_window_paths,
+    trim_working_set,
 };
 use dock_render::{DockFrame, DockScene, DragVisual};
 use windows::Win32::Foundation::{HANDLE, RECT};
@@ -958,7 +958,10 @@ impl DockApp {
     /// without resetting an already-armed idle trim countdown.
     pub(super) fn animate_background(&mut self) {
         self.dock_dirty = true;
-        if self.window_visible {
+        if self.window_visible
+            && !self.dock_hidden
+            && !(self.fullscreen_active && self.config.behavior.yield_to_fullscreen)
+        {
             self.frames.start();
         }
     }
@@ -1167,7 +1170,7 @@ impl DockApp {
             TIMER_SAVE => {
                 self.kill_timer(TIMER_SAVE);
                 self.save_timer = false;
-                self.save_now();
+                self.save_async();
             }
             TIMER_ERROR => {
                 self.kill_timer(TIMER_ERROR);
@@ -1415,26 +1418,9 @@ impl DockApp {
     }
 
     fn dispatch_icon_requests(&mut self, requests: Vec<(u32, Vec<String>)>, force: bool) -> bool {
-        let mut loaded = false;
+        // Disk cache reads always run on the background icon worker so the UI
+        // thread never blocks on file I/O or candidate path stat calls.
         for (item_id, paths) in requests {
-            // cache.load stats every candidate path; a disconnected network
-            // path can stall the message loop for seconds. Remote items go
-            // straight to the worker, which re-checks the cache off-thread.
-            let remote = paths.iter().any(|path| is_remote_path(path));
-            if !force
-                && !remote
-                && let Some(cache) = &self.icon_cache
-                && let Some(image) = cache.load(&paths, self.requested_icon_size)
-                && let Some(pixmap) = icon_to_pixmap(image)
-            {
-                let source_key = paths
-                    .iter()
-                    .find(|p| !p.trim().is_empty())
-                    .map(|p| p.as_str());
-                self.icons.insert_shared(item_id, source_key, pixmap);
-                loaded = true;
-                continue;
-            }
             if force {
                 self.icon_service().request_fresh(
                     item_id,
@@ -1451,11 +1437,11 @@ impl DockApp {
                 );
             }
         }
-        loaded
+        false
     }
 
     pub(super) fn refresh_running(&mut self) {
-        let mut paths = None;
+        let mut index = None;
         let mut running = BTreeSet::new();
         for item in &self.config.items {
             if item.kind != ItemKind::Application {
@@ -1463,10 +1449,9 @@ impl DockApp {
             }
             let target = item.target_path.trim();
             if !target.is_empty()
-                && paths
-                    .get_or_insert_with(visible_window_paths)
-                    .iter()
-                    .any(|path| paths_match(target, path))
+                && index
+                    .get_or_insert_with(VisibleWindowIndex::snapshot)
+                    .matches(target)
             {
                 running.insert(item.id);
             }

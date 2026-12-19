@@ -138,7 +138,9 @@ impl Default for ItemMotion {
 #[derive(Debug, Clone)]
 pub struct MotionEngine {
     tuning: MotionTuning,
-    items: HashMap<u32, ItemMotion>,
+    item_ids: Vec<u32>,
+    item_states: Vec<ItemMotion>,
+    item_index: HashMap<u32, usize>,
     cursor: Option<Point>,
     hovered: Option<usize>,
     glow_started: f32,
@@ -156,7 +158,9 @@ impl MotionEngine {
     pub fn new(tuning: MotionTuning) -> Self {
         Self {
             tuning,
-            items: HashMap::new(),
+            item_ids: Vec::new(),
+            item_states: Vec::new(),
+            item_index: HashMap::new(),
             cursor: None,
             hovered: None,
             glow_started: 0.0,
@@ -190,7 +194,9 @@ impl MotionEngine {
 
     /// Forgets every item, used when the configuration is reloaded.
     pub fn reset_items(&mut self) {
-        self.items.clear();
+        self.item_ids.clear();
+        self.item_states.clear();
+        self.item_index.clear();
         self.clear_interactions();
     }
 
@@ -223,12 +229,35 @@ impl MotionEngine {
         }
     }
 
+    fn ensure_state_mut(&mut self, id: u32) -> &mut ItemMotion {
+        let index = if let Some(&existing) = self.item_index.get(&id) {
+            existing
+        } else {
+            let next = self.item_states.len();
+            self.item_ids.push(id);
+            self.item_states.push(ItemMotion::default());
+            self.item_index.insert(id, next);
+            next
+        };
+        &mut self.item_states[index]
+    }
+
+    fn state_mut(&mut self, id: u32) -> Option<&mut ItemMotion> {
+        let index = *self.item_index.get(&id)?;
+        self.item_states.get_mut(index)
+    }
+
+    fn state_ref(&self, id: u32) -> Option<&ItemMotion> {
+        let index = *self.item_index.get(&id)?;
+        self.item_states.get(index)
+    }
+
     /// Pointer went down on `id`.
     pub fn pointer_down(&mut self, now: f32, id: u32) {
         if !self.tuning.enabled {
             return;
         }
-        let item = self.items.entry(id).or_default();
+        let item = self.ensure_state_mut(id);
         let current = item.press.sample_scale(now);
         item.press.pointer_down(now, current);
     }
@@ -253,20 +282,20 @@ impl MotionEngine {
             (HoverPreset::Glow, _) => Some(PressAccent::GlowWave),
             _ => None,
         };
-        if let Some(item) = self.items.get_mut(&id) {
+        if let Some(item) = self.state_mut(id) {
             item.press.pointer_up(now, accent);
         }
     }
 
     /// Cancels a press (drag, capture loss, window deactivation).
     pub fn cancel_press(&mut self, now: f32, id: u32) {
-        if let Some(item) = self.items.get_mut(&id) {
+        if let Some(item) = self.state_mut(id) {
             item.press.cancel(now);
         }
     }
     /// Cancels every pressed item (capture lost).
     pub fn cancel_all_presses(&mut self, now: f32) {
-        for item in self.items.values_mut() {
+        for item in &mut self.item_states {
             item.press.cancel(now);
         }
     }
@@ -277,15 +306,17 @@ impl MotionEngine {
     /// phase that follows the animation. Animation success never implies a
     /// running application.
     pub fn begin_launch(&mut self, now: f32, id: u32, confirmed: bool) {
-        let item = self.items.entry(id).or_default();
+        let launch_enabled = self.tuning.launch_enabled;
+        let launch_preset = self.tuning.launch_preset;
+        let item = self.ensure_state_mut(id);
         let press_scale = item.press.sample_scale(now);
-        if self.tuning.launch_enabled {
+        if launch_enabled {
             item.press.hand_over_to_launch();
         }
         item.launch.begin(
             now,
-            self.tuning.launch_preset,
-            self.tuning.launch_enabled,
+            launch_preset,
+            launch_enabled,
             press_scale,
             0.0,
             confirmed,
@@ -318,12 +349,10 @@ impl MotionEngine {
     ) -> Option<f32> {
         self.sync_items(items);
         let Some((from, insertion, removing)) = drag else {
-            for item in items {
-                if let Some(state) = self.items.get_mut(&item.id) {
-                    state.drag_offset_x.set_target(0.0);
-                    if !self.tuning.enabled {
-                        state.drag_offset_x.settle();
-                    }
+            for state in &mut self.item_states {
+                state.drag_offset_x.set_target(0.0);
+                if !self.tuning.enabled {
+                    state.drag_offset_x.settle();
                 }
             }
             return None;
@@ -331,10 +360,7 @@ impl MotionEngine {
         let (targets, insertion_x) =
             drag_preview_slot_centers(items, geometry, metrics, from, insertion, removing);
         let rest_centers = geometry.slot_centers_slice();
-        for (index, item) in items.iter().enumerate() {
-            let Some(state) = self.items.get_mut(&item.id) else {
-                continue;
-            };
+        for (index, state) in self.item_states.iter_mut().enumerate().take(items.len()) {
             let target_dx = if index == from {
                 0.0
             } else {
@@ -389,8 +415,7 @@ impl MotionEngine {
         let mut world_x_by_id = HashMap::with_capacity(new_items.len());
         for (id, old_center) in old_positions {
             let dx = self
-                .items
-                .get(&id)
+                .state_ref(id)
                 .map_or(0.0, |state| state.drag_offset_x.value);
             world_x_by_id.insert(id, old_center + dx);
         }
@@ -399,7 +424,7 @@ impl MotionEngine {
         }
 
         for (new_index, item) in new_items.iter().enumerate() {
-            let Some(state) = self.items.get_mut(&item.id) else {
+            let Some(state) = self.item_states.get_mut(new_index) else {
                 continue;
             };
             let Some(&new_center) = new_centers.get(new_index) else {
@@ -422,21 +447,21 @@ impl MotionEngine {
 
     /// Launch failed: clear waiting, ease back and keep status truthful.
     pub fn launch_failed(&mut self, now: f32, id: u32, metrics: &Metrics) {
-        if let Some(item) = self.items.get_mut(&id) {
+        if let Some(item) = self.state_mut(id) {
             item.launch.fail(now, metrics);
         }
     }
 
     /// Window tracker confirmed a visible window for `id`.
     pub fn window_detected(&mut self, id: u32) {
-        if let Some(item) = self.items.get_mut(&id) {
+        if let Some(item) = self.state_mut(id) {
             item.launch.window_detected();
         }
     }
 
     /// All known windows for `id` disappeared.
     pub fn window_closed(&mut self, id: u32) {
-        if let Some(item) = self.items.get_mut(&id) {
+        if let Some(item) = self.state_mut(id) {
             item.launch.window_closed();
         }
     }
@@ -537,11 +562,9 @@ impl MotionEngine {
         let classic_active = classic && self.magnification.is_active();
         let mut active = classic_active;
         let mut changed = self.magnification.last_changed();
+        let mut any_launching = false;
         let mut next_deadline_s: Option<f32> = None;
-        for item in items {
-            let Some(state) = self.items.get_mut(&item.id) else {
-                continue;
-            };
+        for (item, state) in items.iter().zip(&mut self.item_states) {
             if item.kind == ItemKind::Separator {
                 if state.hover_scale.value != 1.0
                     || state.hover_lift.value != 0.0
@@ -616,6 +639,7 @@ impl MotionEngine {
             } else if state.launch.is_active() {
                 active = true;
                 changed = true;
+                any_launching = true;
             }
             if state.press.is_active(now) {
                 active = true;
@@ -646,33 +670,32 @@ impl MotionEngine {
             changed = true;
         }
 
-        self.nudges_scratch.clear();
-        self.nudges_scratch.resize(count, 0.0);
         let mut any_nudge = false;
-        for (index, item) in items.iter().enumerate() {
-            let Some(state) = self.items.get(&item.id) else {
-                continue;
-            };
-            let factor = state.launch.nudge_factor(now);
-            if factor <= 0.0 {
-                continue;
-            }
-            any_nudge = true;
-            let preset = state.launch.preset();
-            for slot in 1..=2 {
-                let distance = nudge_distance(preset, slot) * factor * metrics.icon;
-                if index + slot < count {
-                    self.nudges_scratch[index + slot] += distance;
+        if any_launching {
+            self.nudges_scratch.clear();
+            self.nudges_scratch.resize(count, 0.0);
+            for (index, state) in self.item_states.iter().enumerate().take(count) {
+                let factor = state.launch.nudge_factor(now);
+                if factor <= 0.0 {
+                    continue;
                 }
-                if let Some(target) = index.checked_sub(slot) {
-                    self.nudges_scratch[target] -= distance;
+                any_nudge = true;
+                let preset = state.launch.preset();
+                for slot in 1..=2 {
+                    let distance = nudge_distance(preset, slot) * factor * metrics.icon;
+                    if index + slot < count {
+                        self.nudges_scratch[index + slot] += distance;
+                    }
+                    if let Some(target) = index.checked_sub(slot) {
+                        self.nudges_scratch[target] -= distance;
+                    }
                 }
             }
-        }
-        if any_nudge {
-            let nudge_limit = 0.05 * metrics.icon;
-            for nudge in &mut self.nudges_scratch {
-                *nudge = nudge.clamp(-nudge_limit, nudge_limit);
+            if any_nudge {
+                let nudge_limit = 0.05 * metrics.icon;
+                for nudge in &mut self.nudges_scratch {
+                    *nudge = nudge.clamp(-nudge_limit, nudge_limit);
+                }
             }
         }
 
@@ -700,10 +723,7 @@ impl MotionEngine {
             None
         };
         let max_offset_px = MAX_OFFSET_DIP * metrics.scale;
-        for (index, item) in items.iter().enumerate() {
-            let Some(state) = self.items.get(&item.id) else {
-                continue;
-            };
+        for (index, (item, state)) in items.iter().zip(&self.item_states).enumerate() {
             let layout_scale = if item.kind == ItemKind::Separator {
                 1.0
             } else if let Some(scales) = classic_scales {
@@ -741,7 +761,7 @@ impl MotionEngine {
                 tilt_x: state.tilt_x.value,
                 tilt_y: state.tilt_y.value,
                 hover_glow: (state.glow.value * breathing).clamp(0.0, 1.0),
-                neighbour_nudge: if item.kind == ItemKind::Separator {
+                neighbour_nudge: if !any_nudge || item.kind == ItemKind::Separator {
                     0.0
                 } else {
                     self.nudges_scratch[index]
@@ -758,7 +778,7 @@ impl MotionEngine {
 
     /// Snaps every channel to rest. Used when animation is disabled.
     fn settle_all(&mut self) {
-        for item in self.items.values_mut() {
+        for item in &mut self.item_states {
             item.hover_scale.set_target(1.0);
             item.hover_scale.settle();
             item.hover_lift.set_target(0.0);
@@ -789,20 +809,15 @@ impl MotionEngine {
         let mut changed = self.magnification.last_changed() || self.had_active_channel;
         self.had_active_channel = false;
         let mut next_deadline_s: Option<f32> = None;
-        for item in items {
-            if let Some(state) = self.items.get_mut(&item.id) {
-                changed |= state.launch.advance(now, running.contains(&item.id));
-                let prev_phase = state.launch.phase();
-                state.launch.skip_animation(now);
-                if state.launch.phase() != prev_phase {
-                    changed = true;
-                }
+        for (item, state) in items.iter().zip(&mut self.item_states) {
+            changed |= state.launch.advance(now, running.contains(&item.id));
+            let prev_phase = state.launch.phase();
+            state.launch.skip_animation(now);
+            if state.launch.phase() != prev_phase {
+                changed = true;
             }
         }
-        for (index, item) in items.iter().enumerate() {
-            let Some(state) = self.items.get(&item.id) else {
-                continue;
-            };
+        for (index, state) in self.item_states.iter().enumerate().take(items.len()) {
             if state.launch.phase() == LaunchPhase::Waiting {
                 // Report the remaining wait timeout as a one-shot deadline so
                 // reduced-motion mode renders at 0 FPS instead of running a 12 s loop.
@@ -831,16 +846,35 @@ impl MotionEngine {
     }
 
     fn sync_items(&mut self, items: &[DockItem]) {
-        if self.items.len() == items.len()
-            && items.iter().all(|item| self.items.contains_key(&item.id))
+        if self.item_ids.len() == items.len()
+            && self
+                .item_ids
+                .iter()
+                .zip(items)
+                .all(|(&id, item)| id == item.id)
         {
             return;
         }
-        let ids: BTreeSet<u32> = items.iter().map(|item| item.id).collect();
-        self.items.retain(|id, _| ids.contains(id));
+        let mut old_states: Vec<Option<ItemMotion>> =
+            self.item_states.drain(..).map(Some).collect();
+        let mut new_ids = Vec::with_capacity(items.len());
+        let mut new_states = Vec::with_capacity(items.len());
+        let mut new_index = HashMap::with_capacity(items.len());
         for item in items {
-            self.items.entry(item.id).or_default();
+            let state = self
+                .item_index
+                .get(&item.id)
+                .and_then(|&idx| old_states.get_mut(idx))
+                .and_then(Option::take)
+                .unwrap_or_default();
+            let next = new_states.len();
+            new_ids.push(item.id);
+            new_states.push(state);
+            new_index.insert(item.id, next);
         }
+        self.item_ids = new_ids;
+        self.item_states = new_states;
+        self.item_index = new_index;
     }
 
     fn update_hover_targets(
@@ -852,14 +886,12 @@ impl MotionEngine {
     ) {
         if !self.tuning.hover_enabled {
             self.wave.reset();
-            for item in items {
-                if let Some(state) = self.items.get_mut(&item.id) {
-                    state.hover_scale.set_target(1.0);
-                    state.hover_lift.set_target(0.0);
-                    state.tilt_x.set_target(0.0);
-                    state.tilt_y.set_target(0.0);
-                    state.glow.set_target(0.0);
-                }
+            for state in self.item_states.iter_mut().take(items.len()) {
+                state.hover_scale.set_target(1.0);
+                state.hover_lift.set_target(0.0);
+                state.tilt_x.set_target(0.0);
+                state.tilt_y.set_target(0.0);
+                state.glow.set_target(0.0);
             }
             return;
         }
@@ -881,10 +913,7 @@ impl MotionEngine {
         let fluid_scale = fluid_hover_scale(self.tuning.max_scale);
         let lift = bounce_lift(metrics, self.tuning.max_scale);
 
-        for (index, item) in items.iter().enumerate() {
-            let Some(state) = self.items.get_mut(&item.id) else {
-                continue;
-            };
+        for (index, (item, state)) in items.iter().zip(&mut self.item_states).enumerate() {
             // Every preset writes all five channels so switching presets cannot
             // leave a stale Bounce lift or Perspective tilt behind.
             state.hover_lift.set_target(0.0);

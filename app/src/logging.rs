@@ -110,30 +110,34 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
 }
 
 /// Initializes per-session tracing logging (pruning old logs to keep at most 5 sessions).
-pub(crate) fn init_session_logging() {
+/// Pass `write_file = false` for lightweight helper modes such as `--guard`.
+pub(crate) fn init_session_logging(write_file: bool) {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     let console = tracing_subscriber::fmt::layer()
         .with_writer(std::io::stderr)
         .with_target(false)
         .with_ansi(false);
 
-    let log_dir = dock_storage::log_dir();
-    let writer = fs::create_dir_all(&log_dir).ok().and_then(|()| {
-        prune_session_logs(&log_dir, MAX_RETAINED_LOG_SESSIONS.saturating_sub(1));
-        let stamp = format_utc_stamp(SystemTime::now());
-        let pid = std::process::id();
-        let path = log_dir.join(format!("glide-dock-{stamp}-{pid}.log"));
-        File::create(path)
-            .ok()
-            .map(|file| SharedBoundedLogWriter::new(file, MAX_LOG_SESSION_BYTES))
-    });
-
-    let file_layer = writer.map(|w| {
-        tracing_subscriber::fmt::layer()
-            .with_writer(w)
-            .with_target(false)
-            .with_ansi(false)
-    });
+    let file_layer = write_file
+        .then(|| {
+            let log_dir = dock_storage::log_dir();
+            fs::create_dir_all(&log_dir).ok().and_then(|()| {
+                prune_session_logs(&log_dir, MAX_RETAINED_LOG_SESSIONS.saturating_sub(1));
+                let stamp = format_utc_stamp(SystemTime::now());
+                let pid = std::process::id();
+                let path = log_dir.join(format!("glide-dock-{stamp}-{pid}.log"));
+                File::create(path)
+                    .ok()
+                    .map(|file| SharedBoundedLogWriter::new(file, MAX_LOG_SESSION_BYTES))
+            })
+        })
+        .flatten()
+        .map(|w| {
+            tracing_subscriber::fmt::layer()
+                .with_writer(w)
+                .with_target(false)
+                .with_ansi(false)
+        });
 
     let _ = tracing_subscriber::registry()
         .with(filter)

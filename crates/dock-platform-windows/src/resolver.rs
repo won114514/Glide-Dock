@@ -25,6 +25,8 @@ pub struct ResolveRequest {
     pub at: Option<usize>,
     /// Existing item ids paired with a `.lnk` path to re-resolve in place.
     pub replacements: Vec<(u32, String)>,
+    /// Optional generation-tagged file-existence checks run off the UI thread.
+    pub existence_checks: Option<(u64, Vec<(u32, String)>)>,
 }
 
 /// Resolved batch produced by the worker.
@@ -38,6 +40,8 @@ pub struct ResolveResult {
     /// Upgraded entries keyed by their existing item id, so the caller keeps
     /// both the id and the slot position.
     pub replacements: Vec<(u32, ResolvedEntry)>,
+    /// Generation-tagged `(item_id, exists)` outcomes for background path checks.
+    pub existence_results: Option<(u64, Vec<(u32, bool)>)>,
 }
 
 /// Handle to the background resolver thread.
@@ -58,7 +62,10 @@ impl ResolveService {
             .spawn(move || {
                 let mut com: Option<ComGuard> = None;
                 while let Ok(request) = request_receiver.recv() {
-                    let _ = com.get_or_insert_with(ComGuard::sta);
+                    let needs_com = !request.paths.is_empty() || !request.replacements.is_empty();
+                    if needs_com {
+                        let _ = com.get_or_insert_with(ComGuard::sta);
+                    }
                     let entries = request
                         .paths
                         .iter()
@@ -77,13 +84,22 @@ impl ResolveService {
                             upgraded.then_some((*id, entry))
                         })
                         .collect::<Vec<_>>();
-                    if entries.is_empty() && replacements.is_empty() {
+                    let existence_results = request.existence_checks.map(|(generation, checks)| {
+                        let results = checks
+                            .into_iter()
+                            .map(|(id, path)| (id, std::path::Path::new(&path).exists()))
+                            .collect();
+                        (generation, results)
+                    });
+                    if entries.is_empty() && replacements.is_empty() && existence_results.is_none()
+                    {
                         continue;
                     }
                     let _ = result_sender.send(ResolveResult {
                         at: request.at,
                         entries,
                         replacements,
+                        existence_results,
                     });
                     unsafe {
                         let _ = PostMessageW(
@@ -110,6 +126,7 @@ impl ResolveService {
             paths,
             at,
             replacements: Vec::new(),
+            existence_checks: None,
         });
     }
 
@@ -122,6 +139,17 @@ impl ResolveService {
             paths: Vec::new(),
             at: None,
             replacements: jobs,
+            existence_checks: None,
+        });
+    }
+
+    /// Queues background `Path::exists` checks tagged with `generation`.
+    pub fn request_existence_check(&self, generation: u64, items: Vec<(u32, String)>) {
+        let _ = self.sender.send(ResolveRequest {
+            paths: Vec::new(),
+            at: None,
+            replacements: Vec::new(),
+            existence_checks: Some((generation, items)),
         });
     }
 

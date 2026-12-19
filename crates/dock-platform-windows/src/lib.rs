@@ -76,12 +76,13 @@ pub use surface::LayeredSurface;
 pub use system::desktop_starting;
 pub use system::{
     DesktopReadinessReport, GUARD_STOP_EVENT, RunningWindowAction, SETUP_OPERATION_MUTEX,
-    SingleInstance, SingleInstanceOutcome, animations_enabled, focus_or_toggle_running_app,
-    has_visible_window, has_window_overlapping_rect, is_admin_approval_mode_enabled,
-    is_builtin_admin_without_approval, is_builtin_administrator, is_dock_occluded, is_elevated,
-    is_foreground_fullscreen_on, is_low_integrity, memory_load_percent, paths_match,
-    prefers_light_theme, secure_random_hex, show_message, trim_working_set, visible_window_paths,
-    wait_for_desktop, wait_for_desktop_report, windows_build,
+    SingleInstance, SingleInstanceOutcome, VisibleWindowIndex, animations_enabled,
+    focus_or_toggle_running_app, has_visible_window, has_window_overlapping_rect,
+    is_admin_approval_mode_enabled, is_builtin_admin_without_approval, is_builtin_administrator,
+    is_dock_occluded, is_elevated, is_foreground_fullscreen_on, is_low_integrity,
+    memory_load_percent, paths_match, prefers_light_theme, secure_random_hex, show_message,
+    trim_working_set, visible_window_paths, wait_for_desktop, wait_for_desktop_report,
+    windows_build,
 };
 pub use system_items::{
     SystemItem, SystemItemService, WM_APP_SYSTEM_ITEMS, known_system_items, pick_system_item,
@@ -91,7 +92,8 @@ pub use text::{
 };
 pub use tracker::{
     WM_APP_DISPLAY_STATE, WM_APP_FOREGROUND_CHANGED, WM_APP_LAUNCH_RESULT, WM_APP_WINDOW_EVENT,
-    WindowTracker,
+    WindowTracker, clear_display_event_pending, clear_window_event_pending,
+    take_pending_foreground_hwnd,
 };
 pub use tray::{TrayEvent, TrayIcon, WM_APP_TRAY};
 pub use window::{

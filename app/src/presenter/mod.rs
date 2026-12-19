@@ -7,7 +7,7 @@ mod mask;
 
 use dock_platform_windows::{LayeredSurface, PlatformError};
 use dock_render::{DockFrame, Renderer};
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{HWND, RECT};
 
 use gpu::GpuSurface;
 #[cfg(debug_assertions)]
@@ -29,6 +29,7 @@ pub(crate) struct DockPresenter {
     gpu_blocked: bool,
     gpu_fallback_occurred: bool,
     input: InputMask,
+    last_cpu_bounds: Option<dock_core::Rect>,
 }
 
 impl DockPresenter {
@@ -45,6 +46,7 @@ impl DockPresenter {
             gpu_blocked: forced_cpu,
             gpu_fallback_occurred: false,
             input: InputMask::default(),
+            last_cpu_bounds: None,
         })
     }
 
@@ -109,19 +111,33 @@ impl DockPresenter {
             tracing::error!("could not allocate CPU Dock frame");
             return Submission::Failed;
         };
+        let current_bounds = frame.painted_bounds();
+        let dirty = if self.gpu.is_some() {
+            None
+        } else {
+            dirty_rect_union(
+                self.last_cpu_bounds,
+                current_bounds,
+                pixmap.width(),
+                pixmap.height(),
+            )
+        };
         match self
             .surface
-            .present(pixmap.width(), pixmap.height(), pixmap.data())
+            .present_dirty(pixmap.width(), pixmap.height(), pixmap.data(), dirty)
         {
             Ok(()) => {
+                self.last_cpu_bounds = current_bounds;
                 // Keep the visual attached until its CPU replacement is ready.
                 if self.gpu.is_some() {
                     self.detach();
+                    self.last_cpu_bounds = current_bounds;
                     tracing::info!("GPU acceleration disabled; using tiny-skia");
                 }
                 Submission::Presented
             }
             Err(error) => {
+                self.last_cpu_bounds = None;
                 tracing::error!(%error, "CPU frame submission failed");
                 Submission::Failed
             }
@@ -146,6 +162,7 @@ impl DockPresenter {
     pub(crate) fn detach(&mut self) {
         self.gpu = None;
         self.input = InputMask::default();
+        self.last_cpu_bounds = None;
     }
 
     pub(crate) fn force_cpu_fallback(&mut self, reason: &str) {
@@ -174,6 +191,7 @@ impl DockPresenter {
         if hidden {
             self.surface.release_bitmap();
             self.input = InputMask::default();
+            self.last_cpu_bounds = None;
             if let Some(gpu) = &mut self.gpu {
                 gpu.discard_textures();
                 gpu.trim();
@@ -204,6 +222,29 @@ fn test_fault() -> Option<TestFault> {
         Some("busy_all") => Some(TestFault::BusyAlways),
         _ => None,
     }
+}
+
+fn dirty_rect_union(
+    previous: Option<dock_core::Rect>,
+    current: Option<dock_core::Rect>,
+    width: u32,
+    height: u32,
+) -> Option<RECT> {
+    let union = match (previous, current) {
+        (Some(a), Some(b)) => dock_core::Rect::from_ltrb(
+            a.left().min(b.left()),
+            a.top().min(b.top()),
+            a.right().max(b.right()),
+            a.bottom().max(b.bottom()),
+        ),
+        _ => return None,
+    };
+    Some(RECT {
+        left: (union.left() - 2.0).floor().clamp(0.0, width as f32) as i32,
+        top: (union.top() - 2.0).floor().clamp(0.0, height as f32) as i32,
+        right: (union.right() + 2.0).ceil().clamp(0.0, width as f32) as i32,
+        bottom: (union.bottom() + 2.0).ceil().clamp(0.0, height as f32) as i32,
+    })
 }
 
 fn present_with_busy_retries(

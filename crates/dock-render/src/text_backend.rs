@@ -44,6 +44,18 @@ pub trait TextBackend: Send + Sync {
         ellipsize_text(self, text, max_width, size, weight)
     }
 
+    /// Truncates `text` with `...` when wider than `max_width`, returning the
+    /// final measured width to avoid a redundant measurement pass.
+    fn ellipsize_with_width(
+        &self,
+        text: &str,
+        max_width: f32,
+        size: f32,
+        weight: Weight,
+    ) -> (String, f32) {
+        ellipsize_text_with_width(self, text, max_width, size, weight)
+    }
+
     /// Draws a single centered line around `(center_x, center_y)`.
     #[allow(clippy::too_many_arguments)]
     fn draw_line_centered(
@@ -81,28 +93,43 @@ pub fn ellipsize_text<T: TextBackend + ?Sized>(
     size: f32,
     weight: Weight,
 ) -> String {
-    if !backend.is_available()
-        || text.is_empty()
-        || backend.measure(text, size, weight) <= max_width
-    {
-        return text.to_string();
+    ellipsize_text_with_width(backend, text, max_width, size, weight).0
+}
+
+/// Default text truncation helper returning both the fitted text and its width.
+pub fn ellipsize_text_with_width<T: TextBackend + ?Sized>(
+    backend: &T,
+    text: &str,
+    max_width: f32,
+    size: f32,
+    weight: Weight,
+) -> (String, f32) {
+    if !backend.is_available() || text.is_empty() {
+        return (text.to_string(), 0.0);
+    }
+    let full_width = backend.measure(text, size, weight);
+    if full_width <= max_width {
+        return (text.to_string(), full_width);
     }
     let ellipsis = "...";
     let ellipsis_width = backend.measure(ellipsis, size, weight);
     if ellipsis_width >= max_width {
-        return ellipsis.to_string();
+        return (ellipsis.to_string(), ellipsis_width);
     }
 
     let boundaries: Vec<usize> = text.char_indices().map(|(index, _)| index).collect();
     let mut low = 0usize;
     let mut high = boundaries.len();
     let mut candidate = String::new();
+    let mut best_width = ellipsis_width;
     while low < high {
         let mid = low + (high - low) / 2;
         candidate.clear();
         candidate.push_str(&text[..boundaries[mid]]);
         candidate.push_str(ellipsis);
-        if backend.measure(&candidate, size, weight) <= max_width {
+        let width = backend.measure(&candidate, size, weight);
+        if width <= max_width {
+            best_width = width;
             low = mid + 1;
         } else {
             high = mid;
@@ -111,7 +138,7 @@ pub fn ellipsize_text<T: TextBackend + ?Sized>(
     let cutoff = low.saturating_sub(1);
     let mut result = text[..boundaries.get(cutoff).copied().unwrap_or(0)].to_string();
     result.push_str(ellipsis);
-    result
+    (result, best_width)
 }
 
 /// A no-op [`TextBackend`] used for headless layouts and tests without system fonts.

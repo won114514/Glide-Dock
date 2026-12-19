@@ -2,7 +2,6 @@
 
 use std::cell::OnceCell;
 use std::collections::BTreeSet;
-use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -114,6 +113,7 @@ pub struct DockApp {
     input_region: Option<[i32; 4]>,
     renderer: Renderer,
     store: ConfigStore,
+    config_writer: ConfigWriter,
     config: DockConfig,
     state: DockState,
     metrics: Metrics,
@@ -143,7 +143,10 @@ pub struct DockApp {
     icon_generation: u64,
     requested_icon_size: u32,
     resolve_service: OnceCell<ResolveService>,
+    unresolved_gen: u64,
     device_profile: OnceCell<dock_platform_windows::DeviceProfile>,
+    static_diagnostics: Option<diagnostics::StaticDiagnostics>,
+    working_set_buf: Vec<usize>,
     monitor: MonitorMetrics,
     frames: crate::render_loop::FrameScheduler,
     frame_stats: Option<FrameStats>,
@@ -284,6 +287,7 @@ impl DockApp {
         });
 
         let visible_item_count = config.items.len();
+        let config_writer = ConfigWriter::new(store.clone());
         let mut app = Self {
             hwnd,
             presenter,
@@ -291,6 +295,7 @@ impl DockApp {
             input_region: None,
             renderer,
             store,
+            config_writer,
             config,
             state: DockState::default(),
             metrics,
@@ -320,7 +325,10 @@ impl DockApp {
             icon_generation: 0,
             requested_icon_size: Self::desired_icon_size(&metrics),
             resolve_service: OnceCell::new(),
+            unresolved_gen: 0,
             device_profile: OnceCell::new(),
+            static_diagnostics: None,
+            working_set_buf: Vec::new(),
             monitor,
             frames: crate::render_loop::FrameScheduler::new(hwnd, monitor.refresh_hz),
             frame_stats: FrameStats::from_env(),
@@ -401,7 +409,7 @@ impl DockApp {
             shutdown_done: false,
         };
 
-        app.state.unresolved = compute_unresolved(&app.config);
+        app.schedule_unresolved_check();
         app.relayout_window(false);
         if app.icon_generation == 0 {
             app.request_all_icons();
@@ -687,6 +695,7 @@ impl DockApp {
         self.presenter.detach();
         release_mouse();
         self.settings.shutdown();
+        self.config_writer.shutdown();
         if let Some(mut tray) = self.tray.take() {
             tray.remove();
         }
@@ -709,7 +718,141 @@ pub(super) fn palette_for(config: &DockConfig, theme: ResolvedTheme) -> Palette 
     Palette::for_theme(theme).with_accent(config.appearance.accent)
 }
 
-pub(super) fn compute_unresolved(config: &DockConfig) -> BTreeSet<u32> {
+pub(super) struct ConfigWriter {
+    store: ConfigStore,
+    state: Option<ConfigWriterState>,
+}
+
+struct ConfigWriterState {
+    shared: Arc<(std::sync::Mutex<ConfigWriteSlot>, std::sync::Condvar)>,
+    thread: std::thread::JoinHandle<()>,
+}
+
+struct ConfigWriteSlot {
+    pending: Option<DockConfig>,
+    writing: bool,
+    stop: bool,
+}
+
+impl ConfigWriter {
+    fn new(store: ConfigStore) -> Self {
+        Self { store, state: None }
+    }
+
+    fn ensure_started(&mut self) -> &ConfigWriterState {
+        if self.state.is_none() {
+            let store = self.store.clone();
+            let shared = Arc::new((
+                std::sync::Mutex::new(ConfigWriteSlot {
+                    pending: None,
+                    writing: false,
+                    stop: false,
+                }),
+                std::sync::Condvar::new(),
+            ));
+            let worker_shared = Arc::clone(&shared);
+            match std::thread::Builder::new()
+                .name("glide-dock-config-writer".to_string())
+                .spawn(move || {
+                    let (lock, cvar) = &*worker_shared;
+                    loop {
+                        let next = {
+                            let mut slot = lock
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            while slot.pending.is_none() && !slot.stop {
+                                slot = cvar
+                                    .wait(slot)
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            }
+                            if let Some(config) = slot.pending.take() {
+                                slot.writing = true;
+                                Some(config)
+                            } else {
+                                break;
+                            }
+                        };
+                        if let Some(config) = next {
+                            if let Err(error) = store.save(&config) {
+                                tracing::error!(%error, "failed to save configuration");
+                            }
+                            let mut slot = lock
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            slot.writing = false;
+                            cvar.notify_all();
+                        }
+                    }
+                }) {
+                Ok(thread) => {
+                    self.state = Some(ConfigWriterState { shared, thread });
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "config writer unavailable; saving synchronously");
+                }
+            }
+        }
+        // Caller checks `is_some()` via enqueue_or_sync.
+        self.state.as_ref().unwrap_or_else(|| unreachable!())
+    }
+
+    pub(super) fn enqueue(&mut self, config: &DockConfig) {
+        if self.state.is_none() {
+            let _ = self.ensure_started();
+        }
+        let Some(state) = &self.state else {
+            if let Err(error) = self.store.save(config) {
+                tracing::error!(%error, "failed to save configuration");
+            }
+            return;
+        };
+        let (lock, cvar) = &*state.shared;
+        let mut slot = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        slot.pending = Some(config.clone());
+        cvar.notify_one();
+    }
+
+    pub(super) fn flush(&mut self) {
+        let Some(state) = &self.state else {
+            return;
+        };
+        let (lock, cvar) = &*state.shared;
+        let mut slot = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        slot.pending = None;
+        while slot.writing {
+            slot = cvar
+                .wait(slot)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+
+    pub(super) fn shutdown(&mut self) {
+        let Some(state) = self.state.take() else {
+            return;
+        };
+        {
+            let (lock, cvar) = &*state.shared;
+            let mut slot = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            slot.stop = true;
+            cvar.notify_all();
+        }
+        let _ = state.thread.join();
+    }
+}
+
+impl Drop for ConfigWriter {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+pub(super) fn compute_empty_unresolved(config: &DockConfig) -> BTreeSet<u32> {
     config
         .items
         .iter()
@@ -718,11 +861,25 @@ pub(super) fn compute_unresolved(config: &DockConfig) -> BTreeSet<u32> {
                 && item.kind != ItemKind::Widget
                 && item.launch_type != LaunchType::PackagedApp
                 && item.launch_type != LaunchType::ShellItem
-                && (item.target_path.trim().is_empty()
-                    || (!is_remote_path(&item.target_path)
-                        && !Path::new(&item.target_path).exists()))
+                && item.target_path.trim().is_empty()
         })
         .map(|item| item.id)
+        .collect()
+}
+
+pub(super) fn collect_existence_checks(config: &DockConfig) -> Vec<(u32, String)> {
+    config
+        .items
+        .iter()
+        .filter(|item| {
+            item.kind != ItemKind::Separator
+                && item.kind != ItemKind::Widget
+                && item.launch_type != LaunchType::PackagedApp
+                && item.launch_type != LaunchType::ShellItem
+                && !item.target_path.trim().is_empty()
+                && !is_remote_path(&item.target_path)
+        })
+        .map(|item| (item.id, item.target_path.clone()))
         .collect()
 }
 

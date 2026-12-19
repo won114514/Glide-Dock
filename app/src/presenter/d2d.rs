@@ -9,10 +9,14 @@ use tiny_skia::{Pixmap, Transform};
 use windows::Win32::Foundation::E_UNEXPECTED;
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
-use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM,
+};
 use windows::Win32::Graphics::Dxgi::{IDXGIDevice, IDXGISurface};
 use windows::core::{Error, Result};
 use windows_numerics::{Matrix3x2, Vector2};
+
+const UPLOAD_KEEP_CAP_BYTES: usize = 256 * 1024;
 
 pub(super) struct D2dPainter {
     device: ID2D1Device,
@@ -29,6 +33,8 @@ pub(super) struct D2dPainter {
     polygons: Vec<([i32; 8], u8, ID2D1PathGeometry)>,
     textures: HashMap<usize, Texture>,
     upload: Vec<u8>,
+    icon_format: DXGI_FORMAT,
+    frame_count: u32,
 }
 
 struct Texture {
@@ -52,6 +58,11 @@ impl D2dPainter {
                 },
                 None,
             )?;
+            let icon_format = if probe_rgba_bitmap_support(&context) {
+                DXGI_FORMAT_R8G8B8A8_UNORM
+            } else {
+                DXGI_FORMAT_B8G8R8A8_UNORM
+            };
             Ok(Self {
                 device,
                 context,
@@ -67,6 +78,8 @@ impl D2dPainter {
                 polygons: Vec::new(),
                 textures: HashMap::new(),
                 upload: Vec::new(),
+                icon_format,
+                frame_count: 0,
             })
         }
     }
@@ -87,9 +100,10 @@ impl D2dPainter {
     }
 
     pub(super) fn draw(&mut self, frame: &DockFrame) -> Result<()> {
-        self.textures
-            .retain(|_, texture| texture.source.strong_count() != 0);
-        let context = self.context.clone();
+        self.frame_count = self.frame_count.wrapping_add(1);
+        if self.frame_count.is_multiple_of(64) {
+            self.prune_dead_textures();
+        }
         let target = self
             .target
             .as_ref()
@@ -99,12 +113,12 @@ impl D2dPainter {
             .clip_bottom
             .filter(|&bottom| bottom < frame.height as f32);
         unsafe {
-            context.SetTarget(target);
-            context.BeginDraw();
-            context.SetTransform(&Matrix3x2::identity());
-            context.Clear(None);
+            self.context.SetTarget(target);
+            self.context.BeginDraw();
+            self.context.SetTransform(&Matrix3x2::identity());
+            self.context.Clear(None);
             if let Some(bottom) = clipped {
-                context.PushAxisAlignedClip(
+                self.context.PushAxisAlignedClip(
                     &D2D_RECT_F {
                         left: 0.0,
                         top: 0.0,
@@ -123,17 +137,17 @@ impl D2dPainter {
         // command failed. The cached bitmap is released separately on resize.
         let end = unsafe {
             if clipped.is_some() {
-                context.PopAxisAlignedClip();
+                self.context.PopAxisAlignedClip();
             }
-            context.EndDraw(None, None)
+            self.context.EndDraw(None, None)
         };
         unsafe {
-            context.SetTarget(None::<&ID2D1Image>);
+            self.context.SetTarget(None::<&ID2D1Image>);
             if let Some(shadow) = &self.shadow {
                 shadow.SetInput(0, None::<&ID2D1Image>, true);
             }
         }
-        if self.upload.capacity() > 65_536 {
+        if self.upload.capacity() > UPLOAD_KEEP_CAP_BYTES {
             self.upload = Vec::new();
         } else {
             self.upload.clear();
@@ -165,7 +179,11 @@ impl D2dPainter {
 
     pub(super) fn trim(&mut self) {
         self.shadow_source = None;
-        self.upload = Vec::new();
+        if self.upload.capacity() > UPLOAD_KEEP_CAP_BYTES {
+            self.upload = Vec::new();
+        } else {
+            self.upload.clear();
+        }
         self.textures
             .retain(|_, texture| texture.source.strong_count() != 0);
         self.textures.shrink_to_fit();
@@ -517,19 +535,31 @@ impl D2dPainter {
         let bitmap = match cached {
             Some(bitmap) => bitmap,
             None => {
-                self.upload.clear();
-                self.upload.reserve(pixels.data().len());
-                for &[r, g, b, a] in pixels.data().as_chunks::<4>().0 {
-                    self.upload.extend_from_slice(&[b, g, r, a]);
-                }
-                let properties = bitmap_properties(D2D1_BITMAP_OPTIONS_NONE);
+                let raw = pixels.data();
+                let upload_ptr = if self.icon_format == DXGI_FORMAT_R8G8B8A8_UNORM {
+                    raw.as_ptr()
+                } else {
+                    self.upload.resize(raw.len(), 0);
+                    let (src, _) = raw.as_chunks::<4>();
+                    let (dst, _) = self.upload.as_chunks_mut::<4>();
+                    for (source, target) in src.iter().zip(dst.iter_mut()) {
+                        let px = u32::from_ne_bytes(*source);
+                        let swapped = (px & 0xFF00_FF00)
+                            | ((px & 0x00FF_0000) >> 16)
+                            | ((px & 0x0000_00FF) << 16);
+                        *target = swapped.to_ne_bytes();
+                    }
+                    self.upload.as_ptr()
+                };
+                let properties =
+                    bitmap_properties_with_format(self.icon_format, D2D1_BITMAP_OPTIONS_NONE);
                 let bitmap = unsafe {
                     self.context.CreateBitmap(
                         D2D_SIZE_U {
                             width: pixels.width(),
                             height: pixels.height(),
                         },
-                        Some(self.upload.as_ptr().cast()),
+                        Some(upload_ptr.cast()),
                         pixels.width() * 4,
                         &properties,
                     )?
@@ -597,15 +627,41 @@ fn gradient_stop(position: f32, fill: Color) -> D2D1_GRADIENT_STOP {
 }
 
 fn bitmap_properties(bitmap_options: D2D1_BITMAP_OPTIONS) -> D2D1_BITMAP_PROPERTIES1 {
+    bitmap_properties_with_format(DXGI_FORMAT_B8G8R8A8_UNORM, bitmap_options)
+}
+
+fn bitmap_properties_with_format(
+    format: DXGI_FORMAT,
+    bitmap_options: D2D1_BITMAP_OPTIONS,
+) -> D2D1_BITMAP_PROPERTIES1 {
     D2D1_BITMAP_PROPERTIES1 {
         pixelFormat: D2D1_PIXEL_FORMAT {
-            format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            format,
             alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
         },
         dpiX: 96.0,
         dpiY: 96.0,
         bitmapOptions: bitmap_options,
         ..Default::default()
+    }
+}
+
+fn probe_rgba_bitmap_support(context: &ID2D1DeviceContext) -> bool {
+    let pixel = [0u8; 4];
+    let properties =
+        bitmap_properties_with_format(DXGI_FORMAT_R8G8B8A8_UNORM, D2D1_BITMAP_OPTIONS_NONE);
+    unsafe {
+        context
+            .CreateBitmap(
+                D2D_SIZE_U {
+                    width: 1,
+                    height: 1,
+                },
+                Some(pixel.as_ptr().cast()),
+                4,
+                &properties,
+            )
+            .is_ok()
     }
 }
 

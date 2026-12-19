@@ -521,6 +521,66 @@ struct VisibleWindowScan {
     paths: BTreeSet<String>,
 }
 
+/// Indexed snapshot of visible top-level window executable paths for O(1)
+/// matching against many dock items in one pass.
+#[derive(Debug, Default)]
+pub struct VisibleWindowIndex {
+    full_paths: HashSet<String>,
+    all_basenames: HashSet<String>,
+    packaged_basenames: HashSet<String>,
+}
+
+impl VisibleWindowIndex {
+    /// Captures all visible top-level window executable paths into lookup sets.
+    #[must_use]
+    pub fn snapshot() -> Self {
+        let mut index = Self::default();
+        for path in visible_window_paths() {
+            index.insert_path(path);
+        }
+        index
+    }
+
+    fn insert_path(&mut self, lower: String) {
+        if lower.is_empty() {
+            return;
+        }
+        if let Some(name) = Path::new(&lower).file_name() {
+            let name_lower = name.to_string_lossy().to_ascii_lowercase();
+            if !name_lower.is_empty() {
+                if is_packaged_path(&lower) {
+                    self.packaged_basenames.insert(name_lower.clone());
+                }
+                self.all_basenames.insert(name_lower);
+            }
+        }
+        self.full_paths.insert(lower);
+    }
+
+    /// Returns `true` when any captured window matches `target`, preserving
+    /// `WindowsApps` basename alias semantics from [`paths_match`].
+    #[must_use]
+    pub fn matches(&self, target: &str) -> bool {
+        let target = target.trim();
+        if target.is_empty() {
+            return false;
+        }
+        let lower = target.to_ascii_lowercase();
+        if self.full_paths.contains(&lower) {
+            return true;
+        }
+        let Some(name) = Path::new(&lower).file_name() else {
+            return false;
+        };
+        let name_lower = name.to_string_lossy();
+        if is_packaged_path(&lower) {
+            self.all_basenames.contains(name_lower.as_ref())
+        } else {
+            self.packaged_basenames.contains(name_lower.as_ref())
+        }
+    }
+}
+
 /// Returns the lowercased image paths of processes that own a visible
 /// top-level window.
 #[must_use]

@@ -26,6 +26,8 @@ const PACKAGED_TTL_SECS: u64 = 7 * 24 * 3600;
 const MAX_CACHE_ENTRIES: usize = 256;
 const PRUNE_TARGET_ENTRIES: usize = 192;
 const PRUNE_INTERVAL_WRITES: usize = 16;
+/// Minimum age before refreshing a cache hit's mtime on disk.
+const TOUCH_INTERVAL_SECS: u64 = 24 * 3600;
 /// A live atomic write finishes in milliseconds, so any `.tmp` older than this
 /// is an orphan left behind by a crashed process and can be removed.
 const TMP_GRACE_SECS: u64 = 3600;
@@ -76,10 +78,12 @@ impl IconCache {
             .checked_mul(header.height as usize)?
             .checked_mul(4)?;
         let expected_total_bytes = HEADER_BYTES.checked_add(expected_rgba_bytes)? as u64;
-        let file_len = file.metadata().ok()?.len();
+        let metadata = file.metadata().ok()?;
+        let file_len = metadata.len();
         if file_len != expected_total_bytes {
             return None;
         }
+        let modified_secs = metadata.modified().map(systemtime_secs).unwrap_or(0);
 
         let (current_stamps, current_flags) = compute_path_stamps(paths);
         if current_flags != header.flags || current_stamps != header.stamps_hash {
@@ -97,9 +101,11 @@ impl IconCache {
             return None;
         }
 
-        // Refresh mtime so prune-by-mtime behaves like LRU: entries that keep
-        // hitting the cache stay fresh instead of being evicted as "oldest".
-        touch(&entry_path);
+        // Refresh mtime lazily so hot cache hits do not incur a write open on
+        // every startup while prune-by-mtime still behaves like LRU.
+        if unix_now_secs().saturating_sub(modified_secs) >= TOUCH_INTERVAL_SECS {
+            touch(&entry_path);
+        }
 
         Some(IconImage {
             width: header.width,
@@ -670,8 +676,9 @@ mod tests {
         let ea = cache_entry_path(&dir, &pa, 96).expect("entry a");
         let eb = cache_entry_path(&dir, &pb, 96).expect("entry b");
 
-        // Age both equally, then a cache hit on `a` must refresh only `a`.
-        let old = SystemTime::now() - Duration::from_secs(1000);
+        // Age both equally past TOUCH_INTERVAL_SECS, then a cache hit on `a`
+        // must refresh only `a`.
+        let old = SystemTime::now() - Duration::from_secs(TOUCH_INTERVAL_SECS + 1000);
         for entry in [&ea, &eb] {
             fs::OpenOptions::new()
                 .write(true)

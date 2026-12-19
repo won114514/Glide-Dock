@@ -4,7 +4,6 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 use dock_core::Color as ThemeColor;
-use dock_core::geometry::Rect;
 use dock_core::theme::Palette;
 use tiny_skia::Pixmap;
 
@@ -25,43 +24,32 @@ pub(crate) struct MenuBackdropCache {
     pub pixmap: Arc<Pixmap>,
 }
 
-/// Identity of a cropped soft shadow: destination size plus every geometric and
-/// color parameter. Static dock/tooltip shadows hit this across frames, avoiding
-/// a 3-pass blur and several heap allocations per frame.
+/// Identity of a position- and alpha-independent soft shadow mask. Moving or
+/// fading shadows (drag, tooltip, error bubble) reuse the same blurred mask
+/// and apply translation + opacity at blit time.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct ShadowKey {
-    width: u32,
-    height: u32,
-    rect: [u32; 4],
+    shape_w_bits: u32,
+    shape_h_bits: u32,
     radius_bits: u32,
     blur_bits: u32,
-    offset_bits: u32,
-    color: [u8; 4],
+    color_rgb: [u8; 3],
 }
 
 impl ShadowKey {
     pub(crate) fn new(
-        width: u32,
-        height: u32,
-        rect: Rect,
+        shape_w: f32,
+        shape_h: f32,
         radius: f32,
         blur: f32,
-        offset: f32,
         color: ThemeColor,
     ) -> Self {
         Self {
-            width,
-            height,
-            rect: [
-                rect.x.to_bits(),
-                rect.y.to_bits(),
-                rect.width.to_bits(),
-                rect.height.to_bits(),
-            ],
+            shape_w_bits: shape_w.to_bits(),
+            shape_h_bits: shape_h.to_bits(),
             radius_bits: radius.to_bits(),
             blur_bits: blur.to_bits(),
-            offset_bits: offset.to_bits(),
-            color: [color.r, color.g, color.b, color.a],
+            color_rgb: [color.r, color.g, color.b],
         }
     }
 }
@@ -106,18 +94,20 @@ impl ShadowCache {
     }
 }
 
-#[derive(Clone, PartialEq, Eq, Hash)]
-struct TextLayoutKey {
-    text: String,
+struct TextLayoutEntry {
     max_width_bits: u32,
     size_bits: u32,
     weight: Weight,
+    label: Arc<str>,
+    width: f32,
+    last_used: u64,
 }
 
 #[derive(Default)]
 pub(crate) struct TextLayoutCache {
-    entries: HashMap<TextLayoutKey, (String, f32)>,
-    order: VecDeque<TextLayoutKey>,
+    entries: HashMap<Box<str>, Vec<TextLayoutEntry>>,
+    count: usize,
+    tick: u64,
 }
 
 impl TextLayoutCache {
@@ -128,32 +118,70 @@ impl TextLayoutCache {
         max_width: f32,
         size: f32,
         weight: Weight,
-    ) -> (String, f32) {
-        let key = TextLayoutKey {
-            text: text.to_owned(),
-            max_width_bits: max_width.to_bits(),
-            size_bits: size.to_bits(),
-            weight,
-        };
-        if let Some(cached) = self.entries.get(&key) {
-            return cached.clone();
-        }
-        let label = backend.ellipsize(text, max_width, size, weight);
-        let width = backend.measure(&label, size, weight);
-        if self.order.len() >= 64
-            && let Some(oldest) = self.order.pop_front()
+    ) -> (Arc<str>, f32) {
+        let max_width_bits = max_width.to_bits();
+        let size_bits = size.to_bits();
+        if let Some(bucket) = self.entries.get_mut(text)
+            && let Some(entry) = bucket.iter_mut().find(|entry| {
+                entry.max_width_bits == max_width_bits
+                    && entry.size_bits == size_bits
+                    && entry.weight == weight
+            })
         {
-            self.entries.remove(&oldest);
+            self.tick = self.tick.wrapping_add(1);
+            entry.last_used = self.tick;
+            return (Arc::clone(&entry.label), entry.width);
         }
-        self.order.push_back(key.clone());
-        let result = (label, width);
-        self.entries.insert(key, result.clone());
-        result
+        let (label_string, width) = backend.ellipsize_with_width(text, max_width, size, weight);
+        let label: Arc<str> = Arc::from(label_string);
+        if self.count >= 64 {
+            self.evict_lru();
+        }
+        self.tick = self.tick.wrapping_add(1);
+        let entry = TextLayoutEntry {
+            max_width_bits,
+            size_bits,
+            weight,
+            label: Arc::clone(&label),
+            width,
+            last_used: self.tick,
+        };
+        if let Some(bucket) = self.entries.get_mut(text) {
+            bucket.push(entry);
+        } else {
+            self.entries.insert(Box::from(text), vec![entry]);
+        }
+        self.count += 1;
+        (label, width)
+    }
+
+    fn evict_lru(&mut self) {
+        let mut oldest: Option<(Box<str>, usize, u64)> = None;
+        for (key, bucket) in &self.entries {
+            for (index, entry) in bucket.iter().enumerate() {
+                if oldest
+                    .as_ref()
+                    .is_none_or(|(_, _, tick)| entry.last_used < *tick)
+                {
+                    oldest = Some((key.clone(), index, entry.last_used));
+                }
+            }
+        }
+        if let Some((key, index, _)) = oldest
+            && let Some(bucket) = self.entries.get_mut(&key)
+        {
+            bucket.swap_remove(index);
+            if bucket.is_empty() {
+                self.entries.remove(&key);
+            }
+            self.count = self.count.saturating_sub(1);
+        }
     }
 
     pub(crate) fn clear(&mut self) {
         self.entries.clear();
-        self.order.clear();
+        self.count = 0;
+        self.tick = 0;
     }
 }
 
@@ -162,26 +190,35 @@ const MAX_RASTER_ENTRIES: usize = 48;
 /// Maximum byte budget for cached raster assets (4 MiB RGBA).
 const MAX_RASTER_BYTES: usize = 4 * 1024 * 1024;
 
-#[derive(Clone, PartialEq, Eq, Hash)]
-pub(crate) enum RasterKey {
-    Text {
-        text: String,
-        size: u32,
-        color: [u8; 3],
-        weight: Weight,
-    },
-    Placeholder {
-        kind: u8,
-        monogram: char,
-        color_index: u8,
-        size: u32,
-        unresolved: bool,
-    },
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct PlaceholderKey {
+    pub kind: u8,
+    pub monogram: char,
+    pub color_index: u8,
+    pub size: u32,
+    pub unresolved: bool,
+}
+
+struct TextRasterEntry {
+    size: u32,
+    color: [u8; 3],
+    weight: Weight,
+    pixmap: Arc<Pixmap>,
+    bytes: usize,
+    last_used: u64,
+}
+
+struct PlaceholderRasterEntry {
+    pixmap: Arc<Pixmap>,
+    bytes: usize,
+    last_used: u64,
 }
 
 pub(crate) struct RasterCache {
-    assets: HashMap<RasterKey, Arc<Pixmap>>,
-    order: VecDeque<RasterKey>,
+    text_assets: HashMap<Box<str>, Vec<TextRasterEntry>>,
+    placeholders: HashMap<PlaceholderKey, PlaceholderRasterEntry>,
+    count: usize,
+    tick: u64,
     total_bytes: usize,
     max_entries: usize,
     max_bytes: usize,
@@ -190,8 +227,10 @@ pub(crate) struct RasterCache {
 impl Default for RasterCache {
     fn default() -> Self {
         Self {
-            assets: HashMap::new(),
-            order: VecDeque::new(),
+            text_assets: HashMap::new(),
+            placeholders: HashMap::new(),
+            count: 0,
+            tick: 0,
             total_bytes: 0,
             max_entries: MAX_RASTER_ENTRIES,
             max_bytes: MAX_RASTER_BYTES,
@@ -199,47 +238,135 @@ impl Default for RasterCache {
     }
 }
 
+fn pixmap_bytes(pixels: &Pixmap) -> usize {
+    (pixels.width() as usize)
+        .saturating_mul(pixels.height() as usize)
+        .saturating_mul(4)
+}
+
 impl RasterCache {
-    pub(crate) fn get_or_render(
+    pub(crate) fn get_or_render_text(
         &mut self,
-        key: RasterKey,
+        text: &str,
+        size: u32,
+        color: [u8; 3],
+        weight: Weight,
         render: impl FnOnce() -> Option<Pixmap>,
     ) -> Option<Arc<Pixmap>> {
-        if let Some(pixels) = self.assets.get(&key).cloned() {
-            // Touch on hit so eviction is LRU, not FIFO.
-            if self.order.back() != Some(&key) {
-                if let Some(pos) = self.order.iter().position(|k| k == &key) {
-                    self.order.remove(pos);
-                }
-                self.order.push_back(key);
-            }
-            return Some(pixels);
+        if let Some(bucket) = self.text_assets.get_mut(text)
+            && let Some(entry) = bucket
+                .iter_mut()
+                .find(|entry| entry.size == size && entry.color == color && entry.weight == weight)
+        {
+            self.tick = self.tick.wrapping_add(1);
+            entry.last_used = self.tick;
+            return Some(Arc::clone(&entry.pixmap));
         }
         let pixels = Arc::new(render()?);
-        let added_bytes = (pixels.width() as usize)
-            .saturating_mul(pixels.height() as usize)
-            .saturating_mul(4);
-        while (self.order.len() >= self.max_entries
-            || (!self.order.is_empty()
-                && self.total_bytes.saturating_add(added_bytes) > self.max_bytes))
-            && let Some(oldest) = self.order.pop_front()
-        {
-            if let Some(removed) = self.assets.remove(&oldest) {
-                let bytes = (removed.width() as usize)
-                    .saturating_mul(removed.height() as usize)
-                    .saturating_mul(4);
-                self.total_bytes = self.total_bytes.saturating_sub(bytes);
-            }
+        let added_bytes = pixmap_bytes(&pixels);
+        self.evict_for(added_bytes);
+        self.tick = self.tick.wrapping_add(1);
+        let entry = TextRasterEntry {
+            size,
+            color,
+            weight,
+            pixmap: Arc::clone(&pixels),
+            bytes: added_bytes,
+            last_used: self.tick,
+        };
+        if let Some(bucket) = self.text_assets.get_mut(text) {
+            bucket.push(entry);
+        } else {
+            self.text_assets.insert(Box::from(text), vec![entry]);
         }
+        self.count += 1;
         self.total_bytes = self.total_bytes.saturating_add(added_bytes);
-        self.order.push_back(key.clone());
-        self.assets.insert(key, Arc::clone(&pixels));
         Some(pixels)
     }
 
+    pub(crate) fn get_or_render_placeholder(
+        &mut self,
+        key: PlaceholderKey,
+        render: impl FnOnce() -> Option<Pixmap>,
+    ) -> Option<Arc<Pixmap>> {
+        if let Some(entry) = self.placeholders.get_mut(&key) {
+            self.tick = self.tick.wrapping_add(1);
+            entry.last_used = self.tick;
+            return Some(Arc::clone(&entry.pixmap));
+        }
+        let pixels = Arc::new(render()?);
+        let added_bytes = pixmap_bytes(&pixels);
+        self.evict_for(added_bytes);
+        self.tick = self.tick.wrapping_add(1);
+        self.placeholders.insert(
+            key,
+            PlaceholderRasterEntry {
+                pixmap: Arc::clone(&pixels),
+                bytes: added_bytes,
+                last_used: self.tick,
+            },
+        );
+        self.count += 1;
+        self.total_bytes = self.total_bytes.saturating_add(added_bytes);
+        Some(pixels)
+    }
+
+    fn evict_for(&mut self, added_bytes: usize) {
+        while self.count >= self.max_entries
+            || (self.count > 0 && self.total_bytes.saturating_add(added_bytes) > self.max_bytes)
+        {
+            enum Victim {
+                Text(Box<str>, usize),
+                Placeholder(PlaceholderKey),
+            }
+            let mut oldest: Option<(u64, Victim)> = None;
+            for (key, bucket) in &self.text_assets {
+                for (index, entry) in bucket.iter().enumerate() {
+                    if oldest
+                        .as_ref()
+                        .is_none_or(|(tick, _)| entry.last_used < *tick)
+                    {
+                        oldest = Some((entry.last_used, Victim::Text(key.clone(), index)));
+                    }
+                }
+            }
+            for (&key, entry) in &self.placeholders {
+                if oldest
+                    .as_ref()
+                    .is_none_or(|(tick, _)| entry.last_used < *tick)
+                {
+                    oldest = Some((entry.last_used, Victim::Placeholder(key)));
+                }
+            }
+            let Some((_, victim)) = oldest else {
+                break;
+            };
+            match victim {
+                Victim::Text(key, index) => {
+                    if let Some(bucket) = self.text_assets.get_mut(&key) {
+                        let removed = bucket.swap_remove(index);
+                        self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
+                        if bucket.is_empty() {
+                            self.text_assets.remove(&key);
+                        }
+                        self.count = self.count.saturating_sub(1);
+                    }
+                }
+                Victim::Placeholder(key) => {
+                    if let Some(removed) = self.placeholders.remove(&key) {
+                        self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
+                        self.count = self.count.saturating_sub(1);
+                    }
+                }
+            }
+        }
+    }
+
     pub(crate) fn clear(&mut self) {
-        self.assets.clear();
-        self.order.clear();
+        self.text_assets.clear();
+        self.placeholders.clear();
+        self.count = 0;
+        self.tick = 0;
         self.total_bytes = 0;
     }
 }
@@ -271,42 +398,44 @@ mod tests {
     use super::*;
 
     #[test]
-    fn shadow_cache_hit_matches_fresh_render() {
-        let rect = Rect::new(10.0, 12.0, 120.0, 40.0);
-        let color = ThemeColor::rgba(0, 0, 0, 130);
-        let (w, h) = (220, 120);
-        let fresh = crate::shadow::shadow_layer_cropped(w, h, rect, 8.0, 6.0, 2.0, color)
-            .expect("fresh shadow");
-        let key = ShadowKey::new(w, h, rect, 8.0, 6.0, 2.0, color);
+    fn shadow_cache_reuses_mask_across_positions_and_alphas() {
+        let color_a = ThemeColor::rgba(0, 0, 0, 130);
+        let color_b = ThemeColor::rgba(0, 0, 0, 220);
+        let key_a = ShadowKey::new(120.0, 40.0, 8.0, 6.0, color_a);
+        let key_b = ShadowKey::new(120.0, 40.0, 8.0, 6.0, color_b);
+        assert_eq!(key_a, key_b);
+        let fresh =
+            crate::shadow::shadow_mask_cropped(120.0, 40.0, 8.0, 6.0, [0, 0, 0]).expect("mask");
         let mut cache = ShadowCache::default();
         let first = cache
-            .get_or_render(key.clone(), || {
-                crate::shadow::shadow_layer_cropped(w, h, rect, 8.0, 6.0, 2.0, color)
+            .get_or_render(key_a, || {
+                crate::shadow::shadow_mask_cropped(120.0, 40.0, 8.0, 6.0, [0, 0, 0])
             })
             .expect("first render");
         assert_eq!(first.pixmap.data(), fresh.pixmap.data());
         assert_eq!((first.x, first.y), (fresh.x, fresh.y));
-        // Second call must hit the cache (render closure must not run).
+        // Second call with a different alpha must hit the cache (closure must not run).
         let second = cache
-            .get_or_render(key, || panic!("shadow cache miss on identical key"))
+            .get_or_render(key_b, || panic!("shadow cache miss on alpha change"))
             .expect("cached hit");
-        assert_eq!(second.pixmap.data(), fresh.pixmap.data());
+        assert!(Arc::ptr_eq(&first, &second));
     }
 
     #[test]
-    fn shadow_key_distinguishes_geometry_and_color() {
-        let rect = Rect::new(0.0, 0.0, 50.0, 20.0);
-        let a = ShadowKey::new(100, 60, rect, 4.0, 3.0, 1.0, ThemeColor::rgba(0, 0, 0, 100));
-        let b = ShadowKey::new(100, 60, rect, 4.0, 3.0, 1.0, ThemeColor::rgba(0, 0, 0, 101));
-        let c = ShadowKey::new(100, 60, rect, 5.0, 3.0, 1.0, ThemeColor::rgba(0, 0, 0, 100));
+    fn shadow_key_distinguishes_size_radius_and_rgb() {
+        let a = ShadowKey::new(50.0, 20.0, 4.0, 3.0, ThemeColor::rgba(0, 0, 0, 100));
+        let b = ShadowKey::new(50.0, 20.0, 4.0, 3.0, ThemeColor::rgba(1, 0, 0, 100));
+        let c = ShadowKey::new(50.0, 20.0, 5.0, 3.0, ThemeColor::rgba(0, 0, 0, 100));
+        let d = ShadowKey::new(52.0, 20.0, 4.0, 3.0, ThemeColor::rgba(0, 0, 0, 100));
         assert_ne!(a, b);
         assert_ne!(a, c);
+        assert_ne!(a, d);
     }
 
     #[test]
     fn raster_cache_deduplicates_placeholders_and_bounds_bytes() {
         let mut cache = RasterCache::default();
-        let key = RasterKey::Placeholder {
+        let key = PlaceholderKey {
             kind: 0,
             monogram: 'A',
             color_index: 2,
@@ -314,10 +443,10 @@ mod tests {
             unresolved: false,
         };
         let first = cache
-            .get_or_render(key.clone(), || Pixmap::new(64, 64))
+            .get_or_render_placeholder(key, || Pixmap::new(64, 64))
             .expect("first");
         let second = cache
-            .get_or_render(key, || panic!("expected placeholder cache hit"))
+            .get_or_render_placeholder(key, || panic!("expected placeholder cache hit"))
             .expect("second");
         assert!(Arc::ptr_eq(&first, &second));
 
@@ -327,16 +456,16 @@ mod tests {
             ..RasterCache::default()
         };
         for i in 0..4u8 {
-            let k = RasterKey::Placeholder {
+            let k = PlaceholderKey {
                 kind: 0,
                 monogram: 'A',
                 color_index: i,
                 size: 16,
                 unresolved: false,
             };
-            let _ = bounded.get_or_render(k, || Pixmap::new(16, 16));
+            let _ = bounded.get_or_render_placeholder(k, || Pixmap::new(16, 16));
         }
         assert!(bounded.total_bytes <= 16 * 16 * 4 * 2);
-        assert!(bounded.assets.len() <= 2);
+        assert!(bounded.count <= 2);
     }
 }

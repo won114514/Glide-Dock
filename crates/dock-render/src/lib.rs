@@ -34,6 +34,7 @@ pub struct Renderer {
     caches: RenderCaches,
     start_style: StartMenuStyle,
     canvas: Option<Pixmap>,
+    last_painted: Option<dock_core::Rect>,
     scratch: Option<DockFrame>,
 }
 
@@ -47,6 +48,7 @@ impl Renderer {
             caches: RenderCaches::default(),
             start_style: StartMenuStyle::Windows11,
             canvas: None,
+            last_painted: None,
             scratch: None,
         }
     }
@@ -65,6 +67,7 @@ impl Renderer {
     pub fn trim_caches(&mut self) {
         self.caches = RenderCaches::default();
         self.canvas = None;
+        self.last_painted = None;
         self.scratch = None;
     }
 
@@ -130,15 +133,17 @@ impl Renderer {
             .canvas
             .as_ref()
             .is_some_and(|pixmap| pixmap.width() == frame.width && pixmap.height() == frame.height);
+        let current_bounds = frame.painted_bounds();
         if reuse {
             if let Some(pixmap) = self.canvas.as_mut() {
-                pixmap.fill(Color::TRANSPARENT);
+                clear_canvas_region(pixmap, self.last_painted, current_bounds);
             }
         } else {
             self.canvas = Pixmap::new(frame.width, frame.height);
         }
         let mut pixmap = self.canvas.take()?;
         self.render_frame_into(frame, &mut pixmap);
+        self.last_painted = current_bounds;
         self.canvas = Some(pixmap);
         self.canvas.as_ref()
     }
@@ -197,35 +202,32 @@ impl Renderer {
                     offset,
                     color,
                 } => {
-                    let key = crate::cache::ShadowKey::new(
-                        pixmap.width(),
-                        pixmap.height(),
-                        rect,
-                        radius,
-                        blur,
-                        offset,
-                        color,
-                    );
+                    if color.a == 0 {
+                        continue;
+                    }
+                    let shadow_rect = rect.translate(0.0, offset);
+                    let key =
+                        crate::cache::ShadowKey::new(rect.width, rect.height, radius, blur, color);
                     let cached = self.caches.shadows.get_or_render(key, || {
-                        crate::shadow::shadow_layer_cropped(
-                            pixmap.width(),
-                            pixmap.height(),
-                            rect,
+                        crate::shadow::shadow_mask_cropped(
+                            rect.width,
+                            rect.height,
                             radius,
                             blur,
-                            offset,
-                            color,
+                            [color.r, color.g, color.b],
                         )
                     });
                     if let Some(cropped) = cached {
                         let paint = PixmapPaint {
-                            opacity: 1.0,
+                            opacity: f32::from(color.a) / 255.0,
                             blend_mode: BlendMode::SourceOver,
                             quality: FilterQuality::Nearest,
                         };
+                        let dx = shadow_rect.x.floor() as i32 + cropped.x;
+                        let dy = shadow_rect.y.floor() as i32 + cropped.y;
                         pixmap.draw_pixmap(
-                            cropped.x,
-                            cropped.y,
+                            dx,
+                            dy,
                             cropped.pixmap.as_ref(),
                             &paint,
                             Transform::identity(),
@@ -270,6 +272,51 @@ impl Renderer {
     #[must_use]
     pub fn render_menu(&mut self, scene: &MenuScene<'_>) -> Option<MenuFrame> {
         menu::render_menu_scene(&*self.text, &mut self.caches, scene)
+    }
+}
+
+fn clear_canvas_region(
+    pixmap: &mut Pixmap,
+    previous: Option<dock_core::Rect>,
+    current: Option<dock_core::Rect>,
+) {
+    let union = match (previous, current) {
+        (Some(a), Some(b)) => Some(dock_core::Rect::from_ltrb(
+            a.left().min(b.left()),
+            a.top().min(b.top()),
+            a.right().max(b.right()),
+            a.bottom().max(b.bottom()),
+        )),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => return,
+    };
+    let Some(rect) = union else {
+        return;
+    };
+    let w = pixmap.width() as usize;
+    let h = pixmap.height() as usize;
+    // Pad by 2px so anti-aliased fringes at subpixel edges are always cleared.
+    let x0 = (rect.left() - 2.0).floor().clamp(0.0, w as f32) as usize;
+    let y0 = (rect.top() - 2.0).floor().clamp(0.0, h as f32) as usize;
+    let x1 = (rect.right() + 2.0).ceil().clamp(0.0, w as f32) as usize;
+    let y1 = (rect.bottom() + 2.0).ceil().clamp(0.0, h as f32) as usize;
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    let area = (x1 - x0).saturating_mul(y1 - y0);
+    let total = w.saturating_mul(h);
+    if area.saturating_mul(4) >= total.saturating_mul(3) {
+        pixmap.data_mut().fill(0);
+        return;
+    }
+    let stride = w * 4;
+    let row_start = x0 * 4;
+    let row_end = x1 * 4;
+    let data = pixmap.data_mut();
+    for y in y0..y1 {
+        let base = y * stride;
+        data[base + row_start..base + row_end].fill(0);
     }
 }
 
