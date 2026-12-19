@@ -1072,6 +1072,43 @@ mod tests {
         assert_eq!(crystal_zero.A, 0);
     }
 
+    #[test]
+    fn real_glass_guard_allows_paired_reveal_but_blocks_a_lone_backdrop() {
+        use crate::window::{
+            DockZPlacement, StackPlacementResult, create_layered_popup, hide_dock_and_glass,
+            inspect_dock_stack, place_dock_stack,
+        };
+        let class = "GlideDock.GuardedGlassTest";
+        let instance = register_class(class, Some(glass_wndproc)).unwrap();
+        let dock = create_layered_popup(instance, class, "Dock", 2, 2).unwrap();
+        let glass = create_layered_popup(instance, class, "Backdrop", 2, 2).unwrap();
+        unsafe {
+            SetWindowLongPtrW(glass, GWLP_USERDATA, dock.0 as isize);
+        }
+        for placement in [DockZPlacement::Topmost, DockZPlacement::Normal] {
+            crate::window::set_window_visible(glass, true);
+            assert!(!unsafe { IsWindowVisible(glass) }.as_bool());
+            let result = place_dock_stack(
+                dock,
+                Some(glass),
+                None,
+                placement,
+                true,
+                true,
+                &[dock, glass],
+            );
+            let state = inspect_dock_stack(dock, Some(glass));
+            assert_eq!(result, StackPlacementResult::Verified);
+            assert!(state.dock_visible && state.glass_visible == Some(true));
+            assert_eq!(state.dock_next_is_glass, Some(true));
+            hide_dock_and_glass(dock, Some(glass));
+        }
+        unsafe {
+            DestroyWindow(glass).unwrap();
+            DestroyWindow(dock).unwrap();
+        }
+    }
+
     #[implement(IGraphicsEffectSource)]
     struct DummySource;
 

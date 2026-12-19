@@ -353,7 +353,9 @@ impl DockApp {
     }
 
     pub(super) fn apply_dock_layer_with_force(&mut self, force_z: bool) {
-        self.apply_dock_stack(force_z, false);
+        if self.apply_dock_stack(force_z, false) == StackPlacementResult::GlassOrderFailed {
+            self.degrade_glass_to_fallback("layer_change_failed");
+        }
     }
 
     pub(super) fn apply_dock_stack(&mut self, force_z: bool, show: bool) -> StackPlacementResult {
@@ -366,7 +368,7 @@ impl DockApp {
         show: bool,
         extra_excluded: Option<HWND>,
     ) -> StackPlacementResult {
-        if !self.window_visible {
+        if !show && !self.window_visible {
             return StackPlacementResult::Verified;
         }
         let placement = self.desired_placement();
@@ -642,6 +644,9 @@ impl DockApp {
         self.state.keyboard_focused = true;
         self.state.keyboard_selected = None;
         self.begin_show_animation();
+        if !self.window_visible {
+            return;
+        }
         self.apply_dock_layer_with_force(true);
         focus_dock_window(self.hwnd);
         self.apply_dock_layer_with_force(true);
@@ -714,19 +719,43 @@ impl DockApp {
         let Some(index) = self.state.keyboard_selected else {
             return;
         };
-        let Some(slot) = self.to_visible_slot(index) else {
+        if index >= self.config.items.len() || self.visible_item_count == 0 {
+            self.state.keyboard_selected = None;
+            return;
+        }
+        let scrolled =
+            index < self.viewport_offset || index >= self.viewport_offset + self.visible_item_count;
+        if scrolled {
+            // Recompute slot centers before moving the pointer. The last
+            // submitted frame may refer to different items or separators.
+            self.relayout_window(self.window_visible);
+            self.request_all_icons();
+        }
+        let slot = index - self.viewport_offset;
+        let Some(&x) = self.geometry.slot_centers_slice().get(slot) else {
             return;
         };
-        if let Some(rect) = self.layout.icons.get(slot).copied() {
-            self.state.hovered = Some(index);
-            self.motion
-                .set_pointer(self.now(), Some(rect.center()), Some(slot));
-            if self.config.behavior.show_tooltips && !self.state.menu_open {
-                self.state.tooltip.index = Some(index);
-                self.tooltip_spring.set_target(1.0);
-            }
-            self.animate();
+        let center = if !scrolled && let Some(rect) = self.layout.icons.get(slot) {
+            rect.center()
+        } else {
+            Point::new(x, self.geometry.content_base.center().y)
+        };
+        self.state.hovered = Some(index);
+        self.motion
+            .set_pointer(self.now(), Some(center), Some(slot));
+        if self.config.behavior.show_tooltips && !self.state.menu_open {
+            self.state.tooltip.index = Some(index);
+            self.tooltip_spring.set_target(1.0);
         }
+        self.animate();
+    }
+
+    fn visible_shortcut_id(&self, ordinal: usize) -> Option<u32> {
+        self.visible_items()
+            .iter()
+            .filter(|item| item.kind != ItemKind::Separator)
+            .nth(ordinal)
+            .map(|item| item.id)
     }
 
     fn on_key_down(&mut self, vk: u32) {
@@ -760,6 +789,7 @@ impl DockApp {
             self.sync_keyboard_hover_feedback();
         } else if vk == u32::from(VK_RETURN.0) || vk == u32::from(VK_SPACE.0) {
             if let Some(idx) = self.state.keyboard_selected
+                && self.to_visible_slot(idx).is_some()
                 && let Some(item) = self.config.items.get(idx)
             {
                 let id = item.id;
@@ -779,14 +809,7 @@ impl DockApp {
             }
         } else if (0x31..=0x39).contains(&vk) {
             let ordinal = (vk - 0x31) as usize;
-            if let Some(item) = self
-                .config
-                .items
-                .iter()
-                .filter(|item| item.kind != ItemKind::Separator)
-                .nth(ordinal)
-            {
-                let id = item.id;
+            if let Some(id) = self.visible_shortcut_id(ordinal) {
                 self.dispatch(DockCommand::Activate { id });
                 self.dismiss_keyboard_summon(false);
             }
@@ -873,6 +896,9 @@ impl DockApp {
             self.edge_wake_grace_until =
                 Some(now + std::time::Duration::from_secs_f32(EDGE_WAKE_GRACE_SECS));
             self.begin_show_animation();
+            if !self.window_visible {
+                return;
+            }
             self.apply_dock_layer_with_force(true);
             if self.config.appearance.layer == DockLayer::Dynamic {
                 focus_dock_window(self.hwnd);
@@ -1002,6 +1028,7 @@ impl DockApp {
             return;
         }
         self.viewport_offset = next;
+        self.state.keyboard_selected = None;
         self.state.hovered = None;
         self.state.tooltip.index = None;
         self.motion.set_pointer(self.now(), self.state.cursor, None);
@@ -1747,6 +1774,26 @@ mod tests {
             ),
             DockZPlacement::Topmost
         );
+    }
+
+    #[test]
+    fn keyboard_selection_scrolls_with_the_viewport_and_wraps() {
+        crate::app::with_test_dock(1200, |app| {
+            app.state.keyboard_focused = true;
+            assert!(app.items_overflow());
+            for (key, index) in [(VK_END, 1199), (VK_RIGHT, 0), (VK_LEFT, 1199), (VK_HOME, 0)] {
+                app.on_key_down(u32::from(key.0));
+                assert_eq!(app.state.keyboard_selected, Some(index));
+                assert!(app.to_visible_slot(index).is_some());
+                assert_eq!(app.state.hovered, Some(index));
+                assert_eq!(
+                    app.visible_shortcut_id(0),
+                    Some(app.config.items[app.viewport_offset].id)
+                );
+            }
+            app.on_mouse_wheel(-120);
+            assert!(app.state.keyboard_selected.is_none());
+        });
     }
 
     #[test]

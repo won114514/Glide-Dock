@@ -3,7 +3,7 @@
 use std::time::{Duration, Instant};
 
 use dock_core::models::AutoHideMode;
-use dock_platform_windows::StackPlacementResult;
+use dock_platform_windows::{DesktopReadinessReport, StackPlacementResult, focus_dock_window};
 use windows::Win32::UI::WindowsAndMessaging::SetTimer;
 
 use super::{DockApp, TIMER_STARTUP};
@@ -28,6 +28,7 @@ pub(super) struct Startup {
     hide_streak: u8,
     samples: u8,
     waiting_smart_hide: bool,
+    defer_initial_glass: bool,
     waiting_reveal_retry: bool,
     retries: usize,
     last_diag_log: Option<Instant>,
@@ -96,7 +97,9 @@ impl DockApp {
             && unsafe { SetTimer(Some(self.hwnd), TIMER_STARTUP, delay_ms, None) } != 0
     }
 
-    pub(super) fn start_initial_display(&mut self, logon: bool) {
+    pub(super) fn start_initial_display(&mut self, desktop: Option<DesktopReadinessReport>) {
+        let logon = desktop.is_some();
+        self.startup.defer_initial_glass = desktop.is_some_and(|report| !report.ready);
         self.startup.started = logon.then(Instant::now);
         self.startup.monitor_deadline = logon.then_some(STARTUP_WINDOW);
         self.startup.healthy_needed = if logon { STABLE_MONITORS_NEEDED } else { 0 };
@@ -154,32 +157,22 @@ impl DockApp {
             }
             self.startup.waiting_smart_hide = false;
             if hide || self.manual_hidden {
+                self.startup.defer_initial_glass = false;
                 self.finish_hide();
-            } else if !self.reveal_window() {
+            } else if !self.complete_reveal() {
                 return;
-            } else {
-                self.sync_auto_hide_state();
-                self.sync_edge_poll_timer();
-                if self.reveal_spring.value() < 0.999 {
-                    self.animate();
-                } else if !self.frames.active() {
-                    self.stop_frames();
-                }
             }
         } else if self.startup.waiting_reveal_retry {
             self.startup.waiting_reveal_retry = false;
-            if self.manual_hidden || self.dock_hidden && self.startup.displayed {
+            // A failed reveal itself sets dock_hidden. Only a new hide request cancels it.
+            if self.should_auto_hide() {
+                self.startup.retries = 0;
+                self.sync_edge_poll_timer();
+            } else if !self.complete_reveal() {
                 return;
-            }
-            if !self.reveal_window() {
-                return;
-            }
-            self.sync_auto_hide_state();
-            self.sync_edge_poll_timer();
-            if self.reveal_spring.value() < 0.999 {
-                self.animate();
-            } else if !self.frames.active() {
-                self.stop_frames();
+            } else if self.summoned && self.state.keyboard_focused {
+                focus_dock_window(self.hwnd);
+                self.apply_dock_layer_with_force(true);
             }
         } else if monitoring {
             if self.window_visible && self.presenter.recover_on_paint() {
@@ -233,12 +226,56 @@ impl DockApp {
         }
     }
 
+    fn complete_reveal(&mut self) -> bool {
+        if !self.reveal_window() {
+            return false;
+        }
+        self.sync_auto_hide_state();
+        self.sync_edge_poll_timer();
+        if self.reveal_spring.value() < 0.999 {
+            self.animate();
+        } else if !self.frames.active() {
+            self.stop_frames();
+        }
+        true
+    }
+
+    pub(super) fn defer_reveal(&mut self) {
+        self.dock_hidden = true;
+        self.window_visible = false;
+        dock_platform_windows::hide_dock_and_glass(
+            self.hwnd,
+            self.glass.as_ref().map(|g| g.hwnd()),
+        );
+        self.native_glass = false;
+        self.reset_glass_retry();
+        self.stop_frames();
+        if let Some(&delay) = RETRY_DELAYS_MS.get(self.startup.retries) {
+            self.startup.retries += 1;
+            self.startup.waiting_reveal_retry = self.schedule_startup(delay);
+            tracing::warn!(
+                retry = self.startup.retries,
+                delay_ms = delay,
+                "Dock reveal failed, retry scheduled"
+            );
+        }
+        if !self.startup.waiting_reveal_retry {
+            tracing::error!("Dock reveal deferred until the next user or shell event");
+        }
+    }
+
     /// The HWNDs remain hidden while we submit and install their input bounds.
     pub(super) fn reveal_window(&mut self) -> bool {
         self.startup.waiting_smart_hide = false;
         self.startup.waiting_reveal_retry = false;
         self.dock_hidden = false;
-        self.ensure_native_glass();
+        if std::mem::take(&mut self.startup.defer_initial_glass) {
+            // The desktop didn't settle. Stage a painted frame and let the
+            // existing bounded glass retry take over after the first reveal.
+            self.schedule_glass_retry();
+        } else {
+            self.ensure_native_glass();
+        }
         self.apply_window_slide_position();
         let ready = self.geometry.window.width >= 1.0
             && self.geometry.window.height >= 1.0
@@ -249,32 +286,18 @@ impl DockApp {
                 })
             && self.input_region.is_some();
         if !ready {
-            self.dock_hidden = true;
-            if let Some(glass) = &self.glass {
-                glass.set_visible(false);
-            }
-            self.native_glass = false;
-            self.reset_glass_retry();
-            self.stop_frames();
-            if let Some(&delay) = RETRY_DELAYS_MS.get(self.startup.retries) {
-                self.startup.retries += 1;
-                self.startup.waiting_reveal_retry = self.schedule_startup(delay);
-                tracing::warn!(
-                    retry = self.startup.retries,
-                    delay_ms = delay,
-                    "first frame not ready; keeping Dock hidden for retry"
-                );
-            }
-            if !self.startup.waiting_reveal_retry {
-                tracing::error!("Dock reveal deferred until the next user or shell event");
-            }
+            self.defer_reveal();
+            return false;
+        }
+        let stack = self.apply_dock_stack(true, true);
+        if stack == StackPlacementResult::DockShowFailed {
+            self.defer_reveal();
             return false;
         }
         self.startup.displayed = true;
         self.startup.retries = 0;
         self.window_visible = true;
         self.dock_dirty = false;
-        let stack = self.apply_dock_stack(true, true);
         if stack == StackPlacementResult::GlassOrderFailed {
             self.degrade_glass_to_fallback("reveal_z_order_failed");
         }
@@ -294,6 +317,53 @@ impl DockApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn desktop_timeout_starts_with_painted_background_and_schedules_glass_recovery() {
+        crate::app::with_test_dock(1, |app| {
+            app.persist = true;
+            app.config.appearance.background_style = dock_core::models::BackgroundStyle::Frosted;
+            app.start_initial_display(Some(DesktopReadinessReport {
+                ready: false,
+                elapsed_ms: 5000,
+                samples: 50,
+                streak: 0,
+                resets: 1,
+                last_failure: Some("test"),
+                dpi: None,
+                work: None,
+            }));
+            assert!(app.window_visible && !app.native_glass && app.glass_retry_timer);
+            assert!(app.glass.is_none());
+        });
+    }
+
+    #[test]
+    fn failed_second_reveal_retries_after_geometry_recovers() {
+        crate::app::with_test_dock(1, |app| {
+            app.startup.displayed = true;
+            let width = app.geometry.window.width;
+            app.geometry.window.width = 0.0;
+            assert!(!app.reveal_window());
+            assert!(app.startup.waiting() && app.dock_hidden);
+            app.geometry.window.width = width;
+            app.on_startup_tick();
+            assert!(app.window_visible && !app.dock_hidden);
+            assert!(!app.startup.waiting());
+            assert_eq!(app.startup.retries, 0);
+        });
+    }
+
+    #[test]
+    fn explicit_hide_cancels_pending_reveal_without_spending_the_next_retry_budget() {
+        crate::app::with_test_dock(1, |app| {
+            app.defer_reveal();
+            app.manual_hidden = true;
+            app.on_startup_tick();
+            assert!(!app.startup.waiting() && !app.window_visible && app.dock_hidden);
+            assert_eq!(app.startup.retries, 0);
+        });
+    }
 
     #[test]
     fn startup_waits_for_five_matching_overlap_samples_but_is_bounded() {

@@ -8,7 +8,7 @@
 
 Glide-Dock 面向 Windows 10 1809+ / Windows 11 x64，围绕五项核心工程约束演进：
 
-1. **按需启用、低常驻内存**：主程序空栏起步，不主动扫盘；设置中心（`glide-settings.exe`）按需拉起、关闭即退出；空闲期无常驻动画定时器，并采用 `5 s` + `15 s` 两阶段缓存与工作集回收；后台工作线程按需延迟初始化 STA COM 并在闲置后主动卸载未用库。
+1. **按需启用、低常驻内存**。主程序按需启动设置中心，动效收敛后停止帧调度。空闲 5 秒、15 秒和持续隐藏 60 秒分别触发不同级别的回收。后台线程按需初始化 STA COM 并在闲置后卸载未用库。
 2. **纯算法与系统边界分层**：`dock-core`、`dock-storage`、`dock-render` 保持零 `unsafe` 且无 Windows API 依赖，可在任意单元测试与离屏渲染环境独立验证。
 3. **单一配置写者**：只有主进程 `glide-dock.exe` 有权写入 `config.json`（300 ms 防抖后交由惰性单写者线程 `ConfigWriter` 原子替换，内容未变直接跳过落盘与 `.bak` 覆盖）；设置进程仅通过带 PID 与会话令牌校验的 `WM_COPYDATA` 上报变更，消除多进程写竞争。
 4. **可降级、不断流**：GPU 加速（D3D11 + Direct2D + DirectComposition）默认为可选开关（`appearance.gpu_acceleration = false`），开启后任一阶段异常均可单向无感回退至 `tiny-skia` CPU 渲染；毛玻璃不可用时回退主题渐变；Low Integrity 下 UWP 激活失败时回退 `shell:AppsFolder\`。
@@ -114,7 +114,10 @@ sequenceDiagram
     end
     Note over Settings: 仅在「诊断与维护」(页 4) 打开时启用 2s 轮询定时器；切换至「关于」(页 5) 触发单次静默检查
     alt 用户关闭所有设置、更新、字体管理与通知窗口，或 Dock 退出被 500ms 看门狗发现
-        Settings->>Settings: 关闭 IPC 窗口并退出事件循环，彻底释放界面与字体资源
+        opt 宿主仍可接收消息
+            Settings->>Dock: 发送最后一条合并后的 Apply，随后发送 UiClosed
+        end
+        Settings->>Settings: 等待发送线程退出，销毁 IPC 窗口并等待监听线程退出
     end
 ```
 
@@ -176,12 +179,25 @@ flowchart TD
 | 定时器 | `TIMER_RUNNING` (`6`) | `80 ms` | 合并窗口事件突发后的运行状态刷新 |
 | 定时器 | `TIMER_TRAY_MENU` (`7`) | `40 ms` | 托盘自定义弹出菜单外部点击检测 |
 | 定时器 | `TIMER_TRAY_RETRY` (`8`) | `1/2/4/8/16/29 s` | 开机壳层未就绪时的托盘注册退避重试 |
-| 定时器 | `TIMER_IDLE_TRIM` (`9`) | `15 000 ms` | 深度空闲回收（全缓存 + 画布 + `EmptyWorkingSet`） |
+| 定时器 | `TIMER_IDLE_TRIM` (`9`) | `15 000 ms` | 释放画布和缓存，检查工作集回收条件 |
 | 定时器 | `TIMER_CACHE_TRIM` (`10`) | `5 000 ms` | 轻度空闲回收（辅助缓存 + GPU/D2D 临时资源 + `IDXGIDevice3::Trim`） |
+| 定时器 | `TIMER_AUTO_HIDE` (`11`) | `50–5000 ms` | 按用户设置延迟隐藏 |
+| 定时器 | `TIMER_EDGE_POLL` (`12`) | `100 ms` | 按需检测屏幕边缘 |
+| 定时器 | `TIMER_DISPLAY_SYNC` (`13`) | `180 ms` | 合并显示和 Shell 状态变更 |
+| 定时器 | `TIMER_RECYCLE_POLL` (`14`) | `5 s` | 查询已固定的回收站 |
+| 定时器 | `TIMER_GLASS_RETRY` (`15`) | `1/2/4/8/15 s` | 分阶段恢复原生玻璃 |
+| 定时器 | `TIMER_STARTUP` (`16`) | 按阶段调度 | 智能隐藏采样、窗口重试和启动健康检查 |
+| 定时器 | `TIMER_LAUNCH_WAIT` (`17`) | 最近的等待截止时间 | 无持续动画时一次性唤醒 |
+| 定时器 | `TIMER_GPU_RETRY` (`18`) | `16/33/66/120 ms` | GPU 持续繁忙时延迟重试 |
+| 定时器 | `TIMER_LONG_HIDDEN_TRIM` (`19`) | `60 s` | 持续隐藏且无交互时清理图标与呈现资源 |
+
+登录启动时，`wait_for_desktop_report` 每 100 ms 采样，连续 6 次稳定后继续。5 秒内未稳定时，首次显示使用绘制背景，随后通过 `TIMER_GLASS_RETRY` 尝试恢复原生玻璃。智能隐藏独立采样，连续 5 次判断一致或达到 2 秒后结束。登录与 Shell 变化后的健康检查上限分别为 18 秒和 8 秒，连续健康 4 次和 3 次即可提前结束。
+
+显示前先在隐藏状态下准备首帧与输入区域。批量显示后核对实际可见性、置顶状态和层级。Dock 未显示时隐藏两窗，分别延迟 100、300、1000、3000 ms 重试。玻璃异常时隐藏玻璃，保留 Dock 并重绘半透明背景。
 
 ---
 
-## 5. 混合渲染、输入掩码与两阶段空闲回收架构
+## 5. 混合渲染、输入掩码与分阶段空闲回收架构
 
 场景生成与像素呈现在 `DockFrame` 处解耦：无论 CPU 还是 GPU 路径，都消费同一套 `Vec<DrawCommand>` 与 `Vec<HitShape>`，保证视觉与命中几何完全一致。
 
@@ -221,8 +237,10 @@ stateDiagram-v2
 
     SettledIdle --> Stage1Trimmed: 满 5 秒 (TIMER_CACHE_TRIM)，执行 trim_auxiliary_caches + presenter.trim
     Stage1Trimmed --> ActiveAnimation: 用户交互唤醒（首帧零延迟）
-    Stage1Trimmed --> Stage2Trimmed: 满 15 秒 (TIMER_IDLE_TRIM)，释放主画布 + presenter.trim + EmptyWorkingSet
+    Stage1Trimmed --> Stage2Trimmed: 满 15 秒 (TIMER_IDLE_TRIM)，释放主画布并按需整理工作集
     Stage2Trimmed --> ActiveAnimation: 用户交互唤醒
+    Stage2Trimmed --> HiddenTrimmed: 隐藏满 60 秒且仍空闲，清空图标缓存
+    HiddenTrimmed --> ActiveAnimation: 显示并重新请求可见范围的图标
 ```
 
 ### 核心有界缓存清单
@@ -273,7 +291,9 @@ sequenceDiagram
 
 ## 7. 配置持久化与 Schema 演进架构
 
-`crates/dock-storage` 负责 `config.json` 的读取（硬上限 `MAX_CONFIG_FILE_BYTES = 4 MiB`）、迁移、只读降级、损坏备份、零克隆导出（`ConfigExportRef`）、前置校验导入与原子落盘（内容未变自动跳过写入及 `.bak` 覆盖），严格运行在 `serde_json::Value` 之上以保留未知字段。
+配置文件和备份的读取、保存与导出都受 4 MiB 限制。序列化优先使用缩进格式，接近上限时改用紧凑 JSON。完整备份要求显式提供 `items` 数组，允许空数组。仅导入设置时先将修改合并到当前配置的副本中。
+
+主进程等待正在写盘的任务结束，校验候选配置的序列化大小，再保存当前编辑、创建导入前备份并原子替换文件。写入成功后才更新界面。常规保存由 `ConfigWriter` 合并任务，线程创建失败时改为同步保存。内容未变时跳过写入和 `.bak` 轮换。
 
 ```mermaid
 flowchart LR
@@ -283,7 +303,7 @@ flowchart LR
     Exists -->|"是"| Parse{"合法 JSON Object\n且版本合法?"}
 
     Parse -->|"语法损坏 / 非对象 / 结构无法反序列化"| Corrupt["复制备份为\nconfig.json.corrupt-ms.json\n重建默认配置"]
-    Parse -->|"version > 4 或非整数版本"| ReadOnly["尽最大努力解析 + normalize()\n标记 read_only = true\n禁止静默覆盖新版配置"]
+    Parse -->|"version > 5 或非整数版本"| ReadOnly["尽最大努力解析 + normalize()\n标记 read_only = true\n禁止静默覆盖新版配置"]
     Parse -->|"0 <= version <= 5"| Migrate["Value 层顺序迁移\nv0 → v1 → v2 → v3 → v4 → v5\n保留未知字段"]
 
     Migrate --> Norm["DockConfig::normalize()\n校验 finite/clamp / 推断 launch_type\n去重路径 / 分配唯一 ID"]

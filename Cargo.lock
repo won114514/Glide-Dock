@@ -1477,6 +1477,7 @@ name = "dock-storage"
 version = "0.6.7"
 dependencies = [
  "dock-core",
+ "serde",
  "serde_json",
  "thiserror 2.0.21",
  "tracing",

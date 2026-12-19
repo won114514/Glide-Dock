@@ -39,6 +39,8 @@ pub struct MotionTuning {
     pub hover_enabled: bool,
     /// Launch layer is allowed to animate.
     pub launch_enabled: bool,
+    /// A waiting application can animate its status dot only when visible.
+    pub show_running_indicator: bool,
     /// Reduced-motion mode: status dots stay static and no timeline runs.
     pub reduced: bool,
     /// Currently selected hover preset.
@@ -87,6 +89,7 @@ impl MotionTuning {
             enabled,
             hover_enabled: enabled && behavior.magnification,
             launch_enabled: enabled && behavior.launch_animation,
+            show_running_indicator: behavior.show_running_indicator,
             reduced: !enabled,
             hover_preset: motion.hover_preset,
             launch_preset: motion.launch_preset,

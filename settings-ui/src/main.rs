@@ -153,7 +153,6 @@ impl UiAppState {
             && !self.update_window_open
             && !self.notice_open
         {
-            ipc::close_ipc_window();
             let _ = slint::quit_event_loop();
         }
     }
@@ -758,9 +757,7 @@ fn run_ipc_smoke(state: &UiAppState) {
     window.set_gpu_acceleration(true);
     window.set_auto_hide(true);
     window.invoke_settings_changed();
-    // The sender thread coalesces and transmits off-thread; give it time to flush before
-    // this process exits and kills it.
-    std::thread::sleep(std::time::Duration::from_millis(800));
+    // Exercise immediate close while the last Apply can still be coalescing.
 }
 
 /// Bind packaged settings windows to the primary `GlideDock` AUMID before any
@@ -962,12 +959,8 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     };
-    UI_STATE.with_borrow_mut(|slot| {
-        if let Some(state) = slot.take() {
-            let _ = state.commands.send(SettingsCommand::UiClosed);
-        }
-    });
-    ipc_threads.shutdown();
+    UI_STATE.with_borrow_mut(|slot| *slot = None);
+    drop(ipc_threads);
     exit_code
 }
 
@@ -1043,7 +1036,6 @@ pub(crate) fn handle_dock_event(event: DockToUiEvent) {
                     settings_window::invalidate_slint_window_chrome(dialog.window());
                     let _ = dialog.hide();
                 }
-                ipc::close_ipc_window();
                 let _ = slint::quit_event_loop();
             }
             DockToUiEvent::UpdateSettings(update) => {

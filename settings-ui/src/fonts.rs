@@ -124,8 +124,9 @@ const MAX_FONT_FILE_BYTES: u64 = 64 * 1024 * 1024;
 struct RegisteredFontInfo {
     family_id: slint::fontique_012::fontique::FamilyId,
     family_name: String,
-    files: Vec<String>,
-    total_bytes: u64,
+    // The catalog keeps file names and package metadata. Check local stamps
+    // as well, since a reinstall can replace a file at the same path.
+    stamps: Vec<(std::path::PathBuf, std::time::SystemTime)>,
 }
 
 struct FontManagerState {
@@ -134,6 +135,7 @@ struct FontManagerState {
     default_hani_fallbacks: Vec<slint::fontique_012::fontique::FamilyId>,
     registered: HashMap<String, RegisteredFontInfo>,
     registered_paths: HashSet<String>,
+    registrations_reset: bool,
     active_fallback_family: Option<slint::fontique_012::fontique::FamilyId>,
 }
 
@@ -146,6 +148,7 @@ impl FontManager {
                 default_hani_fallbacks: Vec::new(),
                 registered: HashMap::new(),
                 registered_paths: HashSet::new(),
+                registrations_reset: false,
                 active_fallback_family: None,
             }),
         }
@@ -153,14 +156,29 @@ impl FontManager {
 
     pub(crate) fn update_catalog(&self, catalog: Arc<[FontCatalogEntry]>) {
         let mut state = self.inner.lock_recover();
-        state.registered.retain(|id, info| {
-            catalog.iter().any(|entry| {
-                entry.id == *id
-                    && entry.installed
-                    && entry.files == info.files
-                    && entry.total_bytes == info.total_bytes
-            })
+        let stale = state.registered.iter().any(|(id, info)| {
+            let previous = find_font_by_id(&state.catalog, id);
+            let next = find_font_by_id(&catalog, id);
+            next.is_none()
+                || previous != next
+                || info.stamps.iter().any(|(path, modified)| {
+                    std::fs::metadata(path)
+                        .and_then(|meta| meta.modified())
+                        .ok()
+                        != Some(*modified)
+                })
         });
+        if stale {
+            // fontique may share a family across several files. Reset our custom
+            // registrations together and let apply_pair reload the active pair.
+            if let Some(collection) = state.collection.as_mut() {
+                collection.clear();
+            }
+            state.registered.clear();
+            state.registered_paths.clear();
+            state.active_fallback_family = None;
+            state.registrations_reset = true;
+        }
         state.catalog = catalog;
     }
 
@@ -192,15 +210,23 @@ impl FontManager {
         }
         let collection = state.collection.as_mut()?;
         let paths = resolve_font_files(entry);
+        if !entry.installed || paths.is_empty() {
+            return None;
+        }
         let mut first_family = None;
+        let mut stamps = Vec::new();
         for path in paths {
             let key = path.to_string_lossy().to_ascii_lowercase();
-            if state.registered_paths.contains(&key) {
+            let Ok(meta) = std::fs::metadata(&path) else {
+                continue;
+            };
+            if meta.len() > MAX_FONT_FILE_BYTES {
                 continue;
             }
-            if let Ok(meta) = std::fs::metadata(&path)
-                && meta.len() > MAX_FONT_FILE_BYTES
-            {
+            if let Ok(modified) = meta.modified() {
+                stamps.push((path.clone(), modified));
+            }
+            if state.registered_paths.contains(&key) {
                 continue;
             }
             let Ok(bytes) = std::fs::read(&path) else {
@@ -210,6 +236,9 @@ impl FontManager {
                 slint::fontique_012::fontique::Blob::new(Arc::new(bytes)),
                 None,
             );
+            if registered.is_empty() {
+                continue;
+            }
             state.registered_paths.insert(key);
             if first_family.is_none() {
                 first_family = registered.first().map(|(fid, _)| *fid);
@@ -223,8 +252,7 @@ impl FontManager {
         let info = RegisteredFontInfo {
             family_id: fid,
             family_name: family_name.clone(),
-            files: entry.files.clone(),
-            total_bytes: entry.total_bytes,
+            stamps,
         };
         state.registered.insert(entry.id.clone(), info);
         Some((fid, family_name))
@@ -270,7 +298,8 @@ impl FontManager {
         }
 
         let target_fid = zh_info.as_ref().map(|(fid, _)| *fid);
-        let fallback_changed = target_fid != state.active_fallback_family;
+        let fallback_changed = std::mem::take(&mut state.registrations_reset)
+            || target_fid != state.active_fallback_family;
         if fallback_changed {
             let mut fallbacks = Vec::with_capacity(1 + state.default_hani_fallbacks.len());
             if let Some(fid) = target_fid {
@@ -508,5 +537,52 @@ pub(crate) fn apply_notice_font_family(
         });
     } else {
         dialog.set_font_family(font_family.into());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn catalog_preserves_unchanged_fonts_and_invalidates_replaced_or_removed_files() {
+        let catalog: Arc<[FontCatalogEntry]> =
+            Arc::from([serde_json::from_value(serde_json::json!({
+                "id": "custom-face", "name": "Custom", "family": "Custom", "dir": "custom",
+                "files": ["custom.ttf"], "license": "", "installed": true
+            }))
+            .unwrap()]);
+        let path = std::env::current_exe().unwrap();
+        let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+        for remove in [false, true] {
+            let manager = FontManager::new(catalog.clone());
+            {
+                let mut state = manager.inner.lock_recover();
+                state.registered_paths.insert("custom.ttf".into());
+                state.registered.insert(
+                    "custom-face".into(),
+                    RegisteredFontInfo {
+                        family_id: slint::fontique_012::fontique::FamilyId::new(),
+                        family_name: "Custom".into(),
+                        stamps: vec![(path.clone(), modified)],
+                    },
+                );
+            }
+            manager.update_catalog(catalog.clone());
+            assert!(!manager.inner.lock_recover().registrations_reset);
+
+            if remove {
+                manager.update_catalog(Arc::from([]));
+            } else {
+                let mut state = manager.inner.lock_recover();
+                state.registered.get_mut("custom-face").unwrap().stamps[0].1 =
+                    std::time::SystemTime::UNIX_EPOCH;
+                drop(state);
+                manager.update_catalog(catalog.clone());
+            }
+            let state = manager.inner.lock_recover();
+            assert!(state.registered.is_empty() && state.registered_paths.is_empty());
+            assert!(state.registrations_reset);
+        }
     }
 }

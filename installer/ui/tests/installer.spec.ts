@@ -154,6 +154,20 @@ test('app search and selection preserve choices across wizard navigation', async
   await expect(page.locator('#app-list').getByRole('checkbox', { checked: true })).toHaveCount(0);
 });
 
+test('search retries an icon in the first pending batch without clearing the search', async ({ page }) => {
+  await open(page, { appIconsDelay: 600 });
+  await preferences(page);
+  await page.locator('#subtab-apps').click();
+  await page.waitForFunction(() => (window as any).__calls.some(
+    (c: any) => c.command === 'app_icons' && c.args.paths.some((p: string) => p.endsWith('app11.exe')),
+  ));
+  await page.locator('#app-search').fill('示例应用 11');
+  await expect(page.locator('#app-list').getByRole('checkbox')).toHaveCount(1);
+  await expect(page.locator('#app-list .app-icon-img')).toHaveCount(1);
+  await page.locator('#app-search').fill('');
+  await expect(page.locator('#app-list .app-icon-img')).toHaveCount(18);
+});
+
 test('app icon loading recovers after search cancels an in-flight batch', async ({ page }) => {
   await open(page, { appIconsDelay: 250 });
   await preferences(page);

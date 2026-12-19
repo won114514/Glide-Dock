@@ -421,6 +421,7 @@ export function useInstaller() {
     }
     if (!pendingPaths.length) return;
 
+    let inFlight: string[] = [];
     const revertLoading = (paths: string[]) => {
       for (const p of paths) {
         if (statusMap.get(p) === 'loading') statusMap.set(p, 'idle');
@@ -431,13 +432,11 @@ export function useInstaller() {
       for (let i = 0; i < pendingPaths.length; i += 12) {
         if (cancelled) return;
         const batch = pendingPaths.slice(i, i + 12);
+        inFlight = batch;
         batch.forEach(p => statusMap.set(p, 'loading'));
         try {
           const loaded = await invoke<Record<string, string>>('app_icons', { paths: batch });
-          if (cancelled) {
-            revertLoading(batch);
-            return;
-          }
+          if (cancelled) return;
           const additions: Record<string, string> = {};
           for (const p of batch) {
             const url = loaded?.[p];
@@ -452,13 +451,20 @@ export function useInstaller() {
             setAppIcons(previous => ({ ...previous, ...additions }));
           }
         } catch {
-          revertLoading(batch);
           if (cancelled) return;
+          revertLoading(batch);
+        } finally {
+          inFlight = [];
         }
       }
     };
     void loadBatches();
-    return () => { cancelled = true; };
+    return () => {
+      // Release this batch before the next filter reads the shared map.
+      // Late completions must never reset another effect's loading state.
+      cancelled = true;
+      revertLoading(inFlight);
+    };
   }, [info, mode, page, subPage, visibleApps]);
 
   async function refreshFonts(route: RouteMode = fontRouteMode) {

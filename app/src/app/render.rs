@@ -87,24 +87,38 @@ impl DockApp {
         self.relayout_for_monitor(metrics_for_window(self.hwnd), show);
     }
 
-    fn relayout_for_monitor(&mut self, monitor: MonitorMetrics, show: bool) {
-        self.monitor = monitor;
-        self.frames.set_refresh_rate(monitor.refresh_hz);
+    // The corner-radius slider uses the same shrink factor as a full layout,
+    // including the minimum icon size on crowded monitors.
+    pub(super) fn fitted_metrics(&self, monitor: MonitorMetrics) -> (Metrics, usize) {
         let mut metrics = Metrics::new(
             &self.config.appearance,
             &self.config.behavior,
             &self.config.motion,
-            self.monitor.dpi_scale,
+            monitor.dpi_scale,
         );
         let available_width = (monitor.work.width() as f32 - 2.0 * metrics.shadow).max(1.0);
         let max_visible = metrics.max_visible_items(available_width);
+        let cap = available_width.min(metrics.max_allocatable_width());
+        metrics.fit_to_width(cap, self.config.items.len().min(max_visible));
+        (metrics, max_visible)
+    }
+
+    fn relayout_for_monitor(&mut self, monitor: MonitorMetrics, show: bool) {
+        self.monitor = monitor;
+        self.frames.set_refresh_rate(monitor.refresh_hz);
+        let (metrics, max_visible) = self.fitted_metrics(monitor);
         let total_items = self.config.items.len();
         if total_items > max_visible {
             self.visible_item_count = max_visible;
             self.viewport_offset = self
                 .viewport_offset
                 .min(total_items.saturating_sub(max_visible));
-            tracing::warn!(
+            if let Some(index) = self.state.keyboard_selected.filter(|&i| i < total_items) {
+                self.viewport_offset = self
+                    .viewport_offset
+                    .clamp((index + 1).saturating_sub(max_visible), index);
+            }
+            tracing::debug!(
                 total_items,
                 visible = max_visible,
                 offset = self.viewport_offset,
@@ -113,16 +127,6 @@ impl DockApp {
         } else {
             self.visible_item_count = total_items;
             self.viewport_offset = 0;
-        }
-        let fit_count = self.visible_item_count;
-        let max_cap = available_width.min(metrics.max_allocatable_width());
-        if metrics.window_width(fit_count) > max_cap {
-            metrics.fit_to_width(max_cap, fit_count);
-            tracing::warn!(
-                icons = fit_count,
-                available_width = max_cap,
-                "dock does not fit the work area; icons were shrunk for display"
-            );
         }
         self.metrics = metrics;
         let start = self.viewport_offset;
@@ -353,6 +357,10 @@ impl DockApp {
                     self.native_glass,
                     old.as_ref().map(GlassBackdrop::hwnd),
                 );
+                if placed == StackPlacementResult::DockShowFailed {
+                    self.defer_reveal();
+                    return;
+                }
                 if self.native_glass && placed == StackPlacementResult::GlassOrderFailed {
                     stack_ok = false;
                 }
@@ -569,8 +577,11 @@ impl DockApp {
                 "first frame before reveal"
             );
         }
-        if ready && self.snapshot.active {
-            self.frames.start();
+        if ready {
+            self.sync_launch_wait_timer(self.snapshot.next_deadline_s, self.snapshot.active);
+            if self.snapshot.active {
+                self.frames.start();
+            }
         }
         ready
     }
@@ -1348,13 +1359,7 @@ impl DockApp {
         if let Some(service) = self.icon_service.get() {
             service.set_generation(self.icon_generation);
         }
-        for item in &self.config.items {
-            let paths = item_icon_paths(item);
-            if !paths.is_empty() {
-                self.icon_service()
-                    .request(item.id, paths, size, self.icon_generation);
-            }
-        }
+        self.request_all_icons();
     }
 
     pub(super) fn desired_icon_size(metrics: &Metrics) -> u32 {

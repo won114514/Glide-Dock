@@ -632,7 +632,9 @@ impl MotionEngine {
                     changed = true;
                 }
             }
-            if state.launch.phase() == LaunchPhase::Waiting && self.tuning.reduced {
+            if state.launch.phase() == LaunchPhase::Waiting
+                && (self.tuning.reduced || !self.tuning.show_running_indicator)
+            {
                 if let Some(rem) = state.launch.waiting_remaining(now) {
                     next_deadline_s = Some(next_deadline_s.map_or(rem, |prev| prev.min(rem)));
                 }
@@ -1649,6 +1651,35 @@ mod tests {
         );
         assert!((after_commit.icons[2].offset_x - 8.0).abs() < 0.01);
         assert!(after_commit.icons[0].offset_x.abs() < 1.5);
+    }
+
+    #[test]
+    fn invisible_waiting_dot_uses_deadline_without_disabling_other_motion() {
+        let items = items(1);
+        let metrics = metrics();
+        let geometry = DockGeometry::new(1, &metrics);
+        let behavior = Behavior {
+            launch_animation: false,
+            show_running_indicator: false,
+            ..Default::default()
+        };
+        let mut tuning = MotionTuning::new(&behavior, &MotionConfig::default(), true);
+        let mut engine = MotionEngine::new(tuning);
+        engine.begin_launch(0.0, items[0].id, false);
+        let empty = BTreeSet::new();
+        let wait = engine.update(0.0, 0.0, &items, &geometry, &metrics, &empty);
+        assert!(!wait.active);
+        assert_eq!(wait.next_deadline_s, Some(12.0));
+        tuning.show_running_indicator = true;
+        engine.apply_config(tuning, 1.0);
+        let visible = engine.update(1.0, 0.0, &items, &geometry, &metrics, &empty);
+        assert!(visible.active);
+        assert!(visible.next_deadline_s.is_none());
+        tuning.show_running_indicator = false;
+        engine.apply_config(tuning, 2.0);
+        let hidden = engine.update(2.0, 0.0, &items, &geometry, &metrics, &empty);
+        assert!(!hidden.active);
+        assert_eq!(hidden.next_deadline_s, Some(10.0));
     }
 
     #[test]

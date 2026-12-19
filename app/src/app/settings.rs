@@ -366,6 +366,7 @@ struct SettingsEffect {
     refresh_glass: bool,
     /// Backdrop tint, opacity, radius, or theme changed for the live glass window.
     update_glass: bool,
+    radius_changed: bool,
     /// Motion parameters or hover/launch enablement changed.
     motion_changed: bool,
     /// Theme mode or accent changed.
@@ -425,6 +426,8 @@ fn apply_values(
     let previous_hotkey = config.behavior.toggle_hotkey.clone();
     let previous_motion = config.motion.clone();
     let previous_magnification = config.behavior.magnification;
+    let previous_launch = config.behavior.launch_animation;
+    let previous_indicator = config.behavior.show_running_indicator;
     config.appearance = values.appearance;
     config.behavior = values.behavior;
     config.motion = values.motion;
@@ -441,10 +444,11 @@ fn apply_values(
     let theme_changed =
         config.appearance.theme != previous_theme || config.appearance.accent != previous_accent;
     let refresh_glass = config.appearance.background_style != previous_style;
+    let radius_changed = config.appearance.corner_radius != previous_radius;
     let update_glass = refresh_glass
         || theme_changed
         || (config.appearance.opacity - previous_opacity).abs() > f32::EPSILON
-        || (config.appearance.corner_radius - previous_radius).abs() > f32::EPSILON;
+        || radius_changed;
     let layer_style_changed = config.appearance.layer != previous_layer;
     let refresh_fullscreen = config.behavior.yield_to_fullscreen != previous_yield;
     let layer_changed = layer_style_changed
@@ -452,8 +456,10 @@ fn apply_values(
         || config.behavior.auto_hide_mode != previous_auto_hide_mode
         || refresh_fullscreen;
     let auto_hide_changed = layer_changed || config.behavior.edge_reveal != previous_edge_reveal;
-    let motion_changed =
-        config.motion != previous_motion || config.behavior.magnification != previous_magnification;
+    let motion_changed = config.motion != previous_motion
+        || config.behavior.magnification != previous_magnification
+        || config.behavior.launch_animation != previous_launch
+        || config.behavior.show_running_indicator != previous_indicator;
     SettingsEffect {
         changed,
         release_drag: changed && config.behavior.locked,
@@ -465,6 +471,7 @@ fn apply_values(
                 || !config.behavior.auto_hide),
         refresh_glass,
         update_glass,
+        radius_changed,
         motion_changed,
         theme_changed,
         refresh_fullscreen,
@@ -1022,7 +1029,7 @@ impl DockApp {
         }
         if config_changed {
             self.config.normalize();
-            let _ = self.store.save(&self.config);
+            self.save_now();
         }
         self.sync_dock_font_force(true);
         let diagnostics_view = self.settings_diagnostics_view();
@@ -1401,42 +1408,44 @@ impl DockApp {
                 return;
             }
         };
-        // Flush pending edits first: the backup must capture the current state,
-        // and the debounce timer must not write the old config back afterwards.
-        self.save_now();
-        if let Err(error) = self.store.backup_for_import() {
-            let msg = format!("无法备份当前配置，已取消导入：{error}");
-            self.set_error(msg.clone());
-            self.notify_settings(msg, false);
-            return;
-        }
         let kind = imported.kind;
-        match imported.kind {
-            ConfigExportKind::Full => {
-                self.apply_loaded_outcome(LoadOutcome {
-                    config: imported.config,
-                    warnings: Vec::new(),
-                    backup: None,
-                    read_only: false,
-                    migrated: false,
-                });
-                self.save_now();
-            }
+        let (candidate, effect) = match kind {
+            ConfigExportKind::Full => (imported.config, None),
             ConfigExportKind::Settings => {
-                // The Apply path writes only the four editable sections, so the
-                // dock entries and their ids survive untouched.
                 let Some(values) = imported.values else {
                     return;
                 };
-                let command = SettingsCommand::Apply(Box::new(values));
-                let effect = apply_settings_command(
-                    &mut self.config,
-                    &command,
-                    self.metrics,
-                    self.monitor.dpi_scale,
-                );
-                self.apply_config_effect(&effect);
+                let mut candidate = self.config.clone();
+                let mut effect =
+                    apply_values(&mut candidate, values, self.metrics, self.monitor.dpi_scale);
+                effect.save = false;
+                (candidate, Some(effect))
             }
+        };
+        // Do not change live settings until the replacement is safely on disk.
+        let had_pending_edit = self.config_writer.discard_pending_and_wait();
+        if let Err(error) = self.store.commit_import(&self.config, &candidate) {
+            let msg = format!("无法保存或备份配置，已取消导入：{error}");
+            self.set_error(msg.clone());
+            self.notify_settings(msg, false);
+            if had_pending_edit {
+                self.mark_dirty();
+            }
+            return;
+        }
+        self.kill_timer(super::TIMER_SAVE);
+        self.save_timer = false;
+        if let Some(effect) = effect {
+            self.config = candidate;
+            self.apply_config_effect(&effect);
+        } else {
+            self.apply_loaded_outcome(LoadOutcome {
+                config: candidate,
+                warnings: Vec::new(),
+                backup: None,
+                read_only: false,
+                migrated: false,
+            });
         }
         let mut message = format!("已导入{}", scope_label(kind));
         let unresolved = self.state.unresolved.len();
@@ -1489,6 +1498,11 @@ impl DockApp {
             if effect.theme_changed {
                 self.theme = resolve_theme(self.config.appearance.theme);
                 self.palette = palette_for(&self.config, self.theme);
+            }
+            if effect.radius_changed && !effect.relayout {
+                let (metrics, _) = self.fitted_metrics(self.monitor);
+                self.metrics.radius = metrics.radius;
+                self.geometry.radius = metrics.radius;
             }
             if effect.refresh_glass {
                 self.refresh_glass_state();
@@ -1679,6 +1693,62 @@ mod tests {
             );
         }
         assert!(!blocked_in_read_only(&SettingsCommand::Reload));
+    }
+
+    #[test]
+    fn live_radius_tracks_fitted_geometry_and_glass_without_moving_the_window() {
+        crate::app::with_test_dock(500, |app| {
+            let origin = app.window_origin;
+            for radius in [0.0, 32.0] {
+                let mut values = SettingsValues::from_config(&app.config);
+                values.appearance.corner_radius = radius;
+                let effect =
+                    apply_values(&mut app.config, values, app.metrics, app.monitor.dpi_scale);
+                app.apply_config_effect(&effect);
+                let expected = app.fitted_metrics(app.monitor).0.radius;
+                assert_eq!(app.geometry.radius, expected);
+                assert_eq!(app.glass_spec().radius, expected);
+                assert_eq!(app.window_origin, origin);
+            }
+        });
+    }
+
+    #[test]
+    fn toggling_launch_or_indicator_alone_updates_motion_tuning() {
+        let config = DockConfig::default();
+        let before = metrics_of(&config, 1.0);
+        for launch in [true, false] {
+            let mut values = SettingsValues::from_config(&config);
+            if launch {
+                values.behavior.launch_animation = !values.behavior.launch_animation;
+            } else {
+                values.behavior.show_running_indicator = !values.behavior.show_running_indicator;
+            }
+            let effect = apply_values(&mut config.clone(), values, before, 1.0);
+            assert!(effect.motion_changed && !effect.relayout);
+        }
+    }
+
+    #[test]
+    fn live_launch_toggle_applies_before_the_next_launch() {
+        crate::app::with_test_dock(1, |app| {
+            let mut values = SettingsValues::from_config(&app.config);
+            values.behavior.launch_animation = false;
+            let effect = apply_values(&mut app.config, values, app.metrics, app.monitor.dpi_scale);
+            app.apply_config_effect(&effect);
+            app.motion.begin_launch(0.0, 1, false);
+            let frame = app.motion.update(
+                0.09,
+                0.01,
+                &app.config.items,
+                &app.geometry,
+                &app.metrics,
+                &app.state.running,
+            );
+            assert_eq!(frame.icons[0].scale, 1.0);
+            assert_eq!(frame.icons[0].offset_y, 0.0);
+            assert!(frame.icons[0].waiting_opacity.is_some());
+        });
     }
 
     #[test]

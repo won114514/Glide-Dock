@@ -96,13 +96,17 @@ impl IconMap {
     }
 
     /// Inserts an icon, sharing an existing `Arc<Pixmap>` when another live
-    /// item already cached the exact same `(source_key, width, height)`.
+    /// item already cached matching source, dimensions, and pixel data.
     pub fn insert_shared(&mut self, item_id: u32, source_key: Option<&str>, pixmap: Pixmap) {
         let width = pixmap.width();
         let height = pixmap.height();
         let shared = if let Some(key) = source_key.filter(|k| !k.is_empty()) {
             let pool_key = (key.to_ascii_lowercase(), width, height);
-            if let Some(existing) = self.source_pool.get(&pool_key).and_then(Weak::upgrade) {
+            // A shell source (for example the Recycle Bin) can change its
+            // image without changing either the key or the requested size.
+            if let Some(existing) = self.source_pool.get(&pool_key).and_then(Weak::upgrade)
+                && existing.data() == pixmap.data()
+            {
                 existing
             } else {
                 let arc = Arc::new(pixmap);
@@ -466,6 +470,25 @@ mod tests {
             false,
         );
         assert!(pixmap.pixels().iter().any(|pixel| pixel.alpha() > 200));
+    }
+
+    #[test]
+    fn changed_pixels_replace_live_source_even_at_the_same_size() {
+        let mut cache = IconMap::new();
+        let item = DockItem::application(1, "Bin", "shell:RecycleBinFolder");
+        let put = |cache: &mut IconMap, red| {
+            let mut bitmap = Pixmap::new(8, 8).unwrap();
+            bitmap.fill(Color::from_rgba8(red, 0, 0, 255));
+            cache.insert_shared(1, Some(&item.target_path), bitmap);
+        };
+        put(&mut cache, 37);
+        let old = cache.icon(&item).unwrap();
+        put(&mut cache, 211);
+        let fresh = cache.icon(&item).unwrap();
+        assert_eq!(fresh.data()[0], 211);
+        assert!(!Arc::ptr_eq(&old, &fresh));
+        put(&mut cache, 211);
+        assert!(Arc::ptr_eq(&fresh, &cache.icon(&item).unwrap()));
     }
 
     #[test]

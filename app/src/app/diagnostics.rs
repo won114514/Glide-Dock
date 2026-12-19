@@ -27,9 +27,10 @@ use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE,
 };
 use windows::Win32::System::SystemInformation::{GetSystemInfo, SYSTEM_INFO};
+#[cfg(any(debug_assertions, feature = "preview"))]
+use windows::Win32::System::Threading::{GR_GDIOBJECTS, GR_USEROBJECTS, GetGuiResources};
 use windows::Win32::System::Threading::{
-    GR_GDIOBJECTS, GR_USEROBJECTS, GetCurrentProcess, GetGuiResources, OpenMutexW,
-    SYNCHRONIZATION_ACCESS_RIGHTS,
+    GetCurrentProcess, OpenMutexW, SYNCHRONIZATION_ACCESS_RIGHTS,
 };
 use windows::Win32::UI::WindowsAndMessaging::{GetShellWindow, GetWindowThreadProcessId};
 use windows::core::PCWSTR;

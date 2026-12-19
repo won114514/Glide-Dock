@@ -694,7 +694,7 @@ impl DockApp {
         if !self.persist || self.read_only {
             return;
         }
-        self.config_writer.flush();
+        self.config_writer.discard_pending_and_wait();
         if let Err(error) = self.store.save(&self.config) {
             tracing::error!(%error, "failed to save configuration");
         }

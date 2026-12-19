@@ -276,7 +276,7 @@ fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
     } else {
         "manual"
     };
-    if logon && !selftest {
+    let desktop = if logon && !selftest {
         let report = wait_for_desktop_report(Duration::from_secs(5));
         tracing::info!(
             launch_reason,
@@ -289,7 +289,10 @@ fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
             dpi = report.dpi.unwrap_or(0),
             "autostart desktop readiness"
         );
-    }
+        Some(report)
+    } else {
+        None
+    };
 
     #[cfg(any(debug_assertions, feature = "preview"))]
     if options.demo && !selftest && !store.path().exists() {
@@ -324,7 +327,7 @@ fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
         );
     }
     if !selftest {
-        window.app.borrow_mut().present_and_show_initial(logon);
+        window.app.borrow_mut().present_and_show_initial(desktop);
     }
 
     let result = finish_dock_run(&window, &guard_config, &options);

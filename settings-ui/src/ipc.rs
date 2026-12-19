@@ -25,6 +25,9 @@ const TIMER_WATCH_DOCK: usize = 1;
 const WATCH_DOCK_MS: u32 = 500;
 const APPLY_COALESCE_WINDOW: Duration = Duration::from_millis(16);
 
+// When the Dock initiated shutdown it is waiting for us to exit and
+// cannot receive synchronous WM_COPYDATA replies.
+static DOCK_CLOSING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static IPC_OWNER_HWND: OnceLock<isize> = OnceLock::new();
 static IPC_CLOSE_PENDING: OnceLock<Arc<Mutex<Option<isize>>>> = OnceLock::new();
 static IPC_SESSION_TOKEN: OnceLock<String> = OnceLock::new();
@@ -35,7 +38,7 @@ pub(crate) fn init_ipc_globals(dock_hwnd: isize, session_token: String) {
     let _ = IPC_SESSION_TOKEN.set(session_token);
 }
 
-pub(crate) fn close_ipc_window() {
+fn close_ipc_window() {
     if let Some(slot) = IPC_CLOSE_PENDING.get()
         && let Some(raw_hwnd) = *slot.lock_recover()
     {
@@ -81,19 +84,21 @@ pub(crate) fn send_command_blocking(command: SettingsCommand) -> bool {
 }
 
 pub(crate) struct IpcThreads {
+    commands: Sender<SettingsCommand>,
     sender: Option<JoinHandle<()>>,
     listener: Option<JoinHandle<()>>,
 }
 
-impl IpcThreads {
-    /// Closes the IPC window and joins both background IPC threads cleanly so
-    /// queued commands (including `UiClosed`) are delivered before exit.
-    pub(crate) fn shutdown(mut self) {
-        close_ipc_window();
-        if let Some(handle) = self.listener.take() {
+impl Drop for IpcThreads {
+    /// UiClosed is the final queue entry. The Dock validates the sender HWND
+    /// for every command, including the last coalesced Apply and UiClosed.
+    fn drop(&mut self) {
+        let _ = self.commands.send(SettingsCommand::UiClosed);
+        if let Some(handle) = self.sender.take() {
             let _ = handle.join();
         }
-        if let Some(handle) = self.sender.take() {
+        close_ipc_window();
+        if let Some(handle) = self.listener.take() {
             let _ = handle.join();
         }
     }
@@ -108,12 +113,12 @@ pub(crate) fn spawn_ipc_threads(dock_hwnd: isize) -> (Sender<SettingsCommand>, I
     let sender = std::thread::spawn(move || run_command_sender(dock_hwnd, cmd_rx, ipc_hwnd_rx));
 
     // Dedicated message-only IPC listener receiving live updates from glide-dock.exe.
-    let listener_commands = cmd_tx.clone();
-    let listener = std::thread::spawn(move || run_ipc_listener(listener_commands, ipc_hwnd_tx));
+    let listener = std::thread::spawn(move || run_ipc_listener(ipc_hwnd_tx));
 
     (
-        cmd_tx,
+        cmd_tx.clone(),
         IpcThreads {
+            commands: cmd_tx,
             sender: Some(sender),
             listener: Some(listener),
         },
@@ -130,7 +135,8 @@ fn run_command_sender(
     };
     let sender = HWND(sender_raw as *mut _);
     let target = HWND(dock_hwnd as *mut _);
-    let mut carried: Option<SettingsCommand> = None;
+    // Register first even when the user closes the UI during initialization.
+    let mut carried = Some(SettingsCommand::RegisterUiWindow(sender_raw));
     loop {
         let command = match carried.take() {
             Some(command) => command,
@@ -162,14 +168,23 @@ fn run_command_sender(
             }
         }
         carried = next;
+        let terminal = matches!(command, SettingsCommand::UiClosed);
+        if DOCK_CLOSING.load(std::sync::atomic::Ordering::Acquire)
+            || !is_window(target)
+            || !is_window(sender)
+        {
+            break;
+        }
         let frame = SettingsCommandFrame {
             token: IPC_SESSION_TOKEN.get().cloned().unwrap_or_default(),
             command,
         };
-        let Ok(payload) = serde_json::to_vec(&frame) else {
-            continue;
-        };
-        let _ = send_copydata_from(sender, target, COPYDATA_UI_MAGIC, &payload);
+        if let Ok(payload) = serde_json::to_vec(&frame) {
+            let _ = send_copydata_from(sender, target, COPYDATA_UI_MAGIC, &payload);
+        }
+        if terminal {
+            break;
+        }
     }
 }
 
@@ -216,6 +231,9 @@ unsafe extern "system" fn ipc_wndproc(
                     .get()
                     .is_some_and(|token| !token.is_empty() && frame.token == *token)
             {
+                if matches!(frame.event, dock_core::settings_ipc::DockToUiEvent::CloseUi) {
+                    DOCK_CLOSING.store(true, std::sync::atomic::Ordering::Release);
+                }
                 let _ =
                     slint::invoke_from_event_loop(move || crate::handle_dock_event(frame.event));
                 return LRESULT(1);
@@ -246,6 +264,9 @@ unsafe extern "system" fn ipc_wndproc(
             LRESULT(0)
         }
         WM_DESTROY => {
+            if let Some(slot) = IPC_CLOSE_PENDING.get() {
+                *slot.lock_recover() = None;
+            }
             unsafe {
                 PostQuitMessage(0);
             }
@@ -255,7 +276,7 @@ unsafe extern "system" fn ipc_wndproc(
     }
 }
 
-fn run_ipc_listener(commands: Sender<SettingsCommand>, ready_tx: mpsc::SyncSender<isize>) {
+fn run_ipc_listener(ready_tx: mpsc::SyncSender<isize>) {
     let Ok(instance) = register_class(UI_IPC_CLASS, Some(ipc_wndproc)) else {
         return;
     };
@@ -270,7 +291,6 @@ fn run_ipc_listener(commands: Sender<SettingsCommand>, ready_tx: mpsc::SyncSende
     unsafe {
         let _ = SetTimer(Some(ipc_hwnd), TIMER_WATCH_DOCK, WATCH_DOCK_MS, None);
     }
-    let _ = commands.send(SettingsCommand::RegisterUiWindow(ipc_hwnd.0 as isize));
 
     let mut msg = MSG::default();
     while unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 > 0 {
@@ -298,6 +318,62 @@ mod coalesce_tests {
             SettingsCommand::Apply(values) => values.appearance.icon_size,
             _ => panic!("expected Apply"),
         }
+    }
+
+    #[test]
+    fn immediate_shutdown_drains_apply_before_destroying_the_sender() {
+        static RECEIVED: Mutex<Vec<(&str, bool)>> = Mutex::new(Vec::new());
+        unsafe extern "system" fn host(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+            if msg == WM_COPYDATA {
+                let valid = window_process_id(HWND(w.0 as *mut _)) == Some(std::process::id());
+                if let Some(bytes) =
+                    unsafe { copydata_payload(l, COPYDATA_UI_MAGIC, MAX_COPYDATA_BYTES) }
+                    && let Ok(frame) = serde_json::from_slice::<SettingsCommandFrame>(&bytes)
+                {
+                    let command = match frame.command {
+                        SettingsCommand::RegisterUiWindow(_) => "register",
+                        SettingsCommand::Apply(_) => "apply",
+                        SettingsCommand::UiClosed => "closed",
+                        _ => "other",
+                    };
+                    RECEIVED.lock_recover().push((command, valid));
+                }
+                return LRESULT(1);
+            }
+            if msg == WM_CLOSE {
+                unsafe { PostQuitMessage(0) };
+                return LRESULT(0);
+            }
+            unsafe { DefWindowProcW(hwnd, msg, w, l) }
+        }
+
+        let (tx, rx) = mpsc::channel();
+        let dock = std::thread::spawn(move || {
+            let class = "GlideDock.TestSettingsHost";
+            let instance = register_class(class, Some(host)).unwrap();
+            let hwnd = create_message_window(instance, class, "Test").unwrap();
+            tx.send(hwnd.0 as isize).unwrap();
+            unsafe {
+                let mut msg = MSG::default();
+                while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+                    DispatchMessageW(&msg);
+                }
+                DestroyWindow(hwnd).unwrap();
+            }
+        });
+        let raw = rx.recv().unwrap();
+        init_ipc_globals(raw, "test".into());
+        let (commands, threads) = spawn_ipc_threads(raw);
+        commands.send(apply(64.0)).unwrap();
+        drop(threads);
+        unsafe {
+            PostMessageW(Some(HWND(raw as *mut _)), WM_CLOSE, WPARAM(0), LPARAM(0)).unwrap();
+        }
+        dock.join().unwrap();
+        assert_eq!(
+            *RECEIVED.lock_recover(),
+            [("register", true), ("apply", true), ("closed", true)]
+        );
     }
 
     #[test]

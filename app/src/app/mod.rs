@@ -460,7 +460,10 @@ impl DockApp {
 
     /// Installs the tray before revealing the Dock so shell events during startup
     /// are never missed while the initial reveal and smart-hide decision settle.
-    pub fn present_and_show_initial(&mut self, logon: bool) {
+    pub fn present_and_show_initial(
+        &mut self,
+        desktop: Option<dock_platform_windows::DesktopReadinessReport>,
+    ) {
         if self.window_visible || !self.persist {
             return;
         }
@@ -472,7 +475,7 @@ impl DockApp {
         if !installed {
             self.schedule_tray_retry();
         }
-        self.start_initial_display(logon);
+        self.start_initial_display(desktop);
         self.check_startup_privilege_notice();
     }
 
@@ -739,7 +742,7 @@ impl ConfigWriter {
         Self { store, state: None }
     }
 
-    fn ensure_started(&mut self) -> &ConfigWriterState {
+    fn ensure_started(&mut self) -> Option<&ConfigWriterState> {
         if self.state.is_none() {
             let store = self.store.clone();
             let shared = Arc::new((
@@ -792,15 +795,11 @@ impl ConfigWriter {
                 }
             }
         }
-        // Caller checks `is_some()` via enqueue_or_sync.
-        self.state.as_ref().unwrap_or_else(|| unreachable!())
+        self.state.as_ref()
     }
 
     pub(super) fn enqueue(&mut self, config: &DockConfig) {
-        if self.state.is_none() {
-            let _ = self.ensure_started();
-        }
-        let Some(state) = &self.state else {
+        let Some(state) = self.ensure_started() else {
             if let Err(error) = self.store.save(config) {
                 tracing::error!(%error, "failed to save configuration");
             }
@@ -814,20 +813,23 @@ impl ConfigWriter {
         cvar.notify_one();
     }
 
-    pub(super) fn flush(&mut self) {
+    /// A synchronous write supersedes a queued snapshot. Return whether there
+    /// was an unsaved snapshot so a rejected import can restore that request.
+    fn discard_pending_and_wait(&mut self) -> bool {
         let Some(state) = &self.state else {
-            return;
+            return false;
         };
         let (lock, cvar) = &*state.shared;
         let mut slot = lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        slot.pending = None;
+        let discarded = slot.pending.take().is_some();
         while slot.writing {
             slot = cvar
                 .wait(slot)
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
+        discarded
     }
 
     pub(super) fn shutdown(&mut self) {
@@ -906,6 +908,44 @@ pub(super) fn screen_point(lparam: LPARAM) -> POINT {
 pub(super) fn key_down(key: VIRTUAL_KEY) -> bool {
     let state = unsafe { GetAsyncKeyState(i32::from(key.0)) };
     (state as u16 & 0x8000) != 0
+}
+
+#[cfg(test)]
+fn with_test_dock(count: u32, check: impl FnOnce(&mut DockApp)) {
+    use dock_platform_windows::{create_layered_popup, register_class};
+    use windows::Win32::Foundation::{LRESULT, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{DefWindowProcW, DestroyWindow};
+
+    unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+        unsafe { DefWindowProcW(hwnd, msg, w, l) }
+    }
+
+    let class = "GlideDock.HiddenTest";
+    let instance = register_class(class, Some(wndproc)).unwrap();
+    let hwnd = create_layered_popup(instance, class, "Test", 2, 2).unwrap();
+    let store = ConfigStore::new(
+        std::env::temp_dir().join(format!("dock-test-{}.json", std::process::id())),
+    );
+    let mut config = DockConfig::default();
+    config.appearance.background_style = BackgroundStyle::Transparent;
+    config.motion.respect_reduced_motion = false;
+    config.items = (1..=count)
+        .map(|id| dock_core::DockItem::widget(id, "Start", "start_menu"))
+        .collect();
+    let outcome = LoadOutcome {
+        config,
+        warnings: Vec::new(),
+        backup: None,
+        read_only: true,
+        migrated: false,
+    };
+    let mut app = DockApp::new(hwnd, store, outcome, false, false).unwrap();
+    app.window_origin = (-30_000, -30_000);
+    check(&mut app);
+    app.shutdown_without_save();
+    unsafe {
+        DestroyWindow(hwnd).unwrap();
+    }
 }
 
 #[cfg(test)]

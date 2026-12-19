@@ -305,8 +305,11 @@ impl ConfigStore {
     /// The temporary file lives in the same directory as the target so the
     /// rename stays on one volume and is atomic.
     pub fn save(&self, config: &DockConfig) -> Result<(), StorageError> {
-        let bytes = serialize_config(config)?;
+        let bytes = bounded_json(config)?;
+        self.save_bytes(config, bytes)
+    }
 
+    fn save_bytes(&self, config: &DockConfig, bytes: Vec<u8>) -> Result<(), StorageError> {
         if self.path.is_file() {
             let unchanged = fs::metadata(&self.path)
                 .is_ok_and(|meta| meta.len() == bytes.len() as u64)
@@ -334,6 +337,19 @@ impl ConfigStore {
             "configuration saved"
         );
         Ok(())
+    }
+
+    /// Validates the normalized import before saving pending edits, taking a
+    /// recovery copy, and atomically publishing the replacement.
+    pub fn commit_import(
+        &self,
+        current: &DockConfig,
+        replacement: &DockConfig,
+    ) -> Result<(), StorageError> {
+        let bytes = bounded_json(replacement)?;
+        self.save(current)?;
+        self.backup_for_import()?;
+        self.save_bytes(replacement, bytes)
     }
 
     /// Copies the current file to `config.json.import-<unix_ms>.json` before an
@@ -389,10 +405,24 @@ impl ConfigStore {
 }
 
 /// Serializes a configuration the way `config.json` is written on disk.
-fn serialize_config(config: &DockConfig) -> Result<Vec<u8>, StorageError> {
-    let mut bytes = serde_json::to_vec_pretty(config)
+// Prefer editable JSON, but don't let indentation turn a valid config into
+// a file the next launch cannot read. Validate before rotating backups.
+fn bounded_json(value: &impl serde::Serialize) -> Result<Vec<u8>, StorageError> {
+    let mut bytes = serde_json::to_vec_pretty(value)
         .map_err(|error| StorageError::Serialize(error.to_string()))?;
-    bytes.push(b'\n');
+    if bytes.len() as u64 >= MAX_CONFIG_FILE_BYTES {
+        drop(bytes);
+        bytes = serde_json::to_vec(value)
+            .map_err(|error| StorageError::Serialize(error.to_string()))?;
+    }
+    if bytes.len() as u64 > MAX_CONFIG_FILE_BYTES {
+        return Err(StorageError::Serialize(
+            "配置内容超过 4 MiB 大小限制，原文件已保留".into(),
+        ));
+    }
+    if (bytes.len() as u64) < MAX_CONFIG_FILE_BYTES {
+        bytes.push(b'\n');
+    }
     Ok(bytes)
 }
 
@@ -517,9 +547,7 @@ pub fn export_config(
         config: (kind == ConfigExportKind::Full).then_some(config),
         settings: (kind == ConfigExportKind::Settings).then(|| SettingsValues::from_config(config)),
     };
-    let mut bytes = serde_json::to_vec_pretty(&envelope)
-        .map_err(|error| StorageError::Serialize(error.to_string()))?;
-    bytes.push(b'\n');
+    let bytes = bounded_json(&envelope)?;
     atomic_write(path, &bytes)?;
     tracing::info!(path = %path.display(), ?kind, "configuration exported");
     Ok(())
@@ -590,6 +618,11 @@ pub fn read_import(path: &Path) -> Result<ImportedConfig, StorageError> {
                 if !config_value.is_object() {
                     return Err(StorageError::InvalidExport(
                         "导出文件结构无效：config 必须是 JSON 对象".to_string(),
+                    ));
+                }
+                if !config_value.get("items").is_some_and(Value::is_array) {
+                    return Err(StorageError::InvalidExport(
+                        "完整备份必须包含 items 数组".into(),
                     ));
                 }
                 let version = match config_value.get("version") {
@@ -950,6 +983,60 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         let store = ConfigStore::new(dir.join("config.json"));
         (store, dir)
+    }
+
+    #[test]
+    fn import_requires_explicit_items_even_for_empty_full_backups() {
+        let (store, dir) = temp_store("full-items");
+        fs::create_dir_all(&dir).unwrap();
+        for (config, valid) in [
+            (serde_json::json!({}), false),
+            (serde_json::json!({"items":[]}), true),
+        ] {
+            let envelope = serde_json::json!({"format":EXPORT_FORMAT,"kind":"full","schema_version":CONFIG_VERSION,"config":config});
+            fs::write(store.path(), envelope.to_string()).unwrap();
+            assert_eq!(read_import(store.path()).is_ok(), valid);
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn oversized_writes_preserve_original_and_import_backups() {
+        let (store, dir) = temp_store("oversize-writes");
+        let current = DockConfig::default();
+        store.save(&current).unwrap();
+        let original = fs::read(store.path()).unwrap();
+        let mut huge = current.clone();
+        huge.items.push(DockItem::application(
+            1,
+            "x".repeat(MAX_CONFIG_FILE_BYTES as usize),
+            "app.exe",
+        ));
+        assert!(store.save(&huge).is_err());
+        assert!(store.commit_import(&current, &huge).is_err());
+        assert!(export_config(&huge, ConfigExportKind::Full, "0.6.7", store.path()).is_err());
+        assert_eq!(fs::read(store.path()).unwrap(), original);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn compact_config_near_limit_round_trips_after_import() {
+        let (store, dir) = temp_store("compact");
+        let mut config = DockConfig::default();
+        config.items.push(DockItem::application(1, "x", "app.exe"));
+        let len = serde_json::to_vec(&config).unwrap().len();
+        config.items[0].display_name = "x".repeat(MAX_CONFIG_FILE_BYTES as usize - len);
+        assert!(serde_json::to_vec_pretty(&config).unwrap().len() as u64 > MAX_CONFIG_FILE_BYTES);
+        store
+            .commit_import(&DockConfig::default(), &config)
+            .unwrap();
+        let loaded = store.load().unwrap();
+        assert_eq!(
+            loaded.config.items[0].display_name.len(),
+            config.items[0].display_name.len()
+        );
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
