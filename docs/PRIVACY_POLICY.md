@@ -1,8 +1,8 @@
 # Glide-Dock 隐私政策（v1.6）
 
-> **版本信息**：v1.6（对应软件版本 `v0.6.4`）  
-> **生效日期**：2026 年 12 月 12 日  
-> **适用范围**：Glide-Dock Windows 桌面客户端（含 `glide-dock.exe`、`glide-settings.exe`、安装向导与卸载程序），涵盖 GitHub/CNB 安装版与 Microsoft Store 分发渠道（商店版特别约定见第五条）。
+> **版本信息**：v1.6（对应软件版本 `v0.6.8`）  
+> **生效日期**：2026 年 12 月 20 日  
+> **适用范围**：Glide-Dock Windows 桌面客户端（含 `glide-dock.exe`、`glide-settings.exe`、在线引导安装器 `Glide-Dock-WebSetup.exe`、安装向导与卸载程序），涵盖 GitHub/CNB 安装版与 Microsoft Store 分发渠道（商店版特别约定见第五条）。
 
 ---
 
@@ -49,7 +49,7 @@ Glide-Dock **完全取消账号体系、设备硬件指纹（HWID）计算、启
 | 用户主动导出的配置 | 用户在保存对话框中自选路径的 `glide-dock-full.json` / `glide-dock-settings.json` | 仅在用户点击导出时写入；完整档含 Dock 条目路径，设置档只含外观/行为/动画/显示器。请自行妥善保管，其中可能包含本机文件路径 |
 | 会话运行日志 | `%LOCALAPPDATA%\Glide-Dock\logs\glide-dock-YYYYMMDD-HHMMSS-<pid>.log` | 按启动会话分文件记录，单文件上限 `2 MiB`；自动轮转仅保留最近 **5 次** |
 | 图标缓存与字体目录缓存 | `%LOCALAPPDATA%\Glide-Dock\icon-cache\*.gdi`、`fonts-catalog-cache.json` | 缓存满 `256` 项自动裁剪至 `192` 项；随卸载清理 |
-| 更新与字体暂存 | `%LOCALAPPDATA%\Glide-Dock\updates\` 与安装包 `.download` 断点文件 | 更新完成或安装成功后自动清理过期目录 |
+| 更新与字体暂存 | `%LOCALAPPDATA%\Glide-Dock\Updates\`（在线引导安装器与主程序更新器共用）与安装包 `.download` 断点文件 | 更新完成或安装成功后自动清理过期目录 |
 | 开机自启与卸载项 | `HKCU\...\Run` 或计划任务 `Glide-Dock`、`HKCU/HKLM\...\Uninstall\Glide-Dock`（仅安装版；商店版见第五条） | 禁用自启或卸载程序时自动删除 |
 | Microsoft Store 版数据（仅商店渠道） | `%LOCALAPPDATA%\Packages\<PackageFamilyName>\LocalCache\{Roaming\|Local}\Glide-Dock\`（逻辑路径仍为 `%APPDATA%\Glide-Dock` 与 `%LOCALAPPDATA%\Glide-Dock`，由 Windows 包虚拟化重定向） | 随商店版卸载一并清除；跨渠道迁移请使用设置中心的导出/导入配置 |
 

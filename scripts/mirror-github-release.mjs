@@ -33,24 +33,10 @@ export async function mirrorGithubRelease({
   }
   let release;
   const executableName = 'Glide-Dock-' + tag + '-Setup.exe';
-  const webSetupName = 'Glide-Dock-WebSetup.exe';
-  const requiredNames = [executableName, executableName + '.sha256'];
-  const webSetupNames = [webSetupName, webSetupName + '.sha256'];
-  let names = requiredNames;
+  const names = [executableName, executableName + '.sha256'];
   for (let attempt = 0; attempt < attempts; attempt++) {
     release = await request('/releases/tags/' + encodeURIComponent(tag), true);
-    if (release && !release.draft) {
-      const hasRequired = requiredNames.every(name => release.assets?.some(asset => asset.name === name));
-      const webSetupCount = webSetupNames.filter(name => release.assets?.some(asset => asset.name === name)).length;
-      if (hasRequired && webSetupCount === 0) {
-        names = requiredNames;
-        break;
-      }
-      if (hasRequired && webSetupCount === 2) {
-        names = [...requiredNames, ...webSetupNames];
-        break;
-      }
-    }
+    if (release && !release.draft && names.every(name => release.assets?.some(asset => asset.name === name))) break;
     release = null;
     if (attempt + 1 < attempts) {
       log('Waiting for GitHub installer assets for ' + tag + '...');
@@ -89,11 +75,9 @@ export async function mirrorGithubRelease({
     return bytes;
   }
   for (const name of names) await downloadVerifiedAsset(name);
-  for (const exe of names.length === 4 ? [executableName, webSetupName] : [executableName]) {
-    const checksum = files.get(exe + '.sha256').toString('utf8').trim().match(/^([a-fA-F0-9]{64})\s+\*?(.+)$/);
-    if (!checksum || checksum[1].toLowerCase() !== hash(files.get(exe)) || checksum[2] !== exe) {
-      throw new Error('Downloaded installer does not match its SHA-256 file: ' + exe);
-    }
+  const checksum = files.get(executableName + '.sha256').toString('utf8').trim().match(/^([a-fA-F0-9]{64})\s+\*?(.+)$/);
+  if (!checksum || checksum[1].toLowerCase() !== hash(files.get(executableName)) || checksum[2] !== executableName) {
+    throw new Error('Downloaded installer does not match its SHA-256 file: ' + executableName);
   }
   const sourceDirectory = path.join(scratch, 'source');
   runGit(['worktree', 'add', '--detach', sourceDirectory, commit]);

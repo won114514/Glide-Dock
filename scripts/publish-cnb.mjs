@@ -7,7 +7,6 @@ import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 
 const apiOrigin = 'https://api.cnb.cool';
-const WEB_SETUP_NAME = 'Glide-Dock-WebSetup.exe';
 const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
 
 function verifyChecksumBytes(executableName, executable, checksum) {
@@ -63,9 +62,7 @@ export async function publishCnb({
   const executableName = 'Glide-Dock-' + tag + '-Setup.exe';
   const resolvedAssetsDir = path.resolve(cwd, assetsDirectory);
   const primaryPair = await readAssetPair(resolvedAssetsDir, executableName, true);
-  const webSetupPair = await readAssetPair(resolvedAssetsDir, WEB_SETUP_NAME, false);
   const expectedHash = primaryPair.hash;
-  const webSetupSha256 = webSetupPair?.hash;
   const notes = await readFile(path.resolve(cwd, notesFile ?? ('docs/releases/' + tag + '.md')), 'utf8');
   if (!notes.trim()) throw new Error('Release notes must not be empty.');
   const commit = runGit(['rev-parse', 'HEAD']);
@@ -105,7 +102,7 @@ export async function publishCnb({
     runGit(['push', '--atomic', 'https://cnb.cool/' + repository + '.git',
       'HEAD:refs/heads/' + branch, 'refs/tags/' + tag + ':refs/tags/' + tag]);
   }
-  const files = [...primaryPair.files, ...(webSetupPair?.files ?? [])];
+  const files = primaryPair.files;
   function verifyAssets(assets) {
     for (const file of files) {
       const asset = assets?.find(asset => asset.name === file.name);
@@ -159,7 +156,7 @@ export async function publishCnb({
     verifyAssets(assets);
     const url = 'https://cnb.cool/' + repository + '/-/commit/' + commit + '?tab=attachments';
     log('CNB version files published as permanent commit attachments: ' + url);
-    return { url, tag, commit, sha256: expectedHash, ...(webSetupSha256 ? { webSetupSha256 } : {}), publication: 'commit', assets };
+    return { url, tag, commit, sha256: expectedHash, publication: 'commit', assets };
   }
   if (publication === 'commit') return publishCommitAssets();
   try {
@@ -183,7 +180,7 @@ export async function publishCnb({
     if (release?.draft) throw new Error('CNB release is still a draft.');
     const url = 'https://cnb.cool/' + repository + '/-/releases/tag/' + encodeURIComponent(tag);
     log('CNB release published: ' + url);
-    return { url, tag, commit, sha256: expectedHash, ...(webSetupSha256 ? { webSetupSha256 } : {}), publication: 'release' };
+    return { url, tag, commit, sha256: expectedHash, publication: 'release' };
   } catch (error) {
     if (publication !== 'auto' || error.httpStatus !== 403 || !error.message.includes('repo-release:rw')) throw error;
     log('CNB Git credential has no Release write permission; publishing versioned commit attachments.');

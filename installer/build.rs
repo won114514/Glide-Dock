@@ -35,46 +35,9 @@ fn main() {
         fs::write(out.join("embedded_payload.rs"), definition).expect("write embedded artifacts");
     }
 
-    #[cfg(all(feature = "native", not(feature = "legacy")))]
-    {
-        winres::WindowsResource::new()
-            .set_icon("../assets/brand/03-Windows-ICO/Glide-Dock-FullColor.ico")
-            .compile()
-            .expect("embed installer icon");
-        slint_build::compile("../installer/wizard.slint").expect("compile native installer");
-    }
-
-    #[cfg(feature = "legacy")]
-    tauri_build::try_build(
-        tauri_build::Attributes::new()
-            .windows_attributes(
-                tauri_build::WindowsAttributes::new()
-                    .window_icon_path("../assets/brand/03-Windows-ICO/Glide-Dock-FullColor.ico"),
-            )
-            .app_manifest(tauri_build::AppManifest::new().commands(if uninstall_only {
-                &[
-                    "setup_info",
-                    "start_uninstall",
-                    "operation_status",
-                    "finish_operation",
-                    "set_window_compact",
-                ]
-            } else {
-                &[
-                    "setup_info",
-                    "default_destination",
-                    "check_destination",
-                    "browse_destination",
-                    "app_icons",
-                    "fetch_font_catalog",
-                    "launch_installed_app",
-                    "start_install",
-                    "start_uninstall",
-                    "operation_status",
-                    "finish_operation",
-                    "set_window_compact",
-                ]
-            })),
-    )
-    .expect("configure the Tauri installer");
+    winres::WindowsResource::new()
+        .set_icon("../assets/brand/03-Windows-ICO/Glide-Dock-FullColor.ico")
+        .compile()
+        .expect("embed installer icon");
+    slint_build::compile("../installer/wizard.slint").expect("compile native installer");
 }

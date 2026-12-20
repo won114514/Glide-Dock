@@ -1,6 +1,6 @@
 # Glide-Dock
 
-Windows 11 桌面 Dock 工具，主体由 Rust 编写，设置界面采用独立的 Slint 进程，安装与卸载程序基于 Tauri 2 + React + Fluent UI v9。
+Windows 11 桌面 Dock 工具，主体由 Rust 编写，设置界面与安装/卸载向导采用独立的 Slint 进程，并提供纯 Win32 + Direct2D/DirectWrite 编写的轻量在线引导安装器（`Glide-Dock-WebSetup.exe`）。
 
 核心设计目标是**按需启用、保持低驻留、不接管用户配置**：Dock 主程序初始为空栏，需要哪些应用或目录由用户自行拖入或通过菜单添加，仅在产生交互动效时推进高帧率重绘。
 
@@ -47,10 +47,11 @@ Windows 11 桌面 Dock 工具，主体由 Rust 编写，设置界面采用独立
 - **全局统一字体与本地/云端字体管理**：Dock 主栏、设置中心、字体资源管理器、更新窗与通知弹窗统一使用一套全局中/英文字体配置（默认调用系统字体：中文微软雅黑、英文 Segoe UI）；字体资源已拆分至独立双平台仓库 [`won114514/fonts`](https://github.com/won114514/fonts)（[CNB 镜像](https://cnb.cool/won114514/fonts)），可在设置中心“常规”页打开独立「字体资源管理器」或通过安装器实时拉取云端 `catalog.json`、查看压缩包体积、多选批量安装/卸载字体包（按需合并为单次 UAC 确认），并支持导入本地 `.ttf`/`.otf` 字体文件，同时写入 `%LOCALAPPDATA%\Glide-Dock\fonts-catalog-cache.json` 与独立 `font.json` 元数据。
 - **双源自动更新与按需下载、断点续传、崩溃守护**：正式安装版可在“关于”页检查更新，支持 CNB OpenAPI（`api.cnb.cool`，只读公共令牌）与 GitHub Releases 双源（智能路由下优先最快源并支持跨源断点续传、HTTP Range 续传、指数退避重试与全量 SHA-256 校验）；在“关于”页手动检查后弹出独立 `UpdateWindow` 由用户按需下载与随时取消，后台自动检查则静默下载校验完成后直接弹出就绪更新窗；确认安装后启动 `Setup.exe --auto-update` 静默升级并在完成后自动关闭窗口拉起新版；支持 `--guard` 异常退出自动拉起（指数退避 `1s / 2s / 4s / 8s / 15s`，60 秒内最多重启 5 次，稳定运行 10 分钟重置计数），配合 `Local\Glide-Dock.Guard.Stop` 事件支持更新前零竞态优雅停机。
 
-### 安装器与独立卸载程序
+### 在线引导安装器、原生安装器与卸载程序
 
-- **Tauri + Fluent UI 安装向导（`installer/`）**：支持全新安装、版本升级、修复/更改目录、快捷方式配置与可选字体安装，仅在目标目录或开机启动设置需要系统权限时触发 UAC。
-- **独立卸载程序（`uninstaller/`）**：通过 `#[cfg(glide_uninstaller)]` 编译隔离安装/升级路径生成单独的 `Glide-Dock 卸载程序.exe`，支持正常与静默卸载，并基于快照在失败时回滚；卸载默认保留用户的 `config.json` 配置。
+- **轻量在线引导安装器（`bootstrapper/` → `Glide-Dock-WebSetup.exe`）**：纯 Win32 + Direct2D/DirectWrite 编写（ThinLTO 约 `0.54 MiB`），随官方网站静态文件直接分发（不包含在 GitHub/CNB Release 中），复用主工程 `dock-platform-windows` 的白名单 HTTPS、双源探测与 SHA-256 校验；视觉与原生安装进度页统一，启动后并发查询最新稳定版元信息与 `.sha256`，经用户点击「确认下载」后拉取完整安装包（支持断点续传），校验通过自动启动安装向导，再次打开命中本地校验缓存时直接显示「启动安装」。
+- **原生 Slint 安装向导（`installer/` → `Glide-Dock-v<version>-Setup.exe`）**：基于 Slint 1.19 构建，无需 WebView2 Runtime 或 .NET；支持 Windows 11 原生 DWM 圆角、明暗主题跟随、内置轻量开源字体子集 `Glide Setup Sans`（400/500，SIL OFL 1.1）、`[profile.installer]` 体积优化（ThinLTO）及 zip 压缩内嵌卸载器；支持全新安装、版本升级、修复/更改目录、快捷方式配置与可选云端字体安装，仅在需要系统权限时触发 UAC。
+- **独立卸载程序（`uninstaller/`）**：通过 `#[cfg(glide_uninstaller)]` 编译期物理隔离安装/升级路径生成单独的 `Glide-Dock 卸载程序.exe`，支持正常与静默卸载，并基于快照在失败时回滚；卸载默认保留用户的 `config.json` 配置。
 
 ### 界面与动效预览
 
@@ -88,7 +89,7 @@ Windows 11 桌面 Dock 工具，主体由 Rust 编写，设置界面采用独立
   <img src="preview/37-update-ready-dark.png" alt="软件更新窗口 · 已就绪可安装（深色）" width="400" />
 </p>
 
-#### 安装与维护向导（Tauri 2 + Fluent UI v9）
+#### 安装与维护向导（旧版 Fluent UI 历史截图）
 
 <p align="center">
   <img src="preview/25-installer-fluent-light.png" alt="安装器浅色向导" width="400" />
@@ -110,12 +111,13 @@ Windows 11 桌面 Dock 工具，主体由 Rust 编写，设置界面采用独立
 | 组件 | 可执行文件 / Crate | 运行时职责 |
 | --- | --- | --- |
 | 核心模型与算法 | `crates/dock-core` | `#![forbid(unsafe_code)]`，状态规范化、布局几何、悬停/启动动画、IPC 协议 |
-| 配置持久化 | `crates/dock-storage` | Schema v0→v4 迁移、`.corrupt-<ms>.json` 损坏备份、只读高版本保护、原子落盘 |
+| 配置持久化 | `crates/dock-storage` | Schema v0→v5 迁移、`.corrupt-<ms>.json` 损坏备份、只读高版本保护、原子落盘 |
 | 场景绘制 | `crates/dock-render` | 与窗口解耦的命令构建、`tiny-skia` 软渲染与有界缓存（排版/光栅/菜单背景） |
 | 系统边界 | `crates/dock-platform-windows` | Win32 窗口、DWM/HostBackdrop、WinEvent、Shell/COM STA、DirectWrite、WinHTTP 白名单与 SHA-256 校验 |
 | Dock 主进程 | `app` (`glide-dock.exe`) | 纯消息驱动循环、可选 GPU 呈现与 CPU 回退、托盘与独立菜单弹窗、配置唯一写者 |
 | 设置中心 | `settings-ui` (`glide-settings.exe`) | 按需拉起的 Slint 界面进程，负责设置中心、字体资源管理器、独立更新窗与通知弹窗 |
-| 安装 / 卸载程序 | `installer` (`setup.exe`) / `uninstaller` (`Glide-Dock 卸载程序.exe`) | Tauri 2 + Fluent UI v9 安装升级管理、安全路径校验与快照回滚 |
+| 在线引导安装器 | `bootstrapper` (`glide-bootstrap.exe` → `Glide-Dock-WebSetup.exe`) | 纯 Win32 + Direct2D/DirectWrite 在线下载壳，双源元数据探测、断点续传、SHA-256 校验与本地缓存启动 |
+| 安装 / 卸载程序 | `installer` (`Setup.exe`) / `uninstaller` (`Glide-Dock 卸载程序.exe`) | 原生 Slint 1.19（无 WebView2 依赖，内置 `Glide Setup Sans` 子集），支持安全路径校验与快照回滚 |
 
 ---
 
@@ -125,8 +127,9 @@ Windows 11 桌面 Dock 工具，主体由 Rust 编写，设置界面采用独立
 Glide-Dock/
 ├── app/                          # Dock 主程序（glide-dock.exe）
 ├── settings-ui/                  # 独立设置中心与通知窗（glide-settings.exe，Slint）
-├── installer/                    # 安装、升级与维护向导（Tauri 2 + React 19 + Fluent UI）
-├── uninstaller/                  # 独立卸载可执行文件（条件编译复用 engine）
+├── bootstrapper/                 # 轻量在线引导安装器（Glide-Dock-WebSetup.exe，Win32 + Direct2D/DirectWrite）
+├── installer/                    # 原生 Slint 安装、升级与维护向导（含 assets/fonts 轻量字体子集）
+├── uninstaller/                  # 独立卸载可执行文件（条件编译复用 installer/src/engine）
 ├── crates/
 │   ├── dock-core/                # 纯 Rust 模型、动画、布局与 IPC 类型（禁止 unsafe）
 │   ├── dock-storage/             # 配置读取、原子保存与 Schema 迁移
@@ -137,7 +140,7 @@ Glide-Dock/
 │   └── start-menu/               # “添加开始菜单”按钮图标资源
 ├── docs/                         # 项目文档与版本说明
 ├── preview/                      # 离线及实机对比预览图
-└── scripts/                      # 打包、安装包构建与发布镜像脚本
+└── scripts/                      # 打包、原生/在线安装包构建（含 build-bootstrap.ps1）与发布镜像脚本
 ```
 
 延伸文档：
@@ -147,9 +150,9 @@ Glide-Dock/
 - [代码开发规范](docs/CODING_STANDARDS.md) — 分层约束、`unsafe` 边界与 RAII 规范、Win32/IPC/HTTP 安全要求与提测标准
 - [动效、帧调度与渲染管线](docs/ANIMATION.md) — 五层动效引擎、`Glide Zoom` 连续放大场、6 套悬停 / 4 套启动预设与 CPU/GPU 呈现
 - [应用启动、图标缓存与商店应用](docs/LAUNCHER.md) — `LauncherService` 异步启动队列、`AppsFolder` UWP 接入与 `.gdi` 图标磁盘缓存
-- [GitHub 与 CNB 双平台发布](docs/RELEASING.md) — CI 流水线、Medium 完整性校验及双平台发布恢复机制
+- [GitHub 与 CNB 双平台发布](docs/RELEASING.md) — CI 7 任务流水线、离线包门禁、官网直链引导器与双平台发布恢复机制
 - [预览图生成说明](preview/README.md) — 离线场景与实机截图的生成与验收方式
-- [安装器开发说明](installer/README.md) — Tauri 安装向导前后端架构与测试桩说明
+- [安装器开发说明](installer/README.md) — 原生 Slint 安装向导与在线引导器构建说明
 - [隐私政策](docs/PRIVACY_POLICY.md) — 零后台遥测承诺、桌面端按需授权与反馈数据处理清单、HTTPS 白名单与清理规则
 - [用户协议](docs/USER_AGREEMENT.md) — 最终用户许可及使用协议、开源许可边界与免责条款
 
@@ -161,36 +164,33 @@ Glide-Dock/
 
 - **操作系统**：Windows 10 / 11 x64（毛玻璃效果与现代化交互主要面向 Windows 11 调试验证）
 - **Rust 工具链**：1.95+（Workspace `edition = "2024"`、`rust-version = "1.95"`）及 Visual Studio Build Tools（MSVC 链接器与 Windows SDK）
-- **Node.js**：安装/打包 `installer/ui` 前端所需（含 TypeScript、Vite 与 Playwright 测试依赖）
-- **WebView2 Runtime**：运行 `setup.exe` 与 `Glide-Dock 卸载程序.exe` 所需；`glide-dock.exe` 与 `glide-settings.exe` 不依赖 WebView2 也不依赖 .NET
+- **Node.js**：仅在运行发布脚本单元测试时所需
+- **运行时零额外依赖**：`glide-dock.exe`、`glide-settings.exe`、`Glide-Dock-WebSetup.exe`、`Setup.exe` 与 `Glide-Dock 卸载程序.exe` 均不依赖 WebView2，也不依赖 .NET
 
 ### 常用开发与验证命令
 
 ```powershell
-# 1. 构建安装器前端（产物输出到 target/installer-ui）
-Push-Location installer\ui
-npm ci
-npm run build
-Pop-Location
-
-# 2. 运行主程序
+# 1. 运行主程序
 cargo run --locked -p glide-dock
 
-# 3. 格式、Clippy 与全工作区单元测试
+# 2. 格式、Clippy 与全工作区单元测试（含原生安装器/卸载器与引导器）
 cargo fmt --all -- --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --locked --workspace
 
-# 4. 最小化端到端自检
+# 3. 最小化端到端自检
 cargo run --locked -p glide-dock -- --selftest
 cargo run --locked -p glide-settings -- --selftest
 
-# 5. 发布脚本单元测试（可选）
+# 4. 发布脚本单元测试（可选）
 node --test scripts/tests/publish-cnb.test.mjs scripts/tests/mirror-github-release.test.mjs
 
-# 6. 生成便携包与安装包（Release）
+# 5. 构建便携包与原生离线安装包（CI/正式发版默认方式）
 powershell -ExecutionPolicy Bypass -File scripts\package.ps1
-powershell -ExecutionPolicy Bypass -File scripts\build-installer.ps1
+powershell -ExecutionPolicy Bypass -File scripts\build-installer.ps1 -OutputDirectory dist\installer
+
+# （可选）本地构建在线引导安装器（供官网静态文件更新）
+powershell -ExecutionPolicy Bypass -File scripts\build-bootstrap.ps1 -OutputDirectory dist\bootstrap
 ```
 
 ---
@@ -212,7 +212,7 @@ powershell -ExecutionPolicy Bypass -File scripts\build-installer.ps1
 ## 配置与数据位置
 
 - **配置文件**：`%APPDATA%\Glide-Dock\config.json`（使用 `config.json.tmp` + `sync_all` + 替换原子落盘；无法解析的文件自动备份为 `config.json.corrupt-<timestamp>.json`）；图标磁盘缓存位于 `%LOCALAPPDATA%\Glide-Dock\icon-cache\*.gdi`
-- **字体缓存目录**：从独立字体仓库 `won114514/fonts` 下载的云端目录缓存位于 `%LOCALAPPDATA%\Glide-Dock\fonts-catalog-cache.json`，断点下载缓存位于 `%LOCALAPPDATA%\Glide-Dock\FontCache\downloads\`；解压后的字体包按目录写入安装目录 `assets\fonts\<Dir>\`（附带 `font.json`），只读安装目录会在设置/安装时按需通过单次 UAC 请求写入
+- **更新与字体缓存目录**：在线引导安装器与主程序更新器共用 `%LOCALAPPDATA%\Glide-Dock\Updates\` 下载及 `.download` 断点续传缓存；从独立字体仓库 `won114514/fonts` 下载的云端目录缓存位于 `%LOCALAPPDATA%\Glide-Dock\fonts-catalog-cache.json`，字体断点下载缓存位于 `%LOCALAPPDATA%\Glide-Dock\FontCache\downloads\`；解压后的字体包按目录写入安装目录 `assets\fonts\<Dir>\`（附带 `font.json`），只读安装目录会在设置/安装时按需通过单次 UAC 请求写入
 - **安装注册表位置**：写入 `HKCU` 或 `HKLM` 下的 `Software\Microsoft\Windows\CurrentVersion\Uninstall\Glide-Dock`（仅注册 `DisplayName`、`InstallLocation`、`UninstallString`、`NoModify`、`NoRepair` 等标准卸载元数据）
 
 ---
@@ -221,4 +221,4 @@ powershell -ExecutionPolicy Bypass -File scripts\build-installer.ps1
 
 本仓库代码基于 **MIT OR Apache-2.0** 双许可协议发布，详见 [LICENSE-MIT](LICENSE-MIT) 与 [LICENSE-APACHE](LICENSE-APACHE)。
 
-独立字体仓库 `won114514/fonts` 分发的可选开源字体均采用 **SIL Open Font License 1.1（OFL-1.1）**；安装器图标与前端组件第三方许可声明见 `installer/ui/licenses/`。
+原生安装向导内置的轻量界面字体子集 `Glide Setup Sans`（`400`/`500` 字重，源自 Noto Sans SC，见 `installer/assets/fonts/OFL.txt`）以及独立字体仓库 `won114514/fonts` 分发的可选开源字体均采用 **SIL Open Font License 1.1（OFL-1.1）**。

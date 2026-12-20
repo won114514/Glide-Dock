@@ -1,7 +1,7 @@
 ﻿param([switch]$SkipBuild, [string]$StageSuffix, [string]$SettingsExe)
 # Builds a runnable Glide-Dock distribution outside the repository.
 # The package contains the Rust Dock and its documentation. The standalone
-# Tauri installer is built separately by build-installer.ps1.
+# native Slint installer is built separately by build-installer.ps1.
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
 Set-Location $root
@@ -49,7 +49,7 @@ Copy-Item -LiteralPath 'LICENSE-APACHE' -Destination (Join-Path $stage 'LICENSE-
 Glide-Dock v$version
 Build: $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')
 Runtime: Windows 10 1809+ / Windows 11 x64
-Installer: standalone Rust + Tauri (requires Microsoft Edge WebView2 Runtime)
+Installer: standalone Rust + Slint (no WebView2 or .NET runtime required)
 Dock: Rust + Slint/Win32 (no .NET runtime required)
 
 Run this folder from a normal user directory. Do not run the build output

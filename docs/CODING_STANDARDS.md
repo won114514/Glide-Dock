@@ -1,6 +1,6 @@
 # Glide-Dock 代码开发规范
 
-本规范依据当前工作区（`v0.6.2`，Rust Edition `2024`，`rust-version = "1.95"`）的实际架构与源码约束制定，用于指导功能开发、模块重构、代码评审与提测验收。
+本规范依据当前工作区（`v0.6.8`，Rust Edition `2024`，`rust-version = "1.95"`）的实际架构与源码约束制定，用于指导功能开发、模块重构、代码评审与提测验收。
 
 ---
 
@@ -13,6 +13,7 @@ flowchart TD
     subgraph L3["L3 · 可执行组合根"]
         App["app (glide-dock)"]
         Settings["settings-ui (glide-settings)"]
+        Bootstrap["bootstrapper (glide-bootstrap)"]
         Installer["installer (glide-setup)"]
         Uninstaller["uninstaller (glide-uninstall)"]
     end
@@ -33,6 +34,8 @@ flowchart TD
     App --> Platform
     Settings --> Core
     Settings --> Platform
+    Bootstrap --> Core
+    Bootstrap --> Platform
     Installer --> Core
     Installer --> Storage
     Installer --> Platform
@@ -54,7 +57,8 @@ flowchart TD
 | `crates/dock-platform-windows` | `#![warn(missing_docs)]` | Win32 / COM / DirectWrite / Windows.UI.Composition / WinHTTP 的系统封装层；优先在此沉淀可复用的 RAII 封装与安全原语 |
 | `app` (`glide-dock`) | 组合根 | **唯一**有权落盘 `config.json` 的进程；图形后端异常必须可单向回退至 `tiny-skia` CPU 路径 |
 | `settings-ui` (`glide-settings`) | 独立 Slint 进程 | **严禁**直接写 `config.json`；所有变更通过 `WM_COPYDATA` 发送给主进程 |
-| `installer` (`glide-setup`) | Tauri 2 + Fluent UI v9 | 业务与系统状态变更统一收口在 `installer/src/engine/`，并保持对 `flow_tests` 虚拟沙箱的兼容 |
+| `bootstrapper` (`glide-bootstrap`) | Win32 + Direct2D/DirectWrite | 轻量在线引导安装器（`Glide-Dock-WebSetup.exe`）；严禁引入 Slint 或 WebView2；下载与校验统一复用 `dock-platform-windows` |
+| `installer` (`glide-setup`) | 原生 Slint 1.19 | 业务与系统状态变更统一收口在 `installer/src/engine/`，并保持对 `flow_tests` 虚拟沙箱的兼容 |
 | `uninstaller` (`glide-uninstall`) | 条件编译卸载程序 | 通过 `#[cfg(glide_uninstaller)]` 复用 `installer/src/engine/`，安装/升级命令与载荷必须在编译期裁剪 |
 
 ---
@@ -68,7 +72,8 @@ flowchart TD
    - `crates/dock-core/src/motion/` 拆分为 `mod`、`tuning`、`hover`、`press`、`launch`、`status`、`compose`；`magnification/` 拆分为 `mod`、`anchors`、`controller`、`influence`、`settings`、`smoothing`。
    - `crates/dock-render/src/` 拆分为 `lib`、`scene`、`frame`、`painter`、`cache`、`icons`、`menu`、`shadow`、`text`、`text_backend`、`glyphs`、`preview/{mod,wallpaper,glass,icons}`。
    - `settings-ui/src/` 拆分为 `main`、`ipc`、`settings_window`、`font_manager_window`、`update_window`、`notice`、`fonts`、`preview`；`ui/` 拆分为 `styles`、`components`、`window-controls`、`font-manager`、`update-window`、`notice-dialog`、`settings` 与 `pages/*.slint`。
-   - `installer/src/engine/` 拆分为 `mod`、`apps`、`install`、`uninstall`、`registry`、`shortcuts`、`validation`。
+   - `bootstrapper/src/` 拆分为 `main`、`downloader`、`ui`。
+   - `installer/src/` 在原生模式下包含 `native.rs`、`native/picker.rs`，以及根目录 `wizard.slint`、`interactions.slint`、`operation-stage.slint` 和 `assets/fonts/`；公共引擎 `installer/src/engine/` 拆分为 `mod`、`apps`、`install`、`uninstall`、`registry`、`shortcuts`、`validation`。
 2. **公共 API 文档完整**：所有 `crates/*` 均启用 `#![warn(missing_docs)]` 且 CI 强制 `clippy ... -- -D warnings`。新增 `pub` 模块、结构体、枚举、变体与方法必须配有准确的 rustdoc，说明职责、单位（DIP vs 物理像素）与前置约束，不要机械复述字段名。
 3. **注释解释“为什么”而非“做什么”**：关键防重入顺序（例如延迟处理 `WM_DPICHANGED`）、降级条件、Win32/DWM 兼容 quirk、延迟初始化动机（例如为什么懒初始化 STA COM 与 D2D 阴影效果）必须写明原因。
 4. **命名与文件约定**：
@@ -87,8 +92,9 @@ flowchart TD
   - `crates/dock-storage`、`crates/dock-render`
   - `app/src/` 中的纯业务逻辑文件：`preview.rs`、`text.rs`、`app/settings.rs`、`presenter/mod.rs`、`presenter/mask.rs`、`update/provider.rs`、`update/storage.rs`
   - `settings-ui/src/` 中的窗口与字体逻辑：`settings_window.rs`、`font_manager_window.rs`、`update_window.rs`、`notice.rs`、`fonts.rs`、`preview.rs`
-  - `installer/src/` 中的策略与事务编排：`elevation.rs`、`version.rs`、`flow_tests.rs`、`engine/{apps,install,registry,uninstall}.rs`
-- **受控 `unsafe` 区域**：仅限系统边界模块（`crates/dock-platform-windows`、D3D11/D2D/DComp 呈现 `app/src/presenter/{gpu,d2d}.rs`、消息循环与窗口过程 `app/src/{main,wndproc,render_loop}.rs`、`settings-ui/src/{main,ipc}.rs`、`installer/src/{main,engine/mod,engine/shortcuts,engine/validation}.rs` 以及 `app/` 中少量窄作用域 Win32 定时器/`PostMessageW`/剪贴板/进程查询调用）。
+  - `bootstrapper/src/main.rs`
+  - `installer/src/` 中的策略与事务编排：`elevation.rs`、`version.rs`、`flow_tests.rs`、`native/picker.rs`、`engine/{apps,install,registry,uninstall}.rs`
+- **受控 `unsafe` 区域**：仅限系统边界模块（`crates/dock-platform-windows`、D3D11/D2D/DComp 呈现 `app/src/presenter/{gpu,d2d}.rs`、消息循环与窗口过程 `app/src/{main,wndproc,render_loop}.rs`、`settings-ui/src/{main,ipc}.rs`、`bootstrapper/src/{downloader,ui}.rs`、`installer/src/{main,native,engine/mod,engine/shortcuts,engine/validation}.rs` 以及 `app/` 中少量窄作用域 Win32 定时器/`PostMessageW`/剪贴板/进程查询调用）。
 - **新增原则**：凡可沉淀到 `dock-platform-windows` 形成安全 RAII API 的 Win32/COM 调用，禁止在 `app/`、`settings-ui/` 或 `installer/` 中重复编写裸句柄操作。
 
 ### 3.2 `unsafe` 编写细则
@@ -168,7 +174,7 @@ flowchart TD
 
 ---
 
-## 7. 前端与 UI 规范（Slint & Tauri / Fluent UI v9）
+## 7. 前端与 UI 规范（Slint & Win32/Direct2D）
 
 ### 7.1 `settings-ui/`（Rust + Slint 1.19）
 
@@ -177,16 +183,12 @@ flowchart TD
 - **按需轮询**：禁止常驻全局定时器。`UiAppState::sync_live_timer` 仅在设置窗口打开且位于第 4 页（诊断与维护）时启用 2 秒定时刷新，切页或关窗即停；切换至第 5 页（关于）时仅触发一次静默检查。
 - 窗口关闭检查设置页、字体管理窗、更新窗与通知窗四态，全部关闭或 500 ms 宿主看门狗检测到 Dock 退出后立即结束进程。
 
-### 7.2 `installer/ui/`（Tauri 2 + React 19 + Fluent UI v9）
+### 7.2 原生安装器（Slint）与在线引导器（Win32 + Direct2D/DirectWrite）
 
-- 交互控件严格基于 `@fluentui/react-components` 与 `@fluentui/react-icons`，主题通过 `FluentProvider` 跟随系统深浅色；`setup.css` 仅控制窗口布局与间距。
-- 严格维护 `tauri.conf.json` 的 CSP（禁止远程脚本/对象/外链）与禁用刷新/右键策略（前端捕获 F5/Ctrl+R 与后端 WebView2 `AcceleratorKeyPressed` 双重拦截）。
-- 增删或修改 `#[tauri::command]` 时必须同步：
-  1. `installer/build.rs` 中 `glide-setup`（11 命令，含 `fetch_font_catalog`）与 `glide-uninstall`（4 命令）的 `AppManifest::commands(...)` 白名单；
-  2. `installer/capabilities/setup.json` 与 `uninstaller/capabilities/setup.json` 能力声明；
-  3. 重新构建同步 `installer/permissions/autogenerated/*.toml` 与 `uninstaller/permissions/autogenerated/*.toml`；
-  4. `installer/ui/src/backend.ts`、`src/useInstaller.ts` 与 `tests/mock.ts` 测试桩。
-- 前端生产产物输出到 `target/installer-ui`，并由 `third-party-notices.mjs` 自动生成 `THIRD-PARTY-NOTICES.txt`。
+- **原生安装器（`installer/*.slint`）**：向导与卸载界面共享 `wizard.slint`，动效原语收口于 `interactions.slint`，紧凑进度/结果舞台收口于 `operation-stage.slint`；窗口 DWM 圆角与宿主桥接集中在 `installer/src/native.rs`，文件选择封装在 `native/picker.rs`。界面仅内嵌 SIL OFL 1.1 轻量字体子集 `Glide Setup Sans`（`400`/`500`），严禁将可选云端字体包打入安装包载荷。
+- **内嵌载荷与瘦身规范**：`installer/build.rs` 必须以 `pub static`（禁止 `pub const`）导出内嵌载荷与卸载器，避免重复复制进 `.rdata`；原生构建统一使用 `[profile.installer]`（`opt-level = "z"`、`lto = "thin"`、`codegen-units = 4`、`panic = "abort"`），主程序 `glide-dock` 保持 `[profile.release]`。
+- **在线引导器（`bootstrapper/`）**：视觉布局与 `operation-stage.slint` 对齐（`640×480` 逻辑像素），复用 `dock-platform-windows` 完成双源元信息探测、断点续传与 SHA-256 校验；Direct2D/DirectWrite 画刷需缓存复用，COM 资源限定于 UI 线程（`thread_local!`），异步工作回调必须经由 `worker_gen` 代数守卫防串扰；交互按钮与链接统一使用 `IDC_HAND` 光标并保持流畅弹簧/三次缓动过渡。
+- **分发完整性**：`build-installer.ps1` 与 `build-bootstrap.ps1` 产出可执行文件后均必须设置并校验 Medium 完整性标签（`S-1-16-8192`），失败不得写出 `.sha256`。
 
 ---
 
@@ -196,12 +198,11 @@ flowchart TD
 
 - **沙箱隔离**：需要写文件的单元测试统一写入工作区内 `target/test-data`（参考 `dock_platform_windows::test_data_dir()`），测试结束清理临时目录，不假设宿主 `%TEMP%` 或全局环境可写。
 - **系统状态虚拟化**：安装/升级/回滚/卸载流程集成测试（`installer/src/flow_tests.rs`）必须通过虚拟注册表（`RegRoot` / `RegKey` / `RegValue`）与重定向 Known Folder 沙箱运行，禁止污染宿主真实注册表或开始菜单。
-- **前端离线测试**：`installer/ui/tests/installer.spec.ts` 基于 `tests/mock.ts` 注入模拟 `window.__TAURI__`，覆盖深浅主题、4 组视口/DPI 缩放、无障碍焦点陷阱、竞态路径校验与防误关逻辑。
 
 ### 8.2 提交与合并前必过清单
 
 ```powershell
-# 1. Rust 代码格式与零警告 Clippy（与 CI 参数对齐）
+# 1. Rust 代码格式与零警告 Clippy（与 CI rust-checks 参数对齐，覆盖原生安装/卸载器与引导器）
 cargo fmt --all -- --check
 cargo clippy --locked --workspace --all-targets --profile ci -- -D warnings
 cargo clippy --locked -p glide-dock -p glide-settings -p dock-platform-windows --features glide-dock/store --all-targets --profile ci -- -D warnings
@@ -218,14 +219,12 @@ cargo run --locked -p glide-dock -- --selftest
 Remove-Item Env:GLIDE_DOCK_RENDERER
 cargo run --locked -p glide-settings -- --selftest
 
-# 4. 改动 installer/ui 时：前端构建与 Playwright 端到端测试
-.\scripts\build-installer-ui.ps1
-Push-Location installer\ui
-npm test
-Pop-Location
-
-# 5. 改动 scripts/ 或发版逻辑时：Node 内置测试套件
+# 4. 改动 scripts/ 或发版逻辑时：Node 内置测试套件（26 项）
 node --test scripts/tests/publish-cnb.test.mjs scripts/tests/mirror-github-release.test.mjs
+
+# 5. 改动打包或引导器时：构建原生离线包（CI 发布），按需单独构建官网用在线引导包
+.\scripts\build-installer.ps1 -OutputDirectory dist\installer
+.\scripts\build-bootstrap.ps1 -OutputDirectory dist\bootstrap
 ```
 
 - 涉及动效、渲染或外观改动时，还应执行 `cargo run --locked -p glide-dock -- --render-preview preview` 复核视觉输出，并使用 `GLIDE_DOCK_GPU_TEST_FAULT`（`init` / `present` / `busy`）及 `GLIDE_DOCK_FRAME_STATS=1` 验证 GPU 回退与帧率功耗指标。

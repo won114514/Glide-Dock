@@ -2,27 +2,18 @@
 
 mod elevation;
 mod engine;
+mod native;
 #[cfg(not(glide_uninstaller))]
 mod version;
 
-#[cfg(not(glide_uninstaller))]
-#[cfg(feature = "legacy")]
-use std::collections::HashMap;
 use std::fs;
 use std::io;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Mutex;
-use std::sync::OnceLock;
-#[cfg(feature = "legacy")]
-use std::sync::atomic::{AtomicU64, Ordering};
-#[cfg(feature = "legacy")]
-use std::time::Instant;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-#[cfg(not(feature = "legacy"))]
-mod native;
-#[cfg(not(feature = "legacy"))]
+
 type State<'a, T> = &'a T;
 
 #[cfg(not(glide_uninstaller))]
@@ -35,18 +26,9 @@ use elevation::{create_uninstall_copy, remove_worker_copy};
 use engine::{InstallOptions, RecommendedApp};
 use engine::{InstallRecord, InstallScope, PreflightCheck};
 use serde::{Deserialize, Serialize};
-#[cfg(feature = "legacy")]
-use tauri::{
-    LogicalSize, Manager, PhysicalPosition, Position, Size, State, WebviewUrl, WebviewWindow,
-    WebviewWindowBuilder,
-};
-#[cfg(feature = "legacy")]
-use webview2_com::AcceleratorKeyPressedEventHandler;
 use windows::Win32::Foundation::HWND;
 #[cfg(not(glide_uninstaller))]
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
-#[cfg(feature = "legacy")]
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_F5, VK_MENU, VK_R};
 #[cfg(not(glide_uninstaller))]
 use windows::Win32::UI::Shell::{
     FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog, SIGDN_FILESYSPATH,
@@ -60,80 +42,13 @@ const PRODUCT_TITLE: &str = if UNINSTALL_ONLY {
     "Glide-Dock 安装程序"
 };
 
-#[cfg(not(glide_uninstaller))]
-#[cfg(feature = "legacy")]
-type IconBatchJob = (
-    Vec<String>,
-    tauri::async_runtime::Sender<HashMap<String, String>>,
-);
-
-#[cfg(not(glide_uninstaller))]
-#[cfg(feature = "legacy")]
-struct IconWorker {
-    tx: Mutex<std::sync::mpsc::Sender<IconBatchJob>>,
-}
-
-#[cfg(not(glide_uninstaller))]
-#[cfg(feature = "legacy")]
-impl IconWorker {
-    fn spawn() -> Option<Self> {
-        let (tx, rx) = std::sync::mpsc::channel::<IconBatchJob>();
-        std::thread::Builder::new()
-            .name("glide-setup-app-icons".into())
-            .spawn(move || {
-                let _com = dock_platform_windows::ComGuard::sta();
-                while let Ok((paths, reply)) = rx.recv() {
-                    let mut result = HashMap::with_capacity(paths.len());
-                    for path in paths {
-                        if let Ok(image) = dock_platform_windows::extract_icon(&path, 64) {
-                            let url = image.to_png_data_url();
-                            if !url.is_empty() {
-                                result.insert(path, url);
-                            }
-                        }
-                    }
-                    let _ = reply.blocking_send(result);
-                }
-            })
-            .ok()?;
-        Some(Self { tx: Mutex::new(tx) })
-    }
-
-    async fn extract(&self, paths: Vec<String>) -> HashMap<String, String> {
-        let (reply_tx, mut reply_rx) = tauri::async_runtime::channel(1);
-        let sent = self
-            .tx
-            .lock()
-            .ok()
-            .is_some_and(|tx| tx.send((paths, reply_tx)).is_ok());
-        if !sent {
-            return HashMap::new();
-        }
-        reply_rx.recv().await.unwrap_or_default()
-    }
-}
-
 struct Session {
     mode: &'static str,
     auto_update: bool,
     existing: Option<InstallRecord>,
     operation: Mutex<Option<String>>,
-    #[cfg(feature = "legacy")]
-    resize_generation: AtomicU64,
     #[cfg(not(glide_uninstaller))]
     cached_apps: Mutex<Option<Vec<RecommendedApp>>>,
-    #[cfg(not(glide_uninstaller))]
-    #[cfg(feature = "legacy")]
-    icon_worker: OnceLock<IconWorker>,
-}
-
-#[cfg(not(glide_uninstaller))]
-#[derive(Serialize)]
-#[cfg(feature = "legacy")]
-struct InstallerFontCatalogResponse {
-    fonts: Vec<dock_core::FontCatalogEntry>,
-    tag: String,
-    source: String,
 }
 
 #[derive(Serialize)]
@@ -237,92 +152,11 @@ fn main() {
         auto_update: args.iter().any(|arg| arg == "--auto-update"),
         existing,
         operation: Mutex::new(None),
-        #[cfg(feature = "legacy")]
-        resize_generation: AtomicU64::new(0),
         #[cfg(not(glide_uninstaller))]
         cached_apps: Mutex::new(None),
-        #[cfg(not(glide_uninstaller))]
-        #[cfg(feature = "legacy")]
-        icon_worker: OnceLock::new(),
     };
-    #[cfg(not(feature = "legacy"))]
     if let Err(error) = native::run(session) {
         show_startup_error(&error);
-    }
-    #[cfg(feature = "legacy")]
-    {
-        let builder = tauri::Builder::default().manage(session);
-        #[cfg(glide_uninstaller)]
-        let builder = builder.invoke_handler(tauri::generate_handler![
-            setup_info,
-            start_uninstall,
-            operation_status,
-            finish_operation,
-            set_window_compact,
-        ]);
-        #[cfg(not(glide_uninstaller))]
-        let builder = builder.invoke_handler(tauri::generate_handler![
-            setup_info,
-            default_destination,
-            check_destination,
-            browse_destination,
-            app_icons,
-            fetch_font_catalog,
-            launch_installed_app,
-            start_install,
-            start_uninstall,
-            operation_status,
-            finish_operation,
-            set_window_compact,
-        ]);
-        let result = builder
-            .setup(|app| {
-                // Tauri panics if a setup hook returns Err, so report window failures here.
-                if let Err(error) = create_setup_window(app) {
-                    show_startup_error(&error.to_string());
-                    app.handle().exit(1);
-                }
-                Ok(())
-            })
-            .run(tauri::generate_context!());
-
-        if let Err(error) = result {
-            show_startup_error(&error.to_string());
-            std::process::exit(1);
-        }
-    }
-}
-
-#[cfg(feature = "legacy")]
-fn clamped_window_size(window: &WebviewWindow, compact: bool) -> (f64, f64) {
-    let (target_w, target_h) = if compact {
-        (640.0, 480.0)
-    } else {
-        (840.0, 620.0)
-    };
-    window
-        .current_monitor()
-        .ok()
-        .flatten()
-        .or_else(|| window.primary_monitor().ok().flatten())
-        .map_or((target_w, target_h), |monitor| {
-            let work = monitor.work_area();
-            let scale = monitor.scale_factor();
-            (
-                (f64::from(work.size.width) / scale - 32.0).clamp(1.0, target_w),
-                (f64::from(work.size.height) / scale - 32.0).clamp(1.0, target_h),
-            )
-        })
-}
-
-#[cfg(feature = "legacy")]
-fn outer_frame_insets(window: &WebviewWindow) -> (i32, i32) {
-    match (window.outer_size(), window.inner_size()) {
-        (Ok(outer), Ok(inner)) => (
-            (outer.width as i32 - inner.width as i32).max(0),
-            (outer.height as i32 - inner.height as i32).max(0),
-        ),
-        _ => (0, 0),
     }
 }
 
@@ -392,7 +226,7 @@ fn interpolate_window_rect(
 ) -> WindowRect {
     let t = progress.clamp(0.0, 1.0);
     // Smooth accelerate-decelerate curve: zero velocity at t=0 prevents first-frame
-    // WebView2 clipping while gliding softly to rest.
+    // resize clipping while gliding softly to rest.
     let eased = cubic_bezier_ease(0.32, 0.0, 0.18, 1.0, t);
     let width_f = f64::from(start.width) + f64::from(end_width - start.width) * eased;
     let height_f = f64::from(start.height) + f64::from(end_height - start.height) * eased;
@@ -418,265 +252,10 @@ fn interpolate_window_rect(
     }
 }
 
-#[cfg(feature = "legacy")]
-fn apply_final_window_bounds(
-    window: &WebviewWindow,
-    target: Size,
-    start: Option<WindowRect>,
-    end_outer: (i32, i32),
-    work_area: Option<WindowRect>,
-) -> Result<(), String> {
-    if let (Some(start), Ok(hwnd)) = (start, window.hwnd()) {
-        let final_rect = interpolate_window_rect(start, end_outer.0, end_outer.1, work_area, 1.0);
-        dock_platform_windows::set_bounds(
-            HWND(hwnd.0),
-            final_rect.x,
-            final_rect.y,
-            final_rect.width.max(1) as u32,
-            final_rect.height.max(1) as u32,
-            false,
-        );
-    } else {
-        window.set_size(target).map_err(|error| error.to_string())?;
-        if let (Some(start), Ok(next)) = (start, window.outer_size()) {
-            let final_rect = interpolate_window_rect(
-                start,
-                next.width as i32,
-                next.height as i32,
-                work_area,
-                1.0,
-            );
-            let _ = window.set_position(Position::Physical(PhysicalPosition::new(
-                final_rect.x,
-                final_rect.y,
-            )));
-        }
-    }
-
-    window
-        .set_min_size(Some(target))
-        .map_err(|error| error.to_string())?;
-    window
-        .set_max_size(Some(target))
-        .map_err(|error| error.to_string())?;
-    Ok(())
-}
-
-#[cfg(feature = "legacy")]
-#[cfg_attr(feature = "legacy", tauri::command)]
-fn set_window_compact(
-    window: WebviewWindow,
-    session: State<'_, Session>,
-    compact: bool,
-) -> Result<(), String> {
-    let generation = session.resize_generation.fetch_add(1, Ordering::SeqCst) + 1;
-    let start = match (window.outer_position(), window.outer_size()) {
-        (Ok(pos), Ok(size)) => Some(WindowRect {
-            x: pos.x,
-            y: pos.y,
-            width: size.width as i32,
-            height: size.height as i32,
-        }),
-        _ => None,
-    };
-    let work_area = window
-        .current_monitor()
-        .ok()
-        .flatten()
-        .or_else(|| window.primary_monitor().ok().flatten())
-        .map(|monitor| {
-            let work = monitor.work_area();
-            WindowRect {
-                x: work.position.x,
-                y: work.position.y,
-                width: work.size.width as i32,
-                height: work.size.height as i32,
-            }
-        });
-    let (target_w, target_h) = clamped_window_size(&window, compact);
-    let target = Size::Logical(LogicalSize::new(target_w, target_h));
-    let scale = window.scale_factor().unwrap_or(1.0);
-    let (inset_w, inset_h) = outer_frame_insets(&window);
-    let end_outer_w = (target_w * scale).round() as i32 + inset_w;
-    let end_outer_h = (target_h * scale).round() as i32 + inset_h;
-
-    if start.is_some_and(|rect| {
-        (rect.width - end_outer_w).abs() <= 1 && (rect.height - end_outer_h).abs() <= 1
-    }) {
-        return Ok(());
-    }
-
-    window
-        .set_min_size(None::<Size>)
-        .map_err(|error| error.to_string())?;
-    window
-        .set_max_size(None::<Size>)
-        .map_err(|error| error.to_string())?;
-
-    let Some(start) = start.filter(|rect| {
-        dock_platform_windows::animations_enabled()
-            && ((rect.width - end_outer_w).abs() > 2 || (rect.height - end_outer_h).abs() > 2)
-    }) else {
-        return apply_final_window_bounds(
-            &window,
-            target,
-            start,
-            (end_outer_w, end_outer_h),
-            work_area,
-        );
-    };
-
-    let Ok(hwnd) = window.hwnd() else {
-        return apply_final_window_bounds(
-            &window,
-            target,
-            Some(start),
-            (end_outer_w, end_outer_h),
-            work_area,
-        );
-    };
-    let hwnd_raw = hwnd.0 as isize;
-    let app_handle = window.app_handle().clone();
-
-    let window_for_thread = window.clone();
-    let spawn_result = std::thread::Builder::new()
-        .name("glide-setup-resize".into())
-        .spawn(move || {
-            const DURATION: Duration = Duration::from_millis(260);
-            let pacer = dock_platform_windows::VsyncPacer::for_window(HWND(hwnd_raw as *mut _));
-            let began = Instant::now();
-            let mut last_rect = start;
-
-            loop {
-                pacer.wait_next_frame();
-                let elapsed = began.elapsed();
-                let progress = (elapsed.as_secs_f64() / DURATION.as_secs_f64()).min(1.0);
-                let rect =
-                    interpolate_window_rect(start, end_outer_w, end_outer_h, work_area, progress);
-                if rect == last_rect && progress < 1.0 {
-                    continue;
-                }
-                last_rect = rect;
-
-                let (tx, rx) = std::sync::mpsc::sync_channel(1);
-                let win_for_frame = window_for_thread.clone();
-                let win_for_closure = win_for_frame.clone();
-                let handle_for_frame = app_handle.clone();
-                if win_for_frame
-                    .run_on_main_thread(move || {
-                        let current = handle_for_frame.state::<Session>();
-                        if current.resize_generation.load(Ordering::SeqCst) != generation {
-                            let _ = tx.send(false);
-                            return;
-                        }
-                        if progress >= 1.0 {
-                            let _ = apply_final_window_bounds(
-                                &win_for_closure,
-                                target,
-                                Some(start),
-                                (end_outer_w, end_outer_h),
-                                work_area,
-                            );
-                        } else {
-                            dock_platform_windows::set_bounds(
-                                HWND(hwnd_raw as *mut _),
-                                rect.x,
-                                rect.y,
-                                rect.width.max(1) as u32,
-                                rect.height.max(1) as u32,
-                                false,
-                            );
-                        }
-                        let _ = tx.send(true);
-                    })
-                    .is_err()
-                {
-                    break;
-                }
-                if !rx.recv().unwrap_or(false) || progress >= 1.0 {
-                    break;
-                }
-            }
-        });
-
-    if spawn_result.is_err() {
-        return apply_final_window_bounds(
-            &window,
-            target,
-            Some(start),
-            (end_outer_w, end_outer_h),
-            work_area,
-        );
-    }
-    Ok(())
-}
-
 fn show_startup_error(detail: &str) {
     let message = format!("{PRODUCT_TITLE}未能启动。\n\n{detail}");
     eprintln!("{message}");
     dock_platform_windows::show_message(HWND::default(), PRODUCT_TITLE, &message, true);
-}
-
-#[cfg(feature = "legacy")]
-fn create_setup_window(app: &tauri::App) -> tauri::Result<()> {
-    let (width, height) = app.primary_monitor()?.map_or((840.0, 620.0), |monitor| {
-        let work = monitor.work_area();
-        let scale = monitor.scale_factor();
-        (
-            (f64::from(work.size.width) / scale - 32.0).clamp(1.0, 840.0),
-            (f64::from(work.size.height) / scale - 32.0).clamp(1.0, 620.0),
-        )
-    });
-    let dark = !dock_platform_windows::prefers_light_theme();
-    let background = if dark {
-        tauri::window::Color(0x14, 0x14, 0x14, 255)
-    } else {
-        tauri::window::Color(0xFF, 0xFF, 0xFF, 255)
-    };
-    let window = WebviewWindowBuilder::new(app, "setup", WebviewUrl::App("index.html".into()))
-        .title(PRODUCT_TITLE)
-        .inner_size(width, height)
-        .min_inner_size(width, height)
-        .max_inner_size(width, height)
-        .background_color(background)
-        .center()
-        .decorations(false)
-        .shadow(true)
-        .resizable(false)
-        .maximizable(false)
-        .minimizable(false)
-        .visible(false)
-        .build()?;
-    window.with_webview(|webview| {
-        // WebView2 can handle refresh before a DOM keydown reaches the wizard.
-        let handler = AcceleratorKeyPressedEventHandler::create(Box::new(|_, args| {
-            if let Some(args) = args {
-                let mut key = 0;
-                unsafe {
-                    args.VirtualKey(&mut key)?;
-                    if key == u32::from(VK_F5.0)
-                        || (key == u32::from(VK_R.0)
-                            && GetKeyState(i32::from(VK_CONTROL.0)) < 0
-                            && GetKeyState(i32::from(VK_MENU.0)) >= 0)
-                    {
-                        args.SetHandled(true)?;
-                    }
-                }
-            }
-            Ok(())
-        }));
-        // The controller owns the handler for the lifetime of the window.
-        let mut token = 0;
-        let _ = unsafe {
-            webview
-                .controller()
-                .add_AcceleratorKeyPressed(&handler, &mut token)
-        };
-    })?;
-    let handle = window.hwnd()?;
-    dock_platform_windows::apply_dwm_window_chrome(HWND(handle.0), true, dark, true);
-    window.show()?;
-    Ok(())
 }
 
 fn initial_mode(
@@ -725,7 +304,6 @@ fn run_from_temporary_copy(args: &[String]) -> io::Result<()> {
     Ok(())
 }
 
-#[cfg_attr(feature = "legacy", tauri::command(async))]
 fn setup_info(session: State<'_, Session>) -> Result<SetupInfo, String> {
     let existing = session.existing.clone();
     #[cfg(not(glide_uninstaller))]
@@ -777,42 +355,6 @@ fn setup_info(session: State<'_, Session>) -> Result<SetupInfo, String> {
 }
 
 #[cfg(not(glide_uninstaller))]
-#[cfg(feature = "legacy")]
-#[cfg_attr(feature = "legacy", tauri::command)]
-async fn fetch_font_catalog(
-    route_mode: Option<dock_core::ReleaseRouteMode>,
-    session: State<'_, Session>,
-) -> Result<InstallerFontCatalogResponse, String> {
-    if UNINSTALL_ONLY || session.mode != "install" {
-        return Ok(InstallerFontCatalogResponse {
-            fonts: Vec::new(),
-            tag: String::new(),
-            source: String::new(),
-        });
-    }
-    let route = route_mode.unwrap_or_default();
-    let (sender, mut receiver) = tauri::async_runtime::channel(1);
-    std::thread::Builder::new()
-        .name("glide-setup-font-catalog".into())
-        .spawn(move || {
-            let result = dock_platform_windows::font_release::fetch_cloud_font_catalog(route).map(
-                |remote| InstallerFontCatalogResponse {
-                    fonts: remote.catalog.fonts,
-                    tag: remote.tag,
-                    source: remote.source.label().into(),
-                },
-            );
-            let _ = sender.blocking_send(result);
-        })
-        .map_err(|error| format!("无法获取云端字体目录：{error}"))?;
-    receiver
-        .recv()
-        .await
-        .ok_or_else(|| "字体目录获取线程意外退出，请重试。".to_string())?
-}
-
-#[cfg(not(glide_uninstaller))]
-#[cfg_attr(feature = "legacy", tauri::command)]
 fn default_destination(scope: InstallScope) -> Result<String, String> {
     engine::default_install_directory(scope)
         .map(|path| path.to_string_lossy().into_owned())
@@ -829,7 +371,6 @@ struct DestinationCheck {
 }
 
 #[cfg(not(glide_uninstaller))]
-#[cfg_attr(feature = "legacy", tauri::command)]
 fn check_destination(
     install_directory: String,
     scope: InstallScope,
@@ -872,31 +413,6 @@ fn check_destination(
 }
 
 #[cfg(not(glide_uninstaller))]
-#[cfg(feature = "legacy")]
-#[cfg_attr(feature = "legacy", tauri::command)]
-async fn browse_destination(window: WebviewWindow) -> Result<Option<String>, String> {
-    let owner = window
-        .hwnd()
-        .map_err(|error| format!("无法关联文件夹选择窗口：{error}"))?
-        .0 as usize;
-    // The shell dialog sends messages to its owner. Keep the owner's event loop
-    // running while a dedicated STA thread owns the dialog and its COM objects.
-    let (sender, mut receiver) = tauri::async_runtime::channel(1);
-    std::thread::Builder::new()
-        .name("glide-setup-folder-picker".into())
-        .spawn(move || {
-            let result = choose_folder(HWND(owner as *mut _))
-                .map_err(|error| format!("无法选择安装位置：{error}"));
-            let _ = sender.blocking_send(result);
-        })
-        .map_err(|error| format!("无法打开文件夹选择器：{error}"))?;
-    receiver
-        .recv()
-        .await
-        .ok_or_else(|| "文件夹选择器意外退出，请重试。".to_string())?
-}
-
-#[cfg(not(glide_uninstaller))]
 fn choose_folder(owner: HWND) -> windows::core::Result<Option<String>> {
     let _com = dock_platform_windows::ComGuard::sta();
     let dialog: IFileOpenDialog =
@@ -923,38 +439,6 @@ fn choose_folder(owner: HWND) -> windows::core::Result<Option<String>> {
 }
 
 #[cfg(not(glide_uninstaller))]
-#[cfg(feature = "legacy")]
-#[cfg_attr(feature = "legacy", tauri::command)]
-async fn app_icons(
-    paths: Vec<String>,
-    session: State<'_, Session>,
-) -> Result<HashMap<String, String>, String> {
-    if UNINSTALL_ONLY || session.mode != "install" {
-        return Ok(HashMap::new());
-    }
-    let unique: Vec<String> = {
-        let mut seen = std::collections::HashSet::new();
-        paths
-            .into_iter()
-            .filter(|p| !p.trim().is_empty() && seen.insert(p.clone()))
-            .take(64)
-            .collect()
-    };
-    if unique.is_empty() {
-        return Ok(HashMap::new());
-    }
-    let Some(worker) = session.icon_worker.get().or_else(|| {
-        let spawned = IconWorker::spawn()?;
-        let _ = session.icon_worker.set(spawned);
-        session.icon_worker.get()
-    }) else {
-        return Err("无法启动图标提取线程。".into());
-    };
-    Ok(worker.extract(unique).await)
-}
-
-#[cfg(not(glide_uninstaller))]
-#[cfg_attr(feature = "legacy", tauri::command)]
 fn launch_installed_app(session: State<'_, Session>) -> Result<(), String> {
     if UNINSTALL_ONLY || session.mode == "uninstall" {
         return Err("卸载模式不支持启动应用。".into());
@@ -969,7 +453,6 @@ fn launch_installed_app(session: State<'_, Session>) -> Result<(), String> {
 }
 
 #[cfg(not(glide_uninstaller))]
-#[cfg_attr(feature = "legacy", tauri::command(async))]
 fn start_install(
     session: State<'_, Session>,
     update: bool,
@@ -1025,12 +508,9 @@ fn start_install(
         })
         .take(64)
         .collect();
-    #[cfg(feature = "legacy")]
-    let session = session.inner();
     start_operation(session, OperationRequest::Install(options))
 }
 
-#[cfg_attr(feature = "legacy", tauri::command)]
 fn start_uninstall(
     session: State<'_, Session>,
     delete_personal_data: bool,
@@ -1047,8 +527,6 @@ fn start_uninstall(
         record: record.clone(),
         delete_personal_data,
     };
-    #[cfg(feature = "legacy")]
-    let session = session.inner();
     start_operation(session, OperationRequest::Uninstall(request))
 }
 
@@ -1189,7 +667,6 @@ impl OperationRequest {
 /// treated as a dead/hung worker so the wizard stops polling forever.
 const OPERATION_WATCHDOG_SECS: u64 = 120;
 
-#[cfg_attr(feature = "legacy", tauri::command)]
 fn operation_status(token: String, session: State<'_, Session>) -> Result<OperationStatus, String> {
     let active = session
         .operation
@@ -1224,7 +701,6 @@ fn operation_status(token: String, session: State<'_, Session>) -> Result<Operat
     Ok(status)
 }
 
-#[cfg_attr(feature = "legacy", tauri::command)]
 fn finish_operation(token: String, session: State<'_, Session>) -> Result<(), String> {
     let mut active = session
         .operation
@@ -1607,13 +1083,8 @@ mod routing_tests {
             auto_update: false,
             existing: None,
             operation: Mutex::new(None),
-            #[cfg(feature = "legacy")]
-            resize_generation: AtomicU64::new(0),
             #[cfg(not(glide_uninstaller))]
             cached_apps: Mutex::new(None),
-            #[cfg(not(glide_uninstaller))]
-            #[cfg(feature = "legacy")]
-            icon_worker: OnceLock::new(),
         };
         let source = std::env::current_exe().unwrap();
         let before = fs::metadata(&source).unwrap().len();
@@ -1665,13 +1136,8 @@ mod routing_tests {
                 auto_update: false,
                 existing: None,
                 operation: Mutex::new(None),
-                #[cfg(feature = "legacy")]
-                resize_generation: AtomicU64::new(0),
                 #[cfg(not(glide_uninstaller))]
                 cached_apps: Mutex::new(None),
-                #[cfg(not(glide_uninstaller))]
-                #[cfg(feature = "legacy")]
-                icon_worker: OnceLock::new(),
             };
             let request = request(scope);
             let elevated = request.needs_elevation(already_elevated);
@@ -1706,13 +1172,8 @@ mod routing_tests {
             auto_update: false,
             existing: None,
             operation: Mutex::new(None),
-            #[cfg(feature = "legacy")]
-            resize_generation: AtomicU64::new(0),
             #[cfg(not(glide_uninstaller))]
             cached_apps: Mutex::new(None),
-            #[cfg(not(glide_uninstaller))]
-            #[cfg(feature = "legacy")]
-            icon_worker: OnceLock::new(),
         };
         let captured = std::cell::RefCell::new(String::new());
         let error = start_operation_with(

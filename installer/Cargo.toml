@@ -7,25 +7,17 @@ rust-version.workspace = true
 license.workspace = true
 publish = false
 
-[features]
-default = ["legacy"]
-legacy = ["dep:tauri", "dep:webview2-com", "dep:tauri-build"]
-native = ["dep:slint", "dep:slint-build", "dep:winres"]
-
 [dependencies]
-slint = { workspace = true, optional = true }
+slint.workspace = true
 dock-core.workspace = true
 dock-platform-windows.workspace = true
 dock-storage.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 semver.workspace = true
-tauri = { optional = true, version = "=2.12.7", default-features = false, features = ["wry", "custom-protocol", "compression", "common-controls-v6"] }
-webview2-com = { version = "=0.39.1", optional = true }
 windows.workspace = true
 zip.workspace = true
 
 [build-dependencies]
-winres = { version = "0.1", optional = true }
-slint-build = { workspace = true, optional = true }
-tauri-build = { version = "=2.7.6", optional = true }
+winres = "0.1"
+slint-build.workspace = true

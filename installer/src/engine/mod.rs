@@ -1,4 +1,4 @@
-//! Setup, upgrade, and uninstall operations, independent of the Tauri window.
+//! Setup, upgrade, and uninstall operations, independent of the installer window.
 
 use std::collections::{HashMap, HashSet};
 #[cfg(not(glide_uninstaller))]

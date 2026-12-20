@@ -18,14 +18,15 @@ Glide-Dock 面向 Windows 10 1809+ / Windows 11 x64，围绕五项核心工程�
 
 ## 2. 工作区 Crate 依赖架构
 
-工作区由 4 个库 crate 与 4 个可执行程序组成（`Cargo.toml`，Rust Edition `2024`，`rust-version = "1.95"`）。
+工作区由 4 个库 crate 与 5 个可执行程序组成（`Cargo.toml`，Rust Edition `2024`，`rust-version = "1.95"`）。
 
 ```mermaid
 flowchart TD
     subgraph Executables["可执行目标 (Binaries)"]
         App["app (glide-dock.exe)\n组合根 / 主消息循环 / GPU-CPU 呈现 / 托盘 / 更新 / 守护"]
         Settings["settings-ui (glide-settings.exe)\nSlint 1.19 独立设置与通知弹窗进程"]
-        Installer["installer (glide-setup / Setup.exe)\nTauri 2 + React 19 + Fluent UI v9 安装与维护向导"]
+        Bootstrap["bootstrapper (glide-bootstrap / Glide-Dock-WebSetup.exe)\n纯 Win32 + Direct2D/DirectWrite 在线引导安装器"]
+        Installer["installer (glide-setup / Setup.exe)\n原生 Slint 1.19 安装与维护向导"]
         Uninstaller["uninstaller (glide-uninstall)\n条件编译 #[cfg(glide_uninstaller)] 复用 installer/src/engine"]
     end
 
@@ -46,6 +47,9 @@ flowchart TD
 
     Settings --> Core
     Settings --> Win
+
+    Bootstrap --> Core
+    Bootstrap --> Win
 
     Installer --> Core
     Installer --> Storage
@@ -71,14 +75,15 @@ flowchart TD
 | `crates/dock-platform-windows` | library | Win32/COM/WUC/WinHTTP 封装层 | `window`、`surface`、`glass`、`monitor`、`text`、`icons`、`icon_cache`、`resolver`、`shell`、`store`、`tracker`、`tray`、`dragdrop`、`startup`、`http`、`release`、`font_release`、`fonts`、`registry`、`process`、`system`、`com`、`error` |
 | `app` | `glide-dock.exe` | 系统胶水 + D3D11/D2D/DComp 边界 | `main`、`wndproc`、`render_loop`、`guard`、`launcher`、`font_manager`、`text`、`preview`、`presenter/{mod,gpu,d2d,mask}`、`update/{mod,provider,storage}`、`app/{mod,input,items,menu,tray_menu,render,settings,diagnostics,frame_stats}` |
 | `settings-ui` | `glide-settings.exe` | 仅 `main.rs`（DPI）与 `ipc.rs`（Win32 消息窗） | `main`、`ipc`、`settings_window`、`font_manager_window`、`update_window`、`notice`、`fonts`、`preview` 与 `ui/*.slint`（6 页设置 + `FontManagerWindow` + `UpdateWindow` + `NoticeDialog`） |
-| `installer` | `glide-setup` (`Setup.exe`) | 仅 `main.rs`、`engine/{mod,shortcuts,validation}.rs` | `main`、`elevation`、`version`、`flow_tests`、`engine/{mod,apps,install,uninstall,registry,shortcuts,validation}` + `installer/ui/` |
-| `uninstaller` | `glide-uninstall` | 与 `installer` 共享源码，裁剪安装逻辑 | `uninstaller/Cargo.toml` 指向 `../installer/src/main.rs`，仅暴露 5 个卸载 Tauri 命令 |
+| `bootstrapper` | `glide-bootstrap` (`Glide-Dock-WebSetup.exe`) | `main.rs` 0 `unsafe`；`downloader.rs`/`ui.rs` Win32/D2D 边界 | `main`、`downloader`、`ui`；纯 Win32 + Direct2D/DirectWrite（无 WebView2/Slint 运行时开销），复用 `dock-platform-windows` 双源探测、断点续传与 SHA-256 校验 |
+| `installer` | `glide-setup` (`Setup.exe`) | 仅 `main.rs`、`native.rs`、`engine/{mod,shortcuts,validation}.rs` | `native.rs`、`native/picker.rs`、`wizard.slint`、`interactions.slint`、`operation-stage.slint`、内置 `assets/fonts/GlideSetupSans-*.ttf` 与 `pub static` 载荷 |
+| `uninstaller` | `glide-uninstall` | 与 `installer` 共享源码，裁剪安装逻辑 | `uninstaller/Cargo.toml` 指向 `../installer/src/main.rs`，与 `glide-setup` 共用 `wizard.slint` |
 
 ---
 
 ## 3. 多进程运行时与 IPC 架构
 
-运行时最多涉及 4 类进程，除主进程外均按需创建或在安装维护阶段短期存活。
+运行时最多涉及 5 类进程，除主进程外均按需创建或在安装维护阶段短期存活。
 
 ```mermaid
 flowchart LR
@@ -86,8 +91,10 @@ flowchart LR
     Guard["glide-dock.exe --guard\n(隐藏守护进程 · CREATE_NO_WINDOW)\n互斥量 Local\\Glide-Dock.Guard"]
     Settings["glide-settings.exe\n(按需拉起 · 关闭即退出)\n独立 Slint 软件渲染窗口"]
     UacWorker["受控提权工作进程\n--glide-startup-worker / --glide-font-worker"]
-    Setup["Setup.exe / 卸载程序.exe\n(Tauri 2 + WebView2)\n互斥量 Local\\Glide-Dock.Setup.Operation"]
+    WebSetup["Glide-Dock-WebSetup.exe\n(Win32 + Direct2D/DirectWrite)\n约 0.54 MiB 在线引导安装器"]
+    Setup["Setup.exe / 卸载程序.exe\n(原生 Slint 1.19)\n互斥量 Local\\Glide-Dock.Setup.Operation"]
 
+    WebSetup -.->|"确认下载 + SHA-256 校验\n自动拉起 Setup.exe"| Setup
     Guard -->|"监控主进程句柄\n非 0 退出按 1/2/4/8/15s 重启\n每轮循环 trim_working_set"| Dock
     Dock -->|"1. stdin 写入 UiBootstrap JSON\n2. WM_COPYDATA (DockToUiEvent)"| Settings
     Settings -->|"WM_COPYDATA (SettingsCommand)\n连续 Apply 自动合并"| Dock
@@ -344,24 +351,36 @@ sequenceDiagram
 
 ## 9. 事务化安装器与编译期隔离卸载器架构
 
-`installer`（`glide-setup`）与 `uninstaller`（`glide-uninstall`）共享 `installer/src/engine/`，通过 `installer/build.rs` 根据 `CARGO_PKG_NAME` 注入 `#[cfg(glide_uninstaller)]` 在编译期物理隔离安装与升级路径。
+`installer`（`glide-setup`）与 `uninstaller`（`glide-uninstall`）共享 `installer/src/engine/`，通过 `installer/build.rs` 根据 `CARGO_PKG_NAME` 注入 `#[cfg(glide_uninstaller)]` 在编译期物理隔离安装与升级路径。两者均基于 **Slint 1.19 原生窗口**构建（零 WebView2 依赖）。
 
 ```mermaid
 flowchart TD
-    UI["installer/ui (React 19 + Fluent UI v9 + Vite)\n构建至 target/installer-ui"] --> Tauri["Tauri 2 主进程 (installer/src/main.rs)\n严格 CSP / 禁刷新与右键 / 校验 Medium 完整性"]
+    NativeUI["原生 Slint 界面\nwizard.slint / interactions.slint / operation-stage.slint\nGlide Setup Sans 400/500 (SIL OFL 1.1) + Win11 DWM 圆角"] --> Host["installer/src/native.rs + native/picker.rs\n[profile.installer] ThinLTO · 零 WebView2 依赖"]
 
-    Tauri --> Mode{"编译模式\n#[cfg(glide_uninstaller)]?"}
-    Mode -->|"否: glide-setup\n12 个 Tauri 命令\n嵌入 payload.zip + 卸载程序"| EngineAll["完整引擎\n安装 / 升级 / 首次配置 / 云端字体 / 卸载\n（常驻 STA IconWorker + 会话应用缓存 + 载荷索引缓存）"]
-    Mode -->|"是: glide-uninstall\n仅 5 个 Tauri 命令\n空嵌入载荷"| EngineUn["纯卸载引擎\n仅保留 setup_info / start_uninstall\noperation_status / finish_operation / set_window_compact"]
+    Host --> Mode{"编译模式\n#[cfg(glide_uninstaller)]?"}
+    Mode -->|"否: glide-setup\npub static 嵌入 payload.zip\n+ 单条目 zip 压缩卸载程序"| EngineAll["完整引擎\n安装 / 升级 / 首次配置 / 云端字体 / 卸载\n（常驻 STA IconWorker + 会话应用缓存 + 载荷索引缓存）"]
+    Mode -->|"是: glide-uninstall\n空嵌入载荷"| EngineUn["纯卸载引擎\n仅保留卸载状态查询、执行、完成与窗口紧凑切换"]
 
     subgraph TxInstall["事务化安装 / 升级 (engine/install.rs)"]
         Lock["互斥锁 Local\\Glide-Dock.Setup.Operation\n+ validation.rs 路径/重解析点/容量校验"]
         Stage["解压载荷至同盘 .Glide-Dock-stage-{token}\n+ 四阶段停机（Guard.Stop / WM_CLOSE 6s / 无窗进程优先强退 4s）"]
         Swap["旧目录带重试移至 .Glide-Dock-backup-{token}\n迁移已有字体 + 补写 font.json → 原子切换 stage"]
-        Commit["成功: 清理 backup 与旧版 Inno Setup 注册表\n失败: 基于目录与注册表快照自动回滚"]
+        Commit["成功: 清理 backup 与旧版 Inno Setup 注册表\nwrite_uninstaller 支持原始 PE 或单条目 zip 解压\n失败: 基于目录与注册表快照自动回滚"]
         Lock --> Stage --> Swap --> Commit
     end
 
     EngineAll --> TxInstall
     EngineUn --> Un["engine/uninstall.rs\n从 %TEMP% 临时副本运行以解除目录占用\n10×150ms 重试删除 / 默认保留 config.json"]
 ```
+
+- **单份静态内嵌与体积瘦身**：`installer/build.rs` 将载荷与卸载器导出为 `pub static`（避免 `pub const` 多处引用导致双份内嵌）；`scripts/build-installer.ps1` 使用 `[profile.installer]`（`opt-level = "z"`、`lto = "thin"`、`codegen-units = 4`、`panic = "abort"`），并对内嵌 `glide-uninstall.exe` 执行 zip 压缩，由 `write_uninstaller` 在安装时按格式解包写出（兼容原始 PE 与单条目 zip）。
+
+---
+
+## 10. 在线引导安装器架构（`bootstrapper/`）
+
+`bootstrapper`（`glide-bootstrap` → `Glide-Dock-WebSetup.exe`）是零外部运行时依赖的纯 Win32 + Direct2D/DirectWrite 下载壳（ThinLTO 约 `0.54 MiB`），随官网仓库 `Glide-dock-homepage/public/` 作为静态文件直接分发（不包含在 GitHub/CNB Release 中），与原生安装器的紧凑 `OperationStage`（`640×480` 逻辑像素）视觉风格完全一致：
+
+- **模块划分**：`main.rs`（窗口创建、消息入口与单实例/参数转发）、`downloader.rs`（复用 `dock-platform-windows::{http,release}` 与 SHA-256 校验，读写共享缓存目录 `%LOCALAPPDATA%\Glide-Dock\Updates\`）、`ui.rs`（Win32 + Direct2D/DirectWrite 自绘 UI、Delta-time 弹簧/三次缓动动效引擎、缓存画刷、`IDC_HAND` 光标与源切换滑动指示条）。
+- **状态机与缓存复用**：`Checking`（并发探测 CNB / GitHub 最新稳定版元信息与 `.sha256`）→ `Ready`（显示版本/来源切换与大小；命中本地校验通过缓存直接显示「启动安装」，否则显示「确认下载」/「继续下载」）→ `Downloading`（HTTP Range 断点续传与实时进度/速率）→ `Verifying`（全量 SHA-256 校验）→ 自动拉起离线 `Setup.exe` 并退出。
+- **并发与生命周期安全**：后台线程通过 `worker_gen` 代数令牌防止过期异步消息覆盖新状态；COM/Direct2D 资源通过 `thread_local!` 限定于 UI 线程，避免跨线程析构。

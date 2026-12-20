@@ -1,5 +1,5 @@
-param([string]$OutputDirectory, [switch]$SkipRestore, [switch]$SkipFrontendBuild, [switch]$Native, [switch]$IncludeBootstrapper)
-# Builds the standalone Rust Glide-Dock installer.
+param([string]$OutputDirectory, [switch]$IncludeBootstrapper)
+# Builds the standalone native Slint Glide-Dock installer.
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
 Set-Location $root
@@ -76,22 +76,12 @@ function Remove-SafeFile([string]$Path,[string]$AllowedRoot) {
     Remove-Item -LiteralPath $full -Force
 }
 New-Item -ItemType Directory -Force -Path $output | Out-Null
-$uiDistIndex = Join-Path $root 'target\installer-ui\index.html'
-$installerFlags = @()
-if ($Native) {
-    $installerFlags = @('--no-default-features', '--features', 'native')
-} elseif ($SkipFrontendBuild) {
-    if (-not (Test-Path -LiteralPath $uiDistIndex)) { throw "Prebuilt installer frontend is missing: $uiDistIndex" }
-    Write-Host 'Using prebuilt installer frontend in target\installer-ui...'
-} else {
-    & (Join-Path $PSScriptRoot 'build-installer-ui.ps1') -SkipRestore:$SkipRestore
-}
 $hadPayloadEnvironment = Test-Path Env:GLIDE_DOCK_PAYLOAD_ZIP
 $previousPayloadEnvironment = $env:GLIDE_DOCK_PAYLOAD_ZIP
 $hadUninstallerEnvironment = Test-Path Env:GLIDE_DOCK_UNINSTALL_EXE
 $previousUninstallerEnvironment = $env:GLIDE_DOCK_UNINSTALL_EXE
-$installerProfileArgs = if ($Native) { @('--profile', 'installer') } else { @('--release') }
-$installerTargetDir = if ($Native) { Join-Path $root 'target\installer' } else { Join-Path $root 'target\release' }
+$installerProfileArgs = @('--profile', 'installer')
+$installerTargetDir = Join-Path $root 'target\installer'
 $uninstallerZip = Join-Path $output 'glide-uninstall-embedded.zip'
 function New-UninstallerZip([string]$SourceExe, [string]$DestinationZip) {
     Remove-SafeFile $DestinationZip $output
@@ -113,27 +103,19 @@ try {
     if ($buildPayload) {
         Remove-Item Env:GLIDE_DOCK_PAYLOAD_ZIP -ErrorAction SilentlyContinue
         Remove-Item Env:GLIDE_DOCK_UNINSTALL_EXE -ErrorAction SilentlyContinue
-        if ($Native) {
-            Write-Host "Building Glide-Dock binary $version..."
-            cargo build --locked --release -p glide-dock | Out-Host
-            if ($LASTEXITCODE -ne 0) { throw "Dock release prebuild failed with exit code $LASTEXITCODE" }
-            $batchedPackages = @('-p', 'glide-settings', '-p', 'glide-uninstall')
-            if ($IncludeBootstrapper) { $batchedPackages += @('-p', 'glide-bootstrap') }
-            Write-Host "Building Glide-Dock installer tools $version..."
-            cargo build --locked @installerProfileArgs @batchedPackages --no-default-features --features glide-uninstall/native | Out-Host
-            if ($LASTEXITCODE -ne 0) { throw "Installer tools build failed with exit code $LASTEXITCODE" }
-            & (Join-Path $PSScriptRoot 'package.ps1') -SkipBuild -SettingsExe (Join-Path $installerTargetDir 'glide-settings.exe')
-            if ($LASTEXITCODE -ne 0) { throw "Package build failed with exit code $LASTEXITCODE" }
-        } else {
-            Write-Host "Building Glide-Dock binaries and uninstaller $version..."
-            cargo build --locked --release -p glide-dock -p glide-settings -p glide-uninstall @installerFlags | Out-Host
-            if ($LASTEXITCODE -ne 0) { throw "Workspace release prebuild failed with exit code $LASTEXITCODE" }
-            & (Join-Path $PSScriptRoot 'package.ps1') -SkipBuild
-            if ($LASTEXITCODE -ne 0) { throw "Package build failed with exit code $LASTEXITCODE" }
-        }
+        Write-Host "Building Glide-Dock binary $version..."
+        cargo build --locked --release -p glide-dock | Out-Host
+        if ($LASTEXITCODE -ne 0) { throw "Dock release prebuild failed with exit code $LASTEXITCODE" }
+        $batchedPackages = @('-p', 'glide-settings', '-p', 'glide-uninstall')
+        if ($IncludeBootstrapper) { $batchedPackages += @('-p', 'glide-bootstrap') }
+        Write-Host "Building Glide-Dock installer tools $version..."
+        cargo build --locked @installerProfileArgs @batchedPackages | Out-Host
+        if ($LASTEXITCODE -ne 0) { throw "Installer tools build failed with exit code $LASTEXITCODE" }
+        & (Join-Path $PSScriptRoot 'package.ps1') -SkipBuild -SettingsExe (Join-Path $installerTargetDir 'glide-settings.exe')
+        if ($LASTEXITCODE -ne 0) { throw "Package build failed with exit code $LASTEXITCODE" }
     } else {
         Write-Host "Building Glide-Dock uninstaller $version..."
-        cargo build --locked @installerProfileArgs -p glide-uninstall @installerFlags | Out-Host
+        cargo build --locked @installerProfileArgs -p glide-uninstall | Out-Host
         if ($LASTEXITCODE -ne 0) { throw "Uninstaller build failed with exit code $LASTEXITCODE" }
     }
     if (-not (Test-Path -LiteralPath $payloadSource)) { throw "Package payload is missing: $payloadSource" }
@@ -147,20 +129,10 @@ try {
     }
     $uninstaller = Join-Path $installerTargetDir 'glide-uninstall.exe'
     if (-not (Test-Path -LiteralPath $uninstaller)) { throw "Uninstaller output is missing: $uninstaller" }
-    if ($Native) {
-        New-UninstallerZip -SourceExe ([IO.Path]::GetFullPath($uninstaller)) -DestinationZip $uninstallerZip
-        $env:GLIDE_DOCK_UNINSTALL_EXE = [IO.Path]::GetFullPath($uninstallerZip)
-    } else {
-        $env:GLIDE_DOCK_UNINSTALL_EXE = [IO.Path]::GetFullPath($uninstaller)
-    }
+    New-UninstallerZip -SourceExe ([IO.Path]::GetFullPath($uninstaller)) -DestinationZip $uninstallerZip
+    $env:GLIDE_DOCK_UNINSTALL_EXE = [IO.Path]::GetFullPath($uninstallerZip)
     Write-Host "Building installer $version..."
-    if ($buildPayload -and -not $Native) {
-        # Build with --workspace so Cargo reuses the unified feature graph
-        # compiled above; only glide-setup reruns build.rs and relinks.
-        cargo build --locked --release --workspace | Out-Host
-    } else {
-        cargo build --locked @installerProfileArgs -p glide-setup @installerFlags | Out-Host
-    }
+    cargo build --locked @installerProfileArgs -p glide-setup | Out-Host
     if ($LASTEXITCODE -ne 0) { throw "installer build failed with exit code $LASTEXITCODE" }
 } finally {
     Remove-SafeFile $uninstallerZip $output

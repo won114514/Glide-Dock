@@ -110,15 +110,8 @@ export component OpenSourceNoticesPage inherits VerticalLayout {
             name: "Slint (slint / slint-build)",
             version: "v1.19.0",
             license: "GPL-3.0 / Slint",
-            description: "设置中心与独立提示窗 UI 框架（启用 Winit、Software 渲染与无障碍支持）；许可为 GPL-3.0-only OR LicenseRef-Slint-Royalty-free-2.0 OR LicenseRef-Slint-Software-3.0。",
+            description: "设置中心、原生安装/卸载向导与独立提示窗 UI 框架（启用 Winit、Software 渲染与无障碍支持）；许可为 GPL-3.0-only OR LicenseRef-Slint-Royalty-free-2.0 OR LicenseRef-Slint-Software-3.0。",
             source: "github.com/slint-ui/slint",
-        },
-        {
-            name: "Tauri (tauri / tauri-build)",
-            version: "v2.12.7 / v2.7.6",
-            license: "Apache-2.0 OR MIT",
-            description: "安装、修复、迁移向导及独立卸载程序桌面外壳框架（底层包含 tao v0.37.3、wry v0.57.3，以及传递依赖 cssparser v0.37.0 / selectors v0.38.0 / option-ext v0.2.0 MPL-2.0）。",
-            source: "github.com/tauri-apps/tauri",
         },
         {
             name: "windows-rs (windows / windows-core / windows-numerics)",
@@ -126,13 +119,6 @@ export component OpenSourceNoticesPage inherits VerticalLayout {
             license: "MIT OR Apache-2.0",
             description: "Win32、Direct2D、D3D11、DirectComposition、DirectWrite、WinHTTP、任务计划与注册表系统边界绑定。",
             source: "github.com/microsoft/windows-rs",
-        },
-        {
-            name: "webview2-com",
-            version: "v0.39.1",
-            license: "MIT",
-            description: "安装及卸载向导调用系统 Microsoft Edge WebView2 运行时的 COM 接口绑定。",
-            source: "github.com/wravery/webview2-rs",
         },
         {
             name: "tiny-skia / tiny-skia-path",
@@ -201,46 +187,8 @@ export component OpenSourceNoticesPage inherits VerticalLayout {
             name: "winres",
             version: "v0.1.12",
             license: "MIT",
-            description: "Windows 可执行文件构建期图标资源嵌入（Windows 目标构建树另含 icu_properties v2.4.0 Unicode-3.0、png v0.18.1 等共 455 个外部 crate）。",
+            description: "Windows 可执行文件构建期图标资源嵌入（Windows 目标构建树另含 icu_properties v2.4.0 Unicode-3.0、png v0.18.1 等传递依赖）。",
             source: "github.com/mxre/winres",
-        },
-    ];
-
-    private property <[OpenSourceNoticeItem]> frontend-items: [
-        {
-            name: "React / React DOM",
-            version: "v19.3.1",
-            license: "MIT",
-            description: "安装、修复、配置迁移向导及独立卸载程序声明式界面框架。",
-            source: "github.com/facebook/react",
-        },
-        {
-            name: "Fluent UI React Components",
-            version: "v9.75.2",
-            license: "MIT",
-            description: "安装与卸载向导桌面风格组件库（配合 @griffel/react v1.7.8、@floating-ui/dom v1.8.0、tabster v8.8.1 与 keyborg v3.498.0）。",
-            source: "github.com/microsoft/fluentui",
-        },
-        {
-            name: "Fluent UI System Icons",
-            version: "v2.0.347",
-            license: "MIT",
-            description: "安装及卸载向导界面矢量图标资源库。",
-            source: "github.com/microsoft/fluentui-system-icons",
-        },
-        {
-            name: "Stylis / tslib",
-            version: "v4.4.0 / v2.9.1",
-            license: "MIT · 0BSD",
-            description: "前端 CSS 前缀处理与 TypeScript 运行时辅助库（安装向导 UI 共使用 91 个运行时 npm 包）。",
-            source: "github.com/thysultan/stylis · github.com/microsoft/tslib",
-        },
-        {
-            name: "Vite / TypeScript / Playwright",
-            version: "v8.3.8 / v5.9.3 / v1.65.1",
-            license: "MIT · Apache-2.0",
-            description: "前端打包构建工具（Vite MIT）、类型检查器（TypeScript Apache-2.0）与界面自动化测试（Playwright Apache-2.0）。",
-            source: "github.com/vitejs/vite · github.com/microsoft/TypeScript · github.com/microsoft/playwright",
         },
     ];
 
@@ -404,7 +352,7 @@ export component OpenSourceNoticesPage inherits VerticalLayout {
         spacing: 6px;
         alignment: start;
         DockButton {
-            text: "全部 (" + (root.rust-items.length + root.frontend-items.length + root.font-items.length) + ")";
+            text: "全部 (" + (root.rust-items.length + root.font-items.length) + ")";
             height: 28px;
             horizontal-padding: 10px;
             primary: root.selected-category == 0;
@@ -418,18 +366,11 @@ export component OpenSourceNoticesPage inherits VerticalLayout {
             clicked => { root.selected-category = 1; }
         }
         DockButton {
-            text: "安装向导 (" + root.frontend-items.length + ")";
+            text: "开源字体 (" + root.font-items.length + ")";
             height: 28px;
             horizontal-padding: 10px;
             primary: root.selected-category == 2;
             clicked => { root.selected-category = 2; }
-        }
-        DockButton {
-            text: "开源字体 (" + root.font-items.length + ")";
-            height: 28px;
-            horizontal-padding: 10px;
-            primary: root.selected-category == 3;
-            clicked => { root.selected-category = 3; }
         }
     }
 
@@ -439,11 +380,6 @@ export component OpenSourceNoticesPage inherits VerticalLayout {
     }
 
     if root.selected-category == 0 || root.selected-category == 2 : NoticeGroupSection {
-        heading: "安装与卸载向导前端（" + root.frontend-items.length + " 项）";
-        items: root.frontend-items;
-    }
-
-    if root.selected-category == 0 || root.selected-category == 3 : NoticeGroupSection {
         heading: "云端开源字体库 · SIL OFL 1.1（" + root.font-items.length + " 项）";
         items: root.font-items;
     }
