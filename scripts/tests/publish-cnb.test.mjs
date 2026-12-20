@@ -23,6 +23,17 @@ async function fixture(t, options = {}) {
   await writeFile(path.join(directory, 'assets', executableName + '.sha256'), checksum);
   await writeFile(path.join(directory, 'notes.md'), 'Glide-Dock release notes');
   const files = new Map([[executableName, bytes], [executableName + '.sha256', Buffer.from(checksum)]]);
+  if (options.withWebSetup) {
+    const webBytes = Buffer.from('online bootstrapper fixture');
+    const webName = 'Glide-Dock-WebSetup.exe';
+    const webChecksum = (options.badWebSetupChecksum ? '0'.repeat(64) : hash(webBytes)) + '  ' + webName + '\n';
+    await writeFile(path.join(directory, 'assets', webName), webBytes);
+    files.set(webName, webBytes);
+    if (!options.missingWebSetupChecksum) {
+      await writeFile(path.join(directory, 'assets', webName + '.sha256'), webChecksum);
+      files.set(webName + '.sha256', Buffer.from(webChecksum));
+    }
+  }
   const calls = [];
   const commitAssets = options.existingCommit ? [...files].map(([name, bytes]) => ({ name, size_in_byte: bytes.length, hash_algo: 'sha256', hash_value: hash(bytes) })) : [];
   let release = options.existing ? { id: 'release-id', tag_name: tag, draft: false, assets: [...files].map(([name, bytes]) => ({ name, size: bytes.length, hash_algo: 'sha256', hash_value: hash(bytes) })) } : null;
@@ -192,4 +203,21 @@ test('retries reuse matching permanent commit attachments without duplicate uplo
   await publishCnb({ ...f.config, publication: 'commit' });
   assert.equal(f.calls.some(call => call.method === 'PUT'), false);
   assert.equal(f.getCommitAssets().length, 2);
+});
+
+test('publishes paired Glide-Dock-WebSetup.exe assets alongside the offline installer', async t => {
+  const f = await fixture(t, { withWebSetup: true });
+  const result = await publishCnb(f.config);
+  assert.ok(result.webSetupSha256);
+  assert.equal(f.calls.filter(call => call.method === 'PUT').length, 4);
+  assert.equal(f.getRelease().assets.length, 4);
+});
+
+test('rejects an incomplete or mismatched Glide-Dock-WebSetup.exe pair before side effects', async t => {
+  const missing = await fixture(t, { withWebSetup: true, missingWebSetupChecksum: true });
+  await assert.rejects(publishCnb(missing.config), /Incomplete release asset pair/);
+  assert.equal(missing.calls.length, 0);
+  const mismatch = await fixture(t, { withWebSetup: true, badWebSetupChecksum: true });
+  await assert.rejects(publishCnb(mismatch.config), /SHA-256.*Glide-Dock-WebSetup\.exe/);
+  assert.equal(mismatch.calls.length, 0);
 });

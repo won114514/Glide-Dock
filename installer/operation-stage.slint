@@ -1,0 +1,187 @@
+import { PendingBar } from "interactions.slint";
+import { SettingsStyle as S } from "../settings-ui/ui/styles.slint";
+
+// BrandMark.tsx, with translate(6.7264 0) skewX(-6) applied to the control
+// points. Draw at the display scale instead of resampling the window icon.
+export component BrandMark inherits Path {
+    viewbox-width: 128;
+    viewbox-height: 128;
+    fill: S.accent;
+    commands: "M111.0478 35 L94.6814 48 C88.7324 38 81.1529 34 68.1529 34 L63.1529 34 C46.1529 34 36.1018 44 34.315 61 L33.6844 67 C31.8976 84 39.8466 94 56.8466 94 L64.8466 94 C78.8466 94 88.5823 87 92.8436 75 L57.8436 75 70.8406 56 114.8406 56 113.6844 67 C110.6364 96 90.7445 114 61.7445 114 L55.7445 114 C26.7445 114 10.6364 96 13.6844 67 L14.315 61 C17.3631 32 37.2549 14 66.2549 14 L70.2549 14 C91.2549 14 104.4141 22 111.0478 35 Z";
+}
+
+component Check inherits Path {
+    viewbox-width: 16;
+    viewbox-height: 16;
+    stroke: S.dark ? #141414 : white;
+    stroke-width: 1.6px;
+    fill: transparent;
+    commands: "M2.5 8 L6.2 11.7 L13.5 4.4";
+}
+
+// Keep the same emblem and title slot alive across the running -> done change.
+export component OperationStage inherits Rectangle {
+    in property <string> action;
+    in property <bool> removing;
+    in property <bool> updating;
+    in property <bool> done;
+    in property <bool> motion;
+    in property <float> progress;
+    in property <bool> has-feedback;
+
+    horizontal-stretch: 1;
+    vertical-stretch: 1;
+
+    private property <bool> entering: true;
+    private property <bool> pending: progress <= 0 && !done;
+    private property <int> phase: progress >= 75 ? 2 : progress >= 35 ? 1 : 0;
+    private property <string> subtitle: pending ? "" : phase == 2 ? "完成最后检查"
+        : removing ? (phase == 0 ? "移除程序文件" : "清理快捷方式和设置")
+        : updating ? (phase == 0 ? "校验并替换程序文件" : "同步快捷方式和运行环境")
+        : phase == 0 ? "解压核心文件" : "创建快捷方式和配置";
+    private property <bool> changing;
+    changed subtitle => { if !root.done { root.changing = true; } }
+    Timer {
+        interval: 16ms;
+        running: root.entering || root.changing;
+        triggered => { root.entering = false; root.changing = false; }
+    }
+    // These coordinates follow the original 64 + 16 + 32 + 84px stage.
+    // Explicit width keeps the center independent of the progress bar and footer.
+    stage := Rectangle {
+        width: min(360px, root.width - 24px);
+        height: 112px + progress-panel.height + (root.done && root.has-feedback ? 40px : 0px);
+        x: (parent.width - self.width)/2;
+        y: (parent.height - self.height)/2 + self.offset;
+        property <length> offset: root.entering && root.motion ? 10px : 0px;
+        opacity: root.entering && root.motion ? 0 : 1;
+        animate offset, opacity {
+            duration: root.motion ? 240ms : 0ms;
+            delay: root.motion ? 100ms : 0ms;
+            easing: cubic-bezier(0.22, 1, 0.36, 1);
+        }
+        Rectangle {
+            x: (parent.width - self.width)/2; y: 0px;
+            width: 64px; height: 64px;
+            border-radius: 16px; border-width: 1px;
+            background: root.done && !root.removing ? (S.dark ? #1b1b1b : #f7f7f7) : transparent;
+            border-color: root.done && !root.removing ? (S.dark ? #2c2c2c : #e8e8e8) : transparent;
+            animate background, border-color { duration: root.motion ? 320ms : 0ms; easing: ease-out; }
+            // One-shot accent ripple on completion; unmounted while running or reduced-motion.
+            if root.done && root.motion : Rectangle {
+                private property <bool> burst: true;
+                Timer {
+                    interval: 16ms;
+                    running: parent.burst;
+                    triggered => { parent.burst = false; }
+                }
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                width: 64px; height: 64px;
+                border-radius: root.removing ? 32px : 18px;
+                border-width: 2px;
+                border-color: S.accent;
+                transform-origin: { x: 32px, y: 32px };
+                transform-scale: self.burst ? 0.92 : 1.5;
+                opacity: self.burst ? 0.55 : 0;
+                animate transform-scale { duration: 540ms; delay: 90ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
+                animate opacity { duration: 520ms; delay: 90ms; easing: ease-out; }
+            }
+            BrandMark {
+                width: root.done ? (root.removing ? 48px : 32px) : 64px;
+                height: self.width;
+                x: (parent.width - self.width)/2; y: (parent.height - self.height)/2;
+                opacity: root.done && root.removing ? 0 : 1;
+                animate width { duration: root.motion ? 380ms : 0ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
+                animate opacity { duration: root.motion ? 240ms : 0ms; }
+            }
+            if !root.removing : Rectangle {
+                width: 24px; height: 24px; x: 48px; y: 48px;
+                border-radius: 12px; border-width: 2px;
+                border-color: S.dark ? #141414 : #ffffff;
+                background: S.accent;
+                opacity: root.done ? 1 : 0;
+                transform-origin: { x: 12px, y: 12px };
+                transform-scale: root.done ? 1 : 0.5;
+                animate opacity { duration: root.motion ? 240ms : 0ms; delay: root.motion ? 140ms : 0ms; }
+                animate transform-scale {
+                    duration: root.motion ? 320ms : 0ms;
+                    delay: root.motion ? 140ms : 0ms;
+                    easing: cubic-bezier(0.34, 1.56, 0.64, 1);
+                }
+                Check { x: 6px; y: 6px; width: 12px; height: 12px; }
+            }
+            if root.removing : Rectangle {
+                x: 8px; y: 8px; width: 48px; height: 48px;
+                border-radius: 24px; border-width: 2px; border-color: S.accent;
+                opacity: root.done ? 1 : 0;
+                transform-origin: {x: 24px, y: 24px};
+                transform-scale: root.done ? 1 : 0.75;
+                animate opacity, transform-scale { duration: root.motion ? 320ms : 0ms; delay: root.motion ? 100ms : 0ms; easing: ease-out; }
+                Check { x: 10px; y: 10px; width: 28px; height: 28px; stroke: S.accent; stroke-width: 2px; }
+            }
+        }
+        for complete in [false, true] : Text {
+            x: 0px; width: 100%; height: 32px;
+            y: 80px + (root.done == complete ? 0px : complete ? 10px : -10px);
+            opacity: root.done == complete ? 1 : 0;
+            text: complete ? root.action + "已完成" : root.action + " Glide-Dock";
+            font-size: 24px; font-weight: 500; color: S.text;
+            horizontal-alignment: center; vertical-alignment: center;
+            animate opacity { duration: root.motion ? (complete ? 220ms : 140ms) : 0ms; delay: root.motion && complete ? 100ms : 0ms; }
+            animate y { duration: root.motion ? (complete ? 300ms : 240ms) : 0ms; delay: root.motion && complete ? 100ms : 0ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
+        }
+        progress-panel := Rectangle {
+            x: 0px; y: 112px; width: 100%;
+            height: root.done ? 0px : 84px;
+            opacity: root.done ? 0 : 1;
+            clip: true;
+            animate height { duration: root.motion ? 360ms : 0ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
+            animate opacity { duration: root.motion ? 220ms : 0ms; }
+            Text {
+                x: 0px; y: root.motion && root.changing ? 12px : 8px;
+                width: 100%; height: 20px;
+                horizontal-alignment: center; vertical-alignment: center;
+                color: S.dark ? #999999 : #6e6e6e; font-size: 12px;
+                text: root.subtitle;
+                opacity: root.motion && root.changing ? 0 : 1;
+                animate y, opacity { duration: root.motion && !root.changing ? 220ms : 0ms; easing: ease-out; }
+            }
+            if root.pending : PendingBar {
+                x: (parent.width - self.width)/2; y: 44px;
+                width: min(280px, parent.width); height: 8px;
+            }
+            if !root.pending : Rectangle {
+                x: (parent.width - self.width)/2; y: 44px;
+                width: min(280px, parent.width); height: 8px;
+                background: S.dark ? #282828 : #ebebeb; border-radius: 4px; clip: true;
+                accessible-role: progress-indicator;
+                accessible-label: "操作进度";
+                accessible-value: round(root.progress);
+                accessible-value-minimum: 0;
+                accessible-value-maximum: 100;
+                Rectangle {
+                    x: 0px; width: parent.width * clamp(root.progress, 0, 100) / 100;
+                    height: 8px; border-radius: 4px; background: S.accent; clip: true;
+                    if root.motion && !root.done : Rectangle {
+                        width: max(36px, parent.width * 0.42);
+                        height: parent.height;
+                        x: (parent.width + self.width) * (mod(animation-tick() / 1ms, 1500) / 1500) - self.width;
+                        background: @linear-gradient(90deg, transparent 0%, #ffffff40 50%, transparent 100%);
+                    }
+                }
+            }
+            Text {
+                x: 0px; y: 60px; width: 100%; height: 24px;
+                horizontal-alignment: center; vertical-alignment: center;
+                font-size: 15px; font-weight: 500; color: S.accent;
+                text: root.pending ? "" : round(root.progress) + "%";
+            }
+        }
+        Rectangle {
+            visible: root.done && root.has-feedback;
+            x: 0px; y: 116px + progress-panel.height; height: 36px; width: 100%;
+            @children
+        }
+    }
+}

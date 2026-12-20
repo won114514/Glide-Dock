@@ -1,4 +1,4 @@
-﻿param([switch]$SkipBuild, [string]$StageSuffix)
+﻿param([switch]$SkipBuild, [string]$StageSuffix, [string]$SettingsExe)
 # Builds a runnable Glide-Dock distribution outside the repository.
 # The package contains the Rust Dock and its documentation. The standalone
 # Tauri installer is built separately by build-installer.ps1.
@@ -21,8 +21,9 @@ if (-not $SkipBuild) {
 } else {
     Write-Host "Packaging prebuilt Glide-Dock $version..."
 }
+$settingsSource = if ([string]::IsNullOrWhiteSpace($SettingsExe)) { Join-Path $root 'target\release\glide-settings.exe' } else { [IO.Path]::GetFullPath($SettingsExe) }
 if (-not (Test-Path -LiteralPath (Join-Path $root 'target\release\glide-dock.exe'))) { throw 'Rust release output is missing target\release\glide-dock.exe' }
-if (-not (Test-Path -LiteralPath (Join-Path $root 'target\release\glide-settings.exe'))) { throw 'Rust release output is missing target\release\glide-settings.exe' }
+if (-not (Test-Path -LiteralPath $settingsSource)) { throw "Rust settings output is missing: $settingsSource" }
 if (Test-Path -LiteralPath $stage) {
     $resolvedStage = (Resolve-Path -LiteralPath $stage).Path
     $resolvedRoot = (Resolve-Path -LiteralPath $stageRoot).Path
@@ -32,18 +33,16 @@ if (Test-Path -LiteralPath $stage) {
 }
 New-Item -ItemType Directory -Force -Path $stage | Out-Null
 Copy-Item -LiteralPath 'target\release\glide-dock.exe' -Destination (Join-Path $stage 'glide-dock.exe') -Force
-Copy-Item -LiteralPath 'target\release\glide-settings.exe' -Destination (Join-Path $stage 'glide-settings.exe') -Force
+Copy-Item -LiteralPath $settingsSource -Destination (Join-Path $stage 'glide-settings.exe') -Force
 Copy-Item -LiteralPath 'README.md' -Destination (Join-Path $stage 'README.md') -Force
 Copy-Item -LiteralPath 'docs\ANIMATION.md' -Destination (Join-Path $stage 'ANIMATION.md') -Force
 New-Item -ItemType Directory -Force -Path (Join-Path $stage 'docs') | Out-Null
 Copy-Item -Path 'docs\*.md' -Destination (Join-Path $stage 'docs') -Force
-$assetsDestination = Join-Path $stage 'assets'
-New-Item -ItemType Directory -Force -Path $assetsDestination | Out-Null
-Get-ChildItem -LiteralPath 'assets' | Where-Object { $_.Name -ne 'fonts' } | ForEach-Object {
-    Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $assetsDestination $_.Name) -Recurse -Force
-}
-# Optional fonts are now distributed separately in the standalone `won114514/fonts` repository
-# and fetched at runtime directly into `assets\fonts\`.
+$shortcutIconDestination = Join-Path $stage 'assets\brand\03-Windows-ICO'
+New-Item -ItemType Directory -Force -Path $shortcutIconDestination | Out-Null
+Copy-Item -LiteralPath 'assets\brand\03-Windows-ICO\Glide-Dock-FullColor.ico' -Destination (Join-Path $shortcutIconDestination 'Glide-Dock-FullColor.ico') -Force
+# UI images in settings-ui/installer are embedded at compile time; only the shortcut ICO
+# is read from disk at runtime. Optional fonts are fetched into assets\fonts\.
 Copy-Item -LiteralPath 'LICENSE-MIT' -Destination (Join-Path $stage 'LICENSE-MIT') -Force
 Copy-Item -LiteralPath 'LICENSE-APACHE' -Destination (Join-Path $stage 'LICENSE-APACHE') -Force
 @"

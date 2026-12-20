@@ -65,7 +65,7 @@ pub fn install(
         });
         fs::create_dir(&stage)?;
         extract_payload(&stage, &mut report)?;
-        fs::write(stage.join(UNINSTALL_EXE), uninstaller_bytes())?;
+        write_uninstaller(&stage.join(UNINSTALL_EXE), uninstaller_bytes())?;
         report(InstallProgress {
             percent: 83,
             message: "正在关闭 Glide-Dock…".into(),
@@ -357,6 +357,36 @@ pub fn install_selected_fonts(
     warnings
 }
 
+fn write_uninstaller(destination: &Path, bytes: &[u8]) -> io::Result<()> {
+    if !bytes.starts_with(b"PK\x03\x04") {
+        return fs::write(destination, bytes);
+    }
+    let mut archive = ZipArchive::new(Cursor::new(bytes)).map_err(io::Error::other)?;
+    if archive.len() != 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "安装包内嵌卸载程序格式无效。",
+        ));
+    }
+    let entry = archive.by_index(0).map_err(io::Error::other)?;
+    if entry.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "安装包内嵌卸载程序格式无效。",
+        ));
+    }
+    let declared = entry.size();
+    let mut file = File::create(destination)?;
+    let copied = io::copy(&mut entry.take(declared.saturating_add(1)), &mut file)?;
+    if copied != declared {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "安装包内嵌卸载程序大小不一致。",
+        ));
+    }
+    Ok(())
+}
+
 fn extract_payload(destination: &Path, report: &mut impl FnMut(InstallProgress)) -> io::Result<()> {
     let mut archive = ZipArchive::new(Cursor::new(payload_bytes())).map_err(io::Error::other)?;
     let total = archive.file_names().count().max(1);
@@ -419,4 +449,45 @@ fn extract_payload(destination: &Path, report: &mut impl FnMut(InstallProgress))
         });
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zip::write::SimpleFileOptions;
+
+    #[test]
+    fn write_uninstaller_supports_raw_and_zip_payloads() {
+        let dir = std::env::temp_dir().join(format!(
+            "glide-dock-write-uninstaller-{}-{}",
+            std::process::id(),
+            unique_nanos()
+        ));
+        fs::create_dir_all(&dir).expect("create temp dir");
+
+        let raw_path = dir.join("raw.exe");
+        write_uninstaller(&raw_path, b"MZ-raw-uninstaller").expect("write raw uninstaller");
+        assert_eq!(
+            fs::read(&raw_path).expect("read raw"),
+            b"MZ-raw-uninstaller"
+        );
+
+        let mut buf = Vec::new();
+        {
+            let mut zip = zip::ZipWriter::new(Cursor::new(&mut buf));
+            zip.start_file("glide-uninstall.exe", SimpleFileOptions::default())
+                .expect("start zip entry");
+            zip.write_all(b"MZ-zipped-uninstaller")
+                .expect("write zip entry");
+            zip.finish().expect("finish zip");
+        }
+        let zip_path = dir.join("zip.exe");
+        write_uninstaller(&zip_path, &buf).expect("write zipped uninstaller");
+        assert_eq!(
+            fs::read(&zip_path).expect("read unzipped"),
+            b"MZ-zipped-uninstaller"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

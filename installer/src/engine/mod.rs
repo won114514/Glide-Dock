@@ -320,7 +320,7 @@ pub fn check_environment() -> Vec<PreflightCheck> {
             }),
             Err(error) => checks.push(PreflightCheck {
                 name: "安装文件",
-                message: if EMBEDDED_PAYLOAD.is_empty() {
+                message: if payload_bytes().is_empty() {
                     "此开发版本未包含程序文件。请使用打包脚本生成完整安装包。".into()
                 } else {
                     format!("安装包无法读取：{error}")

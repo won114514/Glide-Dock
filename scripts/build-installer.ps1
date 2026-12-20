@@ -1,5 +1,5 @@
-param([string]$OutputDirectory, [switch]$SkipRestore, [switch]$SkipFrontendBuild)
-# Builds the standalone Rust + Tauri Glide-Dock installer.
+param([string]$OutputDirectory, [switch]$SkipRestore, [switch]$SkipFrontendBuild, [switch]$Native, [switch]$IncludeBootstrapper)
+# Builds the standalone Rust Glide-Dock installer.
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
 Set-Location $root
@@ -77,7 +77,10 @@ function Remove-SafeFile([string]$Path,[string]$AllowedRoot) {
 }
 New-Item -ItemType Directory -Force -Path $output | Out-Null
 $uiDistIndex = Join-Path $root 'target\installer-ui\index.html'
-if ($SkipFrontendBuild) {
+$installerFlags = @()
+if ($Native) {
+    $installerFlags = @('--no-default-features', '--features', 'native')
+} elseif ($SkipFrontendBuild) {
     if (-not (Test-Path -LiteralPath $uiDistIndex)) { throw "Prebuilt installer frontend is missing: $uiDistIndex" }
     Write-Host 'Using prebuilt installer frontend in target\installer-ui...'
 } else {
@@ -87,18 +90,50 @@ $hadPayloadEnvironment = Test-Path Env:GLIDE_DOCK_PAYLOAD_ZIP
 $previousPayloadEnvironment = $env:GLIDE_DOCK_PAYLOAD_ZIP
 $hadUninstallerEnvironment = Test-Path Env:GLIDE_DOCK_UNINSTALL_EXE
 $previousUninstallerEnvironment = $env:GLIDE_DOCK_UNINSTALL_EXE
+$installerProfileArgs = if ($Native) { @('--profile', 'installer') } else { @('--release') }
+$installerTargetDir = if ($Native) { Join-Path $root 'target\installer' } else { Join-Path $root 'target\release' }
+$uninstallerZip = Join-Path $output 'glide-uninstall-embedded.zip'
+function New-UninstallerZip([string]$SourceExe, [string]$DestinationZip) {
+    Remove-SafeFile $DestinationZip $output
+    Add-Type -AssemblyName System.IO.Compression
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $archive = [System.IO.Compression.ZipFile]::Open($DestinationZip, [System.IO.Compression.ZipArchiveMode]::Create)
+    try {
+        [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
+            $archive,
+            $SourceExe,
+            'glide-uninstall.exe',
+            [System.IO.Compression.CompressionLevel]::Optimal
+        ) | Out-Null
+    } finally {
+        $archive.Dispose()
+    }
+}
 try {
     if ($buildPayload) {
         Remove-Item Env:GLIDE_DOCK_PAYLOAD_ZIP -ErrorAction SilentlyContinue
         Remove-Item Env:GLIDE_DOCK_UNINSTALL_EXE -ErrorAction SilentlyContinue
-        Write-Host "Building Glide-Dock binaries and uninstaller $version..."
-        cargo build --locked --release -p glide-dock -p glide-settings -p glide-uninstall | Out-Host
-        if ($LASTEXITCODE -ne 0) { throw "Workspace release prebuild failed with exit code $LASTEXITCODE" }
-        & (Join-Path $PSScriptRoot 'package.ps1') -SkipBuild
-        if ($LASTEXITCODE -ne 0) { throw "Package build failed with exit code $LASTEXITCODE" }
+        if ($Native) {
+            Write-Host "Building Glide-Dock binary $version..."
+            cargo build --locked --release -p glide-dock | Out-Host
+            if ($LASTEXITCODE -ne 0) { throw "Dock release prebuild failed with exit code $LASTEXITCODE" }
+            $batchedPackages = @('-p', 'glide-settings', '-p', 'glide-uninstall')
+            if ($IncludeBootstrapper) { $batchedPackages += @('-p', 'glide-bootstrap') }
+            Write-Host "Building Glide-Dock installer tools $version..."
+            cargo build --locked @installerProfileArgs @batchedPackages --no-default-features --features glide-uninstall/native | Out-Host
+            if ($LASTEXITCODE -ne 0) { throw "Installer tools build failed with exit code $LASTEXITCODE" }
+            & (Join-Path $PSScriptRoot 'package.ps1') -SkipBuild -SettingsExe (Join-Path $installerTargetDir 'glide-settings.exe')
+            if ($LASTEXITCODE -ne 0) { throw "Package build failed with exit code $LASTEXITCODE" }
+        } else {
+            Write-Host "Building Glide-Dock binaries and uninstaller $version..."
+            cargo build --locked --release -p glide-dock -p glide-settings -p glide-uninstall @installerFlags | Out-Host
+            if ($LASTEXITCODE -ne 0) { throw "Workspace release prebuild failed with exit code $LASTEXITCODE" }
+            & (Join-Path $PSScriptRoot 'package.ps1') -SkipBuild
+            if ($LASTEXITCODE -ne 0) { throw "Package build failed with exit code $LASTEXITCODE" }
+        }
     } else {
         Write-Host "Building Glide-Dock uninstaller $version..."
-        cargo build --locked --release -p glide-uninstall | Out-Host
+        cargo build --locked @installerProfileArgs -p glide-uninstall @installerFlags | Out-Host
         if ($LASTEXITCODE -ne 0) { throw "Uninstaller build failed with exit code $LASTEXITCODE" }
     }
     if (-not (Test-Path -LiteralPath $payloadSource)) { throw "Package payload is missing: $payloadSource" }
@@ -110,26 +145,32 @@ try {
     if (-not $hadPayloadEnvironment -or -not $samePayloadPath) {
         $env:GLIDE_DOCK_PAYLOAD_ZIP = $payloadDestination
     }
-    $uninstaller = Join-Path $root 'target\release\glide-uninstall.exe'
+    $uninstaller = Join-Path $installerTargetDir 'glide-uninstall.exe'
     if (-not (Test-Path -LiteralPath $uninstaller)) { throw "Uninstaller output is missing: $uninstaller" }
-    $env:GLIDE_DOCK_UNINSTALL_EXE = [IO.Path]::GetFullPath($uninstaller)
-    Write-Host "Building Tauri installer $version..."
-    if ($buildPayload) {
+    if ($Native) {
+        New-UninstallerZip -SourceExe ([IO.Path]::GetFullPath($uninstaller)) -DestinationZip $uninstallerZip
+        $env:GLIDE_DOCK_UNINSTALL_EXE = [IO.Path]::GetFullPath($uninstallerZip)
+    } else {
+        $env:GLIDE_DOCK_UNINSTALL_EXE = [IO.Path]::GetFullPath($uninstaller)
+    }
+    Write-Host "Building installer $version..."
+    if ($buildPayload -and -not $Native) {
         # Build with --workspace so Cargo reuses the unified feature graph
         # compiled above; only glide-setup reruns build.rs and relinks.
         cargo build --locked --release --workspace | Out-Host
     } else {
-        cargo build --locked --release -p glide-setup | Out-Host
+        cargo build --locked @installerProfileArgs -p glide-setup @installerFlags | Out-Host
     }
-    if ($LASTEXITCODE -ne 0) { throw "Tauri installer build failed with exit code $LASTEXITCODE" }
+    if ($LASTEXITCODE -ne 0) { throw "installer build failed with exit code $LASTEXITCODE" }
 } finally {
+    Remove-SafeFile $uninstallerZip $output
     if ($hadUninstallerEnvironment) { $env:GLIDE_DOCK_UNINSTALL_EXE = $previousUninstallerEnvironment }
     else { Remove-Item Env:GLIDE_DOCK_UNINSTALL_EXE -ErrorAction SilentlyContinue }
     if ($hadPayloadEnvironment) { $env:GLIDE_DOCK_PAYLOAD_ZIP = $previousPayloadEnvironment }
     else { Remove-Item Env:GLIDE_DOCK_PAYLOAD_ZIP -ErrorAction SilentlyContinue }
 }
-$builtSetup = Join-Path $root 'target\release\glide-setup.exe'
-if (-not (Test-Path -LiteralPath $builtSetup)) { throw "Tauri installer output is missing: $builtSetup" }
+$builtSetup = Join-Path $installerTargetDir 'glide-setup.exe'
+if (-not (Test-Path -LiteralPath $builtSetup)) { throw "installer output is missing: $builtSetup" }
 Copy-Item -LiteralPath $builtSetup -Destination $setup -Force
 Set-InstallerIntegrity $setup
 $size = [math]::Round((Get-Item -LiteralPath $setup).Length / 1MB,1)

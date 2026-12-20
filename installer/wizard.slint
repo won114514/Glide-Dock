@@ -1,0 +1,1130 @@
+import { CaptionButton } from "../settings-ui/ui/window-controls.slint";
+import { BrandMark, OperationStage } from "operation-stage.slint";
+import { Button, Hit, ActivityRing, Skeleton, PendingBar } from "interactions.slint";
+import { AccentSwitch } from "../settings-ui/ui/components.slint";
+import { SettingsStyle as S } from "../settings-ui/ui/styles.slint";
+import { CheckBox, ComboBox, LineEdit, ScrollView, Palette } from "std-widgets.slint";
+
+export struct Choice {
+    key: string, label: string, meta: string, language: int, selected: bool,
+    recommended: bool, size-kib: int, icon: image, fallback: string,
+}
+export struct Detail { name: string, value: string, bad: bool }
+
+component Label inherits Text {
+    color: S.text;
+    vertical-alignment: center;
+    overflow: elide;
+}
+component Note inherits Label {
+    color: S.dark ? #8f8f8f : #6e6e6e;
+    font-size: 12px;
+}
+component Symbol inherits Label {
+    font-family: "Segoe MDL2 Assets";
+    horizontal-alignment: center;
+    color: S.accent;
+    font-size: 17px;
+    width: 24px;
+}
+component Card inherits Rectangle {
+    background: S.dark ? #1b1b1b : #f7f7f7;
+    border-radius: 10px;
+    border-width: 1px;
+    border-color: S.dark ? #282828 : #ececec;
+}
+component Link inherits Hit {
+    in property <string> text;
+    description: text;
+    width: caption.preferred-width + 12px;
+    horizontal-stretch: 0;
+    height: 28px;
+    press-scale: 0.96;
+    border-radius: 6px;
+    background: !self.enabled ? transparent
+        : self.is-pressed ? S.accent.with-alpha(S.dark ? 0.2 : 0.14)
+        : self.is-hovered ? S.accent.with-alpha(S.dark ? 0.12 : 0.08)
+        : transparent;
+    caption := Label {
+        text: root.text;
+        color: !root.enabled ? S.muted
+            : root.is-pressed ? S.accent-pressed
+            : root.is-hovered ? S.accent-hover
+            : S.accent;
+        font-size: 13px;
+        horizontal-alignment: center;
+        animate color { duration: S.animations-enabled ? 110ms : 0ms; easing: ease-out; }
+    }
+    Rectangle {
+        y: parent.height - 4px;
+        x: (parent.width - self.width) / 2;
+        height: 1px;
+        width: root.enabled && root.is-hovered ? caption.preferred-width : 0px;
+        opacity: root.enabled && root.is-hovered ? 0.72 : 0;
+        background: root.is-pressed ? S.accent-pressed : S.accent;
+        animate width, opacity { duration: S.animations-enabled ? 150ms : 0ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
+    }
+}
+component Tile inherits Hit {
+    in property <Choice> item;
+    in property <bool> font;
+    active: item.selected;
+    description: item.label + " " + item.meta + (self.active ? " 已选" : "");
+    outlined: true;
+    press-scale: 0.985;
+    height: 58px;
+    background: root.active ? (S.dark ? #1b1b1b : #f7f7f7)
+        : self.is-pressed ? (S.dark ? #242424 : #efefef)
+        : self.is-hovered ? (S.dark ? #1a1a1a : #fafafa)
+        : (S.dark ? #141414 : #ffffff);
+    border-color: root.active ? S.accent.with-alpha(S.dark ? 0.55 : 0.45)
+        : self.is-hovered ? (S.dark ? #3c3c3c : #d4d4d4)
+        : (S.dark ? #282828 : #eaeaea);
+    HorizontalLayout {
+        padding: 10px; spacing: 9px;
+        if root.font : VerticalLayout {
+            width: 28px; alignment: center;
+            Rectangle {
+                width: 28px; height: 28px;
+                border-radius: 7px;
+                background: root.active ? S.accent.with-alpha(S.dark ? 0.22 : 0.12) : S.accent.with-alpha(S.dark ? 0.1 : 0.06);
+                animate background { duration: S.animations-enabled ? 140ms : 0ms; }
+                Label { width: parent.width; height: parent.height; text: "Aa"; font-size: 14px; font-weight: 500; color: S.accent; horizontal-alignment: center; }
+            }
+        }
+        if !root.font : VerticalLayout {
+            width: 28px; alignment: center;
+            Rectangle {
+                width: 28px; height: 28px;
+                border-radius: 7px;
+                background: root.item.icon.width > 0 ? transparent : S.accent.with-alpha(S.dark ? 0.14 : 0.08);
+                animate background { duration: S.animations-enabled ? 180ms : 0ms; easing: ease-out; }
+                Label {
+                    width: parent.width; height: parent.height;
+                    text: root.item.fallback;
+                    color: S.accent;
+                    font-size: 15px;
+                    font-weight: 500;
+                    horizontal-alignment: center;
+                    opacity: root.item.icon.width == 0 ? 1 : 0;
+                    animate opacity { duration: S.animations-enabled ? 150ms : 0ms; easing: ease-out; }
+                }
+                Image {
+                    x: 0px; y: 0px; width: 28px; height: 28px;
+                    source: root.item.icon;
+                    image-fit: contain;
+                    opacity: root.item.icon.width > 0 ? 1 : 0;
+                    transform-origin: { x: 14px, y: 14px };
+                    transform-scale: root.item.icon.width > 0 ? 1 : 0.85;
+                    animate opacity { duration: S.animations-enabled ? 200ms : 0ms; easing: ease-out; }
+                    animate transform-scale { duration: S.animations-enabled ? 220ms : 0ms; easing: cubic-bezier(0.22, 1.2, 0.36, 1); }
+                }
+            }
+        }
+        VerticalLayout {
+            Label { text: root.item.label; font-weight: 500; }
+            Note { text: root.item.meta; }
+        }
+        VerticalLayout {
+            width: 17px; alignment: center;
+            Rectangle {
+                width: 17px; height: 17px; border-radius: 5px;
+                border-width: 1px; border-color: root.active ? S.accent : root.is-hovered ? S.line-hover : S.muted;
+                background: root.active ? S.accent : transparent;
+                animate background, border-color { duration: S.animations-enabled ? 140ms : 0ms; easing: ease-out; }
+                Symbol {
+                    width: parent.width; height: parent.height; text: "\u{e73e}"; font-size: 11px; color: S.dark ? #141414 : white;
+                    opacity: root.active ? 1 : 0;
+                    transform-origin: { x: self.width / 2, y: self.height / 2 };
+                    transform-scale: root.active ? 1 : 0.45;
+                    animate opacity { duration: S.animations-enabled ? 130ms : 0ms; easing: ease-out; }
+                    animate transform-scale {
+                        duration: S.animations-enabled ? 210ms : 0ms;
+                        easing: root.active ? cubic-bezier(0.34, 1.56, 0.64, 1) : ease-out;
+                    }
+                }
+            }
+        }
+    }
+}
+
+export component Wizard inherits Window {
+    no-frame: true;
+    title: "Glide-Dock " + root.action + "程序   " + version;
+    icon: @image-url("../assets/brand/02-App-Icons/Dark/Glide-Dock-Dark-128x128.png");
+    preferred-width: fresh ? 840px : 640px; preferred-height: fresh ? 620px : removing ? 388px : 432px;
+    min-width: 490px; min-height: 360px;
+    default-font-family: "Glide Setup Sans";
+    default-font-size: 14px;
+    background: root.canvas;
+    in property <bool> dark;
+    in property <bool> motion;
+    in property <bool> dwm-rounded;
+    init => {
+        root.sync();
+        if root.modal {
+            root.modal-kind = root.confirming ? 1 : root.details ? 2 : 0;
+            root.modal-mounted = true;
+            root.modal-shown = true;
+        }
+    }
+    changed dark => { root.sync(); }
+    changed motion => { root.sync(); }
+    function sync() {
+        S.dark = root.dark;
+        S.animations-enabled = root.motion;
+        Palette.color-scheme = root.dark ? ColorScheme.dark : ColorScheme.light;
+    }
+    in property <int> request;
+    in property <bool> ready;
+    in property <bool> unavailable;
+    in property <bool> valid;
+    in property <bool> busy;
+    in property <bool> done;
+    in property <bool> has-feedback;
+    in property <bool> failed;
+    in property <bool> automatic;
+    in property <bool> removing;
+    in property <bool> updating;
+    in property <string> version;
+    in property <string> installed;
+    in property <bool> same-version;
+    in property <string> status;
+    in property <[Detail]> checks;
+    in property <[Detail]> summary;
+    in property <string> catalog;
+    in property <bool> loading;
+    in property <bool> catalog-error;
+    in property <string> document;
+    in property <float> progress;
+    in property <[Choice]> apps;
+    in property <[Choice]> fonts;
+    in property <[int]> visible-ids;
+    in property <int> app-count;
+    in property <int> font-count;
+    in property <string> size-text;
+    in-out property <string> app-search;
+    in-out property <string> font-search;
+    in-out property <int> source;
+    in-out property <int> language;
+    in-out property <int> page;
+    in-out property <int> tab;
+    in-out property <int> scope;
+    in-out property <int> theme;
+    in-out property <int> method;
+    in-out property <int> route;
+    in-out property <string> folder;
+    in-out property <bool> desktop;
+    in-out property <bool> startup: true;
+    in-out property <bool> keep: true;
+    in-out property <bool> launch: true;
+    in-out property <bool> confirming;
+    in-out property <int> legal-tab;
+    in-out property <bool> path-ok;
+    in-out property <string> capacity;
+    in-out property <bool> checking;
+    private property <int> furthest;
+    in property <[Detail]> paragraphs;
+    private property <bool> modal-mounted;
+    private property <bool> modal-shown;
+    private property <int> modal-kind; // 0 = legal, 1 = confirm, 2 = details
+    changed modal => {
+        if root.modal {
+            modal-exit.running = false;
+            root.modal-kind = root.confirming ? 1 : root.details ? 2 : 0;
+            root.modal-mounted = true;
+            if root.motion {
+                root.modal-shown = false;
+                modal-enter.running = true;
+                modal-enter.restart();
+            } else {
+                root.modal-shown = true;
+            }
+            keyboard.focus();
+        } else {
+            modal-enter.running = false;
+            root.modal-shown = false;
+            if root.motion {
+                modal-exit.running = true;
+                modal-exit.restart();
+            } else {
+                root.modal-mounted = false;
+            }
+        }
+    }
+    changed confirming => { if root.confirming { root.modal-kind = 1; } }
+    changed details => { if root.details { root.modal-kind = 2; } }
+    changed document => { if root.document != "" { root.modal-kind = 0; } }
+    modal-enter := Timer {
+        interval: 16ms;
+        running: false;
+        triggered => { self.running = false; if root.modal { root.modal-shown = true; } }
+    }
+    modal-exit := Timer {
+        interval: 180ms;
+        running: false;
+        triggered => { self.running = false; if !root.modal { root.modal-mounted = false; } }
+    }
+    private property <bool> entering: true;
+    private property <bool> revealing;
+    changed initializing => {
+        if !root.initializing && root.motion { root.revealing = true; }
+    }
+    Timer {
+        running: root.revealing; interval: 16ms;
+        triggered => { root.revealing = false; }
+    }
+    private property <bool> switching;
+    private property <int> direction: 1;
+    private property <int> last;
+    private property <int> index: page == 0 ? 0 : page == 1 ? 1 + tab : 4;
+    changed index => {
+        root.direction = root.index > root.last ? 1 : -1;
+        root.last = root.index;
+        root.switching = true;
+    }
+    changed page => { root.furthest = max(root.page, root.furthest); }
+    changed tab => {
+        root.refresh();
+        if root.tab == 2 && root.request == 0 && !root.loading { root.fetch(); }
+    }
+    changed folder => { root.schedule(); }
+    changed scope => { root.schedule(); }
+    changed ready => { root.schedule(); }
+    function schedule() {
+        if root.fresh && root.ready && root.page == 0 {
+            root.path-ok = false;
+            root.checking = true;
+            root.furthest = 0;
+            validation.running = true;
+            validation.restart();
+        }
+    }
+    validation := Timer {
+        running: false; interval: 230ms;
+        triggered => { self.running = false; root.validate(); }
+    }
+    Timer {
+        interval: 16ms;
+        running: root.entering || root.switching;
+        triggered => { root.entering = false; root.switching = false; }
+    }
+    callback drag();
+    callback validate();
+    in-out property <bool> details;
+    public function dismiss() {
+        if root.details { root.details = false; }
+        else if root.confirming { root.confirming = false; }
+        else if root.document != "" { root.legal(-1); }
+        else if !root.busy { root.cancel(); }
+    }
+    callback refresh();
+    callback select(int);
+    callback browse();
+    callback change-scope();
+    callback advance();
+    callback fetch();
+    callback legal(int);
+    callback cancel();
+    callback review();
+    function open-doc(i: int) { root.legal-tab = i; root.legal(i); }
+    public function previous() {
+        if !root.fresh || root.modal || root.compact || root.page == 0 { return; }
+        if root.page == 2 { root.page = 1; root.tab = 2; }
+        else if root.tab > 0 { root.tab -= 1; }
+        else { root.page = 0; }
+    }
+    public function next() {
+        if root.modal || root.busy || !root.ready { return; }
+        if !root.done && root.fresh && (!root.path-ok || root.checking) { return; }
+        if root.done { root.advance(); }
+        else if root.removing { root.keep = true; root.confirming = true; }
+        else if root.updating || root.page == 2 { root.advance(); }
+        else if root.page == 0 { root.tab = 0; root.page = 1; }
+        else if root.tab < 2 { root.tab += 1; }
+        else { root.review(); }
+    }
+    property <bool> modal: details || confirming || document != "";
+    property <bool> fresh: !removing && !updating;
+    property <bool> compact: busy || done;
+    property <bool> initializing: !ready && !unavailable;
+    property <bool> empty-catalog: font-mode && loading && fonts.length == 0;
+    property <bool> small: root.height < 565px;
+    property <bool> picking: page == 1 && tab > 0;
+    property <bool> font-mode: tab == 2;
+    property <string> action: removing ? "卸载" : updating ? "更新" : "安装";
+    property <[string]> steps: ["安装位置", "个性化设置", "准备安装"];
+    property <[string]> tabs: ["外观与启动", "常用应用", "可选字体"];
+    property <[string]> docs: ["《用户协议》", "《隐私政策》", "《开源许可》"];
+    property <[string]> doc-tabs: ["用户协议", "隐私政策", "开源许可"];
+    property <color> canvas: dark ? #141414 : #ffffff;
+    property <color> subtle: dark ? #1b1b1b : #f7f7f7;
+    property <color> hover-fill: dark ? #242424 : #efefef;
+    property <color> divider: dark ? #242424 : #ececec;
+    property <color> hairline: dark ? #2a2a2a : #e8e8e8;
+    property <color> hairline-hover: dark ? #3d3d3d : #d4d4d4;
+    property <color> window-border: dark ? #343434 : #d8d8d8;
+    property <color> body-text: dark ? #cfcfcf : #363636;
+    property <color> muted: dark ? #8f8f8f : #6e6e6e;
+    property <color> error: dark ? #ff9999 : #bc2431;
+    property <color> green: dark ? #77d9a2 : #168353;
+    property <bool> show-chrome: root.fresh && !root.compact && !root.initializing;
+    forward-focus: keyboard;
+    shell := Rectangle {
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        height: root.height;
+        background: root.canvas;
+        border-radius: root.dwm-rounded ? 0px : 8px;
+        clip: true;
+        keyboard := FocusScope {
+            x: 0px;
+            y: 0px;
+            width: parent.width;
+            height: parent.height;
+            key-pressed(event) => {
+            if event.text == Key.Escape {
+                root.dismiss();
+                return accept;
+            }
+            reject
+        }
+        VerticalLayout {
+            x: 0px; width: 100%; height: 100%;
+            y: root.motion && root.entering ? 7px : 0px;
+            opacity: root.motion && root.entering ? 0 : 1;
+            animate y, opacity { duration: root.motion ? 200ms : 0ms; easing: ease-out; }
+            Rectangle {
+                height: 40px;
+                background: root.show-chrome ? root.subtle : root.canvas;
+                animate background { duration: root.motion ? 200ms : 0ms; easing: ease-out; }
+                HorizontalLayout {
+                    padding-left: 14px; padding-right: 5px; padding-top: 4px; spacing: 9px;
+                    Rectangle { width: 18px; height: 32px; BrandMark { x: 1px; y: 8px; width: 16px; height: 16px; } }
+                    Label { width: self.preferred-width; text: "Glide-Dock " + root.action + "程序"; font-size: 13px; height: 32px; horizontal-stretch: 0; }
+                    Note { text: root.fresh ? root.version : ""; height: 32px; }
+                    if !root.busy : CaptionButton {
+                        icon: "close"; label: "关闭"; destructive: true; foreground: S.text;
+                        clicked => { root.dismiss(); }
+                    }
+                }
+                TouchArea {
+                    width: parent.width - 50px;
+                    pointer-event(e) => {
+                        if e.kind == PointerEventKind.down && e.button == PointerEventButton.left { root.drag(); }
+                    }
+                }
+            }
+            Rectangle {
+                height: 1px;
+                background: root.show-chrome ? root.divider : transparent;
+                animate background { duration: root.motion ? 180ms : 0ms; easing: ease-out; }
+            }
+            body := FocusScope {
+                enabled: !root.modal;
+                vertical-stretch: 1;
+                if root.initializing : Rectangle {
+                    private property <float> breathe: root.motion ? 0.5 + 0.5 * sin(mod(animation-tick() / 1ms, 1800) / 1800 * 360deg) : 1;
+                    BrandMark {
+                        width: 48px; height: 48px;
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2 - 16px;
+                        opacity: root.motion ? 0.8 + 0.2 * parent.breathe : 1;
+                        transform-origin: { x: 24px, y: 24px };
+                        transform-scale: root.motion ? 0.96 + 0.04 * parent.breathe : 1;
+                    }
+                    ActivityRing {
+                        width: 22px; height: 22px;
+                        x: (parent.width - self.width) / 2;
+                        y: parent.height / 2 + 26px;
+                    }
+                }
+                if !root.initializing : HorizontalLayout {
+                    width: 100%; height: 100%;
+                    opacity: root.revealing ? 0.1 : 1;
+                    animate opacity { duration: root.motion && !root.revealing ? 220ms : 0ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
+                    if root.fresh && !root.compact && root.width >= 715px : Rectangle {
+                        width: 196px;
+                        background: root.subtle;
+                        VerticalLayout {
+                            padding: 16px; spacing: 6px;
+                            Rectangle { height: 6px; }
+                            if root.fresh : VerticalLayout {
+                                spacing: 4px;
+                                for step[i] in root.steps : Hit {
+                                    height: 52px;
+                                    press-scale: 0.985;
+                                    description: step;
+                                    active: root.page == i;
+                                    border-color: transparent;
+                                    background: root.page == i ? root.hover-fill
+                                        : self.is-pressed ? (root.dark ? #2b2b2b : #e6e6e6)
+                                        : self.is-hovered ? root.hover-fill
+                                        : transparent;
+                                    enabled: root.ready && i <= root.furthest;
+                                    clicked => { if i == 2 { root.review(); } else { root.page = i; } }
+                                    if i < 2 : Rectangle {
+                                        x: 24px; y: 38px; width: 1px; height: 32px; background: root.divider;
+                                        Rectangle {
+                                            x: 0px; y: 0px; width: 1px;
+                                            height: i < root.page ? parent.height : 0px;
+                                            background: root.dark ? #606060 : #a0a0a0;
+                                            animate height { duration: root.motion ? 280ms : 0ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
+                                        }
+                                    }
+                                    Rectangle {
+                                        x: 12px; y: 14px; width: 24px; height: 24px; border-radius: 12px;
+                                        background: i == root.page ? S.accent : root.canvas;
+                                        border-width: 1px;
+                                        border-color: i == root.page ? S.accent
+                                            : i < root.page ? (root.dark ? #606060 : #a0a0a0)
+                                            : root.hairline-hover;
+                                        animate background, border-color { duration: root.motion ? 180ms : 0ms; easing: ease-out; }
+                                        Label {
+                                            text: i < root.page ? "\u{e73e}" : "" + (i+1);
+                                            font-family: i < root.page ? "Segoe MDL2 Assets" : "Glide Setup Sans";
+                                            horizontal-alignment: center; font-size: 12px;
+                                            color: i == root.page ? (root.dark ? #141414 : white)
+                                                : i < root.page ? S.text
+                                                : root.muted;
+                                        }
+                                    }
+                                    Label {
+                                        x: 46px; text: step;
+                                        color: i == root.page ? S.text : i < root.page ? (root.dark ? #c2c2c2 : #4f4f4f) : root.muted;
+                                        font-weight: i == root.page ? 500 : 400;
+                                        animate color { duration: root.motion ? 160ms : 0ms; easing: ease-out; }
+                                    }
+                                }
+                            }
+                            Rectangle {}
+                            Rectangle { height: 1px; background: root.divider; }
+                            Note { height: 28px; text: "第 " + (root.page+1) + " / 3 步"; }
+                        }
+                    }
+                    if root.fresh && !root.compact && root.width >= 715px : Rectangle {
+                        width: 1px;
+                        background: root.divider;
+                    }
+                    if !root.compact && root.fresh : VerticalLayout {
+                        padding: root.small ? 14px : 24px; padding-top: root.small ? 12px : 20px; padding-bottom: root.small ? 10px : 16px; spacing: root.small ? 8px : 14px;
+                        Label {
+                            height: 32px; font-size: 22px; font-weight: 500;
+                            text: root.steps[root.page];
+                        }
+                        if root.fresh && root.page == 1 : VerticalLayout {
+                            spacing: 0px;
+                            HorizontalLayout {
+                                spacing: 0px; height: 38px;
+                                for caption[i] in root.tabs : Hit {
+                                    active: i == root.tab; description: caption;
+                                    press-scale: 0.985;
+                                    border-radius: 6px;
+                                    border-color: transparent;
+                                    background: self.is-pressed ? root.hover-fill
+                                        : self.is-hovered ? (root.dark ? #1e1e1e : #f5f5f5)
+                                        : transparent;
+                                    clicked => { root.tab = i; }
+                                    HorizontalLayout {
+                                        padding: 6px; spacing: 6px; alignment: center;
+                                        Symbol { text: i == 0 ? "\u{e790}" : i == 1 ? "\u{e71d}" : "\u{e8d2}"; color: i == root.tab ? S.accent : root.muted; font-size: 15px; width: 18px; animate color { duration: root.motion ? 140ms : 0ms; } }
+                                        Label { text: caption; color: i == root.tab ? S.text : root.muted; font-weight: i == root.tab ? 500 : 400; animate color { duration: root.motion ? 140ms : 0ms; } }
+                                        if i > 0 : Note { text: "" + (i == 1 ? root.app-count : root.font-count); }
+                                    }
+                                    if i == root.tab : Rectangle {
+                                        private property <bool> entering: true;
+                                        Timer { interval: 16ms; running: parent.entering; triggered => { parent.entering = false; } }
+                                        y: parent.height - 2px;
+                                        width: self.entering && root.motion ? 16px : parent.width;
+                                        x: (parent.width - self.width) / 2;
+                                        height: 2px; border-radius: 1px;
+                                        background: S.accent;
+                                        opacity: self.entering && root.motion ? 0 : 1;
+                                        animate width { duration: root.motion ? 200ms : 0ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
+                                        animate opacity { duration: root.motion ? 150ms : 0ms; easing: ease-out; }
+                                    }
+                                }
+                            }
+                            Rectangle { height: 1px; background: root.divider; }
+                        }
+                        Rectangle {
+                            vertical-stretch: 1;
+                            clip: true;
+                            opacity: root.motion && root.switching ? 0.2 : 1;
+                            animate opacity { duration: !root.motion || root.switching ? 0ms : 180ms; easing: ease-out; }
+                            VerticalLayout {
+                                x: root.motion && root.switching ? root.direction * 12px : 0px;
+                                width: 100%; height: 100%;
+                                animate x { duration: !root.motion || root.switching ? 0ms : 180ms; easing: ease-out; }
+                                if root.fresh && root.page == 0 : ScrollView {
+                                    VerticalLayout {
+                                        spacing: 20px;
+                                        VerticalLayout {
+                                            spacing: 8px;
+                                            Label { text: "安装范围"; font-weight: 500; font-size: 13px; color: root.dark ? #c4c4c4 : #4a4a4a; height: 20px; }
+                                            for name[i] in ["仅为我安装", "为所有用户安装"] : scope-card := Hit {
+                                                height: 58px; active: root.scope == i; description: name;
+                                                outlined: true;
+                                                border-radius: 8px;
+                                                press-scale: 0.992;
+                                                background: i == root.scope ? root.subtle
+                                                    : self.is-hovered ? (root.dark ? #1a1a1a : #fafafa)
+                                                    : root.canvas;
+                                                border-color: i == root.scope ? S.accent.with-alpha(root.dark ? 0.55 : 0.45)
+                                                    : self.is-hovered ? root.hairline-hover
+                                                    : root.hairline;
+                                                enabled: root.ready;
+                                                clicked => { if i != root.scope { root.scope = i; root.change-scope(); } }
+                                                HorizontalLayout {
+                                                    padding-left: 12px; padding-right: 14px; spacing: 11px;
+                                                    VerticalLayout {
+                                                        width: 22px; alignment: center;
+                                                        HorizontalLayout {
+                                                            alignment: center;
+                                                            Rectangle {
+                                                                width: 18px; height: 18px;
+                                                                border-radius: 9px;
+                                                                border-width: i == root.scope ? 1.8px : 1.5px;
+                                                                border-color: i == root.scope ? S.accent : scope-card.is-hovered ? root.hairline-hover : root.muted;
+                                                                animate border-color { duration: root.motion ? 140ms : 0ms; easing: ease-out; }
+                                                                Rectangle {
+                                                                    x: 4px; y: 4px; width: 10px; height: 10px;
+                                                                    border-radius: 5px; background: S.accent;
+                                                                    transform-origin: { x: 5px, y: 5px };
+                                                                    transform-scale: i == root.scope ? 1 : 0;
+                                                                    opacity: i == root.scope ? 1 : 0;
+                                                                    animate transform-scale {
+                                                                        duration: root.motion ? 200ms : 0ms;
+                                                                        easing: i == root.scope ? cubic-bezier(0.34, 1.5, 0.64, 1) : ease-out;
+                                                                    }
+                                                                    animate opacity { duration: root.motion ? 130ms : 0ms; easing: ease-out; }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                    VerticalLayout {
+                                                        alignment: center;
+                                                        Label { text: name; font-weight: 500; }
+                                                        Note { text: i == 0 ? "仅当前 Windows 账户可用，无需管理员权限" : "安装到系统目录，安装时请求管理员权限"; }
+                                                    }
+                                                    Symbol { text: i == 0 ? "\u{e77b}" : "\u{e72e}"; color: root.muted; font-size: 16px; }
+                                                }
+                                            }
+                                        }
+                                        VerticalLayout {
+                                            spacing: 8px;
+                                            Label { text: "安装文件夹"; font-weight: 500; font-size: 13px; color: root.dark ? #c4c4c4 : #4a4a4a; height: 20px; }
+                                            HorizontalLayout {
+                                                spacing: 8px;
+                                                LineEdit { enabled: root.ready; height: 36px; text <=> root.folder; }
+                                                Button { enabled: root.ready; text: "浏览…"; clicked => { root.browse(); } }
+                                            }
+                                            Rectangle {
+                                                height: 20px;
+                                                if root.checking : HorizontalLayout {
+                                                    y: 5px; width: parent.width; height: 10px; spacing: 10px; alignment: start;
+                                                    Skeleton { width: min(148px, parent.width * 0.36); height: 10px; phase: 0; }
+                                                    Skeleton { width: min(76px, parent.width * 0.2); height: 10px; phase: 0.16; }
+                                                }
+                                                if !root.checking : Note {
+                                                    width: parent.width; height: parent.height;
+                                                    horizontal-alignment: left;
+                                                    text: root.capacity; color: root.path-ok ? root.muted : root.error;
+                                                }
+                                            }
+                                        }
+                                        Rectangle {
+                                            border-radius: 8px;
+                                            border-width: 1px;
+                                            border-color: root.hairline;
+                                            background: root.canvas;
+                                            HorizontalLayout {
+                                                padding-left: 14px; padding-right: 14px; padding-top: 10px; padding-bottom: 10px; spacing: 10px;
+                                                Symbol { text: "\u{e7f4}"; color: root.muted; font-size: 16px; }
+                                                CheckBox { text: "创建桌面快捷方式"; checked <=> root.desktop; }
+                                            }
+                                        }
+                                    }
+                                }
+                                if root.fresh && root.page == 1 && root.tab == 0 : ScrollView {
+                                    VerticalLayout {
+                                        spacing: 12px;
+                                        Rectangle {
+                                            border-radius: 8px;
+                                            border-width: 1px;
+                                            border-color: root.hairline;
+                                            background: root.canvas;
+                                            VerticalLayout {
+                                                for pref[i] in ["颜色主题", "登录时自动启动"] : VerticalLayout {
+                                                    if i > 0 : Rectangle { height: 1px; background: root.divider; }
+                                                    VerticalLayout {
+                                                        padding: 16px; spacing: 12px;
+                                                        HorizontalLayout {
+                                                            height: 44px; spacing: 12px;
+                                                            Symbol { text: i == 0 ? "\u{e790}" : "\u{e7e8}"; font-size: 19px; color: root.muted; }
+                                                            VerticalLayout {
+                                                                alignment: center;
+                                                                Label { text: pref; font-weight: 500; }
+                                                                Note { text: i == 0 ? "Dock 界面的默认深浅配色" : "登录 Windows 时自动运行"; }
+                                                            }
+                                                            if i == 0 : ComboBox { width: 164px; height: 36px; model: ["跟随系统", "浅色", "深色"]; current-index <=> root.theme; }
+                                                            if i == 1 : AccentSwitch { checked <=> root.startup; }
+                                                        }
+                                                        if i == 1 && root.startup : VerticalLayout {
+                                                            spacing: 12px;
+                                                            Rectangle { height: 1px; background: root.divider; }
+                                                            HorizontalLayout {
+                                                                padding-left: 36px;
+                                                                Label { text: "启动方式"; color: root.muted; }
+                                                                ComboBox { width: 164px; height: 36px; model: ["计划任务", "注册表"]; current-index <=> root.method; }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if root.fresh && root.picking : VerticalLayout {
+                                    spacing: 8px;
+                                    HorizontalLayout {
+                                        spacing: 8px; height: 36px;
+                                        if !root.font-mode : LineEdit { placeholder-text: "搜索应用"; text <=> root.app-search; edited(_) => { root.refresh(); } }
+                                        if root.font-mode : LineEdit { placeholder-text: "搜索字体"; text <=> root.font-search; edited(_) => { root.refresh(); } }
+                                        for filter[i] in ["全部", root.font-mode ? "中文" : "开始菜单", root.font-mode ? "英文" : "桌面"] : Hit {
+                                            width: i == 1 && !root.font-mode ? 82px : 54px;
+                                            outlined: true;
+                                            press-scale: 0.955;
+                                            active: (root.font-mode ? root.language : root.source) == i;
+                                            background: self.active ? S.accent.with-alpha(root.dark ? 0.16 : 0.09)
+                                                : self.is-hovered ? root.subtle : transparent;
+                                            border-color: self.active ? S.accent.with-alpha(root.dark ? 0.36 : 0.28)
+                                                : self.is-hovered ? root.hairline-hover : root.hairline;
+                                            description: filter;
+                                            clicked => { if root.font-mode { root.language = i; } else { root.source = i; } root.refresh(); }
+                                            Label { text: filter; color: parent.active ? S.accent : S.text; horizontal-alignment: center; animate color { duration: root.motion ? 120ms : 0ms; } }
+                                        }
+                                    }
+                                    if root.font-mode : HorizontalLayout {
+                                        height: 30px; spacing: 5px;
+                                        for route[i] in ["智能优选", "CNB", "GitHub"] : Hit {
+                                            width: i == 0 ? 80px : 62px; active: root.route == i;
+                                            outlined: true;
+                                            press-scale: 0.955;
+                                            background: self.active ? S.accent.with-alpha(root.dark ? 0.16 : 0.09)
+                                                : self.is-hovered ? root.subtle : transparent;
+                                            border-color: self.active ? S.accent.with-alpha(root.dark ? 0.36 : 0.28)
+                                                : self.is-hovered ? root.hairline-hover : root.hairline;
+                                            description: route;
+                                            clicked => { if root.route != i { root.route = i; root.fetch(); } }
+                                            Label { text: route; color: parent.active ? S.accent : S.text; horizontal-alignment: center; font-size: 13px; animate color { duration: root.motion ? 120ms : 0ms; } }
+                                        }
+                                        Note {
+                                            horizontal-stretch: 1;
+                                            text: root.empty-catalog ? "" : root.catalog-error ? (root.loading ? "" : "目录获取失败") : root.catalog;
+                                            horizontal-alignment: right;
+                                        }
+                                        Rectangle {
+                                            width: 44px;
+                                            Link {
+                                                x: (parent.width - self.width) / 2; y: 1px;
+                                                enabled: !root.loading;
+                                                text: root.catalog-error ? "重试" : "刷新";
+                                                clicked => { root.fetch(); }
+                                            }
+                                        }
+                                    }
+                                    HorizontalLayout {
+                                        height: 28px; spacing: 4px;
+                                        Note { text: root.empty-catalog ? "" : root.font-mode ? "共 " + root.fonts.length + " 套 · 已选 " + root.font-count + " 套 " + root.size-text : "扫描到 " + root.apps.length + " 个应用 · 已选 " + root.app-count + " 个"; }
+                                        if root.font-mode : Link { text: "推荐轻量"; enabled: root.fonts.length > 0; clicked => { root.select(-3); } }
+                                        Link { text: "全选"; enabled: root.visible-ids.length > 0; clicked => { root.select(-2); } }
+                                        Link { text: "清空"; enabled: (root.font-mode ? root.font-count : root.app-count) > 0; clicked => { root.select(-1); } }
+                                    }
+                                    if root.font-mode && root.catalog-error : Note { text: root.catalog + " 可跳过此步骤，安装后在设置中下载。"; wrap: char-wrap; color: root.error; }
+                                    if root.empty-catalog : Rectangle {
+                                        vertical-stretch: 1; clip: true;
+                                        for row in [0, 1, 2, 3] : HorizontalLayout {
+                                            x: 0px; y: row * 65px; width: 100%; height: 58px; spacing: 8px;
+                                            for col in [0, 1] : Card {
+                                                border-radius: 7px;
+                                                background: root.canvas;
+                                                border-color: root.hairline;
+                                                Skeleton { x: 12px; y: 15px; width: 28px; height: 28px; phase: row * 0.13 + col * 0.08; }
+                                                Skeleton { x: 52px; y: 14px; width: parent.width * (mod(row+col, 2) == 0 ? 0.46 : 0.35); height: 12px; phase: row * 0.13 + col * 0.08 + 0.04; }
+                                                Skeleton { x: 52px; y: 34px; width: parent.width * 0.28; height: 9px; phase: row * 0.13 + col * 0.08 + 0.08; }
+                                            }
+                                        }
+                                    }
+                                    if root.font-mode && root.loading && !root.empty-catalog : PendingBar {
+                                        height: 3px;
+                                    }
+                                    if root.visible-ids.length == 0 && !root.empty-catalog : Card {
+                                        vertical-stretch: 1;
+                                        Label { horizontal-alignment: center; color: root.muted;
+                                            text: root.font-mode ? (root.catalog-error ? "请更换线路或重试" : "没有匹配的字体。")
+                                                : root.apps.length > 0 ? "没有匹配的应用。" : "未发现可添加的应用。"; }
+                                    }
+                                    if root.visible-ids.length > 0 : ScrollView {
+                                        opacity: root.font-mode && root.loading ? 0.56 : 1;
+                                        animate opacity { duration: root.motion ? 180ms : 0ms; easing: ease-out; }
+                                        VerticalLayout {
+                                            spacing: 7px;
+                                            for pair[i] in ceil(root.visible-ids.length / 2) : HorizontalLayout {
+                                                spacing: 8px;
+                                                for column in [0, 1] : Rectangle {
+                                                    height: 58px; horizontal-stretch: 1;
+                                                    property <int> slot: 2*i + column;
+                                                    if slot < root.visible-ids.length : Tile {
+                                                        property <int> id: root.visible-ids[parent.slot];
+                                                        item: root.font-mode ? root.fonts[id] : root.apps[id];
+                                                        font: root.font-mode;
+                                                        clicked => { root.select(self.id); }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if root.page == 2 : ScrollView {
+                                    VerticalLayout {
+                                        spacing: 10px;
+                                        Card {
+                                            VerticalLayout {
+                                                padding: 13px; spacing: 5px;
+                                                for row in root.summary : HorizontalLayout {
+                                                    min-height: 21px; spacing: 10px;
+                                                    Label { width: 108px; color: root.muted; text: row.name; font-size: 13px; }
+                                                    Label { text: row.value; wrap: char-wrap; font-size: 13px; }
+                                                }
+                                            }
+                                        }
+                                        Label { height: 22px; text: "安装环境"; font-weight: 500; font-size: 13px; color: root.dark ? #c4c4c4 : #4a4a4a; }
+                                        Card {
+                                            VerticalLayout {
+                                                padding: 12px; spacing: 8px;
+                                                for check in root.checks : HorizontalLayout {
+                                                    min-height: 22px; spacing: 6px;
+                                                    Symbol { text: check.bad ? "\u{ea39}" : "\u{e73e}"; color: check.bad ? root.error : root.green; font-size: 14px; }
+                                                    Label { width: 82px; text: check.name; font-size: 13px; }
+                                                    Note { text: check.value; wrap: char-wrap; color: check.bad ? root.error : root.muted; }
+                                                }
+                                            }
+                                        }
+                                        if root.scope == 1 : Note { text: "此操作会请求 Windows 管理员确认。"; }
+                                    }
+                                }
+                            }
+                        }
+                        if root.page != 1 : HorizontalLayout {
+                            height: 28px; alignment: start;
+                            Note { text: (root.page == 0 ? "继续安装" : "开始安装") + "即表示同意"; }
+                            for doc[i] in root.docs : Link { text: doc; clicked => { root.open-doc(i); } }
+                        }
+                    }
+                    if !root.compact && !root.fresh : VerticalLayout {
+                        padding-left: 24px; padding-right: 24px;
+                        padding-top: 18px; padding-bottom: 12px; spacing: 10px;
+                        ScrollView {
+                            horizontal-scrollbar-policy: always-off;
+                            content-width: self.width;
+                            VerticalLayout {
+                                alignment: start; spacing: 14px;
+                                HorizontalLayout {
+                                    spacing: 14px; height: 52px;
+                                    Image { source: root.icon; width: 46px; image-fit: contain; }
+                                    VerticalLayout {
+                                        spacing: 2px;
+                                        Label { text: "Glide-Dock"; font-size: 17px; font-weight: 500; }
+                                        Label {
+                                            font-size: 13px; color: root.muted;
+                                            text: root.unavailable ? "无法读取安装信息"
+                                                : root.removing || root.same-version ? "已安装版本  " + root.installed
+                                                : "当前版本  " + root.installed + "      安装包版本  " + root.version;
+                                        }
+                                    }
+                                }
+                                Card {
+                                    vertical-stretch: 0;
+                                    VerticalLayout {
+                                        padding-left: 16px; padding-right: 16px;
+                                        for row[i] in root.summary : VerticalLayout {
+                                            if i > 0 : Rectangle { height: 1px; background: root.divider; }
+                                            HorizontalLayout {
+                                                min-height: 40px; padding-top: 8px; padding-bottom: 8px; spacing: 12px;
+                                                Label { width: 84px; text: row.name; color: root.muted; font-size: 13px; }
+                                                Label { text: row.value; wrap: char-wrap; font-size: 14px; }
+                                            }
+                                        }
+                                    }
+                                }
+                                if root.removing && root.ready : VerticalLayout {
+                                    spacing: 12px; padding-top: 3px;
+                                    for tip[i] in ["卸载将移除程序文件和快捷方式。", "默认保留当前账户的设置、Dock 条目和日志，重新安装后仍可使用。"] : HorizontalLayout {
+                                        spacing: 10px; min-height: 24px;
+                                        Symbol { text: i == 0 ? "\u{e74d}" : "\u{e8fb}"; color: root.muted; font-size: 16px; }
+                                        Label { text: tip; font-size: 14px; wrap: word-wrap; }
+                                    }
+                                }
+                                if root.updating && root.ready && !root.same-version : VerticalLayout {
+                                    spacing: 6px;
+                                    for check in root.checks : HorizontalLayout {
+                                        spacing: 6px; min-height: 20px;
+                                        Symbol { text: check.bad ? "\u{ea39}" : "\u{e73e}"; color: check.bad ? root.error : root.green; font-size: 13px; }
+                                        Label { width: 84px; text: check.name; font-size: 13px; }
+                                        Label { text: check.value; wrap: char-wrap; font-size: 13px; color: check.bad ? root.error : root.muted; }
+                                    }
+                                }
+                                if root.status != "" && (root.failed || root.unavailable || (root.updating && root.ready && !root.valid)) : Rectangle {
+                                    border-radius: 7px;
+                                    background: root.same-version ? S.accent.with-alpha(0.07) : root.error.with-alpha(0.06);
+                                    HorizontalLayout {
+                                        padding: 12px; spacing: 9px;
+                                        Symbol { text: root.same-version ? "\u{e946}" : "\u{ea39}"; color: root.same-version ? S.accent : root.error; }
+                                        Text { text: root.status; color: S.text; font-size: 13px; wrap: word-wrap; vertical-alignment: center; }
+                                    }
+                                }
+                            }
+                        }
+                        if root.updating && root.valid && !root.automatic : HorizontalLayout {
+                            height: 28px; alignment: start;
+                            Note { text: "继续更新即表示同意"; }
+                            for doc[i] in root.docs : Link { text: doc; clicked => { root.open-doc(i); } }
+                        }
+                    }
+                    if root.compact : OperationStage {
+                        action: root.action;
+                        updating: root.updating;
+                        removing: root.removing;
+                        motion: root.motion;
+                        done: root.done;
+                        progress: root.progress;
+                        has-feedback: root.has-feedback;
+                        HorizontalLayout {
+                            alignment: center;
+                            Link { text: "查看提示"; enabled: !root.modal; clicked => { root.details = true; } }
+                        }
+                    }
+                }
+            }
+            if root.compact : Rectangle {
+                height: root.done ? 64px : 0px;
+                opacity: root.done ? 1 : 0;
+                clip: true;
+                animate height, opacity { duration: root.motion ? 360ms : 0ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
+                Rectangle { x: 0px; y: 0px; height: 1px; width: 100%; background: root.divider; }
+                HorizontalLayout {
+                    x: 0px; y: 0px; height: 64px; width: 100%;
+                    padding-left: 24px; padding-right: 24px; padding-top: 14px; padding-bottom: 14px;
+                    if root.done && !root.removing && !root.automatic : CheckBox { enabled: !root.modal; text: "启动 Glide-Dock"; checked <=> root.launch; }
+                    if root.done && root.automatic && root.has-feedback : Note { text: "更新已完成，请查看上方提示。"; }
+                    if root.done && root.automatic && !root.has-feedback : Rectangle {
+                        width: 20px;
+                        ActivityRing { width: 18px; height: 18px; y: (parent.height - self.height)/2; }
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                    if root.done : Button {
+                        text: "完成"; primary: true; enabled: !root.modal; height: 36px; width: 104px;
+                        clicked => { root.next(); }
+                    }
+                }
+            }
+            if !root.compact && !root.initializing : Rectangle { height: 1px; background: root.divider; }
+            if !root.compact && !root.initializing : HorizontalLayout {
+                padding: root.small ? 9px : 15px; padding-right: root.fresh ? (root.small ? 9px : 15px) : 24px; padding-left: root.fresh ? (root.small ? 9px : 15px) : 24px; spacing: 9px;
+                if root.fresh && !root.done && root.status != "" : Label {
+                    horizontal-stretch: 1;
+                    color: root.failed || (!root.valid && root.ready && !root.removing) ? root.error : root.muted;
+                    text: root.status; font-size: 12px; wrap: char-wrap; max-height: 65px;
+                }
+                if !root.done && root.status != "" && (root.failed || (root.fresh && !root.valid) || root.unavailable) : Link {
+                    text: "详情"; enabled: !root.modal; clicked => { root.details = true; }
+                }
+                if !root.fresh && !root.done && root.scope == 1 && !root.same-version && root.ready : Note {
+                    text: "Windows 可能会请求管理员确认。";
+                }
+                if root.status == "" || root.done || !root.fresh : Rectangle { horizontal-stretch: 1; }
+                if root.fresh && !root.done && root.page > 0 : Button { enabled: !root.modal; guard-repeat: true; text: "上一步"; clicked => { root.previous(); } }
+                if !root.done && !root.same-version : Button { enabled: !root.modal; text: "取消"; clicked => { root.cancel(); } }
+                Button {
+                    height: 36px; min-width: 104px; primary: true;
+                    guard-repeat: true;
+                    waiting: root.checking && !root.unavailable;
+                    text: root.same-version ? "关闭" : root.unavailable ? "暂时无法继续" : root.removing ? (root.failed ? "重试卸载" : "卸载")
+                        : root.fresh && root.page < 2 ? (root.page == 1 && root.tab == 2 ? "查看安装清单" : "下一步")
+                        : root.failed ? "重试" + root.action : root.updating ? "安装更新" : "开始安装";
+                    enabled: !root.modal && root.ready && (root.same-version || root.done || root.removing || (root.fresh && root.page < 2 ? root.path-ok && !root.checking : root.valid && root.path-ok && !root.checking));
+                    clicked => { if root.same-version { root.cancel(); } else { root.next(); } }
+                }
+            }
+        }
+        if root.modal-mounted : Rectangle {
+            background: root.dark ? #00000080 : #00000052;
+            opacity: !root.motion || root.modal-shown ? 1 : 0;
+            animate opacity {
+                duration: root.motion ? (root.modal-shown ? 190ms : 150ms) : 0ms;
+                easing: ease-out;
+            }
+            TouchArea {
+                enabled: root.modal;
+                clicked => { root.dismiss(); }
+            }
+            Rectangle {
+                width: root.modal-kind == 1 ? min(440px, parent.width - 40px)
+                    : root.modal-kind == 2 ? min(560px, parent.width - 48px)
+                    : min(680px, parent.width - 48px);
+                height: root.modal-kind == 1 ? 226px
+                    : root.modal-kind == 2 ? min(320px, parent.height - 48px)
+                    : min(516px, parent.height - 48px);
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2 + (!root.motion || root.modal-shown ? 0px : 10px);
+                border-radius: 12px;
+                border-width: 1px;
+                border-color: root.hairline-hover;
+                background: root.canvas;
+                drop-shadow-blur: 14px;
+                drop-shadow-offset-y: 4px;
+                drop-shadow-color: root.dark ? #0000007a : #00000022;
+                opacity: !root.motion || root.modal-shown ? 1 : 0;
+                transform-origin: { x: self.width / 2, y: self.height / 2 };
+                transform-scale: !root.motion || root.modal-shown ? 1 : 0.96;
+                clip: true;
+                animate y, transform-scale {
+                    duration: root.motion ? (root.modal-shown ? 210ms : 150ms) : 0ms;
+                    easing: root.modal-shown ? cubic-bezier(0.22, 1, 0.36, 1) : ease-in;
+                }
+                animate opacity {
+                    duration: root.motion ? (root.modal-shown ? 180ms : 140ms) : 0ms;
+                    easing: ease-out;
+                }
+                // Swallow clicks inside the card so they don't hit the backdrop.
+                TouchArea {}
+                if root.modal-kind == 1 : VerticalLayout {
+                    VerticalLayout {
+                        padding-left: 24px; padding-right: 10px; padding-top: 16px; padding-bottom: 10px;
+                        HorizontalLayout {
+                            height: 32px;
+                            Label { text: "确认卸载 Glide-Dock？"; font-size: 16px; font-weight: 500; }
+                            CaptionButton { icon: "close"; label: "关闭"; destructive: false; foreground: root.muted; clicked => { root.confirming = false; } }
+                        }
+                    }
+                    VerticalLayout {
+                        vertical-stretch: 1;
+                        padding-left: 24px; padding-right: 24px; padding-top: 4px; padding-bottom: 12px; spacing: 12px;
+                        Label { text: "将移除程序文件和快捷方式，请确认是否继续。"; font-size: 13px; color: root.body-text; wrap: word-wrap; }
+                        CheckBox { text: "同时删除当前账户的设置、Dock 条目和日志"; checked: !root.keep; toggled => { root.keep = !self.checked; } }
+                        Note { text: root.keep ? "重新安装后仍可使用原有配置。" : "个人数据删除后无法恢复。"; color: root.keep ? root.muted : root.error; }
+                    }
+                    Rectangle { height: 1px; background: root.divider; }
+                    HorizontalLayout {
+                        height: 56px; padding-left: 20px; padding-right: 20px; spacing: 8px; alignment: end;
+                        VerticalLayout { alignment: center; Button { height: 32px; min-width: 76px; text: "取消"; clicked => { root.confirming = false; } } }
+                        VerticalLayout { alignment: center; Button { height: 32px; min-width: 92px; text: "确认卸载"; primary: true; clicked => { root.advance(); } } }
+                    }
+                }
+                if root.modal-kind == 2 : VerticalLayout {
+                    HorizontalLayout {
+                        height: 50px; padding-left: 24px; padding-right: 10px; spacing: 8px;
+                        Label { text: root.action + "详情"; font-size: 15px; font-weight: 500; }
+                        VerticalLayout { alignment: center; CaptionButton { icon: "close"; label: "关闭"; destructive: false; foreground: root.muted; clicked => { root.details = false; } } }
+                    }
+                    Rectangle { height: 1px; background: root.divider; }
+                    ScrollView {
+                        vertical-stretch: 1;
+                        horizontal-scrollbar-policy: always-off; content-width: self.width;
+                        VerticalLayout {
+                            padding-left: 24px; padding-right: 20px; padding-top: 16px; padding-bottom: 16px;
+                            Text { text: root.status; font-size: 13px; color: root.body-text; wrap: word-wrap; vertical-alignment: top; }
+                        }
+                    }
+                    Rectangle { height: 1px; background: root.divider; }
+                    HorizontalLayout {
+                        height: 52px; padding-left: 20px; padding-right: 20px; alignment: end;
+                        VerticalLayout { alignment: center; Button { height: 32px; min-width: 82px; text: "关闭"; clicked => { root.details = false; } } }
+                    }
+                }
+                if root.modal-kind == 0 : VerticalLayout {
+                    HorizontalLayout {
+                        height: 48px; padding-left: 18px; padding-right: 10px; spacing: 4px;
+                        for doc[i] in root.doc-tabs : Hit {
+                            width: tab-lbl.preferred-width + 24px;
+                            horizontal-stretch: 0;
+                            height: 48px;
+                            press-scale: 0.97;
+                            border-radius: 6px;
+                            border-color: transparent;
+                            background: self.is-pressed ? root.hover-fill
+                                : self.is-hovered ? (root.dark ? #1e1e1e : #f5f5f5)
+                                : transparent;
+                            description: doc;
+                            clicked => { root.open-doc(i); legal-view.content-y = 0px; }
+                            tab-lbl := Label {
+                                width: parent.width; height: parent.height;
+                                text: doc; font-size: 13px;
+                                color: i == root.legal-tab ? S.text : root.muted;
+                                font-weight: i == root.legal-tab ? 500 : 400;
+                                horizontal-alignment: center;
+                                animate color { duration: root.motion ? 140ms : 0ms; }
+                            }
+                            if i == root.legal-tab : Rectangle {
+                                private property <bool> entering: true;
+                                Timer { interval: 16ms; running: parent.entering; triggered => { parent.entering = false; } }
+                                y: parent.height - 2px;
+                                width: self.entering && root.motion ? 10px : parent.width - 16px;
+                                x: (parent.width - self.width) / 2;
+                                height: 2px; border-radius: 1px;
+                                background: S.accent;
+                                opacity: self.entering && root.motion ? 0 : 1;
+                                animate width { duration: root.motion ? 200ms : 0ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
+                                animate opacity { duration: root.motion ? 140ms : 0ms; easing: ease-out; }
+                            }
+                        }
+                        Rectangle { horizontal-stretch: 1; }
+                        VerticalLayout { alignment: center; CaptionButton { icon: "close"; label: "关闭"; destructive: false; foreground: root.muted; clicked => { root.legal(-1); } } }
+                    }
+                    Rectangle { height: 1px; background: root.divider; }
+                    legal-view := ScrollView {
+                        vertical-stretch: 1;
+                        horizontal-scrollbar-policy: always-off;
+                        content-width: self.width;
+                        VerticalLayout {
+                            padding-left: 26px; padding-right: 22px; padding-top: 20px; padding-bottom: 20px;
+                            spacing: 7px;
+                            for line in root.paragraphs : VerticalLayout {
+                                padding-top: line.name == "section" ? 12px : 0px;
+                                padding-bottom: line.name == "title" ? 6px : 0px;
+                                Text {
+                                    font-size: line.name == "title" ? 17px : line.name == "section" ? 14px : 13px;
+                                    font-weight: line.name == "" ? 400 : 500;
+                                    text: line.value;
+                                    wrap: word-wrap;
+                                    color: line.name == "" ? root.body-text : S.text;
+                                    vertical-alignment: top;
+                                }
+                            }
+                        }
+                    }
+                    Rectangle { height: 1px; background: root.divider; }
+                    HorizontalLayout {
+                        height: 52px; padding-left: 20px; padding-right: 20px; alignment: end;
+                        VerticalLayout { alignment: center; Button { height: 32px; min-width: 82px; text: "关闭"; clicked => { root.legal(-1); } } }
+                    }
+                }
+            }
+        }
+        }
+        // On Windows 11 DWM paints the native anti-aliased rounded corner clip and border.
+        // Keep the Slint border overlay only for Windows 10 GDI-region fallback.
+        if !root.dwm-rounded : Rectangle {
+            x: 0px;
+            y: 0px;
+            width: parent.width;
+            height: parent.height;
+            border-radius: 8px;
+            border-width: 1px;
+            border-color: root.window-border;
+            background: transparent;
+        }
+    }
+}

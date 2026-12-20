@@ -1,0 +1,22 @@
+[package]
+name = "glide-bootstrap"
+description = "Lightweight online bootstrapper for Glide-Dock"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "glide-bootstrap"
+path = "src/main.rs"
+
+[dependencies]
+dock-core.workspace = true
+dock-platform-windows.workspace = true
+semver.workspace = true
+windows.workspace = true
+windows-numerics.workspace = true
+
+[build-dependencies]
+winres = "0.1"

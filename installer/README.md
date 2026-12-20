@@ -1,5 +1,33 @@
 # Glide-Dock installer
 
+## Native preview
+
+The installer and uninstaller share `wizard.slint`, the settings controls and
+the Rust worker protocol. The default build retains the Tauri interface for
+comparison during regression testing. Use these commands from the repository
+root to select Slint without compiling WebView2 or running npm.
+
+```powershell
+cargo test --locked -p glide-setup -p glide-uninstall --no-default-features --features native
+.\scripts\build-installer.ps1 -Native -OutputDirectory .\dist\native
+```
+
+For a read-only layout preview, set `$env:GLIDE_SETUP_PREVIEW = '0'` before
+running `cargo run -p glide-setup --no-default-features --features native`.
+Use `0`, `1`, `apps`, `fonts` or `2` to preview each installation page.
+Use `initial`, `checking`, `catalog-pending` and `pending` for the activity indicators.
+Other views include `legal`, `update`, `uninstall`, `confirm`, `progress`, `done` and
+`failed`. Use `transition`, `update-transition`, `remove-transition` or `warning`
+to exercise the progress and completion animation in a single window. Set `GLIDE_PREVIEW_DARK=1` to inspect dark mode. The `scan` view reads
+real local applications and icons. The `cloud` view requests the remote font
+catalog. All other previews use sample data. No preview dispatches install,
+update or uninstall operations. Clear the variable
+with `Remove-Item Env:GLIDE_SETUP_PREVIEW` afterwards. Release builds ignore it.
+Use a packaged build in a disposable Windows environment for installation,
+upgrade, elevation, rollback and data retention tests.
+
+## Default interface
+
 The standalone installer uses Rust + Tauri with Microsoft Fluent UI React v9
 and the official Fluent UI System Icons. Buttons, fields, radio buttons,
 checkboxes, switches, progress bars, tabs, accordions, and confirmation dialogs

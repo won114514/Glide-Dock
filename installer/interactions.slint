@@ -1,0 +1,222 @@
+import { SettingsStyle as S } from "../settings-ui/ui/styles.slint";
+
+// Motion is local to mounted controls. A stationary arc marks pending work
+// when Windows client-area animations are disabled.
+export component ActivityRing inherits Rectangle {
+    in property <color> tint: S.accent;
+    private property <bool> entering: true;
+    private property <float> spin-t: S.animations-enabled ? mod(animation-tick() / 1ms, 1040) / 1040 : 0;
+    private property <length> stroke-w: max(1.6px, self.width * 0.115);
+    Timer {
+        interval: 16ms;
+        running: root.entering;
+        triggered => { root.entering = false; }
+    }
+    accessible-role: progress-indicator;
+    opacity: root.entering && S.animations-enabled ? 0 : 1;
+    transform-origin: { x: self.width / 2, y: self.height / 2 };
+    transform-scale: root.entering && S.animations-enabled ? 0.72 : 1;
+    animate opacity { duration: S.animations-enabled ? 150ms : 0ms; easing: ease-out; }
+    animate transform-scale { duration: S.animations-enabled ? 190ms : 0ms; easing: cubic-bezier(0.22, 1.25, 0.36, 1); }
+
+    Path {
+        width: parent.width; height: parent.height;
+        viewbox-width: 24; viewbox-height: 24;
+        fill: transparent;
+        stroke: root.tint.with-alpha(0.16);
+        stroke-width: root.stroke-w;
+        commands: "M12 2.2 A9.8 9.8 0 1 1 11.99 2.2 Z";
+    }
+    Path {
+        width: parent.width; height: parent.height;
+        viewbox-width: 24; viewbox-height: 24;
+        fill: transparent;
+        stroke: root.tint;
+        stroke-width: root.stroke-w;
+        stroke-line-cap: round;
+        commands: "M12 2.2 A9.8 9.8 0 0 1 20.85 16.2";
+        transform-origin: { x: self.width / 2, y: self.height / 2 };
+        // Monotonic eased velocity wave: wraps seamlessly while feeling lighter than linear spin.
+        transform-rotation: S.animations-enabled ? (root.spin-t * 360deg - sin(root.spin-t * 360deg) * 34deg) : 0deg;
+    }
+}
+
+export component Skeleton inherits Rectangle {
+    in property <float> phase: 0;
+    private property <float> sweep: S.animations-enabled ? mod(animation-tick() / 1ms + root.phase * 1500, 1500) / 1500 : 0.5;
+    border-radius: min(6px, self.height / 2);
+    background: S.dark ? #282828 : #efefef;
+    clip: true;
+    if S.animations-enabled : Rectangle {
+        width: parent.width * 0.85;
+        height: parent.height;
+        x: (parent.width + self.width) * root.sweep - self.width;
+        background: S.dark
+            ? @linear-gradient(90deg, transparent 0%, #ffffff16 42%, #ffffff26 50%, #ffffff16 58%, transparent 100%)
+            : @linear-gradient(90deg, transparent 0%, #ffffff78 38%, #ffffffb8 50%, #ffffff78 62%, transparent 100%);
+    }
+}
+
+export component PendingBar inherits Rectangle {
+    private property <float> raw-t: S.animations-enabled ? mod(animation-tick() / 1ms, 1320) / 1320 : 0.5;
+    private property <float> eased-t: 0.5 - 0.5 * cos(root.raw-t * 180deg);
+    private property <float> span: S.animations-enabled ? 0.24 + 0.22 * sin(root.raw-t * 180deg) : 0.34;
+    accessible-role: progress-indicator;
+    background: S.dark ? #282828 : #ebebeb;
+    border-radius: self.height / 2;
+    clip: true;
+    Rectangle {
+        height: parent.height;
+        width: parent.width * root.span;
+        x: S.animations-enabled ? (parent.width + self.width) * root.eased-t - self.width : (parent.width - self.width) / 2;
+        border-radius: self.height / 2;
+        background: S.animations-enabled
+            ? @linear-gradient(90deg, S.accent.with-alpha(0.62) 0%, S.accent 35%, S.accent.brighter(0.14) 55%, S.accent 78%, S.accent.with-alpha(0.62) 100%)
+            : S.accent;
+    }
+}
+
+export component Hit inherits Rectangle {
+    in property <string> description;
+    in property <bool> enabled: true;
+    in property <bool> active;
+    in property <bool> outlined;
+    in property <bool> filled;
+    in property <bool> primary;
+    in property <bool> waiting;
+    in property <float> press-scale: filled || primary ? 0.968 : outlined ? 0.982 : 0.976;
+    out property <bool> is-pressed: root.pressed;
+    out property <bool> is-hovered: root.hover;
+    private property <bool> interactive: enabled && !waiting;
+    private property <bool> held;
+    private property <bool> pointer-focus;
+    private property <bool> focus-ring: keys.has-focus && !pointer-focus && interactive;
+    // A second pointer release on the same navigation control must not
+    // activate the next page's primary action during the page transition.
+    in property <bool> guard-repeat;
+    repeat-lock := Timer {
+        running: false;
+        interval: 260ms;
+        triggered => { self.running = false; }
+    }
+    private property <bool> pressed: interactive && (held || (pointer.pressed && pointer.has-hover));
+    private property <bool> hover: interactive && pointer.has-hover;
+    callback clicked();
+    accessible-role: button;
+    accessible-label: description;
+    accessible-action-default => { if root.interactive { root.clicked(); } }
+    forward-focus: keys;
+    border-radius: 7px;
+    border-width: 1px;
+    border-color: focus-ring ? S.accent
+        : primary ? (pressed ? S.accent-pressed.darker(0.14) : hover ? S.accent-hover.darker(0.12) : S.accent.darker(0.12))
+        : active && outlined ? (hover ? S.accent-hover : S.accent)
+        : filled ? (pressed ? S.line : hover ? S.line-hover : S.line)
+        : outlined ? (hover ? S.line-hover : S.line.with-alpha(S.dark ? 0.72 : 0.82))
+        : transparent;
+    background: primary ? (pressed ? S.accent-pressed : hover ? S.accent-hover : S.accent)
+        : filled ? (pressed ? S.nav-pressed : hover ? S.surface-hover : S.surface-subtle)
+        : pressed ? S.accent.with-alpha(S.dark ? 0.24 : 0.18)
+        : active ? S.accent.with-alpha(hover ? (S.dark ? 0.2 : 0.15) : (S.dark ? 0.15 : 0.1))
+        : hover ? S.nav-hover : transparent;
+    animate background, border-color {
+        duration: S.animations-enabled ? (root.pressed ? 60ms : 140ms) : 0ms;
+        easing: cubic-bezier(0.2, 0, 0.2, 1);
+    }
+    transform-origin: { x: self.width / 2, y: self.height / 2 };
+    transform-scale: pressed ? root.press-scale : 1;
+    animate transform-scale {
+        duration: S.animations-enabled ? (root.pressed ? 65ms : 210ms) : 0ms;
+        easing: root.pressed ? cubic-bezier(0.2, 0, 0.2, 1) : cubic-bezier(0.22, 1.28, 0.36, 1);
+    }
+    changed interactive => { if !root.interactive { root.held = false; } }
+    keys := FocusScope {
+        enabled: root.interactive;
+        changed has-focus => { if !self.has-focus { root.held = false; root.pointer-focus = false; } }
+        key-pressed(e) => {
+            if e.text == Key.Return || e.text == Key.Space {
+                root.pointer-focus = false;
+                root.held = true;
+                return accept;
+            }
+            if e.text == Key.Escape && root.held { root.held = false; return accept; }
+            reject
+        }
+        key-released(e) => {
+            if e.text == Key.Return || e.text == Key.Space {
+                if root.held && root.interactive {
+                    root.held = false;
+                    root.clicked();
+                }
+                return accept;
+            }
+            reject
+        }
+    }
+    // Subtle top specular hairline for tactile Fluent 2 button depth without heavy shadows.
+    if root.primary || root.filled : Rectangle {
+        x: 6px;
+        y: 1px;
+        width: max(0px, parent.width - 12px);
+        height: 1px;
+        border-radius: 0.5px;
+        background: root.primary
+            ? #ffffff.with-alpha(root.pressed ? 0.06 : root.hover ? 0.34 : 0.24)
+            : (S.dark ? #ffffff.with-alpha(root.pressed ? 0.02 : root.hover ? 0.12 : 0.07)
+                      : #ffffff.with-alpha(root.pressed ? 0.12 : root.hover ? 0.92 : 0.72));
+        animate background { duration: S.animations-enabled ? (root.pressed ? 60ms : 140ms) : 0ms; easing: ease-out; }
+    }
+    @children
+    if root.focus-ring : Rectangle {
+        x: 2px; y: 2px; width: parent.width - 4px; height: parent.height - 4px;
+        border-radius: 5px; border-width: 1px;
+        border-color: root.primary ? S.accent-fg : S.accent;
+    }
+    pointer := TouchArea {
+        enabled: root.interactive;
+        mouse-cursor: root.interactive ? MouseCursor.pointer : MouseCursor.default;
+        clicked => {
+            if !root.interactive || repeat-lock.running { return; }
+            root.pointer-focus = true;
+            keys.focus();
+            if root.guard-repeat {
+                repeat-lock.running = true;
+                repeat-lock.restart();
+            }
+            root.clicked();
+        }
+    }
+}
+
+export component Button inherits Hit {
+    in property <string> text;
+    description: text;
+    filled: true;
+    height: 35px;
+    min-width: label.preferred-width + 28px;
+    horizontal-stretch: 0; vertical-stretch: 0;
+    opacity: self.enabled || self.waiting ? 1 : 0.45;
+    animate opacity { duration: S.animations-enabled ? 140ms : 0ms; easing: ease-out; }
+    label := Text {
+        x: 0px;
+        y: root.is-pressed ? 1px : 0px;
+        width: parent.width;
+        height: parent.height;
+        text: root.text;
+        color: root.primary ? S.accent-fg : S.text;
+        font-size: 13px;
+        font-weight: root.primary ? 500 : 400;
+        horizontal-alignment: center; vertical-alignment: center;
+        opacity: root.waiting ? 0 : 1;
+        transform-origin: { x: self.width / 2, y: self.height / 2 };
+        transform-scale: root.waiting ? 0.88 : 1;
+        animate y { duration: S.animations-enabled ? (root.is-pressed ? 55ms : 160ms) : 0ms; easing: ease-out; }
+        animate opacity { duration: S.animations-enabled ? (root.waiting ? 100ms : 160ms) : 0ms; easing: ease-out; }
+        animate transform-scale { duration: S.animations-enabled ? 160ms : 0ms; easing: cubic-bezier(0.22, 1.15, 0.36, 1); }
+    }
+    if root.waiting : ActivityRing {
+        width: 17px; height: 17px;
+        x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+        tint: root.primary ? S.accent-fg : S.accent;
+    }
+}

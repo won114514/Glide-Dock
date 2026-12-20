@@ -20,6 +20,15 @@ async function fixture(t, options = {}) {
   const executable = Buffer.from('official GitHub build');
   const checksum = (options.badChecksum ? '0'.repeat(64) : hash(executable)) + '  ' + executableName + '\n';
   const files = new Map([[executableName, executable], [executableName + '.sha256', Buffer.from(checksum)]]);
+  if (options.withWebSetup) {
+    const webBytes = Buffer.from('official GitHub websetup');
+    const webName = 'Glide-Dock-WebSetup.exe';
+    const webChecksum = hash(webBytes) + '  ' + webName + '\n';
+    files.set(webName, webBytes);
+    if (!options.missingWebSetupChecksum) {
+      files.set(webName + '.sha256', Buffer.from(webChecksum));
+    }
+  }
   const release = { tag_name: tag, draft: false, assets: [...files].map(([name, bytes]) => ({
     name, size: bytes.length, digest: 'sha256:' + (options.badDigest ? '0'.repeat(64) : hash(bytes)),
     browser_download_url: (options.badUrl ? 'https://attacker.example' : 'https://github.com') + '/' + repository + '/releases/download/' + tag + '/' + name,
@@ -140,4 +149,20 @@ test('rejects an installer URL outside the expected GitHub repository', async t 
   const f = await fixture(t, { badUrl: true });
   await assert.rejects(mirrorGithubRelease(f.config), /unexpected installer download URL/);
   assert.equal(f.getPublication(), undefined);
+});
+
+test('mirrors all four verified assets when Glide-Dock-WebSetup.exe is published', async t => {
+  const f = await fixture(t, { withWebSetup: true });
+  await mirrorGithubRelease(f.config);
+  const publication = f.getPublication();
+  for (const [name, bytes] of f.files) {
+    assert.deepEqual(await readFile(path.join(publication.assetsDirectory, name)), bytes);
+  }
+});
+
+test('waits and fails when Glide-Dock-WebSetup.exe is missing its checksum file', async t => {
+  const f = await fixture(t, { withWebSetup: true, missingWebSetupChecksum: true });
+  await assert.rejects(mirrorGithubRelease(f.config), /not ready/);
+  assert.equal(f.getPublication(), undefined);
+  assert.equal(f.gitCalls.length, 0);
 });

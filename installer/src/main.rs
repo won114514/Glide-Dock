@@ -6,6 +6,7 @@ mod engine;
 mod version;
 
 #[cfg(not(glide_uninstaller))]
+#[cfg(feature = "legacy")]
 use std::collections::HashMap;
 use std::fs;
 use std::io;
@@ -14,8 +15,15 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
 use std::sync::OnceLock;
+#[cfg(feature = "legacy")]
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+#[cfg(feature = "legacy")]
+use std::time::Instant;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+#[cfg(not(feature = "legacy"))]
+mod native;
+#[cfg(not(feature = "legacy"))]
+type State<'a, T> = &'a T;
 
 #[cfg(not(glide_uninstaller))]
 use dock_core::theme::ThemeMode;
@@ -27,14 +35,17 @@ use elevation::{create_uninstall_copy, remove_worker_copy};
 use engine::{InstallOptions, RecommendedApp};
 use engine::{InstallRecord, InstallScope, PreflightCheck};
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "legacy")]
 use tauri::{
     LogicalSize, Manager, PhysicalPosition, Position, Size, State, WebviewUrl, WebviewWindow,
     WebviewWindowBuilder,
 };
+#[cfg(feature = "legacy")]
 use webview2_com::AcceleratorKeyPressedEventHandler;
 use windows::Win32::Foundation::HWND;
 #[cfg(not(glide_uninstaller))]
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
+#[cfg(feature = "legacy")]
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_F5, VK_MENU, VK_R};
 #[cfg(not(glide_uninstaller))]
 use windows::Win32::UI::Shell::{
@@ -50,17 +61,20 @@ const PRODUCT_TITLE: &str = if UNINSTALL_ONLY {
 };
 
 #[cfg(not(glide_uninstaller))]
+#[cfg(feature = "legacy")]
 type IconBatchJob = (
     Vec<String>,
     tauri::async_runtime::Sender<HashMap<String, String>>,
 );
 
 #[cfg(not(glide_uninstaller))]
+#[cfg(feature = "legacy")]
 struct IconWorker {
     tx: Mutex<std::sync::mpsc::Sender<IconBatchJob>>,
 }
 
 #[cfg(not(glide_uninstaller))]
+#[cfg(feature = "legacy")]
 impl IconWorker {
     fn spawn() -> Option<Self> {
         let (tx, rx) = std::sync::mpsc::channel::<IconBatchJob>();
@@ -104,15 +118,18 @@ struct Session {
     auto_update: bool,
     existing: Option<InstallRecord>,
     operation: Mutex<Option<String>>,
+    #[cfg(feature = "legacy")]
     resize_generation: AtomicU64,
     #[cfg(not(glide_uninstaller))]
     cached_apps: Mutex<Option<Vec<RecommendedApp>>>,
     #[cfg(not(glide_uninstaller))]
+    #[cfg(feature = "legacy")]
     icon_worker: OnceLock<IconWorker>,
 }
 
 #[cfg(not(glide_uninstaller))]
 #[derive(Serialize)]
+#[cfg(feature = "legacy")]
 struct InstallerFontCatalogResponse {
     fonts: Vec<dock_core::FontCatalogEntry>,
     tag: String,
@@ -220,54 +237,63 @@ fn main() {
         auto_update: args.iter().any(|arg| arg == "--auto-update"),
         existing,
         operation: Mutex::new(None),
+        #[cfg(feature = "legacy")]
         resize_generation: AtomicU64::new(0),
         #[cfg(not(glide_uninstaller))]
         cached_apps: Mutex::new(None),
         #[cfg(not(glide_uninstaller))]
+        #[cfg(feature = "legacy")]
         icon_worker: OnceLock::new(),
     };
+    #[cfg(not(feature = "legacy"))]
+    if let Err(error) = native::run(session) {
+        show_startup_error(&error);
+    }
+    #[cfg(feature = "legacy")]
+    {
+        let builder = tauri::Builder::default().manage(session);
+        #[cfg(glide_uninstaller)]
+        let builder = builder.invoke_handler(tauri::generate_handler![
+            setup_info,
+            start_uninstall,
+            operation_status,
+            finish_operation,
+            set_window_compact,
+        ]);
+        #[cfg(not(glide_uninstaller))]
+        let builder = builder.invoke_handler(tauri::generate_handler![
+            setup_info,
+            default_destination,
+            check_destination,
+            browse_destination,
+            app_icons,
+            fetch_font_catalog,
+            launch_installed_app,
+            start_install,
+            start_uninstall,
+            operation_status,
+            finish_operation,
+            set_window_compact,
+        ]);
+        let result = builder
+            .setup(|app| {
+                // Tauri panics if a setup hook returns Err, so report window failures here.
+                if let Err(error) = create_setup_window(app) {
+                    show_startup_error(&error.to_string());
+                    app.handle().exit(1);
+                }
+                Ok(())
+            })
+            .run(tauri::generate_context!());
 
-    let builder = tauri::Builder::default().manage(session);
-    #[cfg(glide_uninstaller)]
-    let builder = builder.invoke_handler(tauri::generate_handler![
-        setup_info,
-        start_uninstall,
-        operation_status,
-        finish_operation,
-        set_window_compact,
-    ]);
-    #[cfg(not(glide_uninstaller))]
-    let builder = builder.invoke_handler(tauri::generate_handler![
-        setup_info,
-        default_destination,
-        check_destination,
-        browse_destination,
-        app_icons,
-        fetch_font_catalog,
-        launch_installed_app,
-        start_install,
-        start_uninstall,
-        operation_status,
-        finish_operation,
-        set_window_compact,
-    ]);
-    let result = builder
-        .setup(|app| {
-            // Tauri panics if a setup hook returns Err, so report window failures here.
-            if let Err(error) = create_setup_window(app) {
-                show_startup_error(&error.to_string());
-                app.handle().exit(1);
-            }
-            Ok(())
-        })
-        .run(tauri::generate_context!());
-
-    if let Err(error) = result {
-        show_startup_error(&error.to_string());
-        std::process::exit(1);
+        if let Err(error) = result {
+            show_startup_error(&error.to_string());
+            std::process::exit(1);
+        }
     }
 }
 
+#[cfg(feature = "legacy")]
 fn clamped_window_size(window: &WebviewWindow, compact: bool) -> (f64, f64) {
     let (target_w, target_h) = if compact {
         (640.0, 480.0)
@@ -289,6 +315,7 @@ fn clamped_window_size(window: &WebviewWindow, compact: bool) -> (f64, f64) {
         })
 }
 
+#[cfg(feature = "legacy")]
 fn outer_frame_insets(window: &WebviewWindow) -> (i32, i32) {
     match (window.outer_size(), window.inner_size()) {
         (Ok(outer), Ok(inner)) => (
@@ -391,6 +418,7 @@ fn interpolate_window_rect(
     }
 }
 
+#[cfg(feature = "legacy")]
 fn apply_final_window_bounds(
     window: &WebviewWindow,
     target: Size,
@@ -434,7 +462,8 @@ fn apply_final_window_bounds(
     Ok(())
 }
 
-#[tauri::command]
+#[cfg(feature = "legacy")]
+#[cfg_attr(feature = "legacy", tauri::command)]
 fn set_window_compact(
     window: WebviewWindow,
     session: State<'_, Session>,
@@ -588,6 +617,7 @@ fn show_startup_error(detail: &str) {
     dock_platform_windows::show_message(HWND::default(), PRODUCT_TITLE, &message, true);
 }
 
+#[cfg(feature = "legacy")]
 fn create_setup_window(app: &tauri::App) -> tauri::Result<()> {
     let (width, height) = app.primary_monitor()?.map_or((840.0, 620.0), |monitor| {
         let work = monitor.work_area();
@@ -695,7 +725,7 @@ fn run_from_temporary_copy(args: &[String]) -> io::Result<()> {
     Ok(())
 }
 
-#[tauri::command(async)]
+#[cfg_attr(feature = "legacy", tauri::command(async))]
 fn setup_info(session: State<'_, Session>) -> Result<SetupInfo, String> {
     let existing = session.existing.clone();
     #[cfg(not(glide_uninstaller))]
@@ -747,7 +777,8 @@ fn setup_info(session: State<'_, Session>) -> Result<SetupInfo, String> {
 }
 
 #[cfg(not(glide_uninstaller))]
-#[tauri::command]
+#[cfg(feature = "legacy")]
+#[cfg_attr(feature = "legacy", tauri::command)]
 async fn fetch_font_catalog(
     route_mode: Option<dock_core::ReleaseRouteMode>,
     session: State<'_, Session>,
@@ -781,7 +812,7 @@ async fn fetch_font_catalog(
 }
 
 #[cfg(not(glide_uninstaller))]
-#[tauri::command]
+#[cfg_attr(feature = "legacy", tauri::command)]
 fn default_destination(scope: InstallScope) -> Result<String, String> {
     engine::default_install_directory(scope)
         .map(|path| path.to_string_lossy().into_owned())
@@ -798,7 +829,7 @@ struct DestinationCheck {
 }
 
 #[cfg(not(glide_uninstaller))]
-#[tauri::command]
+#[cfg_attr(feature = "legacy", tauri::command)]
 fn check_destination(
     install_directory: String,
     scope: InstallScope,
@@ -841,7 +872,8 @@ fn check_destination(
 }
 
 #[cfg(not(glide_uninstaller))]
-#[tauri::command]
+#[cfg(feature = "legacy")]
+#[cfg_attr(feature = "legacy", tauri::command)]
 async fn browse_destination(window: WebviewWindow) -> Result<Option<String>, String> {
     let owner = window
         .hwnd()
@@ -891,7 +923,8 @@ fn choose_folder(owner: HWND) -> windows::core::Result<Option<String>> {
 }
 
 #[cfg(not(glide_uninstaller))]
-#[tauri::command]
+#[cfg(feature = "legacy")]
+#[cfg_attr(feature = "legacy", tauri::command)]
 async fn app_icons(
     paths: Vec<String>,
     session: State<'_, Session>,
@@ -921,7 +954,7 @@ async fn app_icons(
 }
 
 #[cfg(not(glide_uninstaller))]
-#[tauri::command]
+#[cfg_attr(feature = "legacy", tauri::command)]
 fn launch_installed_app(session: State<'_, Session>) -> Result<(), String> {
     if UNINSTALL_ONLY || session.mode == "uninstall" {
         return Err("卸载模式不支持启动应用。".into());
@@ -936,7 +969,7 @@ fn launch_installed_app(session: State<'_, Session>) -> Result<(), String> {
 }
 
 #[cfg(not(glide_uninstaller))]
-#[tauri::command(async)]
+#[cfg_attr(feature = "legacy", tauri::command(async))]
 fn start_install(
     session: State<'_, Session>,
     update: bool,
@@ -992,10 +1025,12 @@ fn start_install(
         })
         .take(64)
         .collect();
-    start_operation(&session, OperationRequest::Install(options))
+    #[cfg(feature = "legacy")]
+    let session = session.inner();
+    start_operation(session, OperationRequest::Install(options))
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "legacy", tauri::command)]
 fn start_uninstall(
     session: State<'_, Session>,
     delete_personal_data: bool,
@@ -1012,7 +1047,9 @@ fn start_uninstall(
         record: record.clone(),
         delete_personal_data,
     };
-    start_operation(&session, OperationRequest::Uninstall(request))
+    #[cfg(feature = "legacy")]
+    let session = session.inner();
+    start_operation(session, OperationRequest::Uninstall(request))
 }
 
 fn start_operation(session: &Session, request: OperationRequest) -> Result<String, String> {
@@ -1152,7 +1189,7 @@ impl OperationRequest {
 /// treated as a dead/hung worker so the wizard stops polling forever.
 const OPERATION_WATCHDOG_SECS: u64 = 120;
 
-#[tauri::command]
+#[cfg_attr(feature = "legacy", tauri::command)]
 fn operation_status(token: String, session: State<'_, Session>) -> Result<OperationStatus, String> {
     let active = session
         .operation
@@ -1187,7 +1224,7 @@ fn operation_status(token: String, session: State<'_, Session>) -> Result<Operat
     Ok(status)
 }
 
-#[tauri::command]
+#[cfg_attr(feature = "legacy", tauri::command)]
 fn finish_operation(token: String, session: State<'_, Session>) -> Result<(), String> {
     let mut active = session
         .operation
@@ -1570,10 +1607,12 @@ mod routing_tests {
             auto_update: false,
             existing: None,
             operation: Mutex::new(None),
+            #[cfg(feature = "legacy")]
             resize_generation: AtomicU64::new(0),
             #[cfg(not(glide_uninstaller))]
             cached_apps: Mutex::new(None),
             #[cfg(not(glide_uninstaller))]
+            #[cfg(feature = "legacy")]
             icon_worker: OnceLock::new(),
         };
         let source = std::env::current_exe().unwrap();
@@ -1626,10 +1665,12 @@ mod routing_tests {
                 auto_update: false,
                 existing: None,
                 operation: Mutex::new(None),
+                #[cfg(feature = "legacy")]
                 resize_generation: AtomicU64::new(0),
                 #[cfg(not(glide_uninstaller))]
                 cached_apps: Mutex::new(None),
                 #[cfg(not(glide_uninstaller))]
+                #[cfg(feature = "legacy")]
                 icon_worker: OnceLock::new(),
             };
             let request = request(scope);
@@ -1665,10 +1706,12 @@ mod routing_tests {
             auto_update: false,
             existing: None,
             operation: Mutex::new(None),
+            #[cfg(feature = "legacy")]
             resize_generation: AtomicU64::new(0),
             #[cfg(not(glide_uninstaller))]
             cached_apps: Mutex::new(None),
             #[cfg(not(glide_uninstaller))]
+            #[cfg(feature = "legacy")]
             icon_worker: OnceLock::new(),
         };
         let captured = std::cell::RefCell::new(String::new());

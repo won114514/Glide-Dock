@@ -1,12 +1,45 @@
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 
 const apiOrigin = 'https://api.cnb.cool';
+const WEB_SETUP_NAME = 'Glide-Dock-WebSetup.exe';
 const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
+
+function verifyChecksumBytes(executableName, executable, checksum) {
+  const expectedHash = sha256(executable);
+  const checksumMatch = checksum.toString('utf8').trim().match(/^([a-fA-F0-9]{64})\s+\*?(.+)$/);
+  if (!checksumMatch || checksumMatch[1].toLowerCase() !== expectedHash || checksumMatch[2] !== executableName) {
+    throw new Error('Installer SHA-256 does not match its checksum file: ' + executableName);
+  }
+  return expectedHash;
+}
+
+async function readAssetPair(assetsDir, executableName, required) {
+  const checksumName = executableName + '.sha256';
+  const exePath = path.join(assetsDir, executableName);
+  const shaPath = path.join(assetsDir, checksumName);
+  const hasExe = existsSync(exePath);
+  const hasSha = existsSync(shaPath);
+  if (!required && !hasExe && !hasSha) return null;
+  if (!hasExe || !hasSha) {
+    throw new Error('Incomplete release asset pair for ' + executableName);
+  }
+  const executable = await readFile(exePath);
+  const checksum = await readFile(shaPath);
+  const expectedHash = verifyChecksumBytes(executableName, executable, checksum);
+  return {
+    hash: expectedHash,
+    files: [
+      { name: executableName, bytes: executable },
+      { name: checksumName, bytes: checksum },
+    ],
+  };
+}
 
 function git(args, token, cwd) {
   // Git invokes this fixed helper through its shell; the token stays in the environment.
@@ -28,14 +61,11 @@ export async function publishCnb({
   if (!/^v\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?$/.test(tag ?? '')) throw new Error('A version tag such as v0.4.2 is required.');
   if (!/^[A-Za-z0-9_.\/-]+$/.test(branch) || branch.includes('..')) throw new Error('Invalid release branch.');
   const executableName = 'Glide-Dock-' + tag + '-Setup.exe';
-  const checksumName = executableName + '.sha256';
-  const executable = await readFile(path.resolve(cwd, assetsDirectory, executableName));
-  const checksum = await readFile(path.resolve(cwd, assetsDirectory, checksumName));
-  const expectedHash = sha256(executable);
-  const checksumMatch = checksum.toString('utf8').trim().match(/^([a-fA-F0-9]{64})\s+\*?(.+)$/);
-  if (!checksumMatch || checksumMatch[1].toLowerCase() !== expectedHash || checksumMatch[2] !== executableName) {
-    throw new Error('Installer SHA-256 does not match its checksum file.');
-  }
+  const resolvedAssetsDir = path.resolve(cwd, assetsDirectory);
+  const primaryPair = await readAssetPair(resolvedAssetsDir, executableName, true);
+  const webSetupPair = await readAssetPair(resolvedAssetsDir, WEB_SETUP_NAME, false);
+  const expectedHash = primaryPair.hash;
+  const webSetupSha256 = webSetupPair?.hash;
   const notes = await readFile(path.resolve(cwd, notesFile ?? ('docs/releases/' + tag + '.md')), 'utf8');
   if (!notes.trim()) throw new Error('Release notes must not be empty.');
   const commit = runGit(['rev-parse', 'HEAD']);
@@ -75,7 +105,7 @@ export async function publishCnb({
     runGit(['push', '--atomic', 'https://cnb.cool/' + repository + '.git',
       'HEAD:refs/heads/' + branch, 'refs/tags/' + tag + ':refs/tags/' + tag]);
   }
-  const files = [{ name: executableName, bytes: executable }, { name: checksumName, bytes: checksum }];
+  const files = [...primaryPair.files, ...(webSetupPair?.files ?? [])];
   function verifyAssets(assets) {
     for (const file of files) {
       const asset = assets?.find(asset => asset.name === file.name);
@@ -129,7 +159,7 @@ export async function publishCnb({
     verifyAssets(assets);
     const url = 'https://cnb.cool/' + repository + '/-/commit/' + commit + '?tab=attachments';
     log('CNB version files published as permanent commit attachments: ' + url);
-    return { url, tag, commit, sha256: expectedHash, publication: 'commit', assets };
+    return { url, tag, commit, sha256: expectedHash, ...(webSetupSha256 ? { webSetupSha256 } : {}), publication: 'commit', assets };
   }
   if (publication === 'commit') return publishCommitAssets();
   try {
@@ -153,7 +183,7 @@ export async function publishCnb({
     if (release?.draft) throw new Error('CNB release is still a draft.');
     const url = 'https://cnb.cool/' + repository + '/-/releases/tag/' + encodeURIComponent(tag);
     log('CNB release published: ' + url);
-    return { url, tag, commit, sha256: expectedHash, publication: 'release' };
+    return { url, tag, commit, sha256: expectedHash, ...(webSetupSha256 ? { webSetupSha256 } : {}), publication: 'release' };
   } catch (error) {
     if (publication !== 'auto' || error.httpStatus !== 403 || !error.message.includes('repo-release:rw')) throw error;
     log('CNB Git credential has no Release write permission; publishing versioned commit attachments.');
