@@ -749,6 +749,7 @@ impl PreviewStageHost {
                     match live.presenter.present(
                         renderer,
                         &prepared.frame,
+                        &[],
                         config.appearance.gpu_acceleration,
                     ) {
                         Submission::Presented => {

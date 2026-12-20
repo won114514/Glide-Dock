@@ -65,8 +65,9 @@ impl UpdateService {
             enabled && cfg!(not(feature = "store")) && registered_running_install().is_some();
         let state_path = state_path()
             .unwrap_or_else(|| std::env::temp_dir().join("Glide-Dock-update-state.json"));
-        let mut initial = load_snapshot();
-        if reconcile_loaded_snapshot(&mut initial, managed, env!("CARGO_PKG_VERSION")) {
+        // A self-test must never reconcile, clean up or write the live update cache.
+        let mut initial = enabled.then(load_snapshot).unwrap_or_default();
+        if enabled && reconcile_loaded_snapshot(&mut initial, managed, env!("CARGO_PKG_VERSION")) {
             save_snapshot(&state_path, &initial);
         }
         if cfg!(feature = "store") {
@@ -76,7 +77,7 @@ impl UpdateService {
         let snapshot = Arc::new(Mutex::new(initial));
         let cancel_flag = Arc::new(AtomicBool::new(false));
         let (commands, receiver) = mpsc::channel();
-        if managed || cfg!(feature = "store") {
+        if enabled && (managed || cfg!(feature = "store")) {
             let worker_snapshot = Arc::clone(&snapshot);
             let worker_cancel = Arc::clone(&cancel_flag);
             if let Err(error) = thread::Builder::new()
@@ -838,6 +839,16 @@ mod tests {
     };
     use super::storage::should_check_for_interval;
     use super::*;
+
+    #[test]
+    fn disabled_updater_has_no_cached_release_or_worker() {
+        let service = UpdateService::new(false, 0);
+        let state = service.snapshot();
+        assert!(!state.managed && !state.ready);
+        assert_eq!(state.last_checked, 0);
+        assert!(state.release_tag.is_empty());
+        assert!(service.commands.send(WorkerCommand::CheckSilent).is_err());
+    }
 
     fn should_check(last_checked: u64, now: u64) -> bool {
         should_check_for_interval(last_checked, now, 24)

@@ -111,6 +111,48 @@ pub(crate) struct TextLayoutCache {
 }
 
 impl TextLayoutCache {
+    pub(crate) fn measure(
+        &mut self,
+        backend: &dyn TextBackend,
+        text: &str,
+        size: f32,
+        weight: Weight,
+    ) -> f32 {
+        let size_bits = size.to_bits();
+        let inf_bits = f32::INFINITY.to_bits();
+        if let Some(bucket) = self.entries.get_mut(text)
+            && let Some(entry) = bucket.iter_mut().find(|entry| {
+                entry.size_bits == size_bits
+                    && entry.weight == weight
+                    && (entry.max_width_bits == inf_bits || entry.label.as_ref() == text)
+            })
+        {
+            self.tick = self.tick.wrapping_add(1);
+            entry.last_used = self.tick;
+            return entry.width;
+        }
+        let width = backend.measure(text, size, weight);
+        if self.count >= 64 {
+            self.evict_lru();
+        }
+        self.tick = self.tick.wrapping_add(1);
+        let entry = TextLayoutEntry {
+            max_width_bits: inf_bits,
+            size_bits,
+            weight,
+            label: Arc::from(text),
+            width,
+            last_used: self.tick,
+        };
+        if let Some(bucket) = self.entries.get_mut(text) {
+            bucket.push(entry);
+        } else {
+            self.entries.insert(Box::from(text), vec![entry]);
+        }
+        self.count += 1;
+        width
+    }
+
     pub(crate) fn get_or_measure(
         &mut self,
         backend: &dyn TextBackend,
@@ -121,11 +163,13 @@ impl TextLayoutCache {
     ) -> (Arc<str>, f32) {
         let max_width_bits = max_width.to_bits();
         let size_bits = size.to_bits();
+        let inf_bits = f32::INFINITY.to_bits();
         if let Some(bucket) = self.entries.get_mut(text)
             && let Some(entry) = bucket.iter_mut().find(|entry| {
-                entry.max_width_bits == max_width_bits
-                    && entry.size_bits == size_bits
+                entry.size_bits == size_bits
                     && entry.weight == weight
+                    && (entry.max_width_bits == max_width_bits
+                        || (entry.max_width_bits == inf_bits && entry.width <= max_width))
             })
         {
             self.tick = self.tick.wrapping_add(1);

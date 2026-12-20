@@ -1,18 +1,17 @@
 //! Icon extraction on a dedicated STA thread.
 //!
 //! Shell calls can block for hundreds of milliseconds (network paths, damaged
-//! shortcuts). The UI thread only submits requests and receives results through
-//! an `mpsc` channel plus a posted `WM_ICON_READY` message.
+//! shortcuts). Requests and decoded results share a bounded queue. Only the
+//! worker waits for space, and one posted `WM_ICON_READY` wakes the UI.
 
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use dock_core::LockRecover;
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS,
@@ -97,11 +96,16 @@ pub struct IconResult {
 
 /// Maximum number of pending icon requests kept in the worker queue.
 const MAX_ICON_QUEUE: usize = 256;
+// At most 4 MiB of queued 256x256 RGBA icons at the Dock's largest bucket.
+const MAX_READY_ICONS: usize = 16;
 /// Hard upper bound for any extracted icon edge after downscaling.
 const MAX_EXTRACTED_ICON_EDGE: u32 = 512;
 
 struct IconQueueState {
     pending: VecDeque<IconRequest>,
+    in_flight: Option<u32>,
+    ready: Vec<IconResult>,
+    notified: bool,
     current_generation: u64,
     closed: bool,
 }
@@ -110,23 +114,70 @@ impl IconQueueState {
     fn new() -> Self {
         Self {
             pending: VecDeque::new(),
+            in_flight: None,
+            ready: Vec::new(),
+            notified: false,
             current_generation: 0,
             closed: false,
         }
     }
 
     fn set_generation(&mut self, generation: u64) {
+        if generation != self.current_generation {
+            self.in_flight = None;
+            self.pending.retain(|req| req.generation == generation);
+            self.ready.clear();
+            self.notified = false;
+        }
         self.current_generation = generation;
-        self.pending.retain(|req| req.generation >= generation);
     }
 
     fn cancel(&mut self, item_id: u32) {
         self.pending.retain(|req| req.item_id != item_id);
+        self.ready.retain(|result| result.item_id != item_id);
+        if self.ready.is_empty() {
+            self.notified = false;
+        }
+        if self.in_flight == Some(item_id) {
+            self.in_flight = None;
+        }
+    }
+
+    fn begin_next(&mut self) -> Option<IconRequest> {
+        if self.ready.len() >= MAX_READY_ICONS {
+            return None;
+        }
+        let request = self.pending.pop_front()?;
+        self.in_flight = Some(request.item_id);
+        Some(request)
+    }
+
+    fn complete(&mut self, result: IconResult) {
+        // A generation change, removal or forced refresh may race extraction.
+        if self.in_flight.take() == Some(result.item_id) && !self.closed {
+            self.ready.push(result);
+        }
+    }
+
+    fn notify_if_needed(&mut self, post: impl FnOnce() -> bool) -> bool {
+        if !self.ready.is_empty() && !self.notified {
+            self.notified = post();
+            return self.notified;
+        }
+        true
+    }
+
+    fn drain(&mut self) -> Vec<IconResult> {
+        self.notified = false;
+        std::mem::take(&mut self.ready)
     }
 
     fn push(&mut self, request: IconRequest) {
         if self.closed || request.generation < self.current_generation {
             return;
+        }
+        if request.force {
+            self.cancel(request.item_id);
         }
         if let Some(existing) = self
             .pending
@@ -154,24 +205,61 @@ impl IconQueueState {
         }
         self.pending.push_back(request);
     }
+
+    fn fill_viewport(
+        &mut self,
+        requests: &mut impl Iterator<Item = (u32, Vec<String>)>,
+        size: u32,
+        replace: bool,
+    ) {
+        if replace {
+            // A forced Shell refresh must survive a scroll or relayout.
+            self.pending.retain(|job| job.force);
+        }
+        // The caller visits each viewport ID exactly once, including across
+        // batches. Only outstanding forced jobs can overlap this traversal.
+        let forced: Vec<_> = self
+            .pending
+            .iter()
+            .filter(|job| job.force)
+            .map(|job| job.item_id)
+            .collect();
+        // Keep one slot for the Dock's stateful Recycle Bin refresh so it
+        // cannot evict the first visible request on very wide displays.
+        let limit = MAX_ICON_QUEUE - usize::from(forced.is_empty());
+        while self.pending.len() < limit {
+            let Some((item_id, paths)) = requests.next() else {
+                break;
+            };
+            if self.in_flight == Some(item_id)
+                || self.ready.iter().any(|result| result.item_id == item_id)
+                || forced.contains(&item_id)
+            {
+                continue;
+            }
+            self.pending.push_back(IconRequest {
+                item_id,
+                paths,
+                size,
+                generation: self.current_generation,
+                force: false,
+            });
+        }
+    }
 }
 
 /// Handle to the icon worker thread.
 pub struct IconService {
     queue: Arc<(Mutex<IconQueueState>, Condvar)>,
-    receiver: Receiver<IconResult>,
-    notify_pending: Arc<AtomicBool>,
 }
 
 impl Drop for IconService {
     fn drop(&mut self) {
         let (lock, cvar) = &*self.queue;
-        let mut state = match lock.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
+        let mut state = lock.lock_recover();
         state.closed = true;
         state.pending.clear();
+        state.ready.clear();
         cvar.notify_all();
     }
 }
@@ -181,144 +269,82 @@ impl IconService {
     #[must_use]
     pub fn with_cache_dir(hwnd: HWND, cache_dir: Option<PathBuf>) -> Self {
         let queue = Arc::new((Mutex::new(IconQueueState::new()), Condvar::new()));
-        let (result_sender, result_receiver) = mpsc::channel::<IconResult>();
-        let notify_pending = Arc::new(AtomicBool::new(false));
         let worker_queue = Arc::clone(&queue);
-        let worker_notify = Arc::clone(&notify_pending);
         let hwnd_value = hwnd.0 as isize;
         let spawn_result = thread::Builder::new()
             .name("glide-dock-icons".to_string())
             .spawn(move || {
                 let cache = cache_dir.map(IconCache::new);
                 let mut com: Option<ComGuard> = None;
-                let mut loaded_from_com = false;
                 let mut com_idle_since: Option<Instant> = None;
+                let (lock, cvar) = &*worker_queue;
                 loop {
-                    // An STA must pump messages or Shell callbacks dispatched to
-                    // this apartment can deadlock while we block on the queue.
                     if com.is_some() {
                         pump_sta_messages();
                     }
-                    let (request, current_gen) = {
-                        let (lock, cvar) = &*worker_queue;
-                        let mut state = match lock.lock() {
-                            Ok(guard) => guard,
-                            Err(poisoned) => poisoned.into_inner(),
-                        };
-                        loop {
-                            if let Some(req) = state.pending.pop_front() {
-                                if req.generation < state.current_generation {
-                                    continue;
-                                }
-                                com_idle_since = None;
-                                break (req, state.current_generation);
-                            }
-                            if state.closed {
-                                return;
-                            }
-                            if loaded_from_com {
-                                let (next_state, wait) =
-                                    match cvar.wait_timeout(state, Duration::from_millis(50)) {
-                                        Ok(pair) => pair,
-                                        Err(poisoned) => poisoned.into_inner(),
-                                    };
-                                state = next_state;
-                                if wait.timed_out() && state.pending.is_empty() {
-                                    let idle_start =
-                                        *com_idle_since.get_or_insert_with(Instant::now);
-                                    if idle_start.elapsed() >= Duration::from_secs(2) {
-                                        drop(state);
-                                        unsafe {
-                                            CoFreeUnusedLibrariesEx(0, Some(0));
-                                        }
-                                        loaded_from_com = false;
-                                        com_idle_since = None;
-                                        break (
-                                            IconRequest {
-                                                item_id: 0,
-                                                paths: Vec::new(),
-                                                size: 0,
-                                                generation: 0,
-                                                force: false,
-                                            },
-                                            u64::MAX,
-                                        );
-                                    }
-                                    drop(state);
-                                    pump_sta_messages();
-                                    state = match lock.lock() {
-                                        Ok(guard) => guard,
-                                        Err(poisoned) => poisoned.into_inner(),
-                                    };
-                                }
-                            } else {
-                                state = match cvar.wait(state) {
-                                    Ok(guard) => guard,
-                                    Err(poisoned) => poisoned.into_inner(),
-                                };
-                            }
-                        }
-                    };
-                    if request.size == 0 && current_gen == u64::MAX {
+                    let mut state = lock.lock_recover();
+                    if state.closed {
+                        return;
+                    }
+                    // Only latch a successful post. Even if this is the last
+                    // result, retry a full Win32 message queue after a delay.
+                    if !state.notify_if_needed(|| unsafe {
+                        PostMessageW(
+                            Some(HWND(hwnd_value as *mut c_void)),
+                            WM_ICON_READY,
+                            WPARAM(0),
+                            LPARAM(0),
+                        )
+                        .is_ok()
+                    }) {
+                        drop(state);
+                        thread::sleep(Duration::from_millis(50));
                         continue;
                     }
-                    let (result, used_com) = process_request(&request, cache.as_ref(), &mut com);
-                    if used_com {
-                        loaded_from_com = true;
-                        com_idle_since = Some(Instant::now());
-                    }
-                    let latest_gen = {
-                        let (lock, _) = &*worker_queue;
-                        match lock.lock() {
-                            Ok(guard) => guard.current_generation,
-                            Err(poisoned) => poisoned.into_inner().current_generation,
+                    if let Some(request) = state.begin_next() {
+                        drop(state);
+                        let (result, used_com) =
+                            process_request(&request, cache.as_ref(), &mut com);
+                        if used_com || com_idle_since.is_some() {
+                            com_idle_since = Some(Instant::now());
                         }
-                    };
-                    if result.generation < latest_gen {
+                        lock.lock_recover().complete(result);
                         continue;
                     }
-                    let _ = result_sender.send(result);
-                    if !worker_notify.swap(true, Ordering::AcqRel) {
-                        unsafe {
-                            let _ = PostMessageW(
-                                Some(HWND(hwnd_value as *mut c_void)),
-                                WM_ICON_READY,
-                                WPARAM(0),
-                                LPARAM(0),
-                            );
+
+                    // Pump Shell callbacks while waiting for new work or
+                    // result space. Go back to an indefinite wait after trim.
+                    if let Some(since) = com_idle_since {
+                        if since.elapsed() >= Duration::from_secs(2) {
+                            drop(state);
+                            unsafe { CoFreeUnusedLibrariesEx(0, Some(0)) };
+                            com_idle_since = None;
+                        } else {
+                            drop(cvar.wait_timeout(state, Duration::from_millis(50)));
                         }
+                    } else {
+                        drop(cvar.wait(state));
                     }
                 }
             });
         if let Err(error) = spawn_result {
             tracing::error!(%error, "failed to spawn icon worker");
         }
-        Self {
-            queue,
-            receiver: result_receiver,
-            notify_pending,
-        }
+        Self { queue }
     }
 
-    /// Updates the active configuration generation and immediately drops stale
-    /// queued requests before invoking Shell icon extraction.
+    /// Invalidates pending, in-flight and undelivered icons in one operation.
     pub fn set_generation(&self, generation: u64) {
-        let (lock, _) = &*self.queue;
-        let mut state = match lock.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        state.set_generation(generation);
+        let (lock, cvar) = &*self.queue;
+        lock.lock_recover().set_generation(generation);
+        cvar.notify_one();
     }
 
-    /// Drops any queued extraction for `item_id`.
+    /// Cancels pending, in-flight and undelivered icons for an item.
     pub fn cancel(&self, item_id: u32) {
-        let (lock, _) = &*self.queue;
-        let mut state = match lock.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        state.cancel(item_id);
+        let (lock, cvar) = &*self.queue;
+        lock.lock_recover().cancel(item_id);
+        cvar.notify_one();
     }
 
     /// Queues an icon extraction, coalescing duplicate pending requests for the same item.
@@ -345,19 +371,31 @@ impl IconService {
 
     fn enqueue(&self, request: IconRequest) {
         let (lock, cvar) = &*self.queue;
-        let mut state = match lock.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        state.push(request);
+        lock.lock_recover().push(request);
         cvar.notify_one();
     }
 
-    /// Drains all completed results and re-arms `WM_ICON_READY` coalescing.
+    /// Submits unique missing icons, visible first, up to the available space.
+    /// Replace old prefetch jobs when the viewport changes. Resume the iterator
+    /// after a drain for viewports that exceed the request limit.
+    pub fn fill_viewport(
+        &self,
+        requests: &mut impl Iterator<Item = (u32, Vec<String>)>,
+        size: u32,
+        replace: bool,
+    ) {
+        let (lock, cvar) = &*self.queue;
+        lock.lock_recover().fill_viewport(requests, size, replace);
+        cvar.notify_one();
+    }
+
+    /// Drains the current batch and wakes a worker waiting for result space.
     #[must_use]
     pub fn drain(&self) -> Vec<IconResult> {
-        self.notify_pending.store(false, Ordering::Release);
-        self.receiver.try_iter().collect()
+        let (lock, cvar) = &*self.queue;
+        let results = lock.lock_recover().drain();
+        cvar.notify_one();
+        results
     }
 }
 
@@ -1212,6 +1250,70 @@ mod tests {
         );
         assert_ne!(forced_result.image, Some(stale));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn viewport_resumes_after_backpressure_and_retries_a_failed_wake() {
+        let mut queue = IconQueueState::new();
+        let count = MAX_ICON_QUEUE as u32 + 50;
+        let mut requests = (0..count).map(|id| (id, vec![id.to_string()]));
+        queue.fill_viewport(&mut requests, 64, true);
+        let mut received = Vec::new();
+        while !queue.pending.is_empty() {
+            while let Some(request) = queue.begin_next() {
+                queue.complete(empty_result(request));
+            }
+            assert!(queue.ready.len() <= MAX_READY_ICONS);
+            if !queue.pending.is_empty() {
+                assert_eq!(queue.ready.len(), MAX_READY_ICONS);
+            }
+            assert!(!queue.notify_if_needed(|| false));
+            assert!(queue.notify_if_needed(|| true));
+            assert!(queue.notify_if_needed(|| panic!("duplicate wake")));
+            received.extend(queue.drain().into_iter().map(|result| result.item_id));
+            queue.fill_viewport(&mut requests, 64, false);
+            assert!(queue.pending.len() <= MAX_ICON_QUEUE);
+        }
+        assert_eq!(received, (0..count).collect::<Vec<_>>());
+    }
+
+    fn empty_result(request: IconRequest) -> IconResult {
+        IconResult {
+            item_id: request.item_id,
+            generation: request.generation,
+            image: None,
+            error: None,
+        }
+    }
+
+    #[test]
+    fn scrolling_preserves_forced_jobs_and_skips_ready_or_busy_icons() {
+        let mut queue = IconQueueState::new();
+        let jobs = |id| (id, vec![format!("p{id}")]);
+        queue.fill_viewport(&mut (1..=4).map(jobs), 96, true);
+        let first = queue.begin_next().unwrap();
+        queue.complete(empty_result(first));
+        let busy = queue.begin_next().unwrap();
+        queue.push(IconRequest {
+            item_id: 3,
+            paths: vec!["bin".into()],
+            size: 96,
+            generation: 0,
+            force: true,
+        });
+        queue.fill_viewport(&mut [1, 2, 3, 5].into_iter().map(jobs), 96, true);
+        assert_eq!(queue.pending.len(), 2);
+        assert!(queue.pending[0].force);
+        assert_eq!(queue.pending[0].item_id, 3);
+        assert_eq!(queue.pending[1].item_id, 5);
+        queue.cancel(2);
+        queue.complete(empty_result(busy));
+        assert_eq!(queue.ready.len(), 1);
+        let late = queue.begin_next().unwrap();
+        queue.set_generation(1);
+        queue.complete(empty_result(late));
+        assert!(queue.drain().is_empty());
+        assert!(queue.pending.is_empty());
     }
 
     #[test]

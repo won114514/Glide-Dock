@@ -21,8 +21,8 @@ use dock_core::settings_ipc::{
 };
 use dock_platform_windows::{
     find_catalog_entry, fonts_dir_writable, fonts_root, is_builtin_admin_without_approval,
-    is_elevated, is_window, load_font_catalog, open_path, prefers_light_theme, release_mouse,
-    secure_random_hex, send_copydata_from,
+    is_elevated, is_window, open_path, prefers_light_theme, release_mouse, secure_random_hex,
+    send_copydata_from,
     startup::{self, StartupMode, StartupState},
     window_process_id,
 };
@@ -45,6 +45,8 @@ pub(super) struct SettingsHost {
     session_token: String,
     /// Last time an intermediate update-progress view was pushed (throttle anchor).
     last_update_view_push: Option<Instant>,
+    /// Font catalog version last delivered to the live settings process.
+    sent_font_catalog_version: Option<u64>,
 }
 
 struct SettingsSendTarget {
@@ -294,8 +296,11 @@ pub(super) struct SettingsUiContext<'a> {
     pub(super) config_path: &'a Path,
     pub(super) update_snapshot: &'a UpdateSnapshot,
     pub(super) font_catalog: &'a [FontCatalogEntry],
+    pub(super) font_catalog_loaded: bool,
+    pub(super) font_catalog_version: u64,
     pub(super) font_manage: &'a SettingsFontManageView,
     pub(super) diagnostics_view: &'a SettingsDiagnosticsView,
+    pub(super) startup: Option<(bool, StartupChoice)>,
     pub(super) toggle_hotkey_status: &'a HotkeyStatusView,
 }
 
@@ -520,6 +525,18 @@ fn apply_settings_command(
     }
 }
 
+fn bootstrap_fonts(
+    mode: UiLaunchMode,
+    loaded: bool,
+    catalog: &[FontCatalogEntry],
+) -> Vec<FontCatalogEntry> {
+    if matches!(mode, UiLaunchMode::Settings) && loaded {
+        catalog.to_vec()
+    } else {
+        Vec::new()
+    }
+}
+
 /// User-facing name of an export scope.
 fn scope_label(scope: ConfigExportKind) -> &'static str {
     match scope {
@@ -609,7 +626,22 @@ impl SettingsHost {
         }
         self.child = None;
         self.ui_hwnd = None;
-        self.pending_events.clear();
+        self.pending_events = Vec::new();
+        self.session_token = String::new();
+        self.sent_font_catalog_version = None;
+    }
+
+    fn needs_font_catalog(&self, version: u64) -> bool {
+        self.sent_font_catalog_version != Some(version)
+    }
+
+    fn mark_font_catalog_sent(&mut self, version: u64) {
+        self.sent_font_catalog_version = Some(version);
+    }
+
+    fn prepare_open_fonts(&self, ctx: &SettingsUiContext<'_>) -> Option<Vec<FontCatalogEntry>> {
+        (ctx.font_catalog_loaded && self.needs_font_catalog(ctx.font_catalog_version))
+            .then(|| ctx.font_catalog.to_vec())
     }
 
     fn send_event(&mut self, event: DockToUiEvent) -> bool {
@@ -668,24 +700,18 @@ impl SettingsHost {
             return Err(SettingsLaunchError::MissingHelper(helper));
         }
         let config_directory = ctx.config_path.parent().unwrap_or_else(|| Path::new("."));
-        let startup_state = startup::query(config_directory).unwrap_or_else(|error| {
-            tracing::warn!(%error, "could not read startup registrations");
-            StartupState {
-                enabled: false,
-                preferred: StartupMode::Task,
-                executable: None,
-            }
-        });
+        let (startup_enabled, startup_mode) = ctx.startup.unwrap_or((false, StartupChoice::Task));
         let session_token = secure_random_hex(16)
             .ok_or_else(|| std::io::Error::other("无法生成设置进程会话语令"))?;
+        let include_fonts = matches!(mode, UiLaunchMode::Settings) && ctx.font_catalog_loaded;
         let boot = UiBootstrap {
             mode,
             dock_hwnd: ctx.owner.0 as isize,
             app_version: env!("CARGO_PKG_VERSION").to_string(),
-            available_fonts: ctx.font_catalog.to_vec(),
+            available_fonts: bootstrap_fonts(mode, ctx.font_catalog_loaded, ctx.font_catalog),
             values: ctx.values.clone(),
-            startup_enabled: startup_state.enabled,
-            startup_mode: startup_choice(startup_state.preferred),
+            startup_enabled,
+            startup_mode,
             store: cfg!(feature = "store"),
             system_dark: !prefers_light_theme(),
             update_view: update_view_from_snapshot(ctx.update_snapshot),
@@ -709,7 +735,8 @@ impl SettingsHost {
         self.owner = ctx.owner;
         self.ui_hwnd = None;
         self.session_token = session_token;
-        self.pending_events.clear();
+        self.pending_events = Vec::new();
+        self.sent_font_catalog_version = include_fonts.then_some(ctx.font_catalog_version);
         if let Some(mut stdin) = stdin {
             // Write the bootstrap off the UI thread: a slow child start (e.g. AV
             // scanning glide-settings.exe) must not freeze the dock message loop.
@@ -745,9 +772,12 @@ impl SettingsHost {
     }
 
     pub(super) fn open(&mut self, ctx: &SettingsUiContext<'_>) -> Result<(), SettingsLaunchError> {
+        let available_fonts = self.prepare_open_fonts(ctx);
+        let sent_fonts = available_fonts.is_some();
         let update = SettingsUpdate {
             values: Some(ctx.values.clone()),
-            available_fonts: Some(ctx.font_catalog.to_vec()),
+            startup: ctx.startup,
+            available_fonts,
             font_manage: Some(ctx.font_manage.clone()),
             update_view: Some(update_view_from_snapshot(ctx.update_snapshot)),
             diagnostics_view: Some(ctx.diagnostics_view.clone()),
@@ -756,6 +786,9 @@ impl SettingsHost {
             ..Default::default()
         };
         if self.send_event(DockToUiEvent::UpdateSettings(Box::new(update))) {
+            if sent_fonts {
+                self.mark_font_catalog_sent(ctx.font_catalog_version);
+            }
             return Ok(());
         }
         self.spawn_helper(UiLaunchMode::Settings, ctx)
@@ -852,9 +885,15 @@ impl SettingsHost {
     }
 
     pub(super) fn update(&mut self, update: SettingsUpdate) {
+        let _ = self.update_sent(update);
+    }
+
+    fn update_sent(&mut self, update: SettingsUpdate) -> bool {
         self.poll_child();
         if self.child.is_some() {
-            let _ = self.send_event(DockToUiEvent::UpdateSettings(Box::new(update)));
+            self.send_event(DockToUiEvent::UpdateSettings(Box::new(update)))
+        } else {
+            false
         }
     }
 
@@ -898,7 +937,8 @@ impl DockApp {
         mode: UiLaunchMode,
         update_snapshot: &UpdateSnapshot,
     ) -> Result<(), SettingsLaunchError> {
-        if !self.settings.has_live_child() && self.hotkeys_suspended {
+        let has_child = self.settings.has_live_child();
+        if !has_child && self.hotkeys_suspended {
             self.hotkeys_suspended = false;
             self.sync_hotkeys(false);
         }
@@ -911,17 +951,35 @@ impl DockApp {
                     service.snapshot()
                 })
         };
-        let diagnostics_view = self.settings_diagnostics_view();
+        // A notice or update window never displays diagnostics. If the same
+        // child later opens Settings it receives both fields in the show event.
+        let (diagnostics_view, startup) = if matches!(mode, UiLaunchMode::Settings) {
+            let diagnostics = self.settings_diagnostics_view();
+            let startup = self
+                .static_diagnostics
+                .as_ref()
+                .and_then(|info| info.startup_state)
+                .map(|(enabled, mode)| (enabled, startup_choice(mode)));
+            (diagnostics, startup)
+        } else {
+            (SettingsDiagnosticsView::default(), None)
+        };
         let ctx = SettingsUiContext {
             owner: self.hwnd,
             values: SettingsValues::from_config(&self.config),
             config_path: self.store.path(),
             update_snapshot,
             font_catalog: &self.font_catalog,
+            font_catalog_loaded: self.font_catalog_loaded,
+            font_catalog_version: self.font_catalog_version,
             font_manage: &font_manage,
             diagnostics_view: &diagnostics_view,
+            startup,
             toggle_hotkey_status: &self.toggle_hotkey_status,
         };
+        if !has_child {
+            return self.settings.spawn_helper(mode, &ctx);
+        }
         match mode {
             UiLaunchMode::Settings => self.settings.open(&ctx),
             UiLaunchMode::Update => self.settings.open_update_window(&ctx),
@@ -954,7 +1012,9 @@ impl DockApp {
             // is the only place that explains why edits will not be saved.
             self.set_error("配置为只读：可导出备份，修改与导入将被拒绝".to_string());
         }
-        self.font_catalog = load_font_catalog();
+        if !self.font_catalog_loaded {
+            self.font_service().request_local_catalog();
+        }
         self.font_service().refresh_catalog(false);
         self.invalidate_static_diagnostics();
         self.updater.check_if_needed();
@@ -1001,15 +1061,23 @@ impl DockApp {
         let Some(service) = self.font_service.get() else {
             return;
         };
-        let (view, dirty, removed_ids) = service.take_updates();
-        if !dirty {
+        let (view, dirty, loaded_catalog, removed_ids) = service.take_updates();
+        if !dirty && loaded_catalog.is_none() {
             self.settings.update(SettingsUpdate {
                 font_manage: Some(view),
                 ..Default::default()
             });
             return;
         }
-        self.font_catalog = load_font_catalog();
+        let mut catalog_changed = false;
+        if let Some(catalog) = loaded_catalog {
+            catalog_changed = !self.font_catalog_loaded || self.font_catalog != catalog;
+            self.font_catalog = catalog;
+            self.font_catalog_loaded = true;
+            if catalog_changed {
+                self.font_catalog_version = self.font_catalog_version.wrapping_add(1);
+            }
+        }
         let mut config_changed = false;
         if !removed_ids.is_empty() {
             if removed_ids
@@ -1031,15 +1099,23 @@ impl DockApp {
             self.config.normalize();
             self.save_now();
         }
-        self.sync_dock_font_force(true);
+        if catalog_changed || !removed_ids.is_empty() {
+            self.sync_dock_font_force(true);
+        }
+        let send_fonts =
+            self.font_catalog_loaded && self.settings.needs_font_catalog(self.font_catalog_version);
         let diagnostics_view = self.settings_diagnostics_view();
-        self.settings.update(SettingsUpdate {
+        let update = SettingsUpdate {
             values: Some(SettingsValues::from_config(&self.config)),
-            available_fonts: Some(self.font_catalog.clone()),
+            available_fonts: send_fonts.then(|| self.font_catalog.clone()),
             font_manage: Some(view),
             diagnostics_view: Some(diagnostics_view),
             ..Default::default()
-        });
+        };
+        if self.settings.update_sent(update) && send_fonts {
+            self.settings
+                .mark_font_catalog_sent(self.font_catalog_version);
+        }
     }
 
     pub(super) fn on_settings_copydata(&mut self, bytes: &[u8]) {
@@ -1166,6 +1242,7 @@ impl DockApp {
                 self.set_startup_mode(startup_mode_from(mode));
             }
             SettingsCommand::RefreshFontCatalog => {
+                self.font_catalog_loaded = false;
                 self.font_service().refresh_catalog(true);
             }
             SettingsCommand::DownloadFont(id) => {
@@ -1236,12 +1313,14 @@ impl DockApp {
                         error: Some(format!("无法打开字体目录：{error}")),
                         ..Default::default()
                     });
+                } else {
+                    self.font_catalog_loaded = false;
                 }
             }
             SettingsCommand::RefreshDiagnostics => {
                 // Keep cached static diagnostics intact for the 2s live poll
                 // and skip formatting the clipboard report string until copied.
-                let diagnostics_view = self.settings_diagnostics_view_with_report(false);
+                let diagnostics_view = self.settings_diagnostics_view();
                 self.settings.update(SettingsUpdate {
                     diagnostics_view: Some(diagnostics_view),
                     ..Default::default()
@@ -1249,7 +1328,7 @@ impl DockApp {
             }
             SettingsCommand::CopyDiagnostics => {
                 self.invalidate_static_diagnostics();
-                let diagnostics_view = self.settings_diagnostics_view();
+                let diagnostics_view = self.settings_diagnostics_view_with_report(true);
                 match copy_diagnostics(self.hwnd, &diagnostics_view.report) {
                     Ok(()) => self.settings.update(SettingsUpdate {
                         diagnostics_view: Some(diagnostics_view),
@@ -1360,12 +1439,11 @@ impl DockApp {
             }
             SettingsCommand::UiClosed => {
                 self.settings.clear_session();
+                self.static_diagnostics = None;
+                self.working_set_buf = Vec::new();
                 if self.hotkeys_suspended {
                     self.hotkeys_suspended = false;
                     self.sync_hotkeys(false);
-                }
-                if !self.uses_custom_dock_fonts() {
-                    self.font_catalog = Vec::new();
                 }
                 if !self.frames.active() {
                     self.arm_idle_trim_timers();
@@ -1986,6 +2064,74 @@ mod tests {
         assert_eq!(error.as_deref(), Some("已回退到 Run 注册"));
         assert!(enabled);
         assert_eq!(mode, StartupMode::Run);
+    }
+
+    #[test]
+    fn settings_host_omits_and_dedups_font_catalog_and_clears_session() {
+        let entry = FontCatalogEntry {
+            id: "test-font".into(),
+            name: "Test Font".into(),
+            family: "Test Font".into(),
+            language: dock_core::FontLanguage::Both,
+            dir: "test-font".into(),
+            files: Vec::new(),
+            license: String::new(),
+            bundled: false,
+            archive: String::new(),
+            archive_bytes: 0,
+            sha256: String::new(),
+            total_bytes: 0,
+            installed: true,
+            local: false,
+        };
+        let catalog = vec![entry];
+        assert!(bootstrap_fonts(UiLaunchMode::Update, true, &catalog).is_empty());
+        assert!(
+            bootstrap_fonts(
+                UiLaunchMode::Notice(NoticeKind::ElevatedWarning),
+                true,
+                &catalog
+            )
+            .is_empty()
+        );
+        assert!(bootstrap_fonts(UiLaunchMode::Settings, false, &catalog).is_empty());
+        assert_eq!(
+            bootstrap_fonts(UiLaunchMode::Settings, true, &catalog).len(),
+            1
+        );
+
+        let update_snapshot = UpdateSnapshot::default();
+        let font_manage = SettingsFontManageView::default();
+        let diagnostics_view = SettingsDiagnosticsView::default();
+        let hotkey_status = HotkeyStatusView::default();
+        let ctx = SettingsUiContext {
+            owner: HWND::default(),
+            values: SettingsValues::default(),
+            config_path: Path::new("config.json"),
+            update_snapshot: &update_snapshot,
+            font_catalog: &catalog,
+            font_catalog_loaded: true,
+            font_catalog_version: 2,
+            font_manage: &font_manage,
+            diagnostics_view: &diagnostics_view,
+            startup: None,
+            toggle_hotkey_status: &hotkey_status,
+        };
+        let mut host = SettingsHost {
+            session_token: "secret-token".into(),
+            ..Default::default()
+        };
+        host.pending_events.push(DockToUiEvent::CloseUi);
+        assert!(host.prepare_open_fonts(&ctx).is_some());
+        host.mark_font_catalog_sent(2);
+        assert!(!host.needs_font_catalog(2));
+        assert!(host.prepare_open_fonts(&ctx).is_none());
+        assert!(host.needs_font_catalog(3));
+
+        host.clear_session();
+        assert_eq!(host.pending_events.capacity(), 0);
+        assert!(host.session_token.is_empty());
+        assert!(host.needs_font_catalog(2));
     }
 
     #[test]

@@ -62,7 +62,7 @@ fn main() -> std::process::ExitCode {
         }
     };
 
-    logging::init_session_logging(!options.guard);
+    logging::init_session_logging(!options.guard && !options.is_selftest());
     let result = run(options);
     match result {
         Ok(()) => std::process::ExitCode::SUCCESS,
@@ -92,6 +92,17 @@ struct Options {
 }
 
 impl Options {
+    fn is_selftest(&self) -> bool {
+        #[cfg(any(debug_assertions, feature = "preview"))]
+        {
+            self.selftest
+        }
+        #[cfg(not(any(debug_assertions, feature = "preview")))]
+        {
+            false
+        }
+    }
+
     fn parse(args: Vec<String>) -> Result<Option<Self>, String> {
         let mut options = Self::default();
         let mut index = 0;
@@ -227,10 +238,7 @@ fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
     let store = open_config_store(&options);
     let guard_config = store.path().to_path_buf();
 
-    #[cfg(any(debug_assertions, feature = "preview"))]
-    let selftest = options.selftest;
-    #[cfg(not(any(debug_assertions, feature = "preview")))]
-    let selftest = false;
+    let selftest = options.is_selftest();
 
     if options.autostart && !selftest {
         repair_autostart_task();

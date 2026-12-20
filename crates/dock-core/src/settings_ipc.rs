@@ -347,33 +347,38 @@ pub struct HotkeyStatusView {
 
 /// Incremental update pushed from `glide-dock.exe` to the open settings window.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct SettingsUpdate {
     /// Optional error/warning message surfaced as a transient toast in the settings UI.
-    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     /// Toast tone for `error`: `"success"` for positive confirmations, anything
     /// else (or absent) renders as an error.
-    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub tone: Option<String>,
     /// Optional structured diagnostics view.
-    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub diagnostics_view: Option<SettingsDiagnosticsView>,
     /// Updated configuration values.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub values: Option<SettingsValues>,
     /// Startup toggle + mode.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub startup: Option<(bool, StartupChoice)>,
     /// Refreshed catalog entries after installing or removing a font package.
-    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub available_fonts: Option<Vec<FontCatalogEntry>>,
     /// Updated font download/UAC progress snapshot.
-    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub font_manage: Option<SettingsFontManageView>,
     /// Whether Windows apps/system theme is dark.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub system_dark: Option<bool>,
     /// Latest updater snapshot.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub update_view: Option<SettingsUpdateView>,
     /// Updated global summon hotkey status.
-    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub toggle_hotkey_status: Option<HotkeyStatusView>,
     /// Whether the settings window should be shown/focused.
     pub show: bool,
@@ -706,6 +711,22 @@ mod tests {
             serde_json::from_slice(&serde_json::to_vec(&event).unwrap()).unwrap();
         assert_eq!(decoded.token, "abc123");
         assert!(matches!(decoded.event, DockToUiEvent::CloseUi));
+    }
+
+    #[test]
+    fn settings_update_omits_none_fields_and_roundtrips() {
+        let update = SettingsUpdate {
+            system_dark: Some(true),
+            show: false,
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&update).unwrap();
+        assert!(!json.contains("available_fonts"));
+        assert!(!json.contains("diagnostics_view"));
+        assert!(!json.contains("update_view"));
+        assert!(!json.contains("values"));
+        let decoded: SettingsUpdate = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, update);
     }
 
     #[test]

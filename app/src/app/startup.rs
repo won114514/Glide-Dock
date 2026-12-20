@@ -266,6 +266,12 @@ impl DockApp {
 
     /// The HWNDs remain hidden while we submit and install their input bounds.
     pub(super) fn reveal_window(&mut self) -> bool {
+        if std::mem::take(&mut self.icons_suspended) {
+            self.request_viewport_icons();
+            if let Some(id) = self.recycle_bin_item_id() {
+                self.refresh_icon(id);
+            }
+        }
         self.startup.waiting_smart_hide = false;
         self.startup.waiting_reveal_retry = false;
         self.dock_hidden = false;

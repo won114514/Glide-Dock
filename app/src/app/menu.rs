@@ -1,7 +1,5 @@
 //! Dock context menu lifecycle, animation, hit-testing, and HWND pooling.
 
-use std::sync::Arc;
-
 use dock_core::events::DockCommand;
 use dock_core::geometry::Point;
 use dock_core::layout::insertion_index;
@@ -12,8 +10,7 @@ use dock_platform_windows::{
     LayeredSurface, MENU_WINDOW_CLASS, create_layered_popup, cursor_position, is_window,
     metrics_for_point, place_menu_bubble, raise_topmost, register_class, screen_to_client,
 };
-use dock_render::{HitShape, MenuLayout, MenuScene};
-use tiny_skia::Pixmap;
+use dock_render::{HitShape, MenuCanvas, MenuLayout, MenuScene};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_ESCAPE, VK_LBUTTON, VK_RBUTTON,
@@ -35,6 +32,7 @@ use crate::wndproc::dock_wndproc;
 pub(super) struct MenuWindowPool {
     hwnd: HWND,
     surface: LayeredSurface,
+    canvas: Option<MenuCanvas>,
 }
 
 impl MenuWindowPool {
@@ -58,7 +56,11 @@ impl MenuWindowPool {
             }
             return None;
         };
-        Some(Self { hwnd, surface })
+        Some(Self {
+            hwnd,
+            surface,
+            canvas: None,
+        })
     }
 
     pub(super) fn hwnd(&self) -> HWND {
@@ -67,6 +69,7 @@ impl MenuWindowPool {
 
     pub(super) fn release_bitmap(&mut self) {
         self.surface.release_bitmap();
+        self.canvas = None;
     }
 
     fn hide(&self) {
@@ -99,7 +102,7 @@ pub(super) struct MenuView {
     pub(super) screen_origin: POINT,
     pub(super) flipped: bool,
     pub(super) insert_at: Option<usize>,
-    pub(super) pixmap: Arc<Pixmap>,
+    canvas: Option<MenuCanvas>,
     pub(super) hovered: Option<usize>,
     pub(super) mouse_tracked: bool,
     pub(super) dirty: bool,
@@ -140,7 +143,8 @@ impl DockApp {
 
     /// Hides the active menu popup and keeps its HWND/DIB surface pooled for reuse.
     pub(super) fn park_menu_window(&mut self) {
-        if let Some(menu) = self.menu.take() {
+        if let Some(mut menu) = self.menu.take() {
+            menu.pool.canvas = menu.canvas.take();
             menu.pool.hide();
             self.menu_pool = Some(menu.pool);
         }
@@ -253,14 +257,22 @@ impl DockApp {
             MenuTarget::Item(_) => None,
         };
         let entries = self.build_menu_entries(target);
-        let layout = self.renderer.menu_layout(&entries, scale);
-        let Some(frame) = self.renderer.render_menu(&MenuScene {
-            entries: &entries,
-            layout: &layout,
-            hovered: None,
-            pressed: None,
-            palette: self.palette,
-        }) else {
+        let layout = self.renderer.menu_layout_cached(&entries, scale);
+        let mut canvas = self.menu_pool.as_mut().and_then(|pool| {
+            let mut cached = pool.canvas.take()?;
+            cached.invalidate();
+            Some(cached)
+        });
+        let Some(pixels) = self.renderer.render_menu_reusing(
+            &MenuScene {
+                entries: &entries,
+                layout: &layout,
+                hovered: None,
+                pressed: None,
+                palette: self.palette,
+            },
+            &mut canvas,
+        ) else {
             return;
         };
 
@@ -288,8 +300,8 @@ impl DockApp {
             MenuTarget::Background => (point.y - 6.0 * scale, point.y + 6.0 * scale),
         };
 
-        let win_w = frame.pixmap.width();
-        let win_h = frame.pixmap.height();
+        let win_w = pixels.width();
+        let win_h = pixels.height();
         let screen_anchor_x = self.window_origin.0 + anchor_x.round() as i32;
         let screen_anchor_top = self.window_origin.1 + anchor_top.round() as i32;
         let screen_anchor_bottom = self.window_origin.1 + anchor_bottom.round() as i32;
@@ -312,9 +324,7 @@ impl DockApp {
         let Some(mut pool) = self.acquire_menu_pool(win_w, win_h) else {
             return;
         };
-        let _ = pool
-            .surface
-            .present_alpha(win_w, win_h, frame.pixmap.data(), 0);
+        let _ = pool.surface.present_alpha(win_w, win_h, pixels.data(), 0);
         let slide_dir = if placement.flipped { -1 } else { 1 };
         let initial_offset = (8.0 * scale).round() as i32 * slide_dir;
         unsafe {
@@ -333,11 +343,11 @@ impl DockApp {
         self.menu = Some(MenuView {
             pool,
             entries,
-            layout: frame.layout,
+            layout,
             screen_origin: POINT { x, y },
             flipped: placement.flipped,
             insert_at,
-            pixmap: Arc::new(frame.pixmap),
+            canvas,
             hovered: None,
             mouse_tracked: false,
             dirty: true,
@@ -391,16 +401,22 @@ impl DockApp {
         }
         let hovered = menu.hovered;
         let pressed = self.menu_pressed.filter(|entry| Some(*entry) == hovered);
-        let Some(frame) = self.renderer.render_menu(&MenuScene {
-            entries: &menu.entries,
-            layout: &menu.layout,
-            hovered,
-            pressed,
-            palette: self.palette,
-        }) else {
+        if self
+            .renderer
+            .render_menu_reusing(
+                &MenuScene {
+                    entries: &menu.entries,
+                    layout: &menu.layout,
+                    hovered,
+                    pressed,
+                    palette: self.palette,
+                },
+                &mut menu.canvas,
+            )
+            .is_none()
+        {
             return;
-        };
-        menu.pixmap = Arc::new(frame.pixmap);
+        }
         menu.dirty = true;
         self.animate_menu();
     }
@@ -673,10 +689,13 @@ impl DockApp {
             }
         }
         if menu.dirty || menu.last_alpha != alpha {
+            let Some(pixmap) = menu.canvas.as_ref().map(MenuCanvas::pixmap) else {
+                return;
+            };
             if let Err(error) = menu.pool.surface.present_alpha(
-                menu.pixmap.width(),
-                menu.pixmap.height(),
-                menu.pixmap.data(),
+                pixmap.width(),
+                pixmap.height(),
+                pixmap.data(),
                 alpha,
             ) {
                 tracing::warn!(%error, "could not present menu");

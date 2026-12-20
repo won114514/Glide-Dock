@@ -1,5 +1,7 @@
 //! Context menu measurement and software card rendering.
 
+use std::sync::Arc;
+
 use dock_core::state::{MenuEntry, MenuIcon};
 use dock_core::theme::Palette;
 use dock_core::{Point, Rect, Size};
@@ -80,6 +82,26 @@ pub struct MenuFrame {
 /// Measures a context menu.
 #[must_use]
 pub fn menu_layout(fonts: &dyn TextBackend, entries: &[MenuEntry], scale: f32) -> MenuLayout {
+    menu_layout_with_measure(entries, scale, |label, size, weight| {
+        fonts.measure(label, size, weight)
+    })
+}
+
+pub(crate) fn menu_layout_cached(
+    fonts: &dyn TextBackend,
+    caches: &mut RenderCaches,
+    entries: &[MenuEntry],
+    scale: f32,
+) -> MenuLayout {
+    menu_layout_with_measure(entries, scale, |label, size, weight| {
+        caches.layout.measure(fonts, label, size, weight)
+    })
+}
+
+fn menu_layout_with_measure<F>(entries: &[MenuEntry], scale: f32, mut measure: F) -> MenuLayout
+where
+    F: FnMut(&str, f32, Weight) -> f32,
+{
     let scale = scale.clamp(0.5, 4.0);
     let font_size = 13.0 * scale;
     let margin = 22.0 * scale;
@@ -98,8 +120,7 @@ pub fn menu_layout(fonts: &dyn TextBackend, entries: &[MenuEntry], scale: f32) -
         match entry {
             MenuEntry::Action { label, chevron, .. } => {
                 let reserve = if *chevron { 16.0 * scale } else { 0.0 };
-                text_width =
-                    text_width.max(fonts.measure(label, font_size, Weight::Regular) + reserve);
+                text_width = text_width.max(measure(label, font_size, Weight::Regular) + reserve);
                 content_height += row_height;
             }
             MenuEntry::Separator => content_height += separator_height,
@@ -150,6 +171,110 @@ pub(crate) fn render_menu_scene(
     caches: &mut RenderCaches,
     scene: &MenuScene<'_>,
 ) -> Option<MenuFrame> {
+    let mut canvas = None;
+    update_menu(text, caches, scene, &mut canvas)?;
+    Some(MenuFrame {
+        pixmap: canvas?.pixmap,
+        layout: scene.layout.clone(),
+    })
+}
+
+/// One open menu's mutable surface and immutable background.
+pub struct MenuCanvas {
+    pixmap: Pixmap,
+    backdrop: Arc<Pixmap>,
+    palette: Palette,
+    hovered: Option<usize>,
+    pressed: Option<usize>,
+    dirty_all: bool,
+    backdrop_ptr: usize,
+}
+
+impl MenuCanvas {
+    /// Current fully composed menu, including shadow.
+    pub fn pixmap(&self) -> &Pixmap {
+        &self.pixmap
+    }
+
+    /// Marks the canvas stale so the next render overwrites it in place from
+    /// the new backdrop when dimensions match, reusing the pixmap buffer.
+    pub fn invalidate(&mut self) {
+        self.dirty_all = true;
+        self.backdrop_ptr = 0;
+        self.hovered = None;
+        self.pressed = None;
+    }
+}
+
+pub(crate) fn update_menu<'a>(
+    text: &dyn TextBackend,
+    caches: &mut RenderCaches,
+    scene: &MenuScene<'_>,
+    slot: &'a mut Option<MenuCanvas>,
+) -> Option<&'a Pixmap> {
+    let layout = scene.layout;
+    let width = layout.window.width.ceil().max(1.0) as u32;
+    let height = layout.window.height.ceil().max(1.0) as u32;
+    let mut dirty = None;
+    let reuse_same_scene = slot.as_ref().is_some_and(|canvas| {
+        !canvas.dirty_all
+            && canvas.palette == scene.palette
+            && canvas.pixmap.width() == width
+            && canvas.pixmap.height() == height
+    });
+    if reuse_same_scene {
+        let canvas = slot.as_mut()?;
+        if (canvas.hovered, canvas.pressed) != (scene.hovered, scene.pressed) {
+            // At >= 1x, the half-DIP inset leaves disjoint rounded row bands.
+            // At smaller scales antialiasing can cross the band boundary.
+            if layout.scale >= 1.0 {
+                dirty = Some([canvas.hovered, canvas.pressed, scene.hovered, scene.pressed]);
+            } else {
+                canvas
+                    .pixmap
+                    .data_mut()
+                    .copy_from_slice(canvas.backdrop.data());
+            }
+            paint_rows(text, caches, scene, canvas, dirty);
+        }
+    } else {
+        let backdrop = menu_backdrop(caches, scene)?;
+        let backdrop_ptr = Arc::as_ptr(&backdrop) as usize;
+        if let Some(canvas) = slot.as_mut()
+            && canvas.pixmap.width() == backdrop.width()
+            && canvas.pixmap.height() == backdrop.height()
+        {
+            if canvas.dirty_all
+                || canvas.backdrop_ptr != backdrop_ptr
+                || canvas.palette != scene.palette
+            {
+                canvas.pixmap.data_mut().copy_from_slice(backdrop.data());
+                canvas.backdrop = backdrop;
+                canvas.backdrop_ptr = backdrop_ptr;
+                canvas.palette = scene.palette;
+                canvas.dirty_all = false;
+            }
+            canvas.hovered = None;
+            canvas.pressed = None;
+            paint_rows(text, caches, scene, canvas, None);
+        } else {
+            let mut canvas = MenuCanvas {
+                pixmap: backdrop.as_ref().clone(),
+                backdrop,
+                palette: scene.palette,
+                hovered: None,
+                pressed: None,
+                dirty_all: false,
+                backdrop_ptr,
+            };
+            paint_rows(text, caches, scene, &mut canvas, None);
+            *slot = Some(canvas);
+        }
+    }
+    Some(slot.as_ref()?.pixmap())
+}
+
+fn menu_backdrop(caches: &mut RenderCaches, scene: &MenuScene<'_>) -> Option<Arc<Pixmap>> {
     let layout = scene.layout;
     let width = layout.window.width.ceil().max(1.0) as u32;
     let height = layout.window.height.ceil().max(1.0) as u32;
@@ -174,12 +299,12 @@ pub(crate) fn render_menu_scene(
         palette,
         separators,
     };
-    let mut pixmap = if let Some(cached) = caches
+    if let Some(cached) = caches
         .menu_backdrops
         .iter()
         .find(|cached| cached.key == backdrop_key)
     {
-        cached.pixmap.as_ref().clone()
+        Some(Arc::clone(&cached.pixmap))
     } else {
         let mut base = Pixmap::new(width, height)?;
         // Dual-pass soft shadow: wide ambient lift + tight contact shadow.
@@ -246,16 +371,39 @@ pub(crate) fn render_menu_scene(
         if caches.menu_backdrops.len() >= 2 {
             caches.menu_backdrops.remove(0);
         }
+        let base = Arc::new(base);
         caches.menu_backdrops.push(MenuBackdropCache {
             key: backdrop_key,
-            pixmap: std::sync::Arc::new(base.clone()),
+            pixmap: Arc::clone(&base),
         });
-        base
-    };
+        Some(base)
+    }
+}
 
+fn paint_rows(
+    text: &dyn TextBackend,
+    caches: &mut RenderCaches,
+    scene: &MenuScene<'_>,
+    canvas: &mut MenuCanvas,
+    dirty: Option<[Option<usize>; 4]>,
+) {
+    let layout = scene.layout;
+    let palette = scene.palette;
+    let scale = layout.scale.clamp(0.5, 4.0);
+    let pixmap = &mut canvas.pixmap;
     let font_size = 13.0 * scale;
     let row_radius = 6.5 * scale;
     for row in &layout.rows {
+        if let Some(indices) = dirty {
+            if !indices.contains(&Some(row.entry)) {
+                continue;
+            }
+            let stride = pixmap.width() as usize * 4;
+            let offset =
+                |y: f32| (y.round() as usize).min(canvas.backdrop.height() as usize) * stride;
+            let band = offset(row.rect.top())..offset(row.rect.bottom());
+            pixmap.data_mut()[band.clone()].copy_from_slice(&canvas.backdrop.data()[band]);
+        }
         let Some(entry) = scene.entries.get(row.entry) else {
             continue;
         };
@@ -280,9 +428,9 @@ pub(crate) fn render_menu_scene(
             } else {
                 palette.menu_pressed
             };
-            painter::fill_rounded(&mut pixmap, pill_rect, row_radius, painter::color(fill));
+            painter::fill_rounded(pixmap, pill_rect, row_radius, painter::color(fill));
             painter::stroke_rounded(
-                &mut pixmap,
+                pixmap,
                 pill_rect.inset(0.5),
                 (row_radius - 0.5).max(0.0),
                 1.0,
@@ -299,9 +447,9 @@ pub(crate) fn render_menu_scene(
             } else {
                 palette.menu_hover_border
             };
-            painter::fill_rounded(&mut pixmap, pill_rect, row_radius, painter::color(fill));
+            painter::fill_rounded(pixmap, pill_rect, row_radius, painter::color(fill));
             painter::stroke_rounded(
-                &mut pixmap,
+                pixmap,
                 pill_rect.inset(0.5),
                 (row_radius - 0.5).max(0.0),
                 1.0,
@@ -322,7 +470,7 @@ pub(crate) fn render_menu_scene(
                 indicator_h,
             );
             painter::fill_rounded(
-                &mut pixmap,
+                pixmap,
                 indicator,
                 indicator_w / 2.0,
                 painter::color(indicator_color),
@@ -360,7 +508,7 @@ pub(crate) fn render_menu_scene(
             icon_size,
         );
         painter::menu_glyph(
-            &mut pixmap,
+            pixmap,
             if *checked {
                 MenuGlyph::Check
             } else {
@@ -377,7 +525,7 @@ pub(crate) fn render_menu_scene(
                 .layout
                 .get_or_measure(text, label, max_text, font_size, Weight::Regular);
         text.draw(
-            &mut pixmap,
+            pixmap,
             &label,
             text_x,
             text.centered_baseline(row.rect.center().y, font_size),
@@ -389,14 +537,14 @@ pub(crate) fn render_menu_scene(
             let x = row.rect.right() - 12.0 * scale;
             let y = row.rect.center().y;
             painter::line(
-                &mut pixmap,
+                pixmap,
                 (x - 2.6 * scale, y - 3.6 * scale),
                 (x + 1.0 * scale, y),
                 1.3 * scale,
                 painter::color(glyph_color),
             );
             painter::line(
-                &mut pixmap,
+                pixmap,
                 (x + 1.0 * scale, y),
                 (x - 2.6 * scale, y + 3.6 * scale),
                 1.3 * scale,
@@ -405,10 +553,8 @@ pub(crate) fn render_menu_scene(
         }
     }
 
-    Some(MenuFrame {
-        pixmap,
-        layout: layout.clone(),
-    })
+    canvas.hovered = scene.hovered;
+    canvas.pressed = scene.pressed;
 }
 
 fn glyph_for(icon: MenuIcon) -> MenuGlyph {
@@ -461,6 +607,93 @@ mod tests {
             data[offset + 2],
             data[offset + 3],
         ]
+    }
+
+    #[test]
+    fn hover_and_press_updates_match_full_frames_at_fractional_dpi() {
+        let entries = [
+            MenuEntry::action("Open", MenuAction::Noop, MenuIcon::Open),
+            MenuEntry::action("Lock", MenuAction::Noop, MenuIcon::Lock),
+            MenuEntry::Separator,
+            MenuEntry::disabled("Disabled", MenuIcon::Lock),
+            MenuEntry::action("Last", MenuAction::Noop, MenuIcon::Open),
+        ];
+        for scale in [0.75, 1.0, 1.25, 1.5, 1.75, 2.0] {
+            let layout = menu_layout(&NoText, &entries, scale);
+            let mut caches = RenderCaches::default();
+            let mut slot = None;
+            let mut previous = None;
+            for (hovered, pressed) in [
+                (None, None),
+                (Some(0), None),
+                (Some(1), None),
+                (Some(1), Some(1)),
+                (Some(4), None),
+                (Some(3), None),
+                (None, None),
+            ] {
+                let scene = MenuScene {
+                    entries: &entries,
+                    layout: &layout,
+                    hovered,
+                    pressed,
+                    palette: Palette::dark(),
+                };
+                let image = update_menu(&NoText, &mut caches, &scene, &mut slot).unwrap();
+                let reference = render_menu_scene(&NoText, &mut caches, &scene).unwrap();
+                assert!(
+                    image.data() == reference.pixmap.data(),
+                    "scale {scale}, hover {hovered:?}, press {pressed:?}"
+                );
+                let ptr = image.data().as_ptr();
+                assert_eq!(*previous.get_or_insert(ptr), ptr);
+            }
+        }
+    }
+
+    #[test]
+    fn invalidate_reuses_pixmap_buffer_and_matches_full_render() {
+        let entries_a = [
+            MenuEntry::action("Open", MenuAction::Noop, MenuIcon::Open),
+            MenuEntry::Separator,
+            MenuEntry::action("Remove", MenuAction::Noop, MenuIcon::Trash),
+        ];
+        let entries_b = [
+            MenuEntry::action("Settings", MenuAction::Noop, MenuIcon::Settings),
+            MenuEntry::action("Refresh", MenuAction::Noop, MenuIcon::Open),
+            MenuEntry::action("Exit", MenuAction::Noop, MenuIcon::Power),
+        ];
+        let layout_a = menu_layout(&NoText, &entries_a, 1.0);
+        let layout_b = menu_layout(&NoText, &entries_b, 1.0);
+        let mut caches = RenderCaches::default();
+        let mut slot = None;
+        let scene_a = MenuScene {
+            entries: &entries_a,
+            layout: &layout_a,
+            hovered: Some(0),
+            pressed: None,
+            palette: Palette::dark(),
+        };
+        let first_ptr = update_menu(&NoText, &mut caches, &scene_a, &mut slot)
+            .unwrap()
+            .data()
+            .as_ptr();
+        slot.as_mut().unwrap().invalidate();
+        let scene_b = MenuScene {
+            entries: &entries_b,
+            layout: &layout_b,
+            hovered: Some(2),
+            pressed: None,
+            palette: Palette::light(),
+        };
+        let second = update_menu(&NoText, &mut caches, &scene_b, &mut slot).unwrap();
+        let reference = render_menu_scene(&NoText, &mut caches, &scene_b).unwrap();
+        if second.width() == layout_a.window.width.ceil() as u32
+            && second.height() == layout_a.window.height.ceil() as u32
+        {
+            assert_eq!(second.data().as_ptr(), first_ptr);
+        }
+        assert_eq!(second.data(), reference.pixmap.data());
     }
 
     #[test]

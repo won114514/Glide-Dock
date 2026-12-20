@@ -35,6 +35,7 @@ mod input;
 mod items;
 mod menu;
 mod render;
+mod running;
 mod settings;
 mod startup;
 mod tray_menu;
@@ -50,6 +51,7 @@ pub const WM_APP_OPEN_SETTINGS: u32 = WM_APP + 8;
 pub const WM_APP_ENSURE_TRAY: u32 = WM_APP + 9;
 pub(crate) const WM_APP_FONT_MANAGE: u32 = WM_APP + 10;
 pub(crate) const WM_APP_SETTINGS_COMMAND: u32 = WM_APP + 7;
+pub(crate) const WM_APP_RUNNING_READY: u32 = WM_APP + 16;
 
 const TIMER_TOOLTIP: usize = 2;
 const TIMER_SAVE: usize = 3;
@@ -137,11 +139,15 @@ pub struct DockApp {
     active_dock_font: DockFont,
     active_dock_font_en: DockFont,
     font_catalog: Vec<FontCatalogEntry>,
+    font_catalog_loaded: bool,
+    font_catalog_version: u64,
     icons: IconMap,
     icon_cache: Option<IconCache>,
     icon_service: OnceCell<IconService>,
     icon_generation: u64,
     requested_icon_size: u32,
+    next_icon_slot: Option<usize>,
+    icons_suspended: bool,
     resolve_service: OnceCell<ResolveService>,
     unresolved_gen: u64,
     device_profile: OnceCell<dock_platform_windows::DeviceProfile>,
@@ -212,6 +218,7 @@ pub struct DockApp {
     tray: Option<TrayIcon>,
     tray_menu: Option<TrayMenuView>,
     _window_tracker: Option<WindowTracker>,
+    running_scan: Option<running::RunningScan>,
     launcher: OnceCell<crate::launcher::LauncherService>,
     store_apps: OnceCell<StoreAppService>,
     store_scan_pending: bool,
@@ -245,17 +252,12 @@ impl DockApp {
 
         let config = outcome.config;
         let monitor = metrics_for_window(hwnd);
-        let dpi_scale = monitor.dpi_scale;
         let theme = resolve_theme(config.appearance.theme);
         let palette = palette_for(&config, theme);
-        let metrics = Metrics::new(
-            &config.appearance,
-            &config.behavior,
-            &config.motion,
-            dpi_scale,
-        );
-        let geometry = DockGeometry::with_items(&config.items, &metrics);
-        let scales = vec![1.0; config.items.len()];
+        let (metrics, max_visible) = Self::fit_for_config(&config, monitor);
+        let visible_item_count = config.items.len().min(max_visible);
+        let geometry = DockGeometry::with_items(&config.items[..visible_item_count], &metrics);
+        let scales = vec![1.0; visible_item_count];
         let layout = FrameLayout::compute(&geometry, &metrics, &scales);
         let system_animations = animations_enabled();
         let motion = MotionEngine::new(MotionTuning::new(
@@ -276,6 +278,8 @@ impl DockApp {
         } else {
             Vec::new()
         };
+        let font_catalog_loaded = needs_font_catalog;
+        let font_catalog_version = u64::from(needs_font_catalog);
         let mut renderer = Renderer::with_text_backend(Arc::new(
             crate::text::NativeText::for_dock_fonts(&dock_font, &dock_font_en, &font_catalog),
         ));
@@ -286,7 +290,6 @@ impl DockApp {
             StartMenuStyle::Windows10
         });
 
-        let visible_item_count = config.items.len();
         let config_writer = ConfigWriter::new(store.clone());
         let mut app = Self {
             hwnd,
@@ -319,11 +322,15 @@ impl DockApp {
             active_dock_font: dock_font,
             active_dock_font_en: dock_font_en,
             font_catalog,
+            font_catalog_loaded,
+            font_catalog_version,
             icons: IconMap::new(),
             icon_cache,
             icon_service: OnceCell::new(),
             icon_generation: 0,
             requested_icon_size: Self::desired_icon_size(&metrics),
+            next_icon_slot: None,
+            icons_suspended: false,
             resolve_service: OnceCell::new(),
             unresolved_gen: 0,
             device_profile: OnceCell::new(),
@@ -394,6 +401,7 @@ impl DockApp {
             tray: None,
             tray_menu: None,
             _window_tracker: window_tracker,
+            running_scan: None,
             launcher: OnceCell::new(),
             store_apps: OnceCell::new(),
             store_scan_pending: false,
@@ -410,11 +418,8 @@ impl DockApp {
         };
 
         app.schedule_unresolved_check();
-        app.relayout_window(false);
-        if app.icon_generation == 0 {
-            app.request_all_icons();
-        }
-        app.refresh_running();
+        app.apply_window_layout(false);
+        app.rebuild_running_targets();
         if is_low_integrity() {
             tracing::warn!(
                 "Glide-Dock is running at Low integrity; child applications may fail to start"
@@ -693,6 +698,7 @@ impl DockApp {
             return;
         }
         self.shutdown_done = true;
+        self.running_scan = None;
         self.kill_all_timers();
         self.toggle_hotkey_reg = None;
         self.presenter.detach();

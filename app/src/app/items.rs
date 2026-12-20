@@ -6,7 +6,7 @@ use dock_core::DockState;
 use dock_core::events::DockCommand;
 use dock_core::models::{DockItem, ItemKind, LaunchType, is_recycle_bin_target};
 use dock_platform_windows::{
-    RecycleAction, RecycleBinState, RecycleJob, ResolvedEntry, RunningWindowAction, WindowTracker,
+    RecycleAction, RecycleBinState, RecycleJob, ResolvedEntry, RunningWindowAction,
     cursor_position, focus_or_toggle_running_app, is_remote_path, load_font_catalog, open_path,
     open_start_menu, pick_store_app, pick_system_item, release_mouse, reveal,
 };
@@ -104,7 +104,7 @@ impl DockApp {
 
     /// Upgrades migrated `.lnk` entries in place, keeping their id and slot.
     fn apply_replacements(&mut self, replacements: Vec<(u32, ResolvedEntry)>) {
-        let mut upgraded: Vec<u32> = Vec::new();
+        let mut upgraded = 0;
         for (id, resolved) in replacements {
             let Some(item) = self.config.items.iter_mut().find(|item| item.id == id) else {
                 continue;
@@ -115,17 +115,23 @@ impl DockApp {
                 replacement.display_name = item.display_name.clone();
             }
             *item = replacement;
-            upgraded.push(id);
+            self.icons.remove(id);
+            if let Some(service) = self.icon_service.get() {
+                service.cancel(id);
+            }
+            upgraded += 1;
         }
-        if upgraded.is_empty() {
+        if upgraded == 0 {
             return;
         }
+        self.presenter.prune_dead_textures();
         // The upgraded target may itself be absent on this machine.
         self.schedule_unresolved_check();
-        self.request_icons_by_ids(&upgraded);
+        self.rebuild_running_targets();
+        self.request_viewport_icons();
         self.mark_dirty();
         self.animate();
-        tracing::info!(count = upgraded.len(), "shortcut entries re-resolved");
+        tracing::info!(count = upgraded, "shortcut entries re-resolved");
     }
 
     /// Re-resolves `.lnk` targets left behind by the v4 → v5 migration so an
@@ -318,7 +324,7 @@ impl DockApp {
         self.state.recycle_bin_count = Some(state.item_count);
         if let Some(id) = self.recycle_bin_item_id() {
             if prev_empty != next_empty || force {
-                self.request_icons_by_ids_forced(&[id]);
+                self.refresh_icon(id);
                 self.animate_background();
             } else if changed {
                 self.animate_background();
@@ -395,7 +401,6 @@ impl DockApp {
         let mut used_ids: Option<std::collections::HashSet<u32>> =
             (entries.len() > 1).then(|| self.config.items.iter().map(|item| item.id).collect());
         let mut new_items: Vec<DockItem> = Vec::with_capacity(entries.len());
-        let mut added: Vec<u32> = Vec::with_capacity(entries.len());
         for resolved in entries {
             if resolved.target_path.trim().is_empty() {
                 continue;
@@ -422,20 +427,20 @@ impl DockApp {
             };
             item.id = id;
             new_items.push(item);
-            added.push(id);
         }
-        if added.is_empty() {
+        let added = new_items.len();
+        if added == 0 {
             return;
         }
         self.config.items.splice(start..start, new_items);
         self.schedule_unresolved_check();
+        self.rebuild_running_targets();
         self.state.hovered = None;
         self.state.tooltip.index = None;
         self.relayout_window(self.window_visible);
-        self.request_icons_by_ids(&added);
         self.mark_dirty();
         self.animate();
-        tracing::info!(count = added.len(), "items added");
+        tracing::info!(count = added, "items added");
     }
 
     fn remove_item(&mut self, id: u32) {
@@ -449,6 +454,7 @@ impl DockApp {
         }
         self.presenter.prune_dead_textures();
         self.state.running.remove(&id);
+        self.rebuild_running_targets();
         self.state.unresolved.remove(&id);
         self.state.hovered = None;
         self.state.pressed = None;
@@ -517,7 +523,7 @@ impl DockApp {
     }
 
     fn activate(&mut self, id: u32) {
-        let Some(item) = self.config.items.iter().find(|item| item.id == id).cloned() else {
+        let Some(item) = self.config.items.iter().find(|item| item.id == id) else {
             return;
         };
         if item.kind == ItemKind::Separator {
@@ -565,14 +571,15 @@ impl DockApp {
             return;
         }
         let confirmed = known_confirmed.unwrap_or_else(|| {
-            item.kind != ItemKind::Application
-                || self.state.running.contains(&id)
-                || WindowTracker::has_visible_window(item.target_path.trim())
+            item.kind != ItemKind::Application || self.state.running.contains(&id)
         });
         self.motion.begin_launch(self.now(), id, confirmed);
         self.launcher
             .get_or_init(|| crate::launcher::LauncherService::new(self.hwnd))
             .request(item);
+        if !confirmed && known_confirmed.is_none() {
+            self.refresh_running();
+        }
         self.animate();
     }
 
@@ -583,12 +590,14 @@ impl DockApp {
         if item.kind == ItemKind::Separator || item.kind == ItemKind::Widget {
             return;
         }
-        let confirmed = self.state.running.contains(&id)
-            || WindowTracker::has_visible_window(item.target_path.trim());
+        let confirmed = item.kind != ItemKind::Application || self.state.running.contains(&id);
         self.motion.begin_launch(self.now(), id, confirmed);
         self.launcher
             .get_or_init(|| crate::launcher::LauncherService::new(self.hwnd))
             .request_admin(item);
+        if !confirmed {
+            self.refresh_running();
+        }
         self.animate();
     }
 
@@ -607,15 +616,7 @@ impl DockApp {
                     self.motion.launch_failed(self.now(), id, &self.metrics);
                     // A failed relaunch must not clear a dot for an app that is
                     // still running.
-                    let still_running = self
-                        .config
-                        .items
-                        .iter()
-                        .find(|item| item.id == id)
-                        .is_some_and(|item| WindowTracker::has_visible_window(&item.target_path));
-                    if !still_running {
-                        self.state.running.remove(&id);
-                    }
+                    self.refresh_running();
                     let label = self
                         .config
                         .items
@@ -636,8 +637,7 @@ impl DockApp {
         }
         let timer = unsafe { SetTimer(Some(self.hwnd), TIMER_RUNNING, RUNNING_DEBOUNCE_MS, None) };
         if timer == 0 {
-            // Timer creation failed; fall back to a synchronous refresh rather
-            // than silently losing the event.
+            // If the debounce timer is unavailable, enqueue the scan now.
             self.refresh_running();
             self.flush_display_events();
         } else {
@@ -727,11 +727,7 @@ impl DockApp {
         self.schedule_unresolved_check();
         self.motion.reset_items();
         self.apply_motion_config();
-        self.icon_generation = self.icon_generation.wrapping_add(1);
-        if let Some(service) = self.icon_service.get() {
-            service.set_generation(self.icon_generation);
-        }
-        let generation = self.icon_generation;
+        self.advance_icon_generation();
         self.icons = IconMap::new();
         self.close_menu_immediately();
         self.sync_dock_font();
@@ -747,10 +743,7 @@ impl DockApp {
         self.sync_hotkeys(true);
         self.sync_auto_hide_state();
         self.sync_edge_poll_timer();
-        if generation == self.icon_generation {
-            self.request_all_icons();
-        }
-        self.refresh_running();
+        self.rebuild_running_targets();
         self.sync_recycle_poll_timer();
         self.animate();
         tracing::info!("configuration reloaded");
@@ -800,8 +793,10 @@ impl DockApp {
         self.tray_menu = None;
         let needs_catalog =
             !next_zh.is_system() || (!next_en.is_system() && !next_en.is_follow_zh());
-        if needs_catalog {
+        if needs_catalog && !self.font_catalog_loaded {
             self.font_catalog = load_font_catalog();
+            self.font_catalog_loaded = true;
+            self.font_catalog_version = self.font_catalog_version.wrapping_add(1);
         }
         self.renderer
             .set_text_backend(Arc::new(crate::text::NativeText::for_dock_fonts(

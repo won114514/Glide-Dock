@@ -1,7 +1,10 @@
 //! UI-thread swap chain and DirectComposition lifetime.
 
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+
+use dock_core::Rect;
 use dock_render::{DockFrame, frame_allocatable};
-use windows::Win32::Foundation::{CloseHandle, E_FAIL, HANDLE, HMODULE, HWND, WAIT_TIMEOUT};
+use windows::Win32::Foundation::{E_FAIL, HANDLE, HMODULE, HWND, WAIT_TIMEOUT};
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11CreateDevice, ID3D11Device,
@@ -23,7 +26,7 @@ use windows::Win32::Graphics::Dxgi::{
 use windows::Win32::System::Threading::WaitForSingleObject;
 use windows::core::{Error, IUnknown, Interface, Result};
 
-use super::d2d::D2dPainter;
+use super::d2d::{D2dPainter, compute_partial_clear_rect};
 
 pub(super) struct GpuSurface {
     device: ID3D11Device,
@@ -32,10 +35,14 @@ pub(super) struct GpuSurface {
     visual: IDCompositionVisual,
     swap_chain: IDXGISwapChain1,
     swap_chain_flags: DXGI_SWAP_CHAIN_FLAG,
-    frame_latency_waitable: Option<HANDLE>,
+    frame_latency_waitable: Option<OwnedHandle>,
     waitable_slot_acquired: bool,
     painter: D2dPainter,
     size: (u32, u32),
+    buffer_bounds: [Option<Rect>; 2],
+    back_buffer_index: usize,
+    full_present_remaining: u8,
+    last_gpu_bounds: Option<Rect>,
     attached: bool,
     #[cfg(debug_assertions)]
     fault: Option<TestFault>,
@@ -115,7 +122,8 @@ impl GpuSurface {
                     let waitable = chain.cast::<IDXGISwapChain2>().ok().and_then(|chain2| {
                         let _ = chain2.SetMaximumFrameLatency(2);
                         let handle = chain2.GetFrameLatencyWaitableObject();
-                        (!handle.is_invalid() && !handle.0.is_null()).then_some(handle)
+                        // Own it before any fallible D2D/DComp initialization.
+                        (!handle.is_invalid()).then(|| OwnedHandle::from_raw_handle(handle.0))
                     });
                     (chain, flags, waitable)
                 }
@@ -158,6 +166,10 @@ impl GpuSurface {
                 waitable_slot_acquired: false,
                 painter,
                 size: (width, height),
+                buffer_bounds: [None; 2],
+                back_buffer_index: 0,
+                full_present_remaining: 2,
+                last_gpu_bounds: None,
                 attached: false,
                 #[cfg(debug_assertions)]
                 fault,
@@ -178,29 +190,47 @@ impl GpuSurface {
         Ok(())
     }
 
-    /// Returns `false` on submission backpressure. The caller retains the
-    /// latest scene and retries on its next scheduled frame.
-    pub(super) fn present(&mut self, frame: &DockFrame) -> Result<bool> {
+    fn reset_dirty_history(&mut self) {
+        self.buffer_bounds = [None; 2];
+        self.back_buffer_index = 0;
+        self.full_present_remaining = 2;
+        self.last_gpu_bounds = None;
+    }
+
+    pub(super) fn last_presented_bounds(&self) -> Option<Rect> {
+        self.last_gpu_bounds
+    }
+
+    pub(super) fn try_acquire_present_slot(&mut self) -> bool {
         #[cfg(debug_assertions)]
         {
             // Check synthetic backpressure before acquiring the waitable semaphore
             // so injected faults never starve the swap chain queue.
             if self.fault == Some(TestFault::Busy) {
                 self.fault = None;
-                return Ok(false);
+                return false;
             }
             if self.fault == Some(TestFault::BusyAlways) {
-                return Ok(false);
+                return false;
             }
         }
         if !self.waitable_slot_acquired
-            && let Some(waitable) = self.frame_latency_waitable
+            && let Some(waitable) = &self.frame_latency_waitable
         {
-            let status = unsafe { WaitForSingleObject(waitable, 0) };
+            let status = unsafe { WaitForSingleObject(HANDLE(waitable.as_raw_handle()), 0) };
             if status == WAIT_TIMEOUT {
-                return Ok(false);
+                return false;
             }
             self.waitable_slot_acquired = true;
+        }
+        true
+    }
+
+    /// Returns `false` on submission backpressure. The caller retains the
+    /// latest scene and retries on its next scheduled frame.
+    pub(super) fn present(&mut self, frame: &DockFrame) -> Result<bool> {
+        if !self.try_acquire_present_slot() {
+            return Ok(false);
         }
         let mut resized = false;
         if self.size != (frame.width, frame.height) {
@@ -224,9 +254,25 @@ impl GpuSurface {
                     .bind(&self.swap_chain.GetBuffer::<IDXGISurface>(0)?)?;
             }
             self.size = (frame.width, frame.height);
+            self.reset_dirty_history();
             resized = true;
         }
-        self.painter.draw(frame)?;
+        let current_bounds = frame.painted_bounds();
+        let slot = self.back_buffer_index;
+        let (clear_rect, skip_clear) = if self.full_present_remaining > 0 {
+            (None, false)
+        } else {
+            compute_partial_clear_rect(
+                self.buffer_bounds[slot],
+                current_bounds,
+                frame.width,
+                frame.height,
+            )
+        };
+        if let Err(error) = self.painter.draw_with_clear(frame, clear_rect, skip_clear) {
+            self.reset_dirty_history();
+            return Err(error);
+        }
         #[cfg(debug_assertions)]
         if self.submitted && self.fault == Some(TestFault::Present) {
             return Err(Error::new(
@@ -238,9 +284,14 @@ impl GpuSurface {
         // thread behind a full present queue or waiting for vertical blank.
         let status = unsafe { self.swap_chain.Present(0, DXGI_PRESENT_DO_NOT_WAIT) };
         if status == DXGI_ERROR_WAS_STILL_DRAWING {
+            self.full_present_remaining = 2;
             return Ok(false);
         }
         status.ok()?;
+        self.buffer_bounds[slot] = current_bounds;
+        self.back_buffer_index ^= 1;
+        self.full_present_remaining = self.full_present_remaining.saturating_sub(1);
+        self.last_gpu_bounds = current_bounds;
         self.waitable_slot_acquired = false;
         if resized && self.attached {
             unsafe {
@@ -267,6 +318,20 @@ impl GpuSurface {
 
     pub(super) fn discard_textures(&mut self) {
         self.painter.discard_textures();
+        if let Ok(dxgi3) = self.device.cast::<IDXGIDevice3>() {
+            unsafe {
+                dxgi3.Trim();
+            }
+        }
+    }
+
+    pub(super) fn trim_hidden_warm(&mut self, budget_bytes: usize) {
+        self.painter.trim_hidden_warm(budget_bytes);
+        if let Ok(dxgi3) = self.device.cast::<IDXGIDevice3>() {
+            unsafe {
+                dxgi3.Trim();
+            }
+        }
     }
 
     pub(super) fn prune_dead_textures(&mut self) {
@@ -302,11 +367,6 @@ impl Drop for GpuSurface {
                 if let Err(error) = self.composition.Commit() {
                     tracing::debug!(%error, "could not commit GPU detach; releasing composition target");
                 }
-            }
-        }
-        if let Some(waitable) = self.frame_latency_waitable.take() {
-            unsafe {
-                let _ = CloseHandle(waitable);
             }
         }
     }

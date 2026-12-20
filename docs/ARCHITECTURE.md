@@ -246,7 +246,7 @@ stateDiagram-v2
     Stage1Trimmed --> ActiveAnimation: 用户交互唤醒（首帧零延迟）
     Stage1Trimmed --> Stage2Trimmed: 满 15 秒 (TIMER_IDLE_TRIM)，释放主画布并按需整理工作集
     Stage2Trimmed --> ActiveAnimation: 用户交互唤醒
-    Stage2Trimmed --> HiddenTrimmed: 隐藏满 60 秒且仍空闲，清空图标缓存
+    Stage2Trimmed --> HiddenTrimmed: 隐藏满 60 秒且仍空闲，取消图标请求并清空缓存
     HiddenTrimmed --> ActiveAnimation: 显示并重新请求可见范围的图标
 ```
 
@@ -259,7 +259,7 @@ stateDiagram-v2
 | `dock-render` | `RenderCaches::layout` | `64`（`Box<str>` 键，零分配命中，stamp LRU） | 5 s 阶段 / 字体切换清空 |
 | `dock-render` | `RenderCaches::shadows` | 位置与透明度无关裁剪遮罩（`ShadowKey`） | 5 s 阶段清空 |
 | `dock-render` | `Renderer::canvas` | `1`（主帧像素缓冲，支持局部脏区擦除） | 仅 15 s 深度回收释放 |
-| `dock-render` | `IconMap` | 条目 + 字节双重预算 + `Arc<Pixmap>` 共享 | 图标刷新/移除/重载时同步清理 |
+| `dock-render` | `IconMap` | 同时限制条目数和像素字节数，按共享位图增量计费 | 空闲 5 秒后保留可见区与两侧各 8 项预取内容，持续隐藏 60 秒后清空 |
 | `dock-platform-windows` | `TextRenderer` 文本格式缓存 | `16`（DirectWrite `IDWriteTextFormat`） | 字体变化重建 |
 | `dock-platform-windows` | `IconCache`（磁盘 `.gdi`） | `256` 触发裁剪至 `192`（24h 惰性 mtime 刷新） | 每 16 次写入自动巡检 |
 | `app` (`d2d.rs`) | `D2dPainter::polygons` | `8`（FIFO） | 随 `GpuSurface` 生命周期 |
@@ -279,8 +279,8 @@ sequenceDiagram
     participant Disk as IconCache (%LOCALAPPDATA%\Glide-Dock\icon-cache\*.gdi)
     participant Shell as Shell COM (IShellItemImageFactory)
 
-    UI->>Worker: dispatch_icon_requests() 发送有界可合并 IconRequest(id, generation, paths, size)
-    Worker->>Worker: 跳过过期 generation
+    UI->>Worker: request_viewport_icons() 优先请求可见区缺失的图标，再预取相邻图标
+    Note over Worker: 待处理队列上限 256 项，滚动时保留强制刷新请求
     Worker->>Disk: 校验 48B GDIC 头 + 路径时间戳 + FNV-1a 校验（24h 惰性 mtime 刷新）
     alt 磁盘缓存命中 (且非强制刷新)
         Disk-->>Worker: 返回预乘 RGBA IconImage（零 COM 初始化）
@@ -290,7 +290,9 @@ sequenceDiagram
         Shell-->>Worker: Premultiplied RGBA
         Worker->>Disk: 原子写 .tmp → rename .gdi（每 16 次写入超 256 项裁剪至 192）
     end
+    Worker->>Worker: 丢弃过期或已取消的结果，结果队列满 16 项后暂停提取
     Worker-->>UI: 合并唤醒 PostMessageW(WM_ICON_READY)
+    UI->>Worker: drain() 取回结果，唤醒工作线程并补充未入队的请求
     Note over Worker: 队列空闲 2 秒后调用 CoFreeUnusedLibrariesEx(0, 0) 卸载闲置 DLL
 ```
 

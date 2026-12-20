@@ -41,8 +41,8 @@ use windows::Win32::Graphics::DirectWrite::{
 use windows::Win32::Graphics::Dwm::{DWMWINDOWATTRIBUTE, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateRoundRectRgn, EndPaint, InvalidateRect, PAINTSTRUCT, ScreenToClient,
-    SetWindowRgn,
+    BeginPaint, CreateRoundRectRgn, DeleteObject, EndPaint, HGDIOBJ, InvalidateRect, PAINTSTRUCT,
+    ScreenToClient, SetWindowRgn,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
@@ -784,15 +784,6 @@ impl AppState {
             }
         }
 
-        let prev = (
-            self.anim.source_pos,
-            self.anim.footer_t,
-            self.anim.strip_t,
-            self.anim.bar_t,
-            self.anim.panel_h,
-            self.anim.display_progress,
-        );
-
         self.anim.source_pos = exp_smooth(self.anim.source_pos, target_src, dt, 16.0);
         self.anim.footer_t = exp_smooth(self.anim.footer_t, target_footer, dt, 13.0);
         self.anim.strip_t = exp_smooth(self.anim.strip_t, target_strip, dt, 12.0);
@@ -810,7 +801,6 @@ impl AppState {
         {
             active = true;
         }
-        let _ = prev;
         active
     }
 
@@ -818,9 +808,8 @@ impl AppState {
         self.anim.last_frame = Instant::now();
         if self.motion && !self.timer_running {
             unsafe {
-                let _ = SetTimer(Some(self.hwnd), TIMER_ANIM, 10, None);
+                self.timer_running = SetTimer(Some(self.hwnd), TIMER_ANIM, 10, None) != 0;
             }
-            self.timer_running = true;
         }
         self.invalidate();
     }
@@ -859,7 +848,9 @@ impl AppState {
                 let _ = GetClientRect(self.hwnd, &mut rc);
                 let radius = ((8.0 * self.dpi / 96.0).round() as i32).max(1) * 2;
                 let rgn = CreateRoundRectRgn(0, 0, rc.right + 1, rc.bottom + 1, radius, radius);
-                let _ = SetWindowRgn(self.hwnd, Some(rgn), true);
+                if !rgn.is_invalid() && SetWindowRgn(self.hwnd, Some(rgn), true) == 0 {
+                    let _ = DeleteObject(HGDIOBJ(rgn.0));
+                }
             }
         }
     }

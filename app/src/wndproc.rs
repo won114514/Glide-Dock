@@ -3,7 +3,7 @@
 use std::cell::{Cell, RefCell};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-use dock_platform_windows::{WM_APP_GLASS_Z_DRIFT, wide};
+use dock_platform_windows::{WM_APP_GLASS_Z_DRIFT, WM_ICON_READY, wide};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, GWLP_USERDATA, GetWindowLongPtrW, PostMessageW, RegisterWindowMessageW,
@@ -12,7 +12,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::PCWSTR;
 
-use crate::app::DockApp;
+use crate::app::{DockApp, WM_APP_RUNNING_READY};
 
 const WM_DWMCOMPOSITIONCHANGED: u32 = 0x031E;
 const WM_POWERBROADCAST: u32 = 0x0218;
@@ -28,6 +28,8 @@ pub(crate) struct DockWindowState {
     taskbar_created: Cell<bool>,
     z_drift_pending: Cell<bool>,
     paint_recovery_pending: Cell<bool>,
+    icons_pending: Cell<bool>,
+    running_pending: Cell<bool>,
     setting_changed: Cell<bool>,
     power_resumed: Cell<bool>,
 }
@@ -46,6 +48,8 @@ impl DockWindowState {
             taskbar_created: Cell::new(false),
             z_drift_pending: Cell::new(false),
             paint_recovery_pending: Cell::new(false),
+            icons_pending: Cell::new(false),
+            running_pending: Cell::new(false),
             setting_changed: Cell::new(false),
             power_resumed: Cell::new(false),
         }
@@ -71,10 +75,27 @@ impl DockWindowState {
         let paint_recovery = self.paint_recovery_pending.take();
         let setting = self.setting_changed.take();
         let resumed = self.power_resumed.take();
-        if !(display || dwm || taskbar || z_drift || paint_recovery || setting || resumed) {
+        let icons = self.icons_pending.take();
+        let running = self.running_pending.take();
+        if !(display
+            || dwm
+            || taskbar
+            || z_drift
+            || paint_recovery
+            || setting
+            || resumed
+            || icons
+            || running)
+        {
             return;
         }
         let mut app = self.app.borrow_mut();
+        if icons {
+            app.on_icons_ready();
+        }
+        if running {
+            app.on_running_ready();
+        }
         if taskbar {
             app.on_taskbar_created();
         }
@@ -113,6 +134,12 @@ pub unsafe extern "system" fn dock_wndproc(
 
     let window = unsafe { &*pointer };
     if hwnd == window.hwnd {
+        if msg == WM_APP_RUNNING_READY {
+            // The worker only posts messages. Drain after the outer message
+            // loop regains control, including after a nested modal dispatch.
+            window.running_pending.set(true);
+            return LRESULT(0);
+        }
         // Record shell, display, composition and power events outside the app
         // borrow so synchronous Win32 broadcasts during SetWindowPos/DwmFlush
         // or Shell_NotifyIconW are never dropped.
@@ -141,6 +168,8 @@ pub unsafe extern "system" fn dock_wndproc(
     let Ok(mut app) = window.app.try_borrow_mut() else {
         if hwnd == window.hwnd {
             match msg {
+                // Nested modal loops can consume the only wake for a batch.
+                WM_ICON_READY => window.queue_flag(&window.icons_pending),
                 WM_WINDOWPOSCHANGED | WM_APP_GLASS_Z_DRIFT => {
                     window.queue_flag(&window.z_drift_pending);
                 }

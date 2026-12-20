@@ -16,7 +16,7 @@ use dock_platform_windows::font_release::{
 };
 use dock_platform_windows::http::DownloadError;
 use dock_platform_windows::{
-    fonts_dir_writable, fonts_root, is_elevated, load_cached_cloud_catalog,
+    fonts_dir_writable, fonts_root, is_elevated, load_cached_cloud_catalog, load_font_catalog,
 };
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
@@ -27,6 +27,7 @@ const CATALOG_REFRESH_COOLDOWN: Duration = Duration::from_secs(5 * 60);
 const MAX_CONCURRENT_FONT_DOWNLOADS: usize = 2;
 
 enum FontTask {
+    LoadLocalCatalog,
     RefreshCatalog,
     BatchDownload(Vec<FontCatalogEntry>),
     BatchRemove(Vec<FontCatalogEntry>),
@@ -37,6 +38,9 @@ struct FontManageInner {
     view: SettingsFontManageView,
     route_mode: ReleaseRouteMode,
     catalog_dirty: bool,
+    loaded_catalog: Option<Vec<FontCatalogEntry>>,
+    local_scan_in_flight: bool,
+    cloud_refresh_in_flight: bool,
     removed_ids: Vec<String>,
     last_catalog_refresh: Option<Instant>,
     last_catalog_failed: bool,
@@ -90,6 +94,9 @@ impl FontManageService {
             },
             route_mode,
             catalog_dirty: false,
+            loaded_catalog: None,
+            local_scan_in_flight: false,
+            cloud_refresh_in_flight: false,
             removed_ids: Vec::new(),
             last_catalog_refresh: None,
             last_catalog_failed: false,
@@ -126,11 +133,40 @@ impl FontManageService {
         guard.view.clone()
     }
 
-    pub(super) fn take_updates(&self) -> (SettingsFontManageView, bool, Vec<String>) {
+    pub(super) fn take_updates(
+        &self,
+    ) -> (
+        SettingsFontManageView,
+        bool,
+        Option<Vec<FontCatalogEntry>>,
+        Vec<String>,
+    ) {
         let mut guard = self.inner.lock_recover();
         let dirty = std::mem::take(&mut guard.catalog_dirty);
+        let loaded_catalog = guard.loaded_catalog.take();
         let removed_ids = std::mem::take(&mut guard.removed_ids);
-        (guard.view.clone(), dirty, removed_ids)
+        (guard.view.clone(), dirty, loaded_catalog, removed_ids)
+    }
+
+    pub(super) fn request_local_catalog(&self) {
+        let should_send = {
+            let mut guard = self.inner.lock_recover();
+            if guard.local_scan_in_flight {
+                false
+            } else {
+                guard.local_scan_in_flight = true;
+                guard.view.catalog_loading = true;
+                true
+            }
+        };
+        if should_send {
+            notify_owner(self.owner);
+            if self.tx.send(FontTask::LoadLocalCatalog).is_err() {
+                let mut guard = self.inner.lock_recover();
+                guard.local_scan_in_flight = false;
+                guard.view.catalog_loading = guard.cloud_refresh_in_flight;
+            }
+        }
     }
 
     pub(super) fn refresh_catalog(&self, force: bool) {
@@ -141,9 +177,10 @@ impl FontManageService {
                 && guard
                     .last_catalog_refresh
                     .is_some_and(|at| at.elapsed() < CATALOG_REFRESH_COOLDOWN);
-            if guard.view.catalog_loading || guard.view.busy || recent_ok {
+            if guard.cloud_refresh_in_flight || guard.view.busy || recent_ok {
                 false
             } else {
+                guard.cloud_refresh_in_flight = true;
                 guard.view.catalog_loading = true;
                 guard.view.catalog_error.clear();
                 guard.view.error.clear();
@@ -152,7 +189,11 @@ impl FontManageService {
         };
         if should_send {
             notify_owner(self.owner);
-            let _ = self.tx.send(FontTask::RefreshCatalog);
+            if self.tx.send(FontTask::RefreshCatalog).is_err() {
+                let mut guard = self.inner.lock_recover();
+                guard.cloud_refresh_in_flight = false;
+                guard.view.catalog_loading = guard.local_scan_in_flight;
+            }
         }
     }
 
@@ -276,6 +317,7 @@ fn run_worker(
 ) {
     while let Ok(task) = rx.recv() {
         match task {
+            FontTask::LoadLocalCatalog => handle_load_local_catalog(&inner, owner),
             FontTask::RefreshCatalog => handle_refresh_catalog(&inner, owner),
             FontTask::BatchDownload(entries) => {
                 handle_batch_download(entries, &inner, &cancel_flag, owner);
@@ -286,15 +328,32 @@ fn run_worker(
     }
 }
 
+fn handle_load_local_catalog(inner: &Arc<Mutex<FontManageInner>>, owner: isize) {
+    let catalog = load_font_catalog();
+    {
+        let mut guard = inner.lock_recover();
+        guard.loaded_catalog = Some(catalog);
+        guard.catalog_dirty = true;
+        guard.local_scan_in_flight = false;
+        guard.view.catalog_loading = guard.cloud_refresh_in_flight;
+    }
+    notify_owner(owner);
+}
+
 fn handle_refresh_catalog(inner: &Arc<Mutex<FontManageInner>>, owner: isize) {
     let route_mode = inner.lock_recover().route_mode;
-    match fetch_cloud_font_catalog(route_mode) {
+    let fetch_result = fetch_cloud_font_catalog(route_mode);
+    // Load the merged local + cached cloud catalog off the UI thread and without
+    // holding the mutex during disk I/O.
+    let catalog = load_font_catalog();
+    match fetch_result {
         Ok(remote) => {
             {
                 let mut guard = inner.lock_recover();
                 guard.last_catalog_refresh = Some(Instant::now());
                 guard.last_catalog_failed = false;
-                guard.view.catalog_loading = false;
+                guard.cloud_refresh_in_flight = false;
+                guard.view.catalog_loading = guard.local_scan_in_flight;
                 guard.view.catalog_tag = remote.tag.clone();
                 guard.view.catalog_source = format!(
                     "{}（{} ms）",
@@ -302,6 +361,7 @@ fn handle_refresh_catalog(inner: &Arc<Mutex<FontManageInner>>, owner: isize) {
                     remote.elapsed.as_millis().max(1)
                 );
                 guard.view.catalog_error.clear();
+                guard.loaded_catalog = Some(catalog);
                 guard.catalog_dirty = true;
             }
             notify_owner(owner);
@@ -311,8 +371,11 @@ fn handle_refresh_catalog(inner: &Arc<Mutex<FontManageInner>>, owner: isize) {
                 let mut guard = inner.lock_recover();
                 guard.last_catalog_refresh = Some(Instant::now());
                 guard.last_catalog_failed = true;
-                guard.view.catalog_loading = false;
+                guard.cloud_refresh_in_flight = false;
+                guard.view.catalog_loading = guard.local_scan_in_flight;
                 guard.view.catalog_error = error;
+                guard.loaded_catalog = Some(catalog);
+                guard.catalog_dirty = true;
             }
             notify_owner(owner);
         }
@@ -359,6 +422,7 @@ fn handle_batch_download(
         );
         match fetch_cloud_font_catalog(route_mode) {
             Ok(fresh) => {
+                let catalog = load_font_catalog();
                 {
                     let mut guard = inner.lock_recover();
                     guard.last_catalog_refresh = Some(Instant::now());
@@ -370,6 +434,7 @@ fn handle_batch_download(
                         fresh.elapsed.as_millis().max(1)
                     );
                     guard.view.catalog_error.clear();
+                    guard.loaded_catalog = Some(catalog);
                     guard.catalog_dirty = true;
                 }
                 fresh
@@ -858,6 +923,7 @@ fn finish_task(
     catalog_dirty: bool,
     removed_ids: Vec<String>,
 ) {
+    let loaded_catalog = catalog_dirty.then(load_font_catalog);
     {
         let mut guard = inner.lock_recover();
         guard.view.busy = false;
@@ -868,6 +934,7 @@ fn finish_task(
         guard.view.error = error.unwrap_or_default();
         guard.view.requires_uac = FontManageService::check_requires_uac();
         if catalog_dirty {
+            guard.loaded_catalog = loaded_catalog;
             guard.catalog_dirty = true;
         }
         if !removed_ids.is_empty() {
@@ -886,6 +953,68 @@ fn notify_owner(owner: isize) {
                 WPARAM(0),
                 LPARAM(0),
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_service() -> (FontManageService, Receiver<FontTask>) {
+        let (tx, rx) = mpsc::channel();
+        let inner = Arc::new(Mutex::new(FontManageInner {
+            view: SettingsFontManageView::default(),
+            route_mode: ReleaseRouteMode::Smart,
+            catalog_dirty: false,
+            loaded_catalog: None,
+            local_scan_in_flight: false,
+            cloud_refresh_in_flight: false,
+            removed_ids: Vec::new(),
+            last_catalog_refresh: None,
+            last_catalog_failed: false,
+        }));
+        (
+            FontManageService {
+                inner,
+                tx,
+                cancel_flag: Arc::new(AtomicBool::new(false)),
+                owner: 0,
+            },
+            rx,
+        )
+    }
+
+    #[test]
+    fn local_scan_coalesces_and_does_not_block_cloud_refresh() {
+        let (service, rx) = test_service();
+        service.request_local_catalog();
+        service.request_local_catalog();
+        service.refresh_catalog(false);
+        service.refresh_catalog(false);
+
+        assert!(matches!(rx.try_recv(), Ok(FontTask::LoadLocalCatalog)));
+        assert!(matches!(rx.try_recv(), Ok(FontTask::RefreshCatalog)));
+        assert!(rx.try_recv().is_err());
+
+        let snapshot = service.snapshot();
+        assert!(snapshot.catalog_loading);
+    }
+
+    #[test]
+    fn catalog_loading_clears_only_after_both_scans_finish() {
+        let (service, _rx) = test_service();
+        service.request_local_catalog();
+        service.refresh_catalog(false);
+
+        {
+            let mut guard = service.inner.lock_recover();
+            guard.local_scan_in_flight = false;
+            guard.view.catalog_loading = guard.cloud_refresh_in_flight;
+            assert!(guard.view.catalog_loading);
+            guard.cloud_refresh_in_flight = false;
+            guard.view.catalog_loading = guard.local_scan_in_flight;
+            assert!(!guard.view.catalog_loading);
         }
     }
 }

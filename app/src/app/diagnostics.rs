@@ -96,6 +96,7 @@ pub(super) struct StaticDiagnostics {
     compatibility: String,
     shortcut: String,
     startup: String,
+    pub(super) startup_state: Option<(bool, StartupMode)>,
 }
 
 fn process_memory_snapshot(buffer: &mut Vec<usize>) -> Option<ProcessMemorySnapshot> {
@@ -330,7 +331,7 @@ impl DockApp {
     }
 
     pub(super) fn settings_diagnostics_view(&mut self) -> SettingsDiagnosticsView {
-        self.settings_diagnostics_view_with_report(true)
+        self.settings_diagnostics_view_with_report(false)
     }
 
     pub(super) fn settings_diagnostics_view_with_report(
@@ -342,24 +343,26 @@ impl DockApp {
                 .map(|path| path.display().to_string())
                 .unwrap_or_else(|_| "不可用".into());
             let config_path = self.store.path().display().to_string();
-            let startup =
-                startup::query(self.store.path().parent().unwrap_or_else(|| Path::new(".")))
-                    .map(|state| {
-                        if state.enabled {
-                            let executable = state
-                                .executable
-                                .as_deref()
-                                .map(|path| path.display().to_string())
-                                .unwrap_or_else(|| "目标路径未知".into());
-                            format!(
-                                "已启用（{}；{executable}）",
-                                startup_mode_label(state.preferred)
-                            )
-                        } else {
-                            "未启用".into()
-                        }
-                    })
-                    .unwrap_or_else(|error| format!("读取失败：{error}"));
+            let registration =
+                startup::query(self.store.path().parent().unwrap_or_else(|| Path::new(".")));
+            let startup_state = registration.as_ref().ok().map(|s| (s.enabled, s.preferred));
+            let startup = registration
+                .map(|state| {
+                    if state.enabled {
+                        let executable = state
+                            .executable
+                            .as_deref()
+                            .map(|path| path.display().to_string())
+                            .unwrap_or_else(|| "目标路径未知".into());
+                        format!(
+                            "已启用（{}；{executable}）",
+                            startup_mode_label(state.preferred)
+                        )
+                    } else {
+                        "未启用".into()
+                    }
+                })
+                .unwrap_or_else(|error| format!("读取失败：{error}"));
             let privilege = if is_low_integrity() {
                 "低完整性；拖放和配置写入可能受限"
             } else if is_elevated() {
@@ -388,6 +391,7 @@ impl DockApp {
                 compatibility: diagnostic_executable_registry_value(),
                 shortcut: diagnostic_start_menu_shortcut(),
                 startup,
+                startup_state,
             }
         });
         let executable = static_info.exe_path.clone();

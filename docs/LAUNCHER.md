@@ -180,25 +180,30 @@ Schema `v5` 删除了 `shortcut_path`。迁移在 `dock-storage` 的纯 JSON 层
 
 ## 5. `.gdi` 图标磁盘缓存与延迟 COM 提取
 
-为避免启动首帧就拉起 `IShellItemImageFactory`、WIC 及缩略图 Shell 扩展 DLL 导致启动慢与工作集膨胀，图标系统采用磁盘二进制缓存 + 延迟 COM 架构：
+Dock 首先请求屏幕内的图标，再向两侧各预取最多 8 项。已按当前尺寸加载的图标可以直接复用，即使 Shell 返回的位图小于请求尺寸。磁盘读写和 Shell 提取均由后台线程完成。
 
 ```mermaid
 flowchart LR
-    Req["DockApp::dispatch_icon_requests()\n(候选路径列表 + 目标像素边长)"] --> Sync{"!force_refresh 且\nIconCache::load() 命中?"}
-    Sync -->|"命中"| Fast["直接写入 IconMap\n首帧即刻渲染 (0 COM 加载)"]
-    Sync -->|"未命中 / 失效"| Async["入队 IconService (glide-dock-icons)\n携带单调递增 generation"]
-    Async --> CheckGen{"generation 已过期?"}
-    CheckGen -->|"是"| Drop["立即丢弃过期请求"]
-    CheckGen -->|"否"| LazyCom["首次 miss 延迟初始化 ComGuard::sta()\nIShellItemImageFactory::GetImage\nGetDIBits + 单遍原地预乘归一化"]
-    LazyCom --> Save["原子写 .tmp → rename .gdi\n每 16 次写入超 256 项按 mtime 裁剪至 192"]
-    Save --> Notify["PostMessageW(WM_ICON_READY)\n队列空闲 2 秒调用 CoFreeUnusedLibrariesEx"]
+    Req["DockApp::request_viewport_icons"] --> Queue["IconService 请求队列<br/>至多 256 项"]
+    Queue --> Cache{"可复用磁盘缓存？"}
+    Cache -->|"命中"| Ready["结果队列<br/>至多 16 项"]
+    Cache -->|"未命中或强制刷新"| Extract["按需初始化 STA COM<br/>调用 Shell 提取图标"]
+    Extract -->|"成功"| Save["写入 .gdi 文件"]
+    Save --> Ready
+    Extract -->|"失败"| Ready
+    Ready --> Notify["WM_ICON_READY"]
+    Notify --> UI["主线程取出结果、更新 IconMap<br/>若还有条目则继续入队"]
 ```
+
+队列满时工作线程暂停提取，主线程取走结果后继续。滚动会替换过时的普通请求，保留回收站的强制刷新。缓存按实际共享的像素数据计费。空闲 5 秒后只保留可见区及预取范围内的图标，持续隐藏 60 秒后清空缓存、取消待处理任务并丢弃迟到的结果。重新显示时恢复请求。
+
+工作线程空闲 2 秒后调用 `CoFreeUnusedLibrariesEx`。磁盘缓存每写入 16 次检查一次容量，超过 256 项时按修改时间裁剪到 192 项。
 
 ### `.gdi` 缓存文件格式与失效策略（`crates/dock-platform-windows/src/icon_cache.rs`）
 
 - **存储目录**：`%LOCALAPPDATA%\Glide-Dock\icon-cache\*.gdi`（`dock_storage::icon_cache_dir()`）。
-- **文件名键**：对 `("GDIC", version=1, requested_size, [len + lowercase(path)]..., count)` 计算 SHA-256，取前 16 字节编码为 32 位小写十六进制文件名。
-- **二进制布局**：48 字节小端序文件头（`MAGIC="GDIC"`、`version=1`、`requested_size`、`width`、`height`、`flags`、`stamps_hash`、`cached_at_secs`、`rgba_checksum`）+ 精确长度的预乘 RGBA 像素体（最大边长 `1024 px`）。
+- **文件名键**使用 `("GDIC", version=2, requested_size, [len + lowercase(path)]..., count)` 的 SHA-256 摘要，取前 16 字节编码为 32 位小写十六进制文件名。
+- **二进制布局**由 48 字节小端序文件头（`MAGIC="GDIC"`、`version=2`、`requested_size`、`width`、`height`、`flags`、`stamps_hash`、`cached_at_secs`、`rgba_checksum`）和精确长度的预乘 RGBA 像素数据组成，最大边长为 `512 px`。
 - **失效校验**：
   - **普通文件**：记录 `file_size + last_write_time`，文件替换或更新立即失效。
   - **目录**：忽略普通子文件增删（避免固定“下载”目录频繁失效），仅监控目录内 `desktop.ini` 的大小与修改时间。

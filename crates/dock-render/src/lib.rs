@@ -17,7 +17,7 @@ mod text_backend;
 use std::sync::Arc;
 
 pub use frame::{DockFrame, DrawCommand, HitShape};
-pub use menu::{MenuFrame, MenuLayout, MenuRow, MenuScene, menu_layout};
+pub use menu::{MenuCanvas, MenuFrame, MenuLayout, MenuRow, MenuScene, menu_layout};
 pub use scene::{DockScene, DragVisual, StartMenuStyle};
 pub use text_backend::{NoText, TextBackend, Weight};
 
@@ -126,6 +126,17 @@ impl Renderer {
     /// when dimensions are unchanged.
     #[must_use]
     pub fn render_frame_reusing(&mut self, frame: &DockFrame) -> Option<&Pixmap> {
+        self.render_frame_and_bounds(frame)
+            .map(|(pixels, _)| pixels)
+    }
+
+    /// Renders into the pooled canvas and returns the same bounds used to
+    /// clear it, so the presenter can reuse them for upload and hit testing.
+    #[must_use]
+    pub fn render_frame_and_bounds(
+        &mut self,
+        frame: &DockFrame,
+    ) -> Option<(&Pixmap, Option<dock_core::Rect>)> {
         if !frame_allocatable(frame.width, frame.height) {
             return None;
         }
@@ -144,8 +155,7 @@ impl Renderer {
         let mut pixmap = self.canvas.take()?;
         self.render_frame_into(frame, &mut pixmap);
         self.last_painted = current_bounds;
-        self.canvas = Some(pixmap);
-        self.canvas.as_ref()
+        Some((self.canvas.insert(pixmap), current_bounds))
     }
 
     fn render_frame_into(&mut self, frame: &DockFrame, pixmap: &mut Pixmap) {
@@ -268,10 +278,26 @@ impl Renderer {
         menu_layout(&*self.text, entries, scale)
     }
 
+    /// Measures the context menu using the renderer's text layout cache.
+    #[must_use]
+    pub fn menu_layout_cached(&mut self, entries: &[MenuEntry], scale: f32) -> MenuLayout {
+        menu::menu_layout_cached(&*self.text, &mut self.caches, entries, scale)
+    }
+
     /// Renders a context menu using a previously measured layout.
     #[must_use]
     pub fn render_menu(&mut self, scene: &MenuScene<'_>) -> Option<MenuFrame> {
         menu::render_menu_scene(&*self.text, &mut self.caches, scene)
+    }
+
+    /// Repaints only rows affected by hover and press changes. Use a fresh
+    /// slot when replacing entries, changing layout or switching fonts.
+    pub fn render_menu_reusing<'a>(
+        &mut self,
+        scene: &MenuScene<'_>,
+        slot: &'a mut Option<MenuCanvas>,
+    ) -> Option<&'a Pixmap> {
+        menu::update_menu(&*self.text, &mut self.caches, scene, slot)
     }
 }
 
@@ -633,6 +659,9 @@ mod tests {
         let fresh = renderer.render_frame(&frame).expect("fresh");
         let reused = renderer.render_frame_reusing(&frame).expect("reused");
         assert_eq!(reused.pixels(), fresh.pixels());
+        let (pixels, bounds) = renderer.render_frame_and_bounds(&frame).expect("pooled");
+        assert_eq!(bounds, frame.painted_bounds());
+        assert_eq!(pixels.pixels(), fresh.pixels());
     }
 
     #[test]

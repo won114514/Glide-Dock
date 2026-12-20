@@ -36,6 +36,7 @@ pub(super) fn tray_retry_delay(index: usize) -> Option<u32> {
 
 pub(super) struct TraySubmenuView {
     parent: usize,
+    frame: Option<dock_render::MenuCanvas>,
     entries: Vec<MenuEntry>,
     layout: MenuLayout,
     screen_position: Point,
@@ -48,6 +49,7 @@ pub(super) struct TrayMenuView {
     width: u32,
     height: u32,
     canvas: Option<Pixmap>,
+    root_frame: Option<dock_render::MenuCanvas>,
     entries: Vec<MenuEntry>,
     layout: MenuLayout,
     screen_position: Point,
@@ -83,6 +85,7 @@ impl TrayMenuView {
             width: 1,
             height: 1,
             canvas: None,
+            root_frame: None,
             entries: Vec::new(),
             layout: dock_render::menu_layout(&dock_render::NoText, &[], 1.0),
             screen_position: Point::new(0.0, 0.0),
@@ -317,7 +320,7 @@ impl DockApp {
         let monitor = metrics_for_point(cursor);
         let scale = monitor.dpi_scale;
         let entries = self.tray_root_entries();
-        let layout = self.renderer.menu_layout(&entries, scale);
+        let layout = self.renderer.menu_layout_cached(&entries, scale);
         let placement = place_menu_bubble(
             cursor.x,
             cursor.y - (4.0 * scale).round() as i32,
@@ -333,6 +336,9 @@ impl DockApp {
             return;
         };
         menu.entries = entries;
+        if let Some(frame) = menu.root_frame.as_mut() {
+            frame.invalidate();
+        }
         menu.layout = layout;
         menu.screen_position = screen_position;
         menu.child = None;
@@ -355,7 +361,7 @@ impl DockApp {
             .tray_menu
             .as_ref()
             .map_or(self.monitor.dpi_scale, |menu| menu.layout.scale);
-        let layout = self.renderer.menu_layout(&entries, scale);
+        let layout = self.renderer.menu_layout_cached(&entries, scale);
         let Some(menu) = self.tray_menu.as_mut() else {
             return;
         };
@@ -395,6 +401,7 @@ impl DockApp {
         screen_position.y = screen_position.y.clamp(min_y, max_y);
         menu.child = Some(TraySubmenuView {
             parent,
+            frame: None,
             entries,
             layout,
             screen_position,
@@ -405,64 +412,76 @@ impl DockApp {
     }
 
     fn render_tray_menu(&mut self) {
-        let Some(menu) = self.tray_menu.as_ref() else {
+        let Some(menu) = self.tray_menu.as_mut() else {
             return;
         };
-        let entries = menu.entries.clone();
-        let layout = menu.layout.clone();
-        let hovered = menu.hovered;
-        let child_data = menu.child.as_ref().map(|child| {
-            (
-                child.entries.clone(),
-                child.layout.clone(),
-                child.screen_position,
-            )
-        });
-        let child_hovered = menu.child_hovered;
-
-        let Some(root) = self.renderer.render_menu(&dock_render::MenuScene {
-            entries: &entries,
-            layout: &layout,
-            hovered,
-            pressed: None,
-            palette: self.palette,
-        }) else {
+        let Some(root) = self.renderer.render_menu_reusing(
+            &dock_render::MenuScene {
+                entries: &menu.entries,
+                layout: &menu.layout,
+                hovered: menu.hovered,
+                pressed: None,
+                palette: self.palette,
+            },
+            &mut menu.root_frame,
+        ) else {
             return;
         };
-        let child = child_data.and_then(|(c_entries, c_layout, pos)| {
+        let child = menu.child.as_mut().and_then(|child| {
             self.renderer
-                .render_menu(&dock_render::MenuScene {
-                    entries: &c_entries,
-                    layout: &c_layout,
-                    hovered: child_hovered,
-                    pressed: None,
-                    palette: self.palette,
-                })
-                .map(|frame| (frame, pos))
+                .render_menu_reusing(
+                    &dock_render::MenuScene {
+                        entries: &child.entries,
+                        layout: &child.layout,
+                        hovered: menu.child_hovered,
+                        pressed: None,
+                        palette: self.palette,
+                    },
+                    &mut child.frame,
+                )
+                .map(|frame| (frame, child.screen_position))
         });
 
-        let Some(menu) = self.tray_menu.as_ref() else {
+        if child.is_none() {
+            let origin_x = menu.screen_position.x.floor() as i32;
+            let origin_y = menu.screen_position.y.floor() as i32;
+            let width = root.width();
+            let height = root.height();
+            menu.origin = Point::new(origin_x as f32, origin_y as f32);
+            menu.width = width;
+            menu.height = height;
+            menu.canvas = None;
+            unsafe {
+                let _ = SetWindowPos(
+                    menu.hwnd,
+                    Some(HWND_TOPMOST),
+                    origin_x,
+                    origin_y,
+                    width as i32,
+                    height as i32,
+                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                );
+            }
+            if let Err(error) = menu.surface.present(width, height, root.data()) {
+                tracing::warn!(%error, "could not present tray menu");
+            }
             return;
-        };
-
+        }
         let mut min_x = menu.screen_position.x;
         let mut min_y = menu.screen_position.y;
-        let mut max_x = min_x + root.pixmap.width() as f32;
-        let mut max_y = min_y + root.pixmap.height() as f32;
-        if let Some((ref frame, pos)) = child {
+        let mut max_x = min_x + root.width() as f32;
+        let mut max_y = min_y + root.height() as f32;
+        if let Some((frame, pos)) = child {
             min_x = min_x.min(pos.x);
             min_y = min_y.min(pos.y);
-            max_x = max_x.max(pos.x + frame.pixmap.width() as f32);
-            max_y = max_y.max(pos.y + frame.pixmap.height() as f32);
+            max_x = max_x.max(pos.x + frame.width() as f32);
+            max_y = max_y.max(pos.y + frame.height() as f32);
         }
         let origin_x = min_x.floor() as i32;
         let origin_y = min_y.floor() as i32;
         let width = (max_x.ceil() as i32 - origin_x).max(1) as u32;
         let height = (max_y.ceil() as i32 - origin_y).max(1) as u32;
 
-        let Some(menu) = self.tray_menu.as_mut() else {
-            return;
-        };
         menu.origin = Point::new(origin_x as f32, origin_y as f32);
         menu.width = width;
         menu.height = height;
@@ -489,7 +508,7 @@ impl DockApp {
         canvas.draw_pixmap(
             (menu.screen_position.x - origin_x as f32).round() as i32,
             (menu.screen_position.y - origin_y as f32).round() as i32,
-            root.pixmap.as_ref(),
+            root.as_ref(),
             &paint,
             Transform::identity(),
             None,
@@ -498,7 +517,7 @@ impl DockApp {
             canvas.draw_pixmap(
                 (position.x - origin_x as f32).round() as i32,
                 (position.y - origin_y as f32).round() as i32,
-                frame.pixmap.as_ref(),
+                frame.as_ref(),
                 &paint,
                 Transform::identity(),
                 None,

@@ -826,15 +826,17 @@ fn main() -> ExitCode {
         }
     };
 
+    drop(boot_bytes);
     let dock_hwnd_arg = parse_dock_hwnd(&args).unwrap_or(boot.dock_hwnd);
-    ipc::init_ipc_globals(dock_hwnd_arg, boot.session_token.clone());
+    ipc::init_ipc_globals(dock_hwnd_arg, boot.session_token);
 
     let lazy_fonts = matches!(boot.mode, UiLaunchMode::Update | UiLaunchMode::Notice(_));
-    let font_catalog: Arc<[FontCatalogEntry]> = if boot.available_fonts.is_empty() && !lazy_fonts {
-        Arc::from(load_font_catalog())
-    } else {
-        Arc::from(boot.available_fonts)
-    };
+    let font_catalog: Arc<[FontCatalogEntry]> =
+        if boot.available_fonts.is_empty() && !lazy_fonts && !boot.font_manage.catalog_loading {
+            Arc::from(load_font_catalog())
+        } else {
+            Arc::from(boot.available_fonts)
+        };
     let font_lists = Arc::new(FontCatalogLists::from_catalog(&font_catalog));
     let font_manager = Arc::new(FontManager::new(Arc::clone(&font_catalog)));
     let resolved_fonts = font_manager.apply_pair_with_mode(
@@ -863,13 +865,13 @@ fn main() -> ExitCode {
         font_catalog,
         font_lists,
         font_manager,
-        font_manage: boot.font_manage.clone(),
+        font_manage: boot.font_manage,
         selected_font_ids: HashSet::new(),
-        update_view: boot.update_view.clone(),
-        diagnostics_view: boot.diagnostics_view.clone(),
-        toggle_hotkey_status: boot.toggle_hotkey_status.clone(),
-        app_version: boot.app_version.clone(),
-        config_dir: boot.config_dir.clone(),
+        update_view: boot.update_view,
+        diagnostics_view: boot.diagnostics_view,
+        toggle_hotkey_status: boot.toggle_hotkey_status,
+        app_version: boot.app_version,
+        config_dir: boot.config_dir,
         startup_enabled: boot.startup_enabled,
         startup_mode: boot.startup_mode,
         store: boot.store,
@@ -881,7 +883,8 @@ fn main() -> ExitCode {
 
     match boot.mode {
         UiLaunchMode::Settings => {
-            let Ok(window) = state.create_window(&boot.values, boot.system_dark, &boot.update_view)
+            let Ok(window) =
+                state.create_window(&boot.values, boot.system_dark, &state.update_view)
             else {
                 return ExitCode::FAILURE;
             };
@@ -948,6 +951,7 @@ fn main() -> ExitCode {
         }
     }
 
+    drop(boot.values);
     UI_STATE.with_borrow_mut(|slot| {
         *slot = Some(state);
     });

@@ -444,6 +444,10 @@ impl DockApp {
     }
 
     pub(crate) fn on_dwm_changed(&mut self) {
+        if self.window_visible && self.presenter.recover_on_paint() {
+            self.shell_changed = true;
+            self.animate();
+        }
         // Avoid tearing down a healthy composition tree on benign DWM notifications.
         let healthy = self
             .glass
@@ -728,8 +732,7 @@ impl DockApp {
         if scrolled {
             // Recompute slot centers before moving the pointer. The last
             // submitted frame may refer to different items or separators.
-            self.relayout_window(self.window_visible);
-            self.request_all_icons();
+            self.relayout_for_monitor(self.monitor, self.window_visible);
         }
         let slot = index - self.viewport_offset;
         let Some(&x) = self.geometry.slot_centers_slice().get(slot) else {
@@ -1032,8 +1035,7 @@ impl DockApp {
         self.state.hovered = None;
         self.state.tooltip.index = None;
         self.motion.set_pointer(self.now(), self.state.cursor, None);
-        self.relayout_window(self.window_visible);
-        self.request_all_icons();
+        self.relayout_for_monitor(self.monitor, self.window_visible);
         self.animate();
     }
 

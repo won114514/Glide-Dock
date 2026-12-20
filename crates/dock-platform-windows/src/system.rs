@@ -515,10 +515,20 @@ pub fn animations_enabled() -> bool {
     ok.is_ok() && enabled.as_bool()
 }
 
-#[derive(Default)]
-struct VisibleWindowScan {
+struct VisibleWindowScan<'a> {
     seen_pids: HashSet<u32>,
-    paths: BTreeSet<String>,
+    on_path: &'a mut dyn FnMut(String),
+}
+
+fn scan_visible_window_paths(on_path: &mut dyn FnMut(String)) {
+    let mut scan = VisibleWindowScan {
+        seen_pids: HashSet::new(),
+        on_path,
+    };
+    let pointer = &mut scan as *mut VisibleWindowScan<'_> as isize;
+    unsafe {
+        let _ = EnumWindows(Some(enum_visible_window), LPARAM(pointer));
+    }
 }
 
 /// Indexed snapshot of visible top-level window executable paths for O(1)
@@ -535,14 +545,12 @@ impl VisibleWindowIndex {
     #[must_use]
     pub fn snapshot() -> Self {
         let mut index = Self::default();
-        for path in visible_window_paths() {
-            index.insert_path(path);
-        }
+        scan_visible_window_paths(&mut |path| index.insert_path(path));
         index
     }
 
     fn insert_path(&mut self, lower: String) {
-        if lower.is_empty() {
+        if lower.is_empty() || self.full_paths.contains(&lower) {
             return;
         }
         if let Some(name) = Path::new(&lower).file_name() {
@@ -566,14 +574,20 @@ impl VisibleWindowIndex {
             return false;
         }
         let lower = target.to_ascii_lowercase();
-        if self.full_paths.contains(&lower) {
+        self.matches_lowercase(&lower)
+    }
+
+    /// Matches a target that the caller already trimmed and ASCII-lowercased.
+    #[must_use]
+    pub fn matches_lowercase(&self, lower: &str) -> bool {
+        if self.full_paths.contains(lower) {
             return true;
         }
-        let Some(name) = Path::new(&lower).file_name() else {
+        let Some(name) = Path::new(lower).file_name() else {
             return false;
         };
         let name_lower = name.to_string_lossy();
-        if is_packaged_path(&lower) {
+        if is_packaged_path(lower) {
             self.all_basenames.contains(name_lower.as_ref())
         } else {
             self.packaged_basenames.contains(name_lower.as_ref())
@@ -585,12 +599,11 @@ impl VisibleWindowIndex {
 /// top-level window.
 #[must_use]
 pub fn visible_window_paths() -> Vec<String> {
-    let mut scan = VisibleWindowScan::default();
-    let pointer = &mut scan as *mut VisibleWindowScan as isize;
-    unsafe {
-        let _ = EnumWindows(Some(enum_visible_window), LPARAM(pointer));
-    }
-    scan.paths.into_iter().collect()
+    let mut paths = BTreeSet::new();
+    scan_visible_window_paths(&mut |path| {
+        paths.insert(path);
+    });
+    paths.into_iter().collect()
 }
 
 unsafe extern "system" fn enum_visible_window(hwnd: HWND, lparam: LPARAM) -> BOOL {
@@ -604,12 +617,12 @@ unsafe extern "system" fn enum_visible_window(hwnd: HWND, lparam: LPARAM) -> BOO
     if pid == 0 {
         return BOOL(1);
     }
-    let scan = unsafe { &mut *(lparam.0 as *mut VisibleWindowScan) };
+    let scan = unsafe { &mut *(lparam.0 as *mut VisibleWindowScan<'_>) };
     if !scan.seen_pids.insert(pid) {
         return BOOL(1);
     }
     if let Some(path) = process_path(pid) {
-        scan.paths.insert(path.to_ascii_lowercase());
+        (scan.on_path)(path.to_ascii_lowercase());
     }
     BOOL(1)
 }

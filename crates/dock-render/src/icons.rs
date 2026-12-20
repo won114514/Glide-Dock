@@ -1,7 +1,7 @@
 //! Icon providers and generated placeholder tiles.
 
 use std::cell::Cell;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Weak};
 
 use dock_core::Color as ThemeColor;
@@ -40,7 +40,39 @@ const MAX_ICON_MAP_BYTES: usize = 32 * 1024 * 1024;
 
 struct IconEntry {
     pixmap: Arc<Pixmap>,
+    requested_size: u32,
     last_used: Cell<u64>,
+}
+
+// Count only owners inside the map. Frames, previews and other users may
+// keep an Arc alive long after the last cache entry has been evicted.
+#[derive(Default)]
+struct PixelUsage {
+    refs: HashMap<usize, usize>,
+    bytes: usize,
+}
+
+impl PixelUsage {
+    fn add(&mut self, pixmap: &Arc<Pixmap>) {
+        let refs = self.refs.entry(Arc::as_ptr(pixmap) as usize).or_default();
+        if *refs == 0 {
+            self.bytes += pixmap_bytes(pixmap);
+        }
+        *refs += 1;
+    }
+
+    fn remove(&mut self, pixmap: &Arc<Pixmap>) {
+        let key = Arc::as_ptr(pixmap) as usize;
+        let refs = self
+            .refs
+            .get_mut(&key)
+            .expect("cached pixmap is accounted for");
+        *refs -= 1;
+        if *refs == 0 {
+            self.refs.remove(&key);
+            self.bytes -= pixmap_bytes(pixmap);
+        }
+    }
 }
 
 /// An in-memory icon map with dual count + unique-byte budgets, true LRU
@@ -48,6 +80,7 @@ struct IconEntry {
 pub struct IconMap {
     icons: HashMap<u32, IconEntry>,
     source_pool: HashMap<(String, u32, u32), Weak<Pixmap>>,
+    usage: PixelUsage,
     tick: Cell<u64>,
     capacity: usize,
     max_bytes: usize,
@@ -58,6 +91,7 @@ impl Default for IconMap {
         Self {
             icons: HashMap::new(),
             source_pool: HashMap::new(),
+            usage: PixelUsage::default(),
             tick: Cell::new(0),
             capacity: 64,
             max_bytes: DEFAULT_ICON_MAP_MAX_BYTES,
@@ -98,6 +132,23 @@ impl IconMap {
     /// Inserts an icon, sharing an existing `Arc<Pixmap>` when another live
     /// item already cached matching source, dimensions, and pixel data.
     pub fn insert_shared(&mut self, item_id: u32, source_key: Option<&str>, pixmap: Pixmap) {
+        self.insert_requested(
+            item_id,
+            source_key,
+            pixmap.width().max(pixmap.height()),
+            pixmap,
+        );
+    }
+
+    /// Stores the requested bucket separately because Shell can return a
+    /// smaller bitmap than requested, even on a successful cache hit.
+    pub fn insert_requested(
+        &mut self,
+        item_id: u32,
+        source_key: Option<&str>,
+        requested_size: u32,
+        pixmap: Pixmap,
+    ) {
         let width = pixmap.width();
         let height = pixmap.height();
         let shared = if let Some(key) = source_key.filter(|k| !k.is_empty()) {
@@ -118,13 +169,17 @@ impl IconMap {
         };
         let next = self.tick.get().wrapping_add(1);
         self.tick.set(next);
-        self.icons.insert(
+        self.usage.add(&shared);
+        if let Some(old) = self.icons.insert(
             item_id,
             IconEntry {
                 pixmap: shared,
+                requested_size,
                 last_used: Cell::new(next),
             },
-        );
+        ) {
+            self.usage.remove(&old.pixmap);
+        }
         self.evict_over_budget(Some(item_id));
         if self.source_pool.len() > self.icons.len().saturating_mul(2).max(16) {
             self.source_pool.retain(|_, weak| weak.strong_count() != 0);
@@ -133,37 +188,45 @@ impl IconMap {
 
     /// Removes an icon.
     pub fn remove(&mut self, item_id: u32) -> Option<Arc<Pixmap>> {
-        let removed = self.icons.remove(&item_id).map(|entry| entry.pixmap);
+        let removed = self.icons.remove(&item_id)?.pixmap;
+        self.usage.remove(&removed);
         if self.source_pool.len() > self.icons.len().saturating_mul(2).max(16) {
             self.source_pool.retain(|_, weak| weak.strong_count() != 0);
         }
-        removed
+        Some(removed)
     }
 
     /// Retains only entries whose id is present in `keep`.
     pub fn trim_to_ids(&mut self, keep: &BTreeSet<u32>) {
-        self.icons.retain(|id, _| keep.contains(id));
+        self.icons.retain(|id, entry| {
+            let retain = keep.contains(id);
+            if !retain {
+                self.usage.remove(&entry.pixmap);
+            }
+            retain
+        });
         self.source_pool.retain(|_, weak| weak.strong_count() != 0);
     }
 
     /// Drops every cached icon and releases pooled weak references.
     pub fn clear(&mut self) {
-        self.icons.clear();
-        self.source_pool.clear();
+        self.icons = HashMap::new();
+        self.source_pool = HashMap::new();
+        self.usage = PixelUsage::default();
     }
 
     /// Returns total unique RGBA bytes held across cached icons (deduplicating shared `Arc`s).
     #[must_use]
     pub fn byte_size(&self) -> usize {
-        let mut seen = HashSet::with_capacity(self.icons.len());
-        let mut total = 0usize;
-        for entry in self.icons.values() {
-            let ptr = Arc::as_ptr(&entry.pixmap);
-            if seen.insert(ptr) {
-                total = total.saturating_add(pixmap_bytes(&entry.pixmap));
-            }
-        }
-        total
+        self.usage.bytes
+    }
+
+    /// Whether an icon has already been loaded for this request size.
+    #[must_use]
+    pub fn has_size(&self, item_id: u32, requested_size: u32) -> bool {
+        self.icons
+            .get(&item_id)
+            .is_some_and(|entry| entry.requested_size == requested_size)
     }
 
     fn evict_over_budget(&mut self, protect: Option<u32>) {
@@ -179,7 +242,7 @@ impl IconMap {
             let Some(oldest) = oldest else {
                 break;
             };
-            self.icons.remove(&oldest);
+            self.remove(oldest);
         }
     }
 
@@ -489,6 +552,31 @@ mod tests {
         assert!(!Arc::ptr_eq(&old, &fresh));
         put(&mut cache, 211);
         assert!(Arc::ptr_eq(&fresh, &cache.icon(&item).unwrap()));
+    }
+
+    #[test]
+    fn requested_bucket_and_bytes_survive_sharing_replacement_and_eviction() {
+        let mut map = IconMap::new();
+        let item = DockItem::application(1, "One", "a");
+        for id in [1, 2] {
+            map.insert_requested(id, Some("a"), 96, Pixmap::new(16, 16).unwrap());
+        }
+        let outside = map.icon(&item).unwrap();
+        assert!(map.has_size(1, 96));
+        assert!(!map.has_size(1, 16));
+        assert_eq!(map.byte_size(), 1024);
+        map.insert_requested(1, Some("b"), 128, Pixmap::new(8, 8).unwrap());
+        assert_eq!(map.byte_size(), 1280);
+        map.remove(2);
+        assert_eq!(map.byte_size(), 256);
+        map.insert_requested(2, Some("a"), 96, Pixmap::new(16, 16).unwrap());
+        assert!(Arc::ptr_eq(&outside, &map.icons[&2].pixmap));
+        assert_eq!(map.byte_size(), 1280);
+        map.set_capacity(1);
+        assert_eq!(map.byte_size(), 1024);
+        map.trim_to_ids(&BTreeSet::new());
+        assert_eq!(map.byte_size(), 0);
+        assert!(map.usage.refs.is_empty());
     }
 
     #[test]

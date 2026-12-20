@@ -6,13 +6,20 @@ mod gpu;
 mod mask;
 
 use dock_platform_windows::{LayeredSurface, PlatformError};
-use dock_render::{DockFrame, Renderer};
+use dock_render::{DockFrame, HitShape, Renderer};
 use windows::Win32::Foundation::{HWND, RECT};
 
 use gpu::GpuSurface;
 #[cfg(debug_assertions)]
 use gpu::TestFault;
 use mask::InputMask;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IdleTrimMode {
+    Visible,
+    HiddenWarm,
+    LongHidden,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Submission {
@@ -56,6 +63,7 @@ impl DockPresenter {
         &mut self,
         renderer: &mut Renderer,
         frame: &DockFrame,
+        prev_hit_shapes: &[HitShape],
         gpu_requested: bool,
         hz: u32,
     ) -> Submission {
@@ -63,15 +71,29 @@ impl DockPresenter {
         present_with_busy_retries(
             3,
             || std::thread::sleep(period),
-            |use_gpu| self.present(renderer, frame, use_gpu),
+            |use_gpu| self.present(renderer, frame, prev_hit_shapes, use_gpu),
             gpu_requested,
         )
+    }
+
+    /// Checks whether the active GPU swap chain has a free present slot before
+    /// spending CPU building a `DockFrame`. Returns `true` when rendering should
+    /// proceed (including CPU mode, fallback, or first-time GPU initialization).
+    pub(crate) fn try_prepare_gpu_slot(&mut self, gpu_requested: bool) -> bool {
+        if !gpu_requested || self.gpu_blocked {
+            return true;
+        }
+        match &mut self.gpu {
+            Some(gpu) => gpu.try_acquire_present_slot(),
+            None => true,
+        }
     }
 
     pub(crate) fn present(
         &mut self,
         renderer: &mut Renderer,
         frame: &DockFrame,
+        prev_hit_shapes: &[HitShape],
         gpu_requested: bool,
     ) -> Submission {
         if gpu_requested && !self.gpu_blocked && self.gpu.is_none() {
@@ -92,7 +114,10 @@ impl DockPresenter {
             let submitted = match gpu.present(frame) {
                 Ok(false) => return Submission::Busy,
                 Ok(true) => {
-                    if let Err(error) = self.input.present(&mut self.surface, frame) {
+                    if let Err(error) =
+                        self.input
+                            .present(&mut self.surface, frame, prev_hit_shapes)
+                    {
                         tracing::warn!(%error, "layered input mask update failed; keeping GPU active");
                         return Submission::Failed;
                     }
@@ -107,11 +132,10 @@ impl DockPresenter {
                 }
             }
         }
-        let Some(pixmap) = renderer.render_frame_reusing(frame) else {
+        let Some((pixmap, current_bounds)) = renderer.render_frame_and_bounds(frame) else {
             tracing::error!("could not allocate CPU Dock frame");
             return Submission::Failed;
         };
-        let current_bounds = frame.painted_bounds();
         let dirty = if self.gpu.is_some() {
             None
         } else {
@@ -127,13 +151,12 @@ impl DockPresenter {
             .present_dirty(pixmap.width(), pixmap.height(), pixmap.data(), dirty)
         {
             Ok(()) => {
-                self.last_cpu_bounds = current_bounds;
                 // Keep the visual attached until its CPU replacement is ready.
                 if self.gpu.is_some() {
                     self.detach();
-                    self.last_cpu_bounds = current_bounds;
                     tracing::info!("GPU acceleration disabled; using tiny-skia");
                 }
+                self.last_cpu_bounds = current_bounds;
                 Submission::Presented
             }
             Err(error) => {
@@ -141,6 +164,16 @@ impl DockPresenter {
                 tracing::error!(%error, "CPU frame submission failed");
                 Submission::Failed
             }
+        }
+    }
+
+    /// Called only after a successful submission, reusing the bounds already
+    /// computed during GPU or CPU rendering.
+    pub(crate) fn presented_bounds(&self, _frame: &DockFrame) -> Option<dock_core::Rect> {
+        if let Some(gpu) = &self.gpu {
+            gpu.last_presented_bounds()
+        } else {
+            self.last_cpu_bounds
         }
     }
 
@@ -165,6 +198,10 @@ impl DockPresenter {
         self.last_cpu_bounds = None;
     }
 
+    pub(crate) fn invalidate_input_mask(&mut self) {
+        self.input.invalidate();
+    }
+
     pub(crate) fn force_cpu_fallback(&mut self, reason: &str) {
         self.gpu_blocked = true;
         self.gpu_fallback_occurred = true;
@@ -187,19 +224,29 @@ impl DockPresenter {
         }
     }
 
-    pub(crate) fn trim_idle(&mut self, hidden: bool) {
-        if hidden {
-            self.surface.release_bitmap();
-            self.input = InputMask::default();
-            self.last_cpu_bounds = None;
-            if let Some(gpu) = &mut self.gpu {
-                gpu.discard_textures();
-                gpu.trim();
+    pub(crate) fn trim_idle(&mut self, mode: IdleTrimMode) {
+        match mode {
+            IdleTrimMode::Visible => {
+                self.input.trim();
+                if let Some(gpu) = &mut self.gpu {
+                    gpu.trim_deep();
+                }
             }
-        } else {
-            self.input.trim();
-            if let Some(gpu) = &mut self.gpu {
-                gpu.trim_deep();
+            IdleTrimMode::HiddenWarm => {
+                self.surface.release_bitmap();
+                self.input = InputMask::default();
+                self.last_cpu_bounds = None;
+                if let Some(gpu) = &mut self.gpu {
+                    gpu.trim_hidden_warm(d2d::WARM_HIDDEN_TEXTURE_BUDGET_BYTES);
+                }
+            }
+            IdleTrimMode::LongHidden => {
+                self.surface.release_bitmap();
+                self.input = InputMask::default();
+                self.last_cpu_bounds = None;
+                if let Some(gpu) = &mut self.gpu {
+                    gpu.discard_textures();
+                }
             }
         }
     }
