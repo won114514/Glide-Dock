@@ -421,6 +421,13 @@ fn position_window_now(u: &Wizard, compact: bool) {
     u.window().request_redraw();
 }
 
+fn frame_interval(hwnd: windows::Win32::Foundation::HWND) -> Duration {
+    let hz = dock_platform_windows::monitor::metrics_for_window(hwnd)
+        .refresh_hz
+        .clamp(30, 240);
+    Duration::from_secs_f64(1.0 / f64::from(hz))
+}
+
 fn resize(u: &Wizard, compact: bool) {
     let hwnd = owner_handle(u);
     if hwnd.0.is_null() {
@@ -447,12 +454,14 @@ fn resize(u: &Wizard, compact: bool) {
         window.request_redraw();
         return;
     }
+    let mut previous = start;
+    let dpi = window.scale_factor();
     let began = Instant::now();
     let weak = u.as_weak();
     let timer = std::rc::Rc::new(Timer::default());
     timer
         .clone()
-        .start(TimerMode::Repeated, Duration::from_millis(16), move || {
+        .start(TimerMode::Repeated, frame_interval(hwnd), move || {
             if RESIZE_GEN.with(std::cell::Cell::get) != generation {
                 timer.stop();
                 return;
@@ -461,6 +470,11 @@ fn resize(u: &Wizard, compact: bool) {
                 timer.stop();
                 return;
             };
+            if u.window().scale_factor() != dpi {
+                timer.stop();
+                resize(&u, compact);
+                return;
+            }
             let t = began.elapsed().as_secs_f64() / 0.24;
             let r = interpolate_window_rect(start, w, h, Some(work), t);
             let hwnd = owner_handle(&u);
@@ -472,8 +486,11 @@ fn resize(u: &Wizard, compact: bool) {
             // here: winit skips WM_PAINT while `should_buffer()` is true inside a timer,
             // which leaves newly resized redirection surface pixels transparent.
             // Let WM_ERASEBKGND paint the matching canvas brush and schedule a redraw.
-            set_window_rect_atomic(hwnd, r, scale, false);
-            u.window().request_redraw();
+            if r != previous {
+                set_window_rect_atomic(hwnd, r, scale, false);
+                previous = r;
+                u.window().request_redraw();
+            }
             if t >= 1. {
                 timer.stop();
             }
@@ -509,73 +526,118 @@ fn smooth(current: f32, reported: f32, complete: bool, motion: bool, dt: f32) ->
     current.max(next.min(98.))
 }
 
+enum ProgressEvent {
+    Progress(f32),
+    Done { warnings: bool, message: String },
+    Failed { message: String, unavailable: bool },
+}
+
+fn monitor_operation(
+    s: Arc<Session>,
+    token: String,
+    tx: std::sync::mpsc::SyncSender<ProgressEvent>,
+) {
+    let mut readable = Instant::now();
+    loop {
+        let event = match operation_status(token.clone(), &s) {
+            Ok(st) if st.phase == "running" => {
+                readable = Instant::now();
+                Some(ProgressEvent::Progress(st.percent as f32))
+            }
+            Ok(st) => {
+                let warnings = !st.warnings.is_empty();
+                let message = std::iter::once(st.message)
+                    .chain(st.warnings)
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                Some(match finish_operation(token.clone(), &s) {
+                    Err(e) => ProgressEvent::Failed {
+                        message: format!("{message}\n无法清理操作状态：{e}"),
+                        unavailable: true,
+                    },
+                    Ok(()) if st.phase == "complete" => ProgressEvent::Done { warnings, message },
+                    Ok(()) => ProgressEvent::Failed {
+                        message,
+                        unavailable: false,
+                    },
+                })
+            }
+            Err(e) if readable.elapsed() > Duration::from_secs(OPERATION_WATCHDOG_SECS) => {
+                Some(ProgressEvent::Failed {
+                    message: format!("{e}。无法确认操作状态，请等待后台任务结束后重新打开向导。"),
+                    unavailable: true,
+                })
+            }
+            Err(_) => None,
+        };
+        if let Some(event) = event {
+            let terminal = !matches!(event, ProgressEvent::Progress(_));
+            if tx.send(event).is_err() || terminal {
+                return;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+}
+
 fn poll(u: &Wizard, s: Arc<Session>, token: String) {
     let weak = u.as_weak();
     let timer = std::rc::Rc::new(Timer::default());
     let mut last = Instant::now();
-    let mut read = None;
     let mut complete = false;
     let mut auto_close = false;
     let mut reported = 0.0_f32;
-    let mut last_readable = Instant::now();
-    timer
-        .clone()
-        .start(TimerMode::Repeated, Duration::from_millis(16), move || {
+    let auto_update = s.auto_update;
+    let (tx, rx) = std::sync::mpsc::sync_channel(2);
+    if let Err(error) = std::thread::Builder::new()
+        .name("glide-setup-status".into())
+        .spawn(move || monitor_operation(s, token, tx))
+    {
+        u.set_ready(false);
+        u.set_unavailable(true);
+        fail(u, error.to_string());
+        return;
+    }
+    timer.clone().start(
+        TimerMode::Repeated,
+        frame_interval(owner_handle(u)),
+        move || {
             let Some(u) = weak.upgrade() else {
                 timer.stop();
                 return;
             };
-            if !complete && read.is_none_or(|t: Instant| t.elapsed() >= Duration::from_millis(150))
-            {
-                read = Some(Instant::now());
-                match operation_status(token.clone(), &s) {
-                    Ok(st) => {
-                        last_readable = Instant::now();
-                        reported = reported.max(st.percent as f32);
-                        // Running messages contain worker paths and file names. The stage
-                        // presents short localized copy based on the displayed progress.
-                        if st.phase != "running" {
-                            let has_warnings = !st.warnings.is_empty();
-                            auto_close = s.auto_update && !has_warnings;
-                            let msg = std::iter::once(st.message)
-                                .chain(st.warnings)
-                                .collect::<Vec<_>>()
-                                .join("\n");
-                            if let Err(e) = finish_operation(token.clone(), &s) {
-                                timer.stop();
-                                u.set_ready(false);
-                                u.set_unavailable(true);
-                                fail(&u, format!("{msg}\n无法清理操作状态：{e}"));
-                                return;
-                            }
-                            if st.phase != "complete" {
-                                timer.stop();
-                                fail(&u, msg);
-                                return;
-                            }
-                            u.set_has_feedback(has_warnings);
-                            u.set_status(if has_warnings {
-                                msg.into()
-                            } else {
-                                Default::default()
-                            });
-                            complete = true;
-                        }
+            while !complete {
+                let event = match rx.try_recv() {
+                    Ok(event) => event,
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    Err(_) => ProgressEvent::Failed {
+                        message: "安装状态监测已中断，请等待后台任务结束后重新打开向导。".into(),
+                        unavailable: true,
+                    },
+                };
+                match event {
+                    ProgressEvent::Progress(p) => reported = reported.max(p),
+                    ProgressEvent::Done { warnings, message } => {
+                        auto_close = auto_update && !warnings;
+                        u.set_has_feedback(warnings);
+                        u.set_status(if warnings {
+                            message.into()
+                        } else {
+                            Default::default()
+                        });
+                        complete = true;
                     }
-                    Err(e) => {
-                        if last_readable.elapsed() > Duration::from_secs(OPERATION_WATCHDOG_SECS) {
-                            // The worker might still be running. Allow closing, never redispatch.
-                            timer.stop();
+                    ProgressEvent::Failed {
+                        unavailable,
+                        message,
+                    } => {
+                        timer.stop();
+                        if unavailable {
                             u.set_ready(false);
                             u.set_unavailable(true);
-                            fail(
-                                &u,
-                                format!(
-                                    "{e}。无法确认操作状态，请等待后台任务结束后重新打开向导。"
-                                ),
-                            );
-                            return;
                         }
+                        fail(&u, message);
+                        return;
                     }
                 }
             }
@@ -592,7 +654,8 @@ fn poll(u: &Wizard, s: Arc<Session>, token: String) {
                 timer.stop();
                 finish_stage(&u, auto_close);
             }
-        });
+        },
+    );
 }
 
 fn finish_stage(u: &Wizard, auto_close: bool) {
@@ -648,7 +711,8 @@ fn route(u: &Wizard) -> dock_core::ReleaseRouteMode {
 
 #[cfg(not(glide_uninstaller))]
 fn options(u: &Wizard, s: &Session) -> InstallOptions {
-    let apps = s.cached_apps.lock().unwrap();
+    use dock_core::LockRecover;
+    let apps = s.cached_apps.lock_recover();
     InstallOptions {
         scope: scope(u),
         install_directory: PathBuf::from(u.get_folder().trim()),
