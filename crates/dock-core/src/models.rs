@@ -429,12 +429,17 @@ impl<'de> Deserialize<'de> for DockFont {
 
 /// Visual material style of the dock background capsule.
 ///
-/// Every preset preserves a flat borderless, shadowless silhouette.
+/// Every preset except [`Self::LiquidGlass`] preserves a flat borderless,
+/// shadowless silhouette; [`Self::LiquidGlass`] adds Fresnel specular edge
+/// highlights and an optional cursor-reactive glint over a clear optical base.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum BackgroundStyle {
     /// Live DWM `HostBackdropBrush` acrylic blur (`r = 18 * scale`) with theme tint.
     #[default]
     Frosted,
+    /// Live DWM `HostBackdropBrush` optical liquid glass (`r = 3.5 * scale`) with
+    /// vibrancy lift, Fresnel rim highlights, and cursor-reactive glint.
+    LiquidGlass,
     /// Live DWM `HostBackdropBrush` light crystal blur (`r = 6 * scale`) with sheer tint.
     Crystal,
     /// Borderless, shadowless sheer transparent glass without backdrop blur.
@@ -447,8 +452,9 @@ pub enum BackgroundStyle {
 
 impl BackgroundStyle {
     /// All presets in settings and tray menu order.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Frosted,
+        Self::LiquidGlass,
         Self::Crystal,
         Self::ClearGlass,
         Self::Translucent,
@@ -460,6 +466,7 @@ impl BackgroundStyle {
     pub const fn id(self) -> &'static str {
         match self {
             Self::Frosted => "frosted",
+            Self::LiquidGlass => "liquid_glass",
             Self::Crystal => "crystal",
             Self::ClearGlass => "clear_glass",
             Self::Translucent => "translucent",
@@ -472,6 +479,7 @@ impl BackgroundStyle {
     pub const fn label(self) -> &'static str {
         match self {
             Self::Frosted => "毛玻璃",
+            Self::LiquidGlass => "液态玻璃",
             Self::Crystal => "晶透玻璃",
             Self::ClearGlass => "清透玻璃",
             Self::Translucent => "极简半透",
@@ -489,7 +497,7 @@ impl BackgroundStyle {
     /// `HostBackdropBrush` window behind the dock.
     #[must_use]
     pub const fn uses_native_backdrop(self) -> bool {
-        matches!(self, Self::Frosted | Self::Crystal)
+        matches!(self, Self::Frosted | Self::LiquidGlass | Self::Crystal)
     }
 
     /// Nominal backdrop blur radius in DIP before DPI scaling.
@@ -497,6 +505,7 @@ impl BackgroundStyle {
     pub const fn blur_radius_dip(self) -> f32 {
         match self {
             Self::Frosted => 18.0,
+            Self::LiquidGlass => 2.4,
             Self::Crystal => 6.0,
             Self::ClearGlass | Self::Translucent | Self::Transparent => 0.0,
         }
@@ -507,6 +516,7 @@ impl BackgroundStyle {
     pub const fn saturation(self) -> f32 {
         match self {
             Self::Frosted => 1.06,
+            Self::LiquidGlass => 1.28,
             Self::Crystal => 1.12,
             Self::ClearGlass | Self::Translucent | Self::Transparent => 1.0,
         }
@@ -517,7 +527,7 @@ impl BackgroundStyle {
     pub const fn fallback_without_native_backdrop(self) -> Self {
         match self {
             Self::Frosted => Self::Translucent,
-            Self::Crystal => Self::ClearGlass,
+            Self::LiquidGlass | Self::Crystal => Self::ClearGlass,
             other => other,
         }
     }
@@ -559,7 +569,7 @@ pub struct Appearance {
     pub layer: DockLayer,
     /// Distance from the work-area edge in DIP.
     pub edge_margin: f32,
-    /// Background material style (`frosted`, `crystal`, `clear_glass`, `translucent`, `transparent`).
+    /// Background material style (`frosted`, `liquid_glass`, `crystal`, `clear_glass`, `translucent`, `transparent`).
     pub background_style: BackgroundStyle,
     /// Prefer hardware rendering for the main Dock window.
     pub gpu_acceleration: bool,
@@ -1662,11 +1672,21 @@ mod tests {
     }
 
     #[test]
-    fn retired_liquid_glass_preference_migrates_to_frosted() {
+    fn liquid_glass_preference_deserializes_and_unknown_falls_back_to_frosted() {
         let config: DockConfig =
             serde_json::from_str(r#"{"appearance":{"background_style":"liquid_glass"}}"#)
-                .expect("load retired liquid_glass");
-        assert_eq!(config.appearance.background_style, BackgroundStyle::Frosted);
+                .expect("load liquid_glass");
+        assert_eq!(
+            config.appearance.background_style,
+            BackgroundStyle::LiquidGlass
+        );
+        let fallback: DockConfig =
+            serde_json::from_str(r#"{"appearance":{"background_style":"future_material"}}"#)
+                .expect("load future_material");
+        assert_eq!(
+            fallback.appearance.background_style,
+            BackgroundStyle::Frosted
+        );
     }
 
     #[test]

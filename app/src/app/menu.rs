@@ -324,11 +324,15 @@ impl DockApp {
         let Some(mut pool) = self.acquire_menu_pool(win_w, win_h) else {
             return;
         };
-        let _ = pool.surface.present_alpha(win_w, win_h, pixels.data(), 0);
+        if let Err(error) = pool.surface.present_alpha(win_w, win_h, pixels.data(), 0) {
+            tracing::warn!(%error,"menu staging failed");
+            return;
+        }
+        self.menu_failures = 0;
         let slide_dir = if placement.flipped { -1 } else { 1 };
         let initial_offset = (8.0 * scale).round() as i32 * slide_dir;
-        unsafe {
-            let _ = SetWindowPos(
+        if let Err(error) = unsafe {
+            SetWindowPos(
                 pool.hwnd,
                 Some(HWND_TOPMOST),
                 x,
@@ -336,7 +340,10 @@ impl DockApp {
                 win_w as i32,
                 win_h as i32,
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
-            );
+            )
+        } {
+            tracing::warn!(%error,"could not show menu");
+            return;
         }
         raise_topmost(pool.hwnd, true);
 
@@ -372,7 +379,7 @@ impl DockApp {
             let _ = SetTimer(Some(self.hwnd), TIMER_MENU, MENU_POLL_MS, None);
         }
         self.apply_dock_layer();
-        self.animate_menu();
+        self.wake_animation();
     }
 
     fn update_menu_hover(&mut self, point: Point) {
@@ -418,7 +425,7 @@ impl DockApp {
             return;
         }
         menu.dirty = true;
-        self.animate_menu();
+        self.wake_animation();
     }
 
     pub(super) fn handle_menu_window_message(
@@ -578,15 +585,15 @@ impl DockApp {
         self.menu_right_down = false;
         self.menu_spring.set_target(0.0);
         self.kill_timer(TIMER_MENU);
-        self.animate_menu();
+        self.wake_animation();
     }
 
     pub(super) fn close_menu_immediately(&mut self) {
         let was_open = self.menu.is_some();
         self.park_menu_window();
         self.menu_right_down = false;
-        self.menu_spring.spring.value = 0.0;
-        self.menu_spring.spring.target = 0.0;
+        self.menu_spring.set_target(0.0);
+        self.menu_spring.settle();
         self.apply_dock_layer();
         if was_open && !self.frames.active() {
             self.arm_idle_trim_timers();
@@ -651,8 +658,23 @@ impl DockApp {
     }
 
     pub(super) fn present_menu(&mut self) {
-        let Some(menu) = &mut self.menu else {
+        if self.try_present_menu() {
+            self.menu_failures = 0;
             return;
+        }
+        if let Some(menu) = &mut self.menu {
+            menu.dirty = true;
+        }
+        self.menu_failures += 1;
+        if self.menu_failures >= 3 {
+            self.menu_failures = 0;
+            self.close_menu_immediately();
+        }
+    }
+
+    fn try_present_menu(&mut self) -> bool {
+        let Some(menu) = &mut self.menu else {
+            return true;
         };
         let opacity = self.menu_spring.value().clamp(0.0, 1.0);
         let alpha = (opacity * 255.0).round() as u8;
@@ -671,13 +693,12 @@ impl DockApp {
             if updated.is_ok() {
                 menu.last_alpha = alpha;
                 menu.last_offset = offset;
-                return;
+                return true;
             }
         }
-        if moved {
-            menu.last_offset = offset;
-            unsafe {
-                let _ = SetWindowPos(
+        if moved
+            && unsafe {
+                SetWindowPos(
                     menu.pool.hwnd,
                     None,
                     origin.x,
@@ -685,12 +706,15 @@ impl DockApp {
                     0,
                     0,
                     SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSIZE,
-                );
+                )
             }
+            .is_err()
+        {
+            return false;
         }
         if menu.dirty || menu.last_alpha != alpha {
             let Some(pixmap) = menu.canvas.as_ref().map(MenuCanvas::pixmap) else {
-                return;
+                return false;
             };
             if let Err(error) = menu.pool.surface.present_alpha(
                 pixmap.width(),
@@ -699,9 +723,12 @@ impl DockApp {
                 alpha,
             ) {
                 tracing::warn!(%error, "could not present menu");
+                return false;
             }
             menu.dirty = false;
             menu.last_alpha = alpha;
         }
+        menu.last_offset = offset;
+        true
     }
 }

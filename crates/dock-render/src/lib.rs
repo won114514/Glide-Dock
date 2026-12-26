@@ -2,10 +2,13 @@
 
 #![warn(missing_docs)]
 
+mod blur;
 mod cache;
 mod frame;
 pub mod glyphs;
 pub mod icons;
+mod liquid_glass;
+mod material;
 mod menu;
 pub mod painter;
 #[cfg(any(debug_assertions, feature = "preview"))]
@@ -18,7 +21,7 @@ use std::sync::Arc;
 
 pub use frame::{DockFrame, DrawCommand, HitShape};
 pub use menu::{MenuCanvas, MenuFrame, MenuLayout, MenuRow, MenuScene, menu_layout};
-pub use scene::{DockScene, DragVisual, StartMenuStyle};
+pub use scene::{DockScene, DragVisual, LiquidBackdropSource, StartMenuStyle};
 pub use text_backend::{NoText, TextBackend, Weight};
 
 use dock_core::state::MenuEntry;
@@ -53,6 +56,26 @@ impl Renderer {
         }
     }
 
+    /// Enables nonblocking material generation and requests a repaint on completion.
+    pub fn enable_async_liquid(&mut self, notify: impl Fn() + Send + Sync + 'static) {
+        self.caches.worker.notify = Some(Arc::new(notify));
+    }
+
+    /// A native backdrop can remain in place until its replacement is ready.
+    pub fn liquid_pending(&self) -> bool {
+        self.caches.worker.pending()
+    }
+
+    /// Releases wallpaper-derived layers and cancels queued material work.
+    pub fn clear_liquid(&mut self) {
+        self.caches.liquid_overlay.clear();
+        self.caches.liquid_refracted.clear();
+        self.caches.glint = None;
+        let notify = self.caches.worker.notify.take();
+        self.caches.worker = Default::default();
+        self.caches.worker.notify = notify;
+    }
+
     /// Selects the Windows 10/11 Start artwork style.
     pub fn set_start_style(&mut self, style: StartMenuStyle) {
         self.start_style = style;
@@ -63,9 +86,19 @@ impl Renderer {
         self.caches.trim();
     }
 
+    /// Releases auxiliary caches and the pooled CPU frame buffer while keeping
+    /// visible Liquid Glass static layers warm.
+    pub fn trim_visible_idle(&mut self) {
+        self.caches.trim();
+        self.canvas = None;
+        self.last_painted = None;
+        self.scratch = None;
+    }
+
     /// Releases cached shadow and glyph rasters when settling into idle.
     pub fn trim_caches(&mut self) {
-        self.caches = RenderCaches::default();
+        self.caches.trim();
+        self.clear_liquid();
         self.canvas = None;
         self.last_painted = None;
         self.scratch = None;
@@ -389,6 +422,8 @@ mod tests {
             palette: Palette::dark(),
             icons: &NoIcons,
             native_glass: false,
+            liquid_glint: None,
+            liquid_backdrop: None,
             tooltip_progress: 0.0,
             item_offset: 0,
             error: None,
@@ -456,6 +491,8 @@ mod tests {
             palette: Palette::dark(),
             icons: &NoIcons,
             native_glass: false,
+            liquid_glint: None,
+            liquid_backdrop: None,
             tooltip_progress: 0.0,
             item_offset: 0,
             error: None,
@@ -533,6 +570,8 @@ mod tests {
             palette: Palette::light(),
             icons: &NoIcons,
             native_glass: false,
+            liquid_glint: None,
+            liquid_backdrop: None,
             tooltip_progress: 0.0,
             item_offset: 0,
             error: None,
@@ -649,6 +688,8 @@ mod tests {
             palette: Palette::dark(),
             icons: &NoIcons,
             native_glass: false,
+            liquid_glint: None,
+            liquid_backdrop: None,
             tooltip_progress: 1.0,
             item_offset: 0,
             error: None,
@@ -686,6 +727,8 @@ mod tests {
             palette,
             icons: &NoIcons,
             native_glass: false,
+            liquid_glint: None,
+            liquid_backdrop: None,
             tooltip_progress: 0.0,
             item_offset: 0,
             error: None,
@@ -719,6 +762,8 @@ mod tests {
             palette,
             icons: &NoIcons,
             native_glass: false,
+            liquid_glint: None,
+            liquid_backdrop: None,
             tooltip_progress: 0.0,
             item_offset: 0,
             error: None,
@@ -751,6 +796,8 @@ mod tests {
             palette,
             icons: &NoIcons,
             native_glass: false,
+            liquid_glint: None,
+            liquid_backdrop: None,
             tooltip_progress: 0.0,
             item_offset: 0,
             error: None,
@@ -782,6 +829,8 @@ mod tests {
             palette,
             icons: &NoIcons,
             native_glass: false,
+            liquid_glint: None,
+            liquid_backdrop: None,
             tooltip_progress: 0.0,
             item_offset: 0,
             error: None,
@@ -820,6 +869,8 @@ mod tests {
             palette,
             icons: &NoIcons,
             native_glass: false,
+            liquid_glint: None,
+            liquid_backdrop: None,
             tooltip_progress: 0.0,
             item_offset: 0,
             error: None,
@@ -829,9 +880,172 @@ mod tests {
         assert!(zero_opacity_frame.interactive_dock_backdrop.is_some());
     }
 
+    #[test]
+    fn liquid_glass_zero_opacity_still_emits_specular_overlay() {
+        let mut config = scene_config();
+        config.appearance.background_style = dock_core::BackgroundStyle::LiquidGlass;
+        config.appearance.opacity = 0.0;
+        let metrics = Metrics::new(&config.appearance, &config.behavior, &config.motion, 1.0);
+        let geometry = DockGeometry::new(config.items.len(), &metrics);
+        let layout = FrameLayout::compute(&geometry, &metrics, &[1.0; 5]);
+        let state = DockState::default();
+        let mut renderer = test_renderer();
+        let frame = renderer.prepare_frame(&DockScene {
+            config: &config,
+            metrics: &metrics,
+            geometry: &geometry,
+            layout: &layout,
+            animations: &[],
+            state: &state,
+            palette: Palette::light(),
+            icons: &NoIcons,
+            native_glass: true,
+            liquid_glint: None,
+            liquid_backdrop: None,
+            tooltip_progress: 0.0,
+            item_offset: 0,
+            error: None,
+            error_progress: 0.0,
+            drag: None,
+        });
+        assert!(frame.interactive_dock_backdrop.is_some());
+        let first_bitmap = frame.commands.iter().find_map(|cmd| match cmd {
+            DrawCommand::Bitmap { pixels, .. } => Some(pixels),
+            _ => None,
+        });
+        let overlay = first_bitmap.expect("liquid glass static overlay at 0% opacity");
+        let top_rim = overlay.pixel(overlay.width() / 2, 1).expect("top rim");
+        assert!(top_rim.alpha() > 40, "expected lit rim, got {top_rim:?}");
+    }
+
+    #[test]
+    fn liquid_glass_with_backdrop_source_refracts_and_caches() {
+        let mut config = scene_config();
+        config.appearance.background_style = dock_core::BackgroundStyle::LiquidGlass;
+        config.appearance.opacity = 0.0;
+        let metrics = Metrics::new(&config.appearance, &config.behavior, &config.motion, 1.0);
+        let geometry = DockGeometry::new(config.items.len(), &metrics);
+        let layout = FrameLayout::compute(&geometry, &metrics, &[1.0; 5]);
+        let state = DockState::default();
+        let dock_w = layout.dock.width.round().max(1.0) as u32;
+        let dock_h = layout.dock.height.round().max(1.0) as u32;
+        let pad = 20u32;
+        let mut wallpaper = Pixmap::new(dock_w + pad * 2, dock_h + pad * 2).expect("wallpaper");
+        let wp_w = wallpaper.width();
+        let wp_h = wallpaper.height();
+        for y in 0..wp_h {
+            for x in 0..wp_w {
+                let c = if x < wp_w / 2 {
+                    tiny_skia::ColorU8::from_rgba(12, 180, 230, 255).premultiply()
+                } else {
+                    tiny_skia::ColorU8::from_rgba(24, 30, 64, 255).premultiply()
+                };
+                wallpaper.pixels_mut()[(y * wp_w + x) as usize] = c;
+            }
+        }
+        let source = LiquidBackdropSource {
+            pixels: Arc::new(wallpaper),
+            dock_rect: Rect::new(pad as f32, pad as f32, dock_w as f32, dock_h as f32),
+            generation: 7,
+        };
+        let mut renderer = test_renderer();
+        let scene = DockScene {
+            config: &config,
+            metrics: &metrics,
+            geometry: &geometry,
+            layout: &layout,
+            animations: &[],
+            state: &state,
+            palette: Palette::dark(),
+            icons: &NoIcons,
+            native_glass: false,
+            liquid_glint: None,
+            liquid_backdrop: Some(&source),
+            tooltip_progress: 0.0,
+            item_offset: 0,
+            error: None,
+            error_progress: 0.0,
+            drag: None,
+        };
+        let frame1 = renderer.prepare_frame(&scene);
+        assert!(frame1.interactive_dock_backdrop.is_none());
+        let first_refracted = match frame1.commands.first() {
+            Some(DrawCommand::Bitmap { pixels, .. }) => Arc::clone(pixels),
+            _ => panic!("expected refracted backdrop bitmap first"),
+        };
+        assert_eq!(first_refracted.width(), dock_w);
+        assert_eq!(first_refracted.height(), dock_h);
+        // Second bitmap is the static specular overlay.
+        assert!(matches!(
+            frame1.commands.get(1),
+            Some(DrawCommand::Bitmap { .. })
+        ));
+        // Second prepare hits the single-entry refracted cache.
+        let frame2 = renderer.prepare_frame(&scene);
+        let second_refracted = match frame2.commands.first() {
+            Some(DrawCommand::Bitmap { pixels, .. }) => Arc::clone(pixels),
+            _ => panic!("expected cached refracted backdrop bitmap"),
+        };
+        assert!(Arc::ptr_eq(&first_refracted, &second_refracted));
+        // Populate pooled CPU canvas and scratch frame, then verify visible idle
+        // releases them while keeping Liquid Glass static layers warm.
+        assert!(renderer.render_frame_reusing(&frame2).is_some());
+        renderer.recycle_frame(frame2);
+        assert!(renderer.canvas.is_some() && renderer.scratch.is_some());
+        renderer.trim_visible_idle();
+        assert!(renderer.canvas.is_none() && renderer.scratch.is_none());
+        let visible = renderer.prepare_frame(&scene);
+        assert!(
+            matches!(visible.commands.first(), Some(DrawCommand::Bitmap{pixels,..}) if Arc::ptr_eq(&first_refracted,pixels))
+        );
+        assert!(renderer.caches.liquid_overlay.entry.is_some());
+
+        // Async refraction transitioning from live native glass must stay transparent
+        // (no fallback fill / double-tint) while pending, then swap cleanly once ready.
+        renderer.trim_caches();
+        let (tx, rx) = std::sync::mpsc::channel();
+        renderer.enable_async_liquid(move || {
+            let _ = tx.send(());
+        });
+        let async_scene = DockScene {
+            native_glass: true,
+            ..scene
+        };
+        let pending = renderer.prepare_frame(&async_scene);
+        assert!(renderer.liquid_pending());
+        assert!(pending.interactive_dock_backdrop.is_some());
+        assert!(
+            !pending
+                .commands
+                .iter()
+                .any(|cmd| matches!(cmd, DrawCommand::Fill { .. }))
+        );
+        rx.recv_timeout(std::time::Duration::from_secs(5))
+            .expect("worker did not wake UI");
+        let ready = renderer.prepare_frame(&async_scene);
+        assert!(!renderer.liquid_pending());
+        assert!(ready.interactive_dock_backdrop.is_none());
+        assert!(
+            matches!(ready.commands.first(),Some(DrawCommand::Bitmap{pixels,..}) if pixels.width()==dock_w && pixels.height()==dock_h)
+        );
+        renderer.clear_liquid();
+        assert!(!renderer.liquid_pending());
+        assert!(renderer.caches.liquid_refracted.entry.is_none());
+    }
+
     #[ignore]
     #[test]
     fn perf_baseline_microbench() {
+        measure_offscreen(&[10, 30, 60, 100], None);
+    }
+
+    #[ignore = "manual Release timing"]
+    #[test]
+    fn perf_viewport_microbench() {
+        measure_offscreen(&[20, 50, 100, 200], Some(3840.0));
+    }
+
+    fn measure_offscreen(counts: &[usize], work_width: Option<f32>) {
         use dock_core::geometry::Point;
         use dock_core::{MotionEngine, MotionTuning};
         use icons::IconMap;
@@ -839,7 +1053,7 @@ mod tests {
         use std::time::Instant;
 
         const ITERATIONS: usize = 500;
-        for count in [10usize, 30, 60, 100] {
+        for &count in counts {
             let mut config = DockConfig::default();
             let mut icons = IconMap::new();
             icons.set_capacity(count.max(16));
@@ -859,8 +1073,19 @@ mod tests {
                 ));
                 icons.insert(id, pm);
             }
-            let metrics = Metrics::new(&config.appearance, &config.behavior, &config.motion, 1.25);
-            let geometry = DockGeometry::with_items(&config.items, &metrics);
+            let mut metrics =
+                Metrics::new(&config.appearance, &config.behavior, &config.motion, 1.25);
+            // Apply the same physical width cap as the live Dock. A rejected
+            // allocation must never be counted as a zero-cost rendered frame.
+            let visible = if let Some(width) = work_width {
+                let available = (width - 2.0 * metrics.shadow).max(1.0);
+                let visible = count.min(metrics.max_visible_items(available));
+                metrics.fit_to_width(available.min(metrics.max_allocatable_width()), visible);
+                visible
+            } else {
+                count
+            };
+            let geometry = DockGeometry::with_items(&config.items[..visible], &metrics);
             let mut motion =
                 MotionEngine::new(MotionTuning::new(&config.behavior, &config.motion, true));
             let mut renderer = test_renderer();
@@ -876,10 +1101,15 @@ mod tests {
             let start_x = geometry.dock_base.left();
             let width = geometry.dock_base.width.max(1.0);
             for i in 0..ITERATIONS {
-                let t = i as f32 / 180.0;
-                let hovered = i % count;
+                let t = i as f64 / 180.0;
+                let offset = if count > visible {
+                    (i / 5 * 3) % (count - visible + 1)
+                } else {
+                    0
+                };
+                let hovered = i % visible;
                 let cursor = Point::new(
-                    start_x + (hovered as f32 + 0.5) / count as f32 * width,
+                    start_x + (hovered as f32 + 0.5) / visible as f32 * width,
                     center_y,
                 );
                 motion.set_pointer(t, Some(cursor), Some(hovered));
@@ -887,7 +1117,7 @@ mod tests {
                 snapshot = motion.update_reusing(
                     t,
                     1.0 / 180.0,
-                    &config.items,
+                    &config.items[offset..offset + visible],
                     &geometry,
                     &metrics,
                     &running,
@@ -910,14 +1140,18 @@ mod tests {
                     palette,
                     icons: &icons,
                     native_glass: false,
+                    liquid_glint: None,
+                    liquid_backdrop: None,
                     tooltip_progress: 0.0,
-                    item_offset: 0,
+                    item_offset: offset,
                     error: None,
                     error_progress: 0.0,
                     drag: None,
                 });
                 let t2 = Instant::now();
-                let _ = renderer.render_frame_reusing(&frame);
+                renderer
+                    .render_frame_reusing(&frame)
+                    .expect("benchmark frame must render");
                 let t3 = Instant::now();
                 renderer.recycle_frame(frame);
                 layout_buf = layout.icons;
@@ -927,7 +1161,7 @@ mod tests {
             }
             let n = ITERATIONS as f64;
             println!(
-                "BENCH items={count:3} dpi=1.25 win={}x{} motion_ms={:.3} prepare_ms={:.3} render_ms={:.3} total_ms={:.3}",
+                "BENCH items={count:3} visible={visible:3} dpi=1.25 win={}x{} motion_ms={:.3} prepare_ms={:.3} render_ms={:.3} total_ms={:.3}",
                 geometry.window.width.ceil() as u32,
                 geometry.window.height.ceil() as u32,
                 total_motion_ns as f64 / n / 1e6,

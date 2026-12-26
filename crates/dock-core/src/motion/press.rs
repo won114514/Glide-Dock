@@ -65,10 +65,10 @@ impl Default for PressFrame {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct PressState {
     phase: Phase,
-    started: f32,
+    started: f64,
     from_scale: f32,
     accent: Option<PressAccent>,
-    accent_started: f32,
+    accent_started: f64,
 }
 
 impl Default for PressState {
@@ -85,7 +85,7 @@ impl Default for PressState {
 
 impl PressState {
     /// Starts a pointer-down press from the currently sampled scale.
-    pub fn pointer_down(&mut self, now: f32, current_scale: f32) {
+    pub fn pointer_down(&mut self, now: f64, current_scale: f32) {
         self.phase = Phase::Down;
         self.started = now;
         self.from_scale = current_scale.clamp(0.5, 1.5);
@@ -93,7 +93,7 @@ impl PressState {
     }
 
     /// Starts the release rebound. The accent is supplied by the hover preset.
-    pub fn pointer_up(&mut self, now: f32, accent: Option<PressAccent>) {
+    pub fn pointer_up(&mut self, now: f64, accent: Option<PressAccent>) {
         if self.phase == Phase::Down {
             let current = self.sample_scale(now);
             self.from_scale = current;
@@ -108,7 +108,7 @@ impl PressState {
 
     /// Cancels a held press and eases back without a rebound. Completed
     /// clicks keep their release motion and accent when the pointer leaves.
-    pub fn cancel(&mut self, now: f32) {
+    pub fn cancel(&mut self, now: f64) {
         if self.phase != Phase::Down {
             return;
         }
@@ -134,35 +134,35 @@ impl PressState {
 
     /// `true` while the press or an accent still needs frames.
     #[must_use]
-    pub fn is_active(&self, now: f32) -> bool {
+    pub fn is_active(&self, now: f64) -> bool {
         let scale_active = match self.phase {
             Phase::Idle => false,
-            Phase::Down => now - self.started < PRESS_DOWN_S,
-            Phase::Release => now - self.started < PRESS_RELEASE_S,
-            Phase::Settling => now - self.started < SETTLE_S,
+            Phase::Down => ((now - self.started) as f32) < PRESS_DOWN_S,
+            Phase::Release => ((now - self.started) as f32) < PRESS_RELEASE_S,
+            Phase::Settling => ((now - self.started) as f32) < SETTLE_S,
         };
         scale_active
             || self
                 .accent
-                .is_some_and(|accent| now - self.accent_started < accent.duration())
+                .is_some_and(|accent| ((now - self.accent_started) as f32) < accent.duration())
     }
 
     /// The held pose still suppresses the status dot after it stops animating.
-    pub fn holds_status(&self, now: f32) -> bool {
+    pub fn holds_status(&self, now: f64) -> bool {
         self.phase == Phase::Down || self.is_active(now)
     }
 
     /// Current press scale without the accent.
     #[must_use]
-    pub fn sample_scale(&self, now: f32) -> f32 {
+    pub fn sample_scale(&self, now: f64) -> f32 {
         match self.phase {
             Phase::Idle => 1.0,
             Phase::Down => {
-                let t = ((now - self.started) / PRESS_DOWN_S).clamp(0.0, 1.0);
+                let t = (((now - self.started) as f32) / PRESS_DOWN_S).clamp(0.0, 1.0);
                 lerp_clamped(self.from_scale, PRESSED_SCALE, ease_out_cubic(t))
             }
             Phase::Release => {
-                let t = ((now - self.started) / PRESS_RELEASE_S).clamp(0.0, 1.0);
+                let t = (((now - self.started) as f32) / PRESS_RELEASE_S).clamp(0.0, 1.0);
                 if t < 0.42 {
                     lerp_clamped(self.from_scale, RELEASE_PEAK, ease_out_cubic(t / 0.42))
                 } else {
@@ -170,7 +170,7 @@ impl PressState {
                 }
             }
             Phase::Settling => {
-                let t = ((now - self.started) / SETTLE_S).clamp(0.0, 1.0);
+                let t = (((now - self.started) as f32) / SETTLE_S).clamp(0.0, 1.0);
                 lerp_clamped(self.from_scale, 1.0, ease_out_cubic(t))
             }
         }
@@ -178,7 +178,7 @@ impl PressState {
 
     /// Samples the full press channel for one frame.
     #[must_use]
-    pub fn frame(&self, now: f32, metrics: &Metrics) -> PressFrame {
+    pub fn frame(&self, now: f64, metrics: &Metrics) -> PressFrame {
         let mut frame = PressFrame {
             scale: self.sample_scale(now),
             active: self.is_active(now),
@@ -187,7 +187,7 @@ impl PressState {
         let Some(accent) = self.accent else {
             return frame;
         };
-        let elapsed = (now - self.accent_started).max(0.0);
+        let elapsed = ((now - self.accent_started) as f32).max(0.0);
         if elapsed >= accent.duration() {
             return frame;
         }
@@ -265,7 +265,10 @@ mod tests {
         let before = press.frame(0.040, &metrics).scale;
         let at_cancel = press.frame(0.040, &metrics).scale;
         assert!(close(before, at_cancel));
-        assert!(close(press.frame(0.040 + SETTLE_S, &metrics).scale, 1.0));
+        assert!(close(
+            press.frame(0.040 + f64::from(SETTLE_S), &metrics).scale,
+            1.0
+        ));
     }
 
     #[test]

@@ -490,7 +490,7 @@ impl LivePreviewStage {
         // HWND_TOPMOST so every stage window enters the topmost band and
         // HostBackdropBrush samples only backdrop_hwnd.
         unsafe {
-            let _ = SetWindowPos(
+            SetWindowPos(
                 self.backdrop_hwnd,
                 Some(HWND_TOPMOST),
                 cap_x,
@@ -498,7 +498,8 @@ impl LivePreviewStage {
                 spec.canvas_width as i32,
                 spec.canvas_height as i32,
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
-            );
+            )
+            .map_err(|error| PlatformError::Window(error.to_string()))?;
         }
 
         if let Some(glass_spec) = spec.glass {
@@ -517,7 +518,11 @@ impl LivePreviewStage {
                 clip_bottom_px: None,
             };
             if let Some(glass) = &mut self.glass {
-                glass.update(live_spec);
+                if !glass.update(live_spec) {
+                    return Err(PlatformError::Window(
+                        "preview glass composition failed".into(),
+                    ));
+                }
                 glass.set_visible(true);
             } else {
                 let created = GlassBackdrop::create(live_spec).ok_or_else(|| {
@@ -530,7 +535,7 @@ impl LivePreviewStage {
             }
             if let Some(glass) = &self.glass {
                 unsafe {
-                    let _ = SetWindowPos(
+                    SetWindowPos(
                         glass.hwnd(),
                         Some(HWND_TOPMOST),
                         0,
@@ -538,7 +543,8 @@ impl LivePreviewStage {
                         0,
                         0,
                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
-                    );
+                    )
+                    .map_err(|error| PlatformError::Window(error.to_string()))?;
                 }
             }
         } else if let Some(glass) = &self.glass {
@@ -546,7 +552,7 @@ impl LivePreviewStage {
         }
 
         unsafe {
-            let _ = SetWindowPos(
+            SetWindowPos(
                 self.dock_hwnd,
                 Some(HWND_TOPMOST),
                 dock_abs_x,
@@ -554,7 +560,8 @@ impl LivePreviewStage {
                 spec.dock_width.max(1) as i32,
                 spec.dock_height.max(1) as i32,
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
-            );
+            )
+            .map_err(|error| PlatformError::Window(error.to_string()))?;
         }
 
         if let Some(menu) = spec.menu {
@@ -563,7 +570,7 @@ impl LivePreviewStage {
             let menu_abs_x = cap_x + menu.x;
             let menu_abs_y = cap_y + menu.y;
             unsafe {
-                let _ = SetWindowPos(
+                SetWindowPos(
                     self.menu_hwnd,
                     Some(HWND_TOPMOST),
                     menu_abs_x,
@@ -571,7 +578,8 @@ impl LivePreviewStage {
                     menu.width.max(1) as i32,
                     menu.height.max(1) as i32,
                     SWP_NOACTIVATE | SWP_SHOWWINDOW,
-                );
+                )
+                .map_err(|error| PlatformError::Window(error.to_string()))?;
             }
         } else {
             unsafe {
@@ -599,7 +607,7 @@ impl LivePreviewStage {
         }
 
         unsafe {
-            let _ = SetWindowPos(
+            SetWindowPos(
                 self.backdrop_hwnd,
                 Some(HWND_TOPMOST),
                 0,
@@ -607,11 +615,12 @@ impl LivePreviewStage {
                 0,
                 0,
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-            );
+            )
+            .map_err(|error| PlatformError::Window(error.to_string()))?;
             if let Some(glass) = &self.glass
                 && windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(glass.hwnd()).as_bool()
             {
-                let _ = SetWindowPos(
+                SetWindowPos(
                     glass.hwnd(),
                     Some(HWND_TOPMOST),
                     0,
@@ -619,9 +628,10 @@ impl LivePreviewStage {
                     0,
                     0,
                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                );
+                )
+                .map_err(|error| PlatformError::Window(error.to_string()))?;
             }
-            let _ = SetWindowPos(
+            SetWindowPos(
                 self.dock_hwnd,
                 Some(HWND_TOPMOST),
                 0,
@@ -629,9 +639,10 @@ impl LivePreviewStage {
                 0,
                 0,
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-            );
+            )
+            .map_err(|error| PlatformError::Window(error.to_string()))?;
             if windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(self.menu_hwnd).as_bool() {
-                let _ = SetWindowPos(
+                SetWindowPos(
                     self.menu_hwnd,
                     Some(HWND_TOPMOST),
                     0,
@@ -639,7 +650,8 @@ impl LivePreviewStage {
                     0,
                     0,
                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                );
+                )
+                .map_err(|error| PlatformError::Window(error.to_string()))?;
             }
         }
 
@@ -654,7 +666,48 @@ impl LivePreviewStage {
         pump_ui_messages();
         self.settled_once = true;
 
-        capture_screen_region(cap_x, cap_y, width, height)
+        self.check_capture_area()?;
+        let image = capture_screen_region(cap_x, cap_y, width, height)?;
+        self.check_capture_area()?;
+        Ok(image)
+    }
+
+    // A topmost external window can appear during the compositor wait. Reject
+    // the capture and let the existing offscreen renderer reproduce the scene.
+    fn check_capture_area(&self) -> Result<()> {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GW_HWNDPREV, GetWindow, GetWindowRect, IsIconic, IsWindowVisible,
+        };
+        let (x, y) = self.stage_origin;
+        let (width, height) = self.stage_size;
+        let mut current = self.backdrop_hwnd;
+        for _ in 0..512 {
+            let Ok(hwnd) = (unsafe { GetWindow(current, GW_HWNDPREV) }) else {
+                return Ok(());
+            };
+            current = hwnd;
+            if hwnd == self.dock_hwnd
+                || hwnd == self.menu_hwnd
+                || self.glass.as_ref().is_some_and(|g| g.hwnd() == hwnd)
+            {
+                continue;
+            }
+            let mut rect = windows::Win32::Foundation::RECT::default();
+            if unsafe {
+                IsWindowVisible(hwnd).as_bool()
+                    && !IsIconic(hwnd).as_bool()
+                    && GetWindowRect(hwnd, &mut rect).is_ok()
+            } && rect.left < x + width as i32
+                && rect.right > x
+                && rect.top < y + height as i32
+                && rect.bottom > y
+            {
+                return Err(PlatformError::Window("preview area obscured".into()));
+            }
+        }
+        Err(PlatformError::Window(
+            "unstable preview window order".into(),
+        ))
     }
 }
 

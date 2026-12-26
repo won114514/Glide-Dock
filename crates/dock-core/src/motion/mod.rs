@@ -143,7 +143,7 @@ pub struct MotionEngine {
     item_index: HashMap<u32, usize>,
     cursor: Option<Point>,
     hovered: Option<usize>,
-    glow_started: f32,
+    glow_started: f64,
     wave: WaveState,
     was_wave_active: bool,
     had_active_channel: bool,
@@ -174,7 +174,7 @@ impl MotionEngine {
     }
 
     /// Applies new configuration/preset selection.
-    pub fn apply_config(&mut self, tuning: MotionTuning, now: f32) {
+    pub fn apply_config(&mut self, tuning: MotionTuning, now: f64) {
         let preset_changed = tuning.hover_preset != self.tuning.hover_preset;
         self.tuning = tuning;
         if preset_changed {
@@ -210,7 +210,7 @@ impl MotionEngine {
     }
 
     /// Updates pointer state. `hovered` is an index into the current item list.
-    pub fn set_pointer(&mut self, now: f32, cursor: Option<Point>, hovered: Option<usize>) {
+    pub fn set_pointer(&mut self, now: f64, cursor: Option<Point>, hovered: Option<usize>) {
         self.cursor = cursor;
         if self.hovered == hovered {
             return;
@@ -253,7 +253,7 @@ impl MotionEngine {
     }
 
     /// Pointer went down on `id`.
-    pub fn pointer_down(&mut self, now: f32, id: u32) {
+    pub fn pointer_down(&mut self, now: f64, id: u32) {
         if !self.tuning.enabled {
             return;
         }
@@ -267,7 +267,7 @@ impl MotionEngine {
     /// The accent is chosen from the selected hover preset. When the selected
     /// launch preset already provides the same effect the accent is suppressed
     /// so the two channels do not double up.
-    pub fn pointer_up(&mut self, now: f32, id: u32) {
+    pub fn pointer_up(&mut self, now: f64, id: u32) {
         if !self.tuning.enabled {
             return;
         }
@@ -288,13 +288,13 @@ impl MotionEngine {
     }
 
     /// Cancels a press (drag, capture loss, window deactivation).
-    pub fn cancel_press(&mut self, now: f32, id: u32) {
+    pub fn cancel_press(&mut self, now: f64, id: u32) {
         if let Some(item) = self.state_mut(id) {
             item.press.cancel(now);
         }
     }
     /// Cancels every pressed item (capture lost).
-    pub fn cancel_all_presses(&mut self, now: f32) {
+    pub fn cancel_all_presses(&mut self, now: f64) {
         for item in &mut self.item_states {
             item.press.cancel(now);
         }
@@ -305,7 +305,7 @@ impl MotionEngine {
     /// `confirmed` is the app's pre-launch window snapshot; it only affects the
     /// phase that follows the animation. Animation success never implies a
     /// running application.
-    pub fn begin_launch(&mut self, now: f32, id: u32, confirmed: bool) {
+    pub fn begin_launch(&mut self, now: f64, id: u32, confirmed: bool) {
         let launch_enabled = self.tuning.launch_enabled;
         let launch_preset = self.tuning.launch_preset;
         let item = self.ensure_state_mut(id);
@@ -321,6 +321,16 @@ impl MotionEngine {
             0.0,
             confirmed,
         );
+    }
+
+    /// Cancels displacement without resynchronizing the visible item list.
+    pub fn clear_drag_preview(&mut self) {
+        for state in &mut self.item_states {
+            state.drag_offset_x.set_target(0.0);
+            if !self.tuning.enabled {
+                state.drag_offset_x.settle();
+            }
+        }
     }
 
     /// Sets or clears live drag-reorder displacement targets for all items.
@@ -349,12 +359,7 @@ impl MotionEngine {
     ) -> Option<f32> {
         self.sync_items(items);
         let Some((from, insertion, removing)) = drag else {
-            for state in &mut self.item_states {
-                state.drag_offset_x.set_target(0.0);
-                if !self.tuning.enabled {
-                    state.drag_offset_x.settle();
-                }
-            }
+            self.clear_drag_preview();
             return None;
         };
         let (targets, insertion_x) =
@@ -446,7 +451,7 @@ impl MotionEngine {
     }
 
     /// Launch failed: clear waiting, ease back and keep status truthful.
-    pub fn launch_failed(&mut self, now: f32, id: u32, metrics: &Metrics) {
+    pub fn launch_failed(&mut self, now: f64, id: u32, metrics: &Metrics) {
         if let Some(item) = self.state_mut(id) {
             item.launch.fail(now, metrics);
         }
@@ -470,7 +475,7 @@ impl MotionEngine {
     #[allow(clippy::too_many_arguments)]
     pub fn update(
         &mut self,
-        now: f32,
+        now: f64,
         dt: f32,
         items: &[DockItem],
         geometry: &DockGeometry,
@@ -493,7 +498,7 @@ impl MotionEngine {
     #[allow(clippy::too_many_arguments)]
     pub fn update_reusing(
         &mut self,
-        now: f32,
+        now: f64,
         dt: f32,
         items: &[DockItem],
         geometry: &DockGeometry,
@@ -754,7 +759,7 @@ impl MotionEngine {
                 && hovered == Some(index)
                 && !self.tuning.reduced
             {
-                glow_breathing(now - self.glow_started)
+                glow_breathing(((now - self.glow_started).max(0.0) % 2.4) as f32)
             } else {
                 1.0
             };
@@ -801,7 +806,7 @@ impl MotionEngine {
 
     fn neutral_snapshot(
         &mut self,
-        now: f32,
+        now: f64,
         items: &[DockItem],
         metrics: &Metrics,
         running: &BTreeSet<u32>,
@@ -1029,7 +1034,7 @@ mod tests {
         engine.set_pointer(now, Some(cursor), Some(2));
         let mut snapshot = engine.update(now, 0.0, &items, &geometry, &metrics, &BTreeSet::new());
         for frame in 0..40 {
-            let now = frame as f32 / 60.0;
+            let now = frame as f64 / 60.0;
             snapshot = engine.update(
                 now,
                 1.0 / 60.0,
@@ -1352,7 +1357,7 @@ mod tests {
         let mut snapshot = engine.update(0.0, 0.0, &items, &geometry, &metrics, &BTreeSet::new());
         for frame in 0..20 {
             snapshot = engine.update(
-                frame as f32 / 60.0,
+                frame as f64 / 60.0,
                 1.0 / 60.0,
                 &items,
                 &geometry,
@@ -1376,7 +1381,7 @@ mod tests {
         let mut snapshot = glow.update(0.0, 0.0, &items, &geometry, &metrics, &BTreeSet::new());
         for frame in 0..20 {
             snapshot = glow.update(
-                frame as f32 / 60.0,
+                frame as f64 / 60.0,
                 1.0 / 60.0,
                 &items,
                 &geometry,
@@ -1392,7 +1397,7 @@ mod tests {
             perspective.update(0.0, 0.0, &items, &geometry, &metrics, &BTreeSet::new());
         for frame in 0..20 {
             snapshot = perspective.update(
-                frame as f32 / 60.0,
+                frame as f64 / 60.0,
                 1.0 / 60.0,
                 &items,
                 &geometry,
@@ -1494,7 +1499,7 @@ mod tests {
                 engine.update(0.0, 0.0, &items, &geometry, &metrics, &BTreeSet::new());
             for frame in 0..20 {
                 snapshot = engine.update(
-                    frame as f32 / 60.0,
+                    frame as f64 / 60.0,
                     1.0 / 60.0,
                     &items,
                     &geometry,
@@ -1555,7 +1560,7 @@ mod tests {
         engine.set_pointer(0.0, Some(cursor), Some(2));
         for frame in 0..20 {
             engine.update(
-                frame as f32 / 60.0,
+                frame as f64 / 60.0,
                 1.0 / 60.0,
                 &items,
                 &geometry,
@@ -1567,7 +1572,7 @@ mod tests {
         let mut snapshot = engine.update(0.5, 0.0, &items, &geometry, &metrics, &BTreeSet::new());
         for frame in 0..40 {
             snapshot = engine.update(
-                0.5 + frame as f32 / 60.0,
+                0.5 + frame as f64 / 60.0,
                 1.0 / 60.0,
                 &items,
                 &geometry,
@@ -1605,6 +1610,30 @@ mod tests {
     }
 
     #[test]
+    fn cancelled_drag_returns_neighbours_to_rest() {
+        let items = items(4);
+        let metrics = metrics();
+        let geometry = DockGeometry::with_items(&items, &metrics);
+        let mut engine = engine(HoverPreset::GlideZoom, LaunchPreset::GlideLaunch, 4);
+        engine.set_drag(&items, &geometry, &metrics, Some((0, 2, false)));
+        let mut snapshot = engine.update(0.04, 0.04, &items, &geometry, &metrics, &BTreeSet::new());
+        assert_ne!(snapshot.icons[1].offset_x, 0.0);
+        engine.clear_drag_preview();
+        for i in 1..=120 {
+            snapshot = engine.update(
+                0.04 + f64::from(i) / 60.0,
+                1.0 / 60.0,
+                &items,
+                &geometry,
+                &metrics,
+                &BTreeSet::new(),
+            );
+        }
+        assert!(snapshot.icons.iter().all(|icon| icon.offset_x == 0.0));
+        assert!(!snapshot.active);
+    }
+
+    #[test]
     fn live_drag_shifts_neighbours_and_commits_without_snap() {
         let items = items(4);
         let metrics = metrics();
@@ -1615,7 +1644,7 @@ mod tests {
         let mut snapshot = engine.update(0.0, 0.0, &items, &geometry, &metrics, &BTreeSet::new());
         for frame in 1..=35 {
             snapshot = engine.update(
-                frame as f32 / 60.0,
+                frame as f64 / 60.0,
                 1.0 / 60.0,
                 &items,
                 &geometry,

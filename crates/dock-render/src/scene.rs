@@ -4,14 +4,15 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 use dock_core::layout::tooltip_rect;
-use dock_core::models::DockConfig;
+use dock_core::models::{BackgroundStyle, DockConfig};
 use dock_core::theme::{Color as ThemeColor, Palette};
 use dock_core::{DockGeometry, DockItem, DockState, FrameLayout, IconMotion, Metrics, Point, Rect};
 use tiny_skia::{Pixmap, Transform};
 
-use crate::cache::{PlaceholderKey, RenderCaches};
+use crate::cache::{LiquidOverlayKey, LiquidRefractedKey, PlaceholderKey, RenderCaches};
 use crate::frame::DockFrame;
 use crate::icons::{self, IconSource};
+use crate::liquid_glass;
 use crate::painter;
 use crate::text_backend::{TextBackend, Weight};
 
@@ -30,6 +31,19 @@ pub struct DragVisual {
     pub active: bool,
     /// `true` when dragged above the dock into the removal zone.
     pub removing: bool,
+}
+
+/// Pre-cropped background wallpaper pixels paired with the capsule's
+/// rectangle inside `pixels`, used for true SDF Snell refraction.
+#[derive(Debug, Clone)]
+pub struct LiquidBackdropSource {
+    /// Opaque premultiplied RGBA wallpaper patch covering the capsule plus
+    /// refraction/blur padding.
+    pub pixels: Arc<Pixmap>,
+    /// Capsule rectangle in `pixels` local coordinates.
+    pub dock_rect: Rect,
+    /// Monotonic generation tag invalidating the cached refracted capsule.
+    pub generation: u64,
 }
 
 /// Everything the renderer needs for one dock frame.
@@ -64,6 +78,10 @@ pub struct DockScene<'a> {
     /// When true, a Windows.UI.Composition host-backdrop window paints the
     /// live glass behind the dock.
     pub native_glass: bool,
+    /// Optional interactive Liquid Glass glint `(window_local_x, strength)`.
+    pub liquid_glint: Option<(f32, f32)>,
+    /// Optional pre-cropped static wallpaper patch for true SDF Snell refraction.
+    pub liquid_backdrop: Option<&'a LiquidBackdropSource>,
 }
 
 /// Start-menu artwork style selected from the host Windows version.
@@ -96,15 +114,120 @@ pub(crate) fn prepare_dock_frame(
     frame.hit_shape(dock.inset(-margin), radius + margin);
     let configured_style = scene.config.appearance.background_style;
     let opacity = scene.config.appearance.opacity.clamp(0.0, 1.0);
-    if scene.native_glass {
-        frame.interactive_dock_backdrop = Some((dock, radius));
-    } else {
-        let effective_style = configured_style.fallback_without_native_backdrop();
-        let tint = scene.palette.dock_background(effective_style, opacity);
-        if tint.a > 0 {
-            frame.fill_rounded(dock, radius, tint);
+    let dock_x = dock.x.round();
+    let dock_y = dock.y.round();
+    let dock_w = dock.width.round().max(1.0) as u32;
+    let dock_h = dock.height.round().max(1.0) as u32;
+    let scale = scene.metrics.scale;
+    let theme = scene.palette.theme;
+    let opacity_u8 = (opacity * 255.0).round().clamp(0.0, 255.0) as u8;
+    let mut drew_liquid_refraction = false;
+    let key = LiquidOverlayKey {
+        width: dock_w,
+        height: dock_h,
+        radius_bits: radius.to_bits(),
+        scale_bits: scale.to_bits(),
+        dark: theme == dock_core::theme::ResolvedTheme::Dark,
+        opacity_u8,
+    };
+    let mut overlay = None;
+    if configured_style == BackgroundStyle::LiquidGlass {
+        let source = scene.liquid_backdrop;
+        let refracted_key = source.map(|b| LiquidRefractedKey {
+            generation: b.generation,
+            width: dock_w,
+            height: dock_h,
+            radius_bits: key.radius_bits,
+            scale_bits: key.scale_bits,
+            dark: key.dark,
+            opacity_u8,
+        });
+        let asynchronous = caches.worker.notify.is_some();
+        let (ready_overlay, ready_refracted) = if asynchronous {
+            caches.worker.prepare(
+                (key, refracted_key),
+                source,
+                caches
+                    .liquid_overlay
+                    .entry
+                    .as_ref()
+                    .is_none_or(|(k, _)| *k != key),
+                refracted_key.is_some_and(|r| {
+                    caches
+                        .liquid_refracted
+                        .entry
+                        .as_ref()
+                        .is_none_or(|(k, _)| *k != r)
+                }),
+            )
         } else {
+            (None, None)
+        };
+        overlay = caches.liquid_overlay.get_or_render(key, || {
+            if asynchronous {
+                ready_overlay
+            } else {
+                liquid_glass::render_static_overlay(dock_w, dock_h, radius, scale, theme, opacity)
+            }
+        });
+        if let (Some(backdrop), Some(k)) = (source, refracted_key)
+            && let Some(refracted) = caches.liquid_refracted.get_or_render(k, || {
+                if asynchronous {
+                    ready_refracted
+                } else {
+                    liquid_glass::refract_backdrop(
+                        &backdrop.pixels,
+                        backdrop.dock_rect,
+                        radius,
+                        scale,
+                        theme,
+                        opacity,
+                    )
+                }
+            })
+        {
+            frame.bitmap(refracted, Transform::from_translate(dock_x, dock_y), 1.0);
+            drew_liquid_refraction = true;
+        }
+    }
+    if !drew_liquid_refraction {
+        let keep_native =
+            scene.native_glass && (scene.liquid_backdrop.is_none() || caches.worker.pending());
+        if keep_native {
             frame.interactive_dock_backdrop = Some((dock, radius));
+        } else {
+            let effective_style = configured_style.fallback_without_native_backdrop();
+            let tint = scene.palette.dock_background(effective_style, opacity);
+            if tint.a > 0 {
+                frame.fill_rounded(dock, radius, tint);
+            } else {
+                frame.interactive_dock_backdrop = Some((dock, radius));
+            }
+        }
+    }
+
+    if configured_style == BackgroundStyle::LiquidGlass {
+        if let Some(overlay) = overlay {
+            frame.bitmap(overlay, Transform::from_translate(dock_x, dock_y), 1.0);
+        }
+        if let Some((glint_x, strength)) = scene.liquid_glint
+            && strength > 0.005
+        {
+            let local_x = ((glint_x - dock_x) / 2.0).round() * 2.0;
+            if caches.glint.as_ref().is_none_or(|g| g.key != key) {
+                caches.glint = Some(liquid_glass::GlintCache::new(key));
+            }
+            if let Some((offset_x, glint)) = caches
+                .glint
+                .as_mut()
+                .and_then(|cache| cache.strip(local_x as i32))
+            {
+                frame.bitmap(
+                    glint,
+                    Transform::from_translate(dock_x + offset_x, dock_y),
+                    strength.clamp(0.0, 1.0),
+                );
+            }
         }
     }
 

@@ -20,16 +20,20 @@ use windows::UI::Color;
 use windows::UI::Composition::Desktop::DesktopWindowTarget;
 use windows::UI::Composition::{
     CompositionBackdropBrush, CompositionBrush, CompositionColorBrush,
-    CompositionEffectFactoryLoadStatus, CompositionEffectSourceParameter,
+    CompositionEffectFactoryLoadStatus, CompositionEffectSourceParameter, CompositionMappingMode,
     CompositionRoundedRectangleGeometry, Compositor, ContainerVisual, SpriteVisual,
 };
 use windows::Win32::Foundation::{
     E_INVALIDARG, E_POINTER, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, RPC_E_CHANGED_MODE,
     WPARAM,
 };
-use windows::Win32::Graphics::Direct2D::Common::D2D1_BORDER_MODE_HARD;
+use windows::Win32::Graphics::Direct2D::Common::{
+    D2D1_BORDER_MODE_HARD, D2D1_COLORMATRIX_ALPHA_MODE_PREMULTIPLIED,
+};
 use windows::Win32::Graphics::Direct2D::{
-    CLSID_D2D1GaussianBlur, CLSID_D2D1Saturation, D2D1_GAUSSIANBLUR_OPTIMIZATION_BALANCED,
+    CLSID_D2D1ColorMatrix, CLSID_D2D1GaussianBlur, CLSID_D2D1Saturation,
+    D2D1_COLORMATRIX_PROP_ALPHA_MODE, D2D1_COLORMATRIX_PROP_CLAMP_OUTPUT,
+    D2D1_COLORMATRIX_PROP_COLOR_MATRIX, D2D1_GAUSSIANBLUR_OPTIMIZATION_BALANCED,
     D2D1_GAUSSIANBLUR_PROP_BORDER_MODE, D2D1_GAUSSIANBLUR_PROP_OPTIMIZATION,
     D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION, D2D1_SATURATION_PROP_SATURATION,
 };
@@ -86,7 +90,7 @@ pub struct GlassSpec {
     pub height: u32,
     /// Corner radius in physical pixels.
     pub radius: f32,
-    /// Native backdrop material style (`Frosted` or `Crystal`).
+    /// Native backdrop material style (`Frosted`, `LiquidGlass`, or `Crystal`).
     pub style: BackgroundStyle,
     /// Whether the active resolved theme is dark.
     pub dark: bool,
@@ -356,9 +360,104 @@ impl IGraphicsEffectD2D1Interop_Impl for SaturationEffect_Impl {
     }
 }
 
+#[implement(IGraphicsEffect, IGraphicsEffectSource, IGraphicsEffectD2D1Interop)]
+struct ColorMatrixEffect {
+    name: HSTRING,
+    matrix: [f32; 20],
+    source: IGraphicsEffectSource,
+}
+
+impl IGraphicsEffectSource_Impl for ColorMatrixEffect_Impl {}
+
+impl IGraphicsEffect_Impl for ColorMatrixEffect_Impl {
+    fn Name(&self) -> Result<HSTRING> {
+        Ok(self.name.clone())
+    }
+
+    fn SetName(&self, _name: &HSTRING) -> Result<()> {
+        Ok(())
+    }
+}
+
+impl IGraphicsEffectD2D1Interop_Impl for ColorMatrixEffect_Impl {
+    fn GetEffectId(&self) -> Result<GUID> {
+        Ok(CLSID_D2D1ColorMatrix)
+    }
+
+    fn GetNamedPropertyMapping(
+        &self,
+        name: &PCWSTR,
+        index: *mut u32,
+        mapping: *mut GRAPHICS_EFFECT_PROPERTY_MAPPING,
+    ) -> Result<()> {
+        if index.is_null() || mapping.is_null() || name.is_null() {
+            return Err(E_POINTER.into());
+        }
+        let prop_name = String::from_utf16_lossy(unsafe { name.as_wide() });
+        let prop_index = match prop_name.as_str() {
+            "ColorMatrix" => D2D1_COLORMATRIX_PROP_COLOR_MATRIX.0 as u32,
+            "AlphaMode" => D2D1_COLORMATRIX_PROP_ALPHA_MODE.0 as u32,
+            "ClampOutput" => D2D1_COLORMATRIX_PROP_CLAMP_OUTPUT.0 as u32,
+            _ => return Err(E_INVALIDARG.into()),
+        };
+        unsafe {
+            *index = prop_index;
+            *mapping = GRAPHICS_EFFECT_PROPERTY_MAPPING_DIRECT;
+        }
+        Ok(())
+    }
+
+    fn GetPropertyCount(&self) -> Result<u32> {
+        Ok(3)
+    }
+
+    fn GetProperty(&self, index: u32) -> Result<IPropertyValue> {
+        let boxed = match index {
+            0 => PropertyValue::CreateSingleArray(&self.matrix)?,
+            1 => PropertyValue::CreateUInt32(D2D1_COLORMATRIX_ALPHA_MODE_PREMULTIPLIED.0 as u32)?,
+            2 => PropertyValue::CreateBoolean(true)?,
+            _ => return Err(E_INVALIDARG.into()),
+        };
+        boxed.cast()
+    }
+
+    fn GetSource(&self, index: u32) -> Result<IGraphicsEffectSource> {
+        if index == 0 {
+            Ok(self.source.clone())
+        } else {
+            Err(E_INVALIDARG.into())
+        }
+    }
+
+    fn GetSourceCount(&self) -> Result<u32> {
+        Ok(1)
+    }
+}
+
+fn liquid_vibrancy_matrix(dark: bool) -> [f32; 20] {
+    let (scale, offset) = if dark { (1.04, 0.015) } else { (1.03, 0.018) };
+    [
+        scale, 0.0, 0.0, 0.0, 0.0, scale, 0.0, 0.0, 0.0, 0.0, scale, 0.0, 0.0, 0.0, 0.0, 1.0,
+        offset, offset, offset, 0.0,
+    ]
+}
+
+fn liquid_rim_vibrancy_matrix(dark: bool) -> [f32; 20] {
+    let (scale, offset) = if dark { (1.12, 0.038) } else { (1.07, 0.042) };
+    [
+        scale, 0.0, 0.0, 0.0, 0.0, scale, 0.0, 0.0, 0.0, 0.0, scale, 0.0, 0.0, 0.0, 0.0, 1.0,
+        offset, offset, offset, 0.0,
+    ]
+}
+
 /// Computes the Gaussian blur standard deviation matching the 3-pass box blur
-/// used by offline preview synthesis (`sigma = sqrt(R * (R + 1))`).
+/// used by offline preview synthesis (`sigma = sqrt(R * (R + 1))`), except
+/// `LiquidGlass`, which stays deliberately crisp for live window fallback.
 pub(crate) fn blur_sigma_for_style(style: BackgroundStyle, dpi_scale: f32) -> f32 {
+    let scale = dpi_scale.clamp(0.5, 4.0);
+    if style == BackgroundStyle::LiquidGlass {
+        return (1.8 * scale).clamp(1.0, 5.5);
+    }
     let base = if style.uses_native_backdrop() {
         style.blur_radius_dip()
     } else {
@@ -368,16 +467,14 @@ pub(crate) fn blur_sigma_for_style(style: BackgroundStyle, dpi_scale: f32) -> f3
         BackgroundStyle::Crystal => (2.0, 24.0),
         _ => (4.0, 48.0),
     };
-    let r = (base * dpi_scale.clamp(0.5, 4.0))
-        .round()
-        .clamp(min_r, max_r);
+    let r = (base * scale).round().clamp(min_r, max_r);
     (r * (r + 1.0)).sqrt()
 }
 
 fn compile_effect_brush(
     compositor: &Compositor,
     effect: &IGraphicsEffect,
-    host_brush: &CompositionBackdropBrush,
+    sources: &[(&str, &CompositionBrush)],
 ) -> Option<CompositionBrush> {
     let factory = match compositor.CreateEffectFactory(effect) {
         Ok(factory) => factory,
@@ -405,12 +502,11 @@ fn compile_effect_brush(
             return None;
         }
     };
-    let host_as_brush: CompositionBrush = host_brush.cast().ok()?;
-    if let Err(error) =
-        brush.SetSourceParameter(&HSTRING::from(BACKDROP_SOURCE_NAME), &host_as_brush)
-    {
-        tracing::warn!(?error, "SetSourceParameter failed for HostBackdropBrush");
-        return None;
+    for &(name, source) in sources {
+        if let Err(error) = brush.SetSourceParameter(&HSTRING::from(name), source) {
+            tracing::warn!(?error, name, "SetSourceParameter failed for glass backdrop");
+            return None;
+        }
     }
     brush.cast().ok()
 }
@@ -421,6 +517,7 @@ fn create_frosted_brush(
     blur_sigma: f32,
     saturation: f32,
 ) -> Option<CompositionBrush> {
+    let host_as_brush: CompositionBrush = host_brush.cast().ok()?;
     let source_param =
         CompositionEffectSourceParameter::Create(&HSTRING::from(BACKDROP_SOURCE_NAME)).ok()?;
     let source: IGraphicsEffectSource = source_param.cast().ok()?;
@@ -438,12 +535,186 @@ fn create_frosted_brush(
     }
     .into();
 
-    if let Some(brush) = compile_effect_brush(compositor, &saturated, host_brush) {
+    if let Some(brush) = compile_effect_brush(
+        compositor,
+        &saturated,
+        &[(BACKDROP_SOURCE_NAME, &host_as_brush)],
+    ) {
         return Some(brush);
     }
 
     tracing::warn!("acrylic saturation+blur chain failed; retrying pure Gaussian blur");
-    compile_effect_brush(compositor, &blur, host_brush)
+    compile_effect_brush(compositor, &blur, &[(BACKDROP_SOURCE_NAME, &host_as_brush)])
+}
+
+fn create_liquid_core_brush(
+    compositor: &Compositor,
+    host_brush: &CompositionBackdropBrush,
+    blur_sigma: f32,
+    saturation: f32,
+    dark: bool,
+) -> Option<CompositionBrush> {
+    let host_as_brush: CompositionBrush = host_brush.cast().ok()?;
+    let source_param =
+        CompositionEffectSourceParameter::Create(&HSTRING::from(BACKDROP_SOURCE_NAME)).ok()?;
+    let source: IGraphicsEffectSource = source_param.cast().ok()?;
+    let blur: IGraphicsEffect = GaussianBlurEffect {
+        name: HSTRING::from("LiquidBlur"),
+        blur_sigma,
+        source,
+    }
+    .into();
+    let blur_as_source: IGraphicsEffectSource = blur.cast().ok()?;
+    let saturated: IGraphicsEffect = SaturationEffect {
+        name: HSTRING::from("LiquidSaturation"),
+        saturation,
+        source: blur_as_source,
+    }
+    .into();
+    let saturated_as_source: IGraphicsEffectSource = saturated.cast().ok()?;
+    let vibrant: IGraphicsEffect = ColorMatrixEffect {
+        name: HSTRING::from("LiquidVibrancy"),
+        matrix: liquid_vibrancy_matrix(dark),
+        source: saturated_as_source,
+    }
+    .into();
+
+    if let Some(brush) = compile_effect_brush(
+        compositor,
+        &vibrant,
+        &[(BACKDROP_SOURCE_NAME, &host_as_brush)],
+    ) {
+        return Some(brush);
+    }
+
+    tracing::warn!("liquid vibrancy color-matrix chain failed; retrying saturation+blur");
+    create_frosted_brush(compositor, host_brush, blur_sigma, saturation)
+}
+
+fn create_liquid_bevel_and_mask(
+    compositor: &Compositor,
+    host_brush: &CompositionBackdropBrush,
+    height: u32,
+    dpi_scale: f32,
+    blur_sigma: f32,
+    dark: bool,
+) -> Option<(CompositionBrush, CompositionBrush)> {
+    let host_as_brush: CompositionBrush = host_brush.cast().ok()?;
+    let source_param =
+        CompositionEffectSourceParameter::Create(&HSTRING::from(BACKDROP_SOURCE_NAME)).ok()?;
+    let source: IGraphicsEffectSource = source_param.cast().ok()?;
+    let rim_blur: IGraphicsEffect = GaussianBlurEffect {
+        name: HSTRING::from("LiquidRimBlur"),
+        blur_sigma: (blur_sigma * 0.30).max(0.5),
+        source,
+    }
+    .into();
+    let rim_blur_as_source: IGraphicsEffectSource = rim_blur.cast().ok()?;
+    let rim_sat: IGraphicsEffect = SaturationEffect {
+        name: HSTRING::from("LiquidRimSaturation"),
+        saturation: 1.46,
+        source: rim_blur_as_source,
+    }
+    .into();
+    let rim_sat_as_source: IGraphicsEffectSource = rim_sat.cast().ok()?;
+    let rim_vibrant: IGraphicsEffect = ColorMatrixEffect {
+        name: HSTRING::from("LiquidRimVibrancy"),
+        matrix: liquid_rim_vibrancy_matrix(dark),
+        source: rim_sat_as_source,
+    }
+    .into();
+    let rim_brush = compile_effect_brush(
+        compositor,
+        &rim_vibrant,
+        &[(BACKDROP_SOURCE_NAME, &host_as_brush)],
+    )?;
+
+    let h = height.max(1) as f32;
+    let by = ((13.0 * dpi_scale.clamp(0.5, 4.0)) / h).clamp(0.10, 0.30);
+    let transparent = Color {
+        A: 0,
+        R: 255,
+        G: 255,
+        B: 255,
+    };
+    let opaque = Color {
+        A: 255,
+        R: 255,
+        G: 255,
+        B: 255,
+    };
+
+    let v_grad = compositor.CreateLinearGradientBrush().ok()?;
+    v_grad
+        .SetMappingMode(CompositionMappingMode::Relative)
+        .ok()?;
+    v_grad.SetStartPoint(Vector2::new(0.5, 0.0)).ok()?;
+    v_grad.SetEndPoint(Vector2::new(0.5, 1.0)).ok()?;
+    let v_stops = v_grad.ColorStops().ok()?;
+    v_stops
+        .Append(
+            &compositor
+                .CreateColorGradientStopWithOffsetAndColor(0.0, transparent)
+                .ok()?,
+        )
+        .ok()?;
+    v_stops
+        .Append(
+            &compositor
+                .CreateColorGradientStopWithOffsetAndColor(by, opaque)
+                .ok()?,
+        )
+        .ok()?;
+    v_stops
+        .Append(
+            &compositor
+                .CreateColorGradientStopWithOffsetAndColor(1.0 - by, opaque)
+                .ok()?,
+        )
+        .ok()?;
+    v_stops
+        .Append(
+            &compositor
+                .CreateColorGradientStopWithOffsetAndColor(1.0, transparent)
+                .ok()?,
+        )
+        .ok()?;
+
+    let mask_brush: CompositionBrush = v_grad.cast().ok()?;
+    Some((rim_brush, mask_brush))
+}
+
+fn build_backdrop_brushes(
+    compositor: &Compositor,
+    host_brush: &CompositionBackdropBrush,
+    spec: GlassSpec,
+    blur_sigma: f32,
+    saturation: f32,
+) -> Option<(Option<CompositionBrush>, CompositionBrush)> {
+    if spec.style == BackgroundStyle::LiquidGlass {
+        let core =
+            create_liquid_core_brush(compositor, host_brush, blur_sigma, saturation, spec.dark)?;
+        if let Some((rim, mask)) = create_liquid_bevel_and_mask(
+            compositor,
+            host_brush,
+            spec.height.max(1),
+            spec.dpi_scale,
+            blur_sigma,
+            spec.dark,
+        ) && let Ok(masked_core) = compositor.CreateMaskBrush()
+            && masked_core.SetSource(&core).is_ok()
+            && masked_core.SetMask(&mask).is_ok()
+            && let Ok(masked_as_brush) = masked_core.cast::<CompositionBrush>()
+        {
+            return Some((Some(rim), masked_as_brush));
+        }
+        tracing::debug!(
+            "liquid glass dual-clarity bevel unavailable; using core optical backdrop brush"
+        );
+        return Some((None, core));
+    }
+    let frosted = create_frosted_brush(compositor, host_brush, blur_sigma, saturation)?;
+    Some((None, frosted))
 }
 
 thread_local! {
@@ -514,7 +785,11 @@ pub struct GlassBackdrop {
     host_brush: CompositionBackdropBrush,
     blur_sigma: f32,
     saturation: f32,
+    style: BackgroundStyle,
+    dark: bool,
+    rim_size: (u32, u32),
     input_bounds: (u32, u32, u32, Option<u32>),
+    rim_backdrop: SpriteVisual,
     backdrop: SpriteVisual,
     _tint_visual: SpriteVisual,
     compositor: Compositor,
@@ -555,7 +830,7 @@ impl GlassBackdrop {
         };
 
         let glass = Self::build(hwnd, spec);
-        if glass.is_none() {
+        if glass.is_none() && crate::window::is_window(hwnd) {
             tracing::info!("Windows.UI.Composition Gaussian frosted backdrop unavailable");
             unsafe {
                 let _ = DestroyWindow(hwnd);
@@ -698,18 +973,30 @@ impl GlassBackdrop {
         };
         let blur_sigma = blur_sigma_for_style(spec.style, spec.dpi_scale);
         let saturation = spec.style.saturation();
-        let Some(frosted_brush) =
-            create_frosted_brush(&compositor, &host_brush, blur_sigma, saturation)
+        let Some((rim_brush, core_brush)) =
+            build_backdrop_brushes(&compositor, &host_brush, spec, blur_sigma, saturation)
         else {
-            tracing::warn!("create_frosted_brush failed for glass backdrop");
+            tracing::warn!("build_backdrop_brushes failed for glass backdrop");
             return None;
         };
+
+        let rim_backdrop = compositor.CreateSpriteVisual().ok()?;
+        rim_backdrop
+            .SetRelativeSizeAdjustment(Vector2::new(1.0, 1.0))
+            .ok()?;
+        if let Some(brush) = &rim_brush {
+            rim_backdrop.SetBrush(brush).ok()?;
+            rim_backdrop.SetIsVisible(true).ok()?;
+        } else {
+            rim_backdrop.SetIsVisible(false).ok()?;
+        }
+        content.Children().ok()?.InsertAtTop(&rim_backdrop).ok()?;
 
         let backdrop = compositor.CreateSpriteVisual().ok()?;
         backdrop
             .SetRelativeSizeAdjustment(Vector2::new(1.0, 1.0))
             .ok()?;
-        backdrop.SetBrush(&frosted_brush).ok()?;
+        backdrop.SetBrush(&core_brush).ok()?;
         content.Children().ok()?.InsertAtTop(&backdrop).ok()?;
 
         let tint_visual = compositor.CreateSpriteVisual().ok()?;
@@ -734,22 +1021,33 @@ impl GlassBackdrop {
             host_brush,
             blur_sigma,
             saturation,
+            style: spec.style,
+            dark: spec.dark,
+            rim_size: (spec.width.max(1), spec.height.max(1)),
             input_bounds: (0, 0, 0, None),
+            rim_backdrop,
             backdrop,
             _tint_visual: tint_visual,
             compositor,
             last_spec: None,
         };
-        glass.update_visuals_only(spec);
-        glass.last_spec = Some(spec);
+        if !glass.update_visuals_only(spec) {
+            return None;
+        }
         Some(glass)
+    }
+
+    /// The style used for the last successfully constructed backdrop brush.
+    pub fn style(&self) -> BackgroundStyle {
+        self.style
     }
 
     /// Probes the HWND, DWM and attached composition tree on shell changes.
     /// Does not depend on visibility, so a parked backdrop can be checked too.
     #[must_use]
     pub fn is_valid(&self) -> bool {
-        crate::window::is_window(self.hwnd)
+        self.last_spec.is_some()
+            && crate::window::is_window(self.hwnd)
             && unsafe { windows::Win32::Graphics::Dwm::DwmIsCompositionEnabled() }
                 .is_ok_and(|enabled| enabled.as_bool())
             && self._target.Root().is_ok()
@@ -782,76 +1080,103 @@ impl GlassBackdrop {
 
     /// Updates bounds, radius, tint, and DPI-scaled blur sigma when `spec`
     /// changed since the previous commit.
-    pub fn update(&mut self, spec: GlassSpec) {
+    pub fn update(&mut self, spec: GlassSpec) -> bool {
         if self.last_spec == Some(spec) {
-            return;
+            return true;
         }
-        let bounds_changed = self.last_spec.is_none_or(|prev| {
-            prev.x != spec.x
-                || prev.y != spec.y
-                || prev.width != spec.width
-                || prev.height != spec.height
-        });
-        if bounds_changed {
-            let width = spec.width.max(1);
-            let height = spec.height.max(1);
-            unsafe {
-                let _ = SetWindowPos(
-                    self.hwnd,
-                    None,
-                    spec.x,
-                    spec.y,
-                    width as i32,
-                    height as i32,
-                    SWP_NOACTIVATE | SWP_NOZORDER,
-                );
-            }
+        if self.last_spec.is_none_or(|prev| {
+            (prev.x, prev.y, prev.width, prev.height) != (spec.x, spec.y, spec.width, spec.height)
+        }) && unsafe {
+            SetWindowPos(
+                self.hwnd,
+                None,
+                spec.x,
+                spec.y,
+                spec.width.max(1) as i32,
+                spec.height.max(1) as i32,
+                SWP_NOACTIVATE | SWP_NOZORDER,
+            )
         }
-        self.update_visuals_only(spec);
+        .is_err()
+        {
+            self.last_spec = None;
+            return false;
+        }
+        self.update_visuals_only(spec)
     }
 
-    /// Updates clip geometry, tint, input region, and DPI blur sigma without
-    /// calling `SetWindowPos` (used after [`crate::move_dock_and_glass`]).
-    pub fn update_visuals_only(&mut self, spec: GlassSpec) {
-        let width = spec.width.max(1);
-        let height = spec.height.max(1);
-        let visible_h = spec
-            .clip_bottom_px
-            .map(|clip| clip.min(height))
-            .filter(|&clip| clip < height);
-        let _ = self.outer_clip_geom.SetSize(Vector2::new(
-            width as f32,
-            visible_h.unwrap_or(height) as f32,
-        ));
-        let _ = self
-            .geometry
-            .SetSize(Vector2::new(width as f32, height as f32));
-        let corner = (spec.radius * 2.0).clamp(0.0, width.min(height) as f32);
-        self.clip_input_bounds(width, height, corner.ceil() as u32, visible_h);
-        let _ = self
-            .geometry
-            .SetCornerRadius(Vector2::new(corner / 2.0, corner / 2.0));
-        let _ = self
-            .tint
-            .SetColor(tint_color(spec.style, spec.dark, spec.opacity));
-        let _ = self._root.SetOpacity(1.0);
-
-        let next_sigma = blur_sigma_for_style(spec.style, spec.dpi_scale);
-        let next_saturation = spec.style.saturation();
-        if ((next_sigma - self.blur_sigma).abs() > 0.25
-            || (next_saturation - self.saturation).abs() > 0.01)
-            && let Some(brush) = create_frosted_brush(
-                &self.compositor,
-                &self.host_brush,
-                next_sigma,
-                next_saturation,
-            )
-        {
-            let _ = self.backdrop.SetBrush(&brush);
-            self.blur_sigma = next_sigma;
-            self.saturation = next_saturation;
+    /// Applies visual changes after a paired window move. A partial update
+    /// invalidates all cached properties so the next attempt repairs them.
+    pub fn update_visuals_only(&mut self, spec: GlassSpec) -> bool {
+        if self.last_spec == Some(spec) {
+            return true;
+        }
+        let prev = self.last_spec.take();
+        if let Err(error) = self.commit_visuals(prev, spec) {
+            tracing::warn!(%error, "could not update glass composition");
+            return false;
         }
         self.last_spec = Some(spec);
+        true
+    }
+
+    fn commit_visuals(&mut self, prev: Option<GlassSpec>, spec: GlassSpec) -> Result<()> {
+        let width = spec.width.max(1);
+        let height = spec.height.max(1);
+        let visible_h = spec.clip_bottom_px.filter(|&h| h < height);
+        let resized = prev.is_none_or(|p| (p.width, p.height) != (spec.width, spec.height));
+        let clipped = prev.is_none_or(|p| p.clip_bottom_px != spec.clip_bottom_px);
+        let rounded = prev.is_none_or(|p| p.radius != spec.radius);
+        if resized || clipped {
+            self.outer_clip_geom.SetSize(Vector2::new(
+                width as f32,
+                visible_h.unwrap_or(height) as f32,
+            ))?;
+        }
+        if resized {
+            self.geometry
+                .SetSize(Vector2::new(width as f32, height as f32))?;
+        }
+        let corner = (spec.radius * 2.0).clamp(0.0, width.min(height) as f32);
+        if (resized || clipped || rounded)
+            && !self.clip_input_bounds(width, height, corner.ceil() as u32, visible_h)
+        {
+            return Err(windows::core::Error::from(E_INVALIDARG));
+        }
+        if resized || rounded {
+            self.geometry
+                .SetCornerRadius(Vector2::new(corner / 2.0, corner / 2.0))?;
+        }
+        if prev
+            .is_none_or(|p| (p.style, p.dark, p.opacity) != (spec.style, spec.dark, spec.opacity))
+        {
+            self.tint
+                .SetColor(tint_color(spec.style, spec.dark, spec.opacity))?;
+        }
+        if prev.is_none() {
+            self._root.SetOpacity(1.0)?;
+        }
+        let sigma = blur_sigma_for_style(spec.style, spec.dpi_scale);
+        let saturation = spec.style.saturation();
+        if self.style != spec.style
+            || (spec.style == BackgroundStyle::LiquidGlass
+                && (self.dark != spec.dark || self.rim_size != (width, height)))
+            || (sigma - self.blur_sigma).abs() > 0.25
+            || (saturation - self.saturation).abs() > 0.01
+        {
+            let (rim, core) =
+                build_backdrop_brushes(&self.compositor, &self.host_brush, spec, sigma, saturation)
+                    .ok_or_else(|| windows::core::Error::from(E_INVALIDARG))?;
+            self.rim_backdrop.SetBrush(rim.as_ref())?;
+            self.rim_backdrop.SetIsVisible(rim.is_some())?;
+            self.backdrop.SetBrush(&core)?;
+            self.blur_sigma = sigma;
+            self.saturation = saturation;
+            self.style = spec.style;
+            self.dark = spec.dark;
+            self.rim_size = (width, height);
+        }
+        Ok(())
     }
 
     // Win32 can hit-test the glass HWND outside its rounded visual capsule.
@@ -865,11 +1190,11 @@ impl GlassBackdrop {
         height: u32,
         diameter: u32,
         visible_height: Option<u32>,
-    ) {
+    ) -> bool {
         let region_diameter = diameter.saturating_sub(6);
         let key = (width, height, region_diameter, visible_height);
         if self.input_bounds == key {
-            return;
+            return true;
         }
         unsafe {
             let region = if region_diameter == 0 {
@@ -887,18 +1212,26 @@ impl GlassBackdrop {
             if !region.is_invalid() {
                 if let Some(vis_h) = visible_height {
                     let clip = CreateRectRgn(0, 0, width as i32 + 1, vis_h as i32);
-                    if !clip.is_invalid() {
-                        let _ = CombineRgn(Some(region), Some(region), Some(clip), RGN_AND);
-                        let _ = DeleteObject(HGDIOBJ(clip.0));
+                    if clip.is_invalid() {
+                        let _ = DeleteObject(HGDIOBJ(region.0));
+                        return false;
+                    }
+                    let combined = CombineRgn(Some(region), Some(region), Some(clip), RGN_AND);
+                    let _ = DeleteObject(HGDIOBJ(clip.0));
+                    if combined.0 == 0 {
+                        let _ = DeleteObject(HGDIOBJ(region.0));
+                        return false;
                     }
                 }
                 if SetWindowRgn(self.hwnd, Some(region), false) == 0 {
                     let _ = DeleteObject(HGDIOBJ(region.0));
                 } else {
                     self.input_bounds = key;
+                    return true;
                 }
             }
         }
+        false
     }
 
     /// Forces DWM to process pending composition changes before returning.
@@ -923,6 +1256,11 @@ impl GlassBackdrop {
                     | SWP_NOACTIVATE,
             );
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn rim_active(&self) -> bool {
+        self.rim_backdrop.IsVisible().unwrap_or(false)
     }
 }
 
@@ -981,6 +1319,7 @@ mod tests {
 
     #[test]
     fn repeated_backdrops_cycle_every_material_on_one_apartment() {
+        let _desktop = crate::window::desktop_test_guard();
         let base = GlassSpec {
             x: 0,
             y: 0,
@@ -1038,6 +1377,14 @@ mod tests {
         assert!((c1 - (6.0_f32 * 7.0).sqrt()).abs() < 0.01);
         assert!((c2 - (12.0_f32 * 13.0).sqrt()).abs() < 0.01);
         assert!(c1 < s1 && c2 < s2);
+
+        let l1 = blur_sigma_for_style(BackgroundStyle::LiquidGlass, 1.0);
+        let l15 = blur_sigma_for_style(BackgroundStyle::LiquidGlass, 1.5);
+        let l2 = blur_sigma_for_style(BackgroundStyle::LiquidGlass, 2.0);
+        assert!((l1 - 1.8).abs() < 0.01);
+        assert!((l15 - 2.7).abs() < 0.01);
+        assert!((l2 - 3.6).abs() < 0.01);
+        assert!(l1 < l15 && l15 < l2 && l1 < c1 && l2 < c2);
     }
 
     #[test]
@@ -1070,10 +1417,29 @@ mod tests {
         );
         let crystal_zero = tint_color(BackgroundStyle::Crystal, true, 0.0);
         assert_eq!(crystal_zero.A, 0);
+
+        let liquid_dark = tint_color(BackgroundStyle::LiquidGlass, true, 0.78);
+        assert_eq!(
+            (liquid_dark.R, liquid_dark.G, liquid_dark.B, liquid_dark.A),
+            (22, 30, 52, 25)
+        );
+        let liquid_light = tint_color(BackgroundStyle::LiquidGlass, false, 0.78);
+        assert_eq!(
+            (
+                liquid_light.R,
+                liquid_light.G,
+                liquid_light.B,
+                liquid_light.A
+            ),
+            (255, 255, 255, 37)
+        );
+        let liquid_zero = tint_color(BackgroundStyle::LiquidGlass, true, 0.0);
+        assert_eq!(liquid_zero.A, 0);
     }
 
     #[test]
     fn real_glass_guard_allows_paired_reveal_but_blocks_a_lone_backdrop() {
+        let _desktop = crate::window::desktop_test_guard();
         use crate::window::{
             DockZPlacement, StackPlacementResult, create_layered_popup, hide_dock_and_glass,
             inspect_dock_stack, place_dock_stack,
@@ -1169,6 +1535,363 @@ mod tests {
             assert!(
                 (p0.GetSingle().expect("val") - BackgroundStyle::Frosted.saturation()).abs() < 1e-4
             );
+        }
+
+        let matrix_interop: IGraphicsEffectD2D1Interop = ColorMatrixEffect {
+            name: HSTRING::from("Vibrancy"),
+            matrix: liquid_vibrancy_matrix(true),
+            source: DummySource.into(),
+        }
+        .into();
+        unsafe {
+            assert_eq!(
+                matrix_interop.GetEffectId().expect("matrix id"),
+                CLSID_D2D1ColorMatrix
+            );
+            assert_eq!(matrix_interop.GetPropertyCount().expect("prop count"), 3);
+            assert_eq!(matrix_interop.GetSourceCount().expect("src count"), 1);
+            let p0 = matrix_interop.GetProperty(0).expect("matrix");
+            assert_eq!(p0.Type().expect("type"), PropertyType::SingleArray);
+            let mut arr = windows::core::Array::new();
+            p0.GetSingleArray(&mut arr).expect("matrix values");
+            assert_eq!(arr.len(), 20);
+            assert!((arr[0] - 1.04).abs() < 1e-4);
+            let p1 = matrix_interop.GetProperty(1).expect("alpha mode");
+            assert_eq!(p1.Type().expect("type"), PropertyType::UInt32);
+            let p2 = matrix_interop.GetProperty(2).expect("clamp");
+            assert_eq!(p2.Type().expect("type"), PropertyType::Boolean);
+            assert!(p2.GetBoolean().expect("clamp true"));
+        }
+    }
+
+    #[test]
+    #[ignore = "live DWM visual probe for dual-clarity Liquid Glass"]
+    fn probe_live_dwm_liquid_glass_dual_clarity() {
+        let _desktop = crate::window::desktop_test_guard();
+        use windows::Win32::Foundation::RECT;
+        use windows::Win32::Graphics::Gdi::{
+            BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleDC, CreateDIBSection,
+            CreateSolidBrush, DIB_RGB_COLORS, DeleteDC, DeleteObject, FillRect, GetDC, ReleaseDC,
+            SRCCOPY, SelectObject, UpdateWindow,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{
+            DispatchMessageW, GetWindowRect, HWND_TOPMOST, MSG, PM_REMOVE, PeekMessageW,
+            SWP_SHOWWINDOW, TranslateMessage,
+        };
+
+        unsafe extern "system" fn stripe_wndproc(
+            hwnd: HWND,
+            msg: u32,
+            wparam: WPARAM,
+            lparam: LPARAM,
+        ) -> LRESULT {
+            if msg == WM_PAINT {
+                let mut ps = PAINTSTRUCT::default();
+                let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
+                let cyan = unsafe {
+                    CreateSolidBrush(windows::Win32::Foundation::COLORREF(0x00_EB_B4_10))
+                };
+                let orange = unsafe {
+                    CreateSolidBrush(windows::Win32::Foundation::COLORREF(0x00_20_78_F5))
+                };
+                let dark = unsafe {
+                    CreateSolidBrush(windows::Win32::Foundation::COLORREF(0x00_28_18_14))
+                };
+                let yellow = unsafe {
+                    CreateSolidBrush(windows::Win32::Foundation::COLORREF(0x00_40_E0_F8))
+                };
+                let mut rc = RECT::default();
+                let _ = unsafe {
+                    windows::Win32::UI::WindowsAndMessaging::GetClientRect(hwnd, &mut rc)
+                };
+                let mx = rc.right / 2;
+                let my = rc.bottom / 2;
+                unsafe {
+                    let _ = FillRect(
+                        hdc,
+                        &RECT {
+                            left: 0,
+                            top: 0,
+                            right: mx,
+                            bottom: my,
+                        },
+                        cyan,
+                    );
+                    let _ = FillRect(
+                        hdc,
+                        &RECT {
+                            left: mx,
+                            top: 0,
+                            right: rc.right,
+                            bottom: my,
+                        },
+                        orange,
+                    );
+                    let _ = FillRect(
+                        hdc,
+                        &RECT {
+                            left: 0,
+                            top: my,
+                            right: mx,
+                            bottom: rc.bottom,
+                        },
+                        dark,
+                    );
+                    let _ = FillRect(
+                        hdc,
+                        &RECT {
+                            left: mx,
+                            top: my,
+                            right: rc.right,
+                            bottom: rc.bottom,
+                        },
+                        yellow,
+                    );
+                    let _ = DeleteObject(HGDIOBJ(cyan.0));
+                    let _ = DeleteObject(HGDIOBJ(orange.0));
+                    let _ = DeleteObject(HGDIOBJ(dark.0));
+                    let _ = DeleteObject(HGDIOBJ(yellow.0));
+                    let _ = EndPaint(hwnd, &ps);
+                }
+                return LRESULT(0);
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+
+        let class = "GlideDock.LiquidGlassDualProbeBg";
+        let instance = register_class(class, Some(stripe_wndproc)).expect("register");
+        let bg_class = wide(class);
+        let bg_title = wide("ProbeBg");
+        let bx = 240i32;
+        let by = 180i32;
+        let bw = 600i32;
+        let bh = 200i32;
+        let bg_hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                PCWSTR::from_raw(bg_class.as_ptr()),
+                PCWSTR::from_raw(bg_title.as_ptr()),
+                WS_POPUP,
+                bx,
+                by,
+                bw,
+                bh,
+                None,
+                None,
+                Some(instance),
+                None,
+            )
+            .expect("bg hwnd")
+        };
+
+        let gx = bx + 100;
+        let gy = by + 60;
+        let gw = 400u32;
+        let gh = 80u32;
+        let spec = GlassSpec {
+            x: gx,
+            y: gy,
+            width: gw,
+            height: gh,
+            radius: 24.0,
+            style: BackgroundStyle::LiquidGlass,
+            dark: true,
+            opacity: 0.78,
+            dpi_scale: 1.0,
+            clip_bottom_px: None,
+        };
+        let glass = GlassBackdrop::create_hidden(spec).expect("liquid glass backdrop");
+        if let Some(core) = create_liquid_core_brush(
+            &glass.compositor,
+            &glass.host_brush,
+            glass.blur_sigma,
+            glass.saturation,
+            true,
+        ) && let Ok(mask_brush) = glass.compositor.CreateMaskBrush()
+        {
+            println!("mask_set_source={:?}", mask_brush.SetSource(&core));
+        }
+        println!("rim_active={}", glass.rim_active());
+        println!("is_valid={}", glass.is_valid());
+
+        unsafe {
+            let _ = SetWindowPos(
+                bg_hwnd,
+                Some(HWND_TOPMOST),
+                bx,
+                by,
+                bw,
+                bh,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+            let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(bg_hwnd), None, false);
+            let _ = UpdateWindow(bg_hwnd);
+            let _ = SetWindowPos(
+                glass.hwnd(),
+                Some(HWND_TOPMOST),
+                gx,
+                gy,
+                gw as i32,
+                gh as i32,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+            let _ = SetWindowPos(
+                bg_hwnd,
+                Some(glass.hwnd()),
+                bx,
+                by,
+                bw,
+                bh,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+        }
+
+        let pump = || unsafe {
+            let mut msg = MSG::default();
+            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                let _ = TranslateMessage(&msg);
+                let _ = DispatchMessageW(&msg);
+            }
+        };
+        for _ in 0..8 {
+            pump();
+            glass.flush();
+            std::thread::sleep(std::time::Duration::from_millis(40));
+        }
+
+        let mut br = RECT::default();
+        let mut gr = RECT::default();
+        unsafe {
+            let _ = GetWindowRect(bg_hwnd, &mut br);
+            let _ = GetWindowRect(glass.hwnd(), &mut gr);
+        }
+        let cw = (gr.right - gr.left).max(1) as u32;
+        let ch = (gr.bottom - gr.top).max(1) as u32;
+        println!(
+            "bg_rect=({}, {}, {}x{}) glass_rect=({}, {}, {}x{})",
+            br.left,
+            br.top,
+            br.right - br.left,
+            br.bottom - br.top,
+            gr.left,
+            gr.top,
+            cw,
+            ch
+        );
+        let snap = crate::window::inspect_dock_stack(glass.hwnd(), Some(bg_hwnd));
+        println!("stack_snapshot={snap:?}");
+
+        let px_at = |x: u32, y: u32| -> (u8, u8, u8) {
+            let mut bits_local = ptr::null_mut();
+            let bmi_local = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: cw as i32,
+                    biHeight: -(ch as i32),
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let screen = unsafe { GetDC(None) };
+            let dc = unsafe { CreateCompatibleDC(Some(screen)) };
+            let dib_l = unsafe {
+                CreateDIBSection(
+                    Some(dc),
+                    &bmi_local,
+                    DIB_RGB_COLORS,
+                    &mut bits_local,
+                    None,
+                    0,
+                )
+                .expect("dib")
+            };
+            let old_l = unsafe { SelectObject(dc, HGDIOBJ(dib_l.0)) };
+            let _ = unsafe {
+                BitBlt(
+                    dc,
+                    0,
+                    0,
+                    cw as i32,
+                    ch as i32,
+                    Some(screen),
+                    gr.left,
+                    gr.top,
+                    SRCCOPY,
+                )
+            };
+            let rgb = if !bits_local.is_null() {
+                let slice = unsafe {
+                    std::slice::from_raw_parts(bits_local as *const u8, (cw * ch * 4) as usize)
+                };
+                let i = ((y.min(ch - 1) * cw + x.min(cw - 1)) * 4) as usize;
+                (slice[i + 2], slice[i + 1], slice[i])
+            } else {
+                (0, 0, 0)
+            };
+            unsafe {
+                let _ = SelectObject(dc, old_l);
+                let _ = DeleteObject(HGDIOBJ(dib_l.0));
+                let _ = DeleteDC(dc);
+                let _ = ReleaseDC(None, screen);
+            }
+            rgb
+        };
+        println!(
+            "dual_clarity samples: tl={:?} tr={:?} br={:?} mid={:?}",
+            px_at(cw / 8, 4),
+            px_at(cw * 7 / 8, 4),
+            px_at(cw * 7 / 8, ch - 5),
+            px_at(cw / 2, ch / 2)
+        );
+        // Now compare Frosted control on the exact same HWND:
+        let mut glass = glass;
+        glass.update(GlassSpec {
+            style: BackgroundStyle::Frosted,
+            ..spec
+        });
+        for _ in 0..6 {
+            pump();
+            glass.flush();
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        }
+        println!(
+            "frosted control:      tl={:?} tr={:?} br={:?} mid={:?}",
+            px_at(cw / 8, 4),
+            px_at(cw * 7 / 8, 4),
+            px_at(cw * 7 / 8, ch - 5),
+            px_at(cw / 2, ch / 2)
+        );
+        // Also check pure core LiquidGlass (rim hidden):
+        let _ = glass.rim_backdrop.SetIsVisible(false);
+        glass.update(spec);
+        let _ = glass.rim_backdrop.SetIsVisible(false);
+        if let Some(core) = create_liquid_core_brush(
+            &glass.compositor,
+            &glass.host_brush,
+            glass.blur_sigma,
+            glass.saturation,
+            true,
+        ) {
+            let _ = glass.backdrop.SetBrush(&core);
+        }
+        for _ in 0..6 {
+            pump();
+            glass.flush();
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        }
+        println!(
+            "core_only samples:    tl={:?} tr={:?} br={:?} mid={:?}",
+            px_at(cw / 8, 4),
+            px_at(cw * 7 / 8, 4),
+            px_at(cw * 7 / 8, ch - 5),
+            px_at(cw / 2, ch / 2)
+        );
+        unsafe {
+            drop(glass);
+            let _ = DestroyWindow(bg_hwnd);
         }
     }
 }

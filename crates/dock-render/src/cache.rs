@@ -415,12 +415,93 @@ impl RasterCache {
     }
 }
 
+/// Cache key for the static Liquid Glass optical overlay `Pixmap`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LiquidOverlayKey {
+    pub width: u32,
+    pub height: u32,
+    pub radius_bits: u32,
+    pub scale_bits: u32,
+    pub dark: bool,
+    pub opacity_u8: u8,
+}
+
+/// Single-entry cache for the capsule-sized Liquid Glass specular overlay.
+#[derive(Default)]
+pub(crate) struct LiquidOverlayCache {
+    pub(crate) entry: Option<(LiquidOverlayKey, Arc<Pixmap>)>,
+}
+
+impl LiquidOverlayCache {
+    pub(crate) fn get_or_render(
+        &mut self,
+        key: LiquidOverlayKey,
+        render: impl FnOnce() -> Option<Pixmap>,
+    ) -> Option<Arc<Pixmap>> {
+        if let Some((cached_key, pixmap)) = &self.entry
+            && *cached_key == key
+        {
+            return Some(Arc::clone(pixmap));
+        }
+        let pixmap = Arc::new(render()?);
+        self.entry = Some((key, Arc::clone(&pixmap)));
+        Some(pixmap)
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.entry = None;
+    }
+}
+
+/// Cache key for the refracted Liquid Glass capsule `Pixmap`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LiquidRefractedKey {
+    pub generation: u64,
+    pub width: u32,
+    pub height: u32,
+    pub radius_bits: u32,
+    pub scale_bits: u32,
+    pub dark: bool,
+    pub opacity_u8: u8,
+}
+
+/// Single-entry cache for the refracted Liquid Glass wallpaper capsule.
+#[derive(Default)]
+pub(crate) struct LiquidRefractedCache {
+    pub(crate) entry: Option<(LiquidRefractedKey, Arc<Pixmap>)>,
+}
+
+impl LiquidRefractedCache {
+    pub(crate) fn get_or_render(
+        &mut self,
+        key: LiquidRefractedKey,
+        render: impl FnOnce() -> Option<Pixmap>,
+    ) -> Option<Arc<Pixmap>> {
+        if let Some((cached_key, pixmap)) = &self.entry
+            && *cached_key == key
+        {
+            return Some(Arc::clone(pixmap));
+        }
+        let pixmap = Arc::new(render()?);
+        self.entry = Some((key, Arc::clone(&pixmap)));
+        Some(pixmap)
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.entry = None;
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct RenderCaches {
     pub menu_backdrops: Vec<MenuBackdropCache>,
     pub raster: RasterCache,
     pub layout: TextLayoutCache,
     pub shadows: ShadowCache,
+    pub worker: crate::material::MaterialWorker,
+    pub glint: Option<crate::liquid_glass::GlintCache>,
+    pub liquid_overlay: LiquidOverlayCache,
+    pub liquid_refracted: LiquidRefractedCache,
 }
 
 impl RenderCaches {
@@ -474,6 +555,31 @@ mod tests {
         assert_ne!(a, b);
         assert_ne!(a, c);
         assert_ne!(a, d);
+    }
+
+    #[test]
+    fn liquid_overlay_cache_hits_and_clears() {
+        let mut cache = LiquidOverlayCache::default();
+        let key = LiquidOverlayKey {
+            width: 120,
+            height: 40,
+            radius_bits: 16.0_f32.to_bits(),
+            scale_bits: 1.0_f32.to_bits(),
+            dark: true,
+            opacity_u8: 200,
+        };
+        let first = cache
+            .get_or_render(key, || Pixmap::new(120, 40))
+            .expect("first");
+        let second = cache
+            .get_or_render(key, || panic!("expected liquid overlay cache hit"))
+            .expect("second");
+        assert!(Arc::ptr_eq(&first, &second));
+        cache.clear();
+        let third = cache
+            .get_or_render(key, || Pixmap::new(120, 40))
+            .expect("rebuilt after clear");
+        assert!(!Arc::ptr_eq(&first, &third));
     }
 
     #[test]

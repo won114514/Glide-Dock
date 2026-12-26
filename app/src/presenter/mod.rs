@@ -251,6 +251,12 @@ impl DockPresenter {
         }
     }
 
+    pub(crate) fn take_texture_stats(&mut self) -> TextureStats {
+        self.gpu
+            .as_mut()
+            .map(GpuSurface::take_texture_stats)
+            .unwrap_or_default()
+    }
     pub(crate) fn gpu_active(&self) -> bool {
         self.gpu.is_some()
     }
@@ -362,4 +368,11 @@ mod tests {
         assert_eq!(waits, 2);
         assert_eq!(calls, vec![true, true, true]);
     }
+}
+
+#[derive(Default)]
+pub(crate) struct TextureStats {
+    pub(crate) requests: u64,
+    pub(crate) hits: u64,
+    pub(crate) upload_bytes: u64,
 }

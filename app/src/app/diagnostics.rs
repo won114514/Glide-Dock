@@ -85,6 +85,7 @@ struct ProcessMemorySnapshot {
     private_commit: Option<usize>,
 }
 
+#[derive(Clone)]
 pub(super) struct StaticDiagnostics {
     version: String,
     pid: String,
@@ -325,75 +326,162 @@ fn diagnostic_start_menu_shortcut() -> String {
         .map_or_else(|| "未找到".into(), |path| path.display().to_string())
 }
 
+pub(super) struct Sample {
+    info: StaticDiagnostics,
+    profile: dock_platform_windows::DeviceProfile,
+    buffer: Vec<usize>,
+    memory: String,
+    explorer_pid: u32,
+    guard: &'static str,
+}
+
+fn collect_sample(
+    path: &Path,
+    cached: Option<StaticDiagnostics>,
+    profile: Option<dock_platform_windows::DeviceProfile>,
+    mut buffer: Vec<usize>,
+) -> Sample {
+    let info = cached.unwrap_or_else(|| {
+        let exe_path = std::env::current_exe()
+            .map(|path| path.display().to_string())
+            .unwrap_or_else(|_| "不可用".into());
+        let config_path = path.display().to_string();
+        let registration = startup::query(path.parent().unwrap_or_else(|| Path::new(".")));
+        let startup_state = registration.as_ref().ok().map(|s| (s.enabled, s.preferred));
+        let startup = registration
+            .map(|state| {
+                if state.enabled {
+                    let executable = state
+                        .executable
+                        .as_deref()
+                        .map(|path| path.display().to_string())
+                        .unwrap_or_else(|| "目标路径未知".into());
+                    format!(
+                        "已启用（{}；{executable}）",
+                        startup_mode_label(state.preferred)
+                    )
+                } else {
+                    "未启用".into()
+                }
+            })
+            .unwrap_or_else(|error| format!("读取失败：{error}"));
+        let privilege = if is_low_integrity() {
+            "低完整性；拖放和配置写入可能受限"
+        } else if is_elevated() {
+            "管理员权限；拖入普通用户文件可能被 Windows 拦截"
+        } else {
+            "普通用户权限"
+        };
+        let uac = diagnostic_dword(HKEY_LOCAL_MACHINE, UAC_REGISTRY_KEY, "EnableLUA").map_or_else(
+            |error| format!("读取失败：{error}"),
+            |value| match value {
+                Some(1) => "已开启".into(),
+                Some(0) => "已关闭".into(),
+                Some(_) => "值异常".into(),
+                None => "未配置".into(),
+            },
+        );
+        StaticDiagnostics {
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            pid: std::process::id().to_string(),
+            exe_path,
+            config_path,
+            log_dir: dock_storage::log_dir().display().to_string(),
+            privilege,
+            uac,
+            compatibility: diagnostic_executable_registry_value(),
+            shortcut: diagnostic_start_menu_shortcut(),
+            startup,
+            startup_state,
+        }
+    });
+    let memory = format_memory_summary(process_memory_snapshot(&mut buffer));
+    let mut explorer_pid = 0;
+    unsafe {
+        let _ = GetWindowThreadProcessId(GetShellWindow(), Some(&mut explorer_pid));
+    }
+    let guard = guard_mutex_status();
+    Sample {
+        info,
+        profile: profile.unwrap_or_else(collect_device_profile),
+        buffer,
+        memory,
+        explorer_pid,
+        guard,
+    }
+}
+
 impl DockApp {
     pub(super) fn invalidate_static_diagnostics(&mut self) {
         self.static_diagnostics = None;
+        // Dropping the receiver prevents an older sample from overwriting a new session.
+        self.diagnostics_rx = None;
     }
 
     pub(super) fn settings_diagnostics_view(&mut self) -> SettingsDiagnosticsView {
-        self.settings_diagnostics_view_with_report(false)
+        self.request_diagnostics();
+        self.diagnostics_cache.clone()
     }
 
-    pub(super) fn settings_diagnostics_view_with_report(
-        &mut self,
-        include_report: bool,
-    ) -> SettingsDiagnosticsView {
-        let static_info = self.static_diagnostics.get_or_insert_with(|| {
-            let exe_path = std::env::current_exe()
-                .map(|path| path.display().to_string())
-                .unwrap_or_else(|_| "不可用".into());
-            let config_path = self.store.path().display().to_string();
-            let registration =
-                startup::query(self.store.path().parent().unwrap_or_else(|| Path::new(".")));
-            let startup_state = registration.as_ref().ok().map(|s| (s.enabled, s.preferred));
-            let startup = registration
-                .map(|state| {
-                    if state.enabled {
-                        let executable = state
-                            .executable
-                            .as_deref()
-                            .map(|path| path.display().to_string())
-                            .unwrap_or_else(|| "目标路径未知".into());
-                        format!(
-                            "已启用（{}；{executable}）",
-                            startup_mode_label(state.preferred)
-                        )
-                    } else {
-                        "未启用".into()
+    pub(super) fn request_diagnostics(&mut self) {
+        if self.diagnostics_rx.is_some() {
+            return;
+        }
+        let target = self.hwnd.0 as isize;
+        let path = self.store.path().to_owned();
+        let cached = self.static_diagnostics.clone();
+        let profile = self.device_profile.get().cloned();
+        let buffer = std::mem::take(&mut self.working_set_buf);
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let worker = std::thread::Builder::new()
+            .name("glide-diagnostics".into())
+            .spawn(move || {
+                let sample = collect_sample(&path, cached, profile, buffer);
+                if tx.send(sample).is_ok() {
+                    unsafe {
+                        let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                            Some(HWND(target as *mut _)),
+                            super::WM_APP_DIAGNOSTICS,
+                            windows::Win32::Foundation::WPARAM(0),
+                            windows::Win32::Foundation::LPARAM(0),
+                        );
                     }
-                })
-                .unwrap_or_else(|error| format!("读取失败：{error}"));
-            let privilege = if is_low_integrity() {
-                "低完整性；拖放和配置写入可能受限"
-            } else if is_elevated() {
-                "管理员权限；拖入普通用户文件可能被 Windows 拦截"
-            } else {
-                "普通用户权限"
-            };
-            let uac = diagnostic_dword(HKEY_LOCAL_MACHINE, UAC_REGISTRY_KEY, "EnableLUA")
-                .map_or_else(
-                    |error| format!("读取失败：{error}"),
-                    |value| match value {
-                        Some(1) => "已开启".into(),
-                        Some(0) => "已关闭".into(),
-                        Some(_) => "值异常".into(),
-                        None => "未配置".into(),
-                    },
-                );
-            StaticDiagnostics {
-                version: env!("CARGO_PKG_VERSION").to_string(),
-                pid: std::process::id().to_string(),
-                exe_path,
-                config_path,
-                log_dir: dock_storage::log_dir().display().to_string(),
-                privilege,
-                uac,
-                compatibility: diagnostic_executable_registry_value(),
-                shortcut: diagnostic_start_menu_shortcut(),
-                startup,
-                startup_state,
-            }
-        });
+                }
+            });
+        if let Err(error) = worker {
+            self.copy_report = false;
+            tracing::warn!(%error,"diagnostics worker unavailable");
+        } else {
+            self.diagnostics_rx = Some(rx);
+        }
+    }
+
+    pub(crate) fn on_diagnostics_ready(&mut self) {
+        let Some(rx) = self.diagnostics_rx.as_ref() else {
+            return;
+        };
+        let Ok(sample) = rx.try_recv() else {
+            return;
+        };
+        self.diagnostics_rx = None;
+        let include_report = std::mem::take(&mut self.copy_report);
+        let view = self.finish_sample(sample, include_report);
+        self.diagnostics_cache = view.clone();
+        self.publish_diagnostics(view, include_report);
+    }
+
+    fn finish_sample(&mut self, sample: Sample, include_report: bool) -> SettingsDiagnosticsView {
+        let Sample {
+            info,
+            profile,
+            buffer,
+            memory,
+            explorer_pid,
+            guard,
+        } = sample;
+        self.working_set_buf = buffer;
+        let static_info = self.static_diagnostics.insert(info);
+        let profile = self.device_profile.get_or_init(|| profile);
         let executable = static_info.exe_path.clone();
         let config = static_info.config_path.clone();
         let startup = static_info.startup.clone();
@@ -405,12 +493,6 @@ impl DockApp {
         let pid = static_info.pid.clone();
         let log_dir_str = static_info.log_dir.clone();
 
-        let memory = format_memory_summary(process_memory_snapshot(&mut self.working_set_buf));
-        let mut explorer_pid = 0;
-        unsafe {
-            let _ = GetWindowThreadProcessId(GetShellWindow(), Some(&mut explorer_pid));
-        }
-        let guard = guard_mutex_status();
         let (dock_zh_desc, dock_en_desc) = describe_dock_font_pair(
             &self.active_dock_font,
             &self.active_dock_font_en,
@@ -421,7 +503,7 @@ impl DockApp {
         } else {
             explorer_pid.to_string()
         };
-        let profile = self.device_profile.get_or_init(collect_device_profile);
+
         let device_model = match (profile.manufacturer.trim(), profile.device_model.trim()) {
             ("", "") => profile.device_name.clone(),
             ("", model) => model.to_string(),
@@ -560,5 +642,25 @@ mod tests {
             private_commit: None,
         }));
         assert_eq!(without_commit, "专用 4.0 MiB（工作集 21.0 MiB）");
+    }
+
+    #[test]
+    fn wm_app_diagnostics_dispatches_sample_to_cache() {
+        crate::app::with_test_dock(1, |app| {
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            let sample = collect_sample(app.store.path(), None, None, Vec::new());
+            tx.send(sample).expect("send sample");
+            app.diagnostics_rx = Some(rx);
+            app.handle_message(
+                app.hwnd,
+                super::super::WM_APP_DIAGNOSTICS,
+                windows::Win32::Foundation::WPARAM(0),
+                windows::Win32::Foundation::LPARAM(0),
+            );
+            assert!(app.diagnostics_rx.is_none());
+            assert!(!app.diagnostics_cache.version.is_empty());
+            assert!(!app.diagnostics_cache.pid.is_empty());
+            assert!(!app.diagnostics_cache.renderer_mode.is_empty());
+        });
     }
 }

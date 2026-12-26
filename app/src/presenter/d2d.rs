@@ -72,6 +72,7 @@ pub(super) struct D2dPainter {
     polygons: Vec<([i32; 8], u8, ID2D1PathGeometry)>,
     textures: HashMap<usize, Texture>,
     texture_bytes: usize,
+    pub(super) texture_stats: super::TextureStats,
     texture_budget_bytes: usize,
     upload: Vec<u8>,
     icon_format: DXGI_FORMAT,
@@ -130,6 +131,7 @@ impl D2dPainter {
                 polygons: Vec::new(),
                 textures: HashMap::new(),
                 texture_bytes: 0,
+                texture_stats: Default::default(),
                 texture_budget_bytes: MIN_TEXTURE_BUDGET_BYTES,
                 upload: Vec::new(),
                 icon_format,
@@ -866,7 +868,10 @@ impl D2dPainter {
                 false
             }
         });
-        if !hit {
+        self.texture_stats.requests += 1;
+        if hit {
+            self.texture_stats.hits += 1;
+        } else {
             let raw = pixels.data();
             let upload_ptr = if self.icon_format == DXGI_FORMAT_R8G8B8A8_UNORM {
                 raw.as_ptr()
@@ -896,6 +901,7 @@ impl D2dPainter {
                     &properties,
                 )?
             };
+            self.texture_stats.upload_bytes += raw.len() as u64;
             let bytes = pixmap_bytes(pixels);
             if let Some(previous) = self.textures.remove(&key) {
                 self.texture_bytes = self.texture_bytes.saturating_sub(previous.bytes);

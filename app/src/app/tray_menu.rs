@@ -347,6 +347,9 @@ impl DockApp {
         menu.visible = true;
         let menu_hwnd = menu.hwnd;
         self.render_tray_menu();
+        if self.tray_menu.is_none() {
+            return;
+        }
         unsafe {
             let _ = SetTimer(Some(menu_hwnd), TIMER_TRAY_MENU, TRAY_MENU_POLL_MS, None);
             let _ = SetCapture(menu_hwnd);
@@ -412,8 +415,13 @@ impl DockApp {
     }
 
     fn render_tray_menu(&mut self) {
+        if !self.try_render_tray_menu() {
+            self.close_tray_menu();
+        }
+    }
+    fn try_render_tray_menu(&mut self) -> bool {
         let Some(menu) = self.tray_menu.as_mut() else {
-            return;
+            return false;
         };
         let Some(root) = self.renderer.render_menu_reusing(
             &dock_render::MenuScene {
@@ -425,8 +433,9 @@ impl DockApp {
             },
             &mut menu.root_frame,
         ) else {
-            return;
+            return false;
         };
+        let has_child = menu.child.is_some();
         let child = menu.child.as_mut().and_then(|child| {
             self.renderer
                 .render_menu_reusing(
@@ -443,16 +452,20 @@ impl DockApp {
         });
 
         if child.is_none() {
+            if has_child {
+                return false;
+            }
             let origin_x = menu.screen_position.x.floor() as i32;
             let origin_y = menu.screen_position.y.floor() as i32;
             let width = root.width();
             let height = root.height();
-            menu.origin = Point::new(origin_x as f32, origin_y as f32);
-            menu.width = width;
-            menu.height = height;
             menu.canvas = None;
-            unsafe {
-                let _ = SetWindowPos(
+            if let Err(error) = menu.surface.present(width, height, root.data()) {
+                tracing::warn!(%error,"could not present tray menu");
+                return false;
+            }
+            if unsafe {
+                SetWindowPos(
                     menu.hwnd,
                     Some(HWND_TOPMOST),
                     origin_x,
@@ -460,12 +473,16 @@ impl DockApp {
                     width as i32,
                     height as i32,
                     SWP_NOACTIVATE | SWP_SHOWWINDOW,
-                );
+                )
             }
-            if let Err(error) = menu.surface.present(width, height, root.data()) {
-                tracing::warn!(%error, "could not present tray menu");
+            .is_err()
+            {
+                return false;
             }
-            return;
+            menu.origin = Point::new(origin_x as f32, origin_y as f32);
+            menu.width = width;
+            menu.height = height;
+            return true;
         }
         let mut min_x = menu.screen_position.x;
         let mut min_y = menu.screen_position.y;
@@ -482,9 +499,6 @@ impl DockApp {
         let width = (max_x.ceil() as i32 - origin_x).max(1) as u32;
         let height = (max_y.ceil() as i32 - origin_y).max(1) as u32;
 
-        menu.origin = Point::new(origin_x as f32, origin_y as f32);
-        menu.width = width;
-        menu.height = height;
         let needs_alloc = menu
             .canvas
             .as_ref()
@@ -492,12 +506,12 @@ impl DockApp {
         if needs_alloc {
             let Some(new_canvas) = Pixmap::new(width, height) else {
                 tracing::warn!("tray menu canvas allocation failed");
-                return;
+                return false;
             };
             menu.canvas = Some(new_canvas);
         }
         let Some(canvas) = menu.canvas.as_mut() else {
-            return;
+            return false;
         };
         canvas.fill(tiny_skia::Color::TRANSPARENT);
         let paint = PixmapPaint {
@@ -523,8 +537,12 @@ impl DockApp {
                 None,
             );
         }
-        unsafe {
-            let _ = SetWindowPos(
+        if let Err(error) = menu.surface.present(width, height, canvas.data()) {
+            tracing::warn!(%error,"could not present tray menu");
+            return false;
+        }
+        if unsafe {
+            SetWindowPos(
                 menu.hwnd,
                 Some(HWND_TOPMOST),
                 origin_x,
@@ -532,11 +550,16 @@ impl DockApp {
                 width as i32,
                 height as i32,
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
-            );
+            )
         }
-        if let Err(error) = menu.surface.present(width, height, canvas.data()) {
-            tracing::warn!(%error, "could not present tray menu");
+        .is_err()
+        {
+            return false;
         }
+        menu.origin = Point::new(origin_x as f32, origin_y as f32);
+        menu.width = width;
+        menu.height = height;
+        true
     }
 
     pub(super) fn close_tray_menu(&mut self) {

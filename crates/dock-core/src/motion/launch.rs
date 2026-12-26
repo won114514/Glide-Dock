@@ -56,12 +56,12 @@ impl Default for LaunchFrame {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct LaunchState {
     phase: LaunchPhase,
-    started: f32,
+    started: f64,
     preset: LaunchPreset,
     from_scale: f32,
     from_offset: f32,
     confirmed: bool,
-    waiting_started: f32,
+    waiting_started: f64,
 }
 
 impl Default for LaunchState {
@@ -95,7 +95,7 @@ impl LaunchState {
     /// waiting/idle state when animation is disabled.
     pub fn begin(
         &mut self,
-        now: f32,
+        now: f64,
         preset: LaunchPreset,
         animate: bool,
         from_scale: f32,
@@ -119,17 +119,19 @@ impl LaunchState {
     }
 
     /// Advances the phase timers. Returns `true` when the phase changed.
-    pub fn advance(&mut self, now: f32, running: bool) -> bool {
+    pub fn advance(&mut self, now: f64, running: bool) -> bool {
         if running {
             self.confirmed = true;
         }
         match self.phase {
-            LaunchPhase::Running if now - self.started + 1e-4 >= launch_duration(self.preset) => {
+            LaunchPhase::Running
+                if ((now - self.started) as f32) + 1e-4 >= launch_duration(self.preset) =>
+            {
                 if self.confirmed || running {
                     self.phase = LaunchPhase::Idle;
                 } else {
                     self.phase = LaunchPhase::Waiting;
-                    self.waiting_started = self.started + launch_duration(self.preset);
+                    self.waiting_started = self.started + f64::from(launch_duration(self.preset));
                 }
                 true
             }
@@ -137,11 +139,13 @@ impl LaunchState {
                 self.phase = LaunchPhase::Idle;
                 true
             }
-            LaunchPhase::Waiting if now - self.waiting_started + 1e-4 >= WAIT_TIMEOUT_S => {
+            LaunchPhase::Waiting
+                if ((now - self.waiting_started) as f32) + 1e-4 >= WAIT_TIMEOUT_S =>
+            {
                 self.phase = LaunchPhase::Idle;
                 true
             }
-            LaunchPhase::Settling if now - self.started + 1e-4 >= SETTLE_S => {
+            LaunchPhase::Settling if ((now - self.started) as f32) + 1e-4 >= SETTLE_S => {
                 self.phase = LaunchPhase::Idle;
                 true
             }
@@ -151,7 +155,7 @@ impl LaunchState {
 
     /// Jumps a running timeline to its logical end when animation is turned
     /// off mid-flight.
-    pub fn skip_animation(&mut self, now: f32) {
+    pub fn skip_animation(&mut self, now: f64) {
         if self.phase == LaunchPhase::Running {
             if self.confirmed {
                 self.phase = LaunchPhase::Idle;
@@ -180,7 +184,7 @@ impl LaunchState {
     }
 
     /// Launch failed: clear waiting state and ease the icon back.
-    pub fn fail(&mut self, now: f32, metrics: &Metrics) {
+    pub fn fail(&mut self, now: f64, metrics: &Metrics) {
         self.confirmed = false;
         match self.phase {
             LaunchPhase::Idle => {}
@@ -200,13 +204,13 @@ impl LaunchState {
 
     /// Elapsed waiting time, used by the status layer.
     #[must_use]
-    pub fn waiting_elapsed(&self, now: f32) -> f32 {
-        (now - self.waiting_started).max(0.0)
+    pub fn waiting_elapsed(&self, now: f64) -> f32 {
+        ((now - self.waiting_started) as f32).max(0.0)
     }
 
     /// Remaining seconds before the waiting phase times out, when waiting.
     #[must_use]
-    pub fn waiting_remaining(&self, now: f32) -> Option<f32> {
+    pub fn waiting_remaining(&self, now: f64) -> Option<f32> {
         (self.phase == LaunchPhase::Waiting)
             .then(|| (WAIT_TIMEOUT_S - self.waiting_elapsed(now)).max(0.0))
     }
@@ -226,11 +230,11 @@ impl LaunchState {
 
     /// Neighbour displacement factor in `0..=1`.
     #[must_use]
-    pub fn nudge_factor(&self, now: f32) -> f32 {
+    pub fn nudge_factor(&self, now: f64) -> f32 {
         if self.phase != LaunchPhase::Running {
             return 0.0;
         }
-        let t = now - self.started;
+        let t = (now - self.started) as f32;
         match self.preset {
             LaunchPreset::GlideLaunch => {
                 if t < 0.100 {
@@ -256,11 +260,11 @@ impl LaunchState {
     /// The waiting dot belongs to the status channel, so the waiting phase has no
     /// visual contribution here.
     #[must_use]
-    pub fn frame(&self, now: f32, metrics: &Metrics) -> LaunchFrame {
+    pub fn frame(&self, now: f64, metrics: &Metrics) -> LaunchFrame {
         match self.phase {
             LaunchPhase::Idle | LaunchPhase::Waiting => LaunchFrame::default(),
             LaunchPhase::Running => {
-                let elapsed = (now - self.started).max(0.0);
+                let elapsed = ((now - self.started) as f32).max(0.0);
                 let (scale, offset_y, glow, ripple) = sample_launch(
                     self.preset,
                     elapsed,
@@ -277,7 +281,7 @@ impl LaunchState {
                 }
             }
             LaunchPhase::Settling => {
-                let t = ((now - self.started) / SETTLE_S).clamp(0.0, 1.0);
+                let t = (((now - self.started) as f32) / SETTLE_S).clamp(0.0, 1.0);
                 let e = ease_out_cubic(t);
                 LaunchFrame {
                     scale: lerp_clamped(self.from_scale, 1.0, e),
@@ -528,7 +532,7 @@ mod tests {
         launch.begin(0.0, LaunchPreset::GlideLaunch, true, 1.0, 0.0, false);
         launch.advance(0.340, false);
         assert_eq!(launch.phase(), LaunchPhase::Waiting);
-        assert!(launch.advance(0.340 + WAIT_TIMEOUT_S + 0.1, false));
+        assert!(launch.advance(0.340 + f64::from(WAIT_TIMEOUT_S) + 0.1, false));
         assert_eq!(launch.phase(), LaunchPhase::Idle);
     }
 

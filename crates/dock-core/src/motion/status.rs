@@ -39,7 +39,7 @@ pub(crate) fn status_frame(
     launch: &LaunchState,
     press_active: bool,
     reduced: bool,
-    now: f32,
+    now: f64,
 ) -> StatusFrame {
     match launch.phase() {
         LaunchPhase::Idle if !press_active => StatusFrame {

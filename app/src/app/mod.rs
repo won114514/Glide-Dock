@@ -16,10 +16,10 @@ use dock_core::{DockState, FontCatalogEntry, MotionEngine, MotionTuning};
 use dock_platform_windows::{
     DockZPlacement, GlassBackdrop, HotkeyRegistration, IconCache, IconImage, IconService,
     MonitorMetrics, PlatformError, RecycleService, ResolveService, StoreAppService,
-    SystemItemService, TrayIcon, WindowTracker, WorkArea, accept_files, animations_enabled,
-    is_foreground_fullscreen_on, is_low_integrity, is_remote_path, load_font_catalog,
-    metrics_for_window, prefers_light_theme, release_mouse, set_window_activatable,
-    set_window_visible, windows_build,
+    SystemItemService, TrayIcon, WallpaperService, WindowTracker, WorkArea, accept_files,
+    animations_enabled, is_foreground_fullscreen_on, is_low_integrity, is_remote_path,
+    load_font_catalog, metrics_for_window, prefers_light_theme, release_mouse,
+    set_window_activatable, set_window_visible, windows_build,
 };
 use dock_render::icons::IconMap;
 use dock_render::{HitShape, Renderer, StartMenuStyle};
@@ -51,6 +51,7 @@ pub const WM_APP_OPEN_SETTINGS: u32 = WM_APP + 8;
 pub const WM_APP_ENSURE_TRAY: u32 = WM_APP + 9;
 pub(crate) const WM_APP_FONT_MANAGE: u32 = WM_APP + 10;
 pub(crate) const WM_APP_SETTINGS_COMMAND: u32 = WM_APP + 7;
+pub(crate) const WM_APP_DIAGNOSTICS: u32 = WM_APP + 18;
 pub(crate) const WM_APP_RUNNING_READY: u32 = WM_APP + 16;
 
 const TIMER_TOOLTIP: usize = 2;
@@ -88,7 +89,7 @@ const MENU_POLL_MS: u32 = 60;
 const RUNNING_DEBOUNCE_MS: u32 = 80;
 /// Backstop for a menu left open while the user does something else. The
 /// foreground comparison normally closes it earlier.
-const MENU_TIMEOUT_SECS: f32 = 30.0;
+const MENU_TIMEOUT_SECS: f64 = 30.0;
 const TOOLTIP_DELAY_MS: u32 = 420;
 const SAVE_DEBOUNCE_MS: u32 = 300;
 const ERROR_LIFETIME_MS: u32 = 2_600;
@@ -111,8 +112,19 @@ pub struct DockApp {
     hwnd: HWND,
     presenter: crate::presenter::DockPresenter,
     hit_shapes: Vec<HitShape>,
+    presented_ids: Vec<u32>,
+    presented_offset: usize,
+    presented_clip: Option<f32>,
+    presented_slide: i32,
+    presented_glint: Option<(i32, u8)>,
+    failed_frames: u8,
+    retire_glass: bool,
+    pending_glass: Option<GlassBackdrop>,
+    menu_failures: u8,
     /// Window region currently applied to `hwnd`, as `[left, top, right, bottom]`.
     input_region: Option<[i32; 4]>,
+    #[cfg(test)]
+    fail_input_region: bool,
     renderer: Renderer,
     store: ConfigStore,
     config_writer: ConfigWriter,
@@ -133,6 +145,8 @@ pub struct DockApp {
     error_spring: dock_core::ScalarSpring,
     menu_spring: dock_core::ScalarSpring,
     reveal_spring: dock_core::ScalarSpring,
+    liquid_glint_x: dock_core::ScalarSpring,
+    liquid_glint_opacity: dock_core::ScalarSpring,
     dock_motion_active: bool,
     palette: Palette,
     theme: ResolvedTheme,
@@ -153,6 +167,9 @@ pub struct DockApp {
     device_profile: OnceCell<dock_platform_windows::DeviceProfile>,
     static_diagnostics: Option<diagnostics::StaticDiagnostics>,
     working_set_buf: Vec<usize>,
+    diagnostics_rx: Option<std::sync::mpsc::Receiver<diagnostics::Sample>>,
+    diagnostics_cache: dock_core::settings_ipc::SettingsDiagnosticsView,
+    copy_report: bool,
     monitor: MonitorMetrics,
     frames: crate::render_loop::FrameScheduler,
     frame_stats: Option<FrameStats>,
@@ -183,7 +200,7 @@ pub struct DockApp {
     menu_pool: Option<MenuWindowPool>,
     menu_pressed: Option<usize>,
     menu_right_down: bool,
-    menu_opened_at: Option<f32>,
+    menu_opened_at: Option<f64>,
     menu_foreground: Option<HWND>,
     window_visible: bool,
     layer_placement: DockZPlacement,
@@ -212,6 +229,13 @@ pub struct DockApp {
     glass_z_sync_queued: bool,
     glass_z_repair_streak: u8,
     last_glass_z_repair: Option<Instant>,
+    wallpaper_service: OnceCell<WallpaperService>,
+    liquid_wallpaper: Option<dock_render::LiquidBackdropSource>,
+    liquid_wallpaper_rect: Option<(i32, i32, u32, u32)>,
+    liquid_wallpaper_gen: u64,
+    wallpaper_screen: Option<WorkArea>,
+    wallpaper_request: Option<(WorkArea, (i32, i32, u32, u32))>,
+    liquid_wallpaper_blocked: bool,
     settings: SettingsHost,
     updater: crate::update::UpdateService,
     font_service: OnceCell<crate::font_manager::FontManageService>,
@@ -284,6 +308,17 @@ impl DockApp {
             crate::text::NativeText::for_dock_fonts(&dock_font, &dock_font_en, &font_catalog),
         ));
         let build = windows_build();
+        if persist {
+            let target = hwnd.0 as isize;
+            renderer.enable_async_liquid(move || unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                    Some(HWND(target as *mut _)),
+                    dock_platform_windows::WM_APP_WALLPAPER_READY,
+                    windows::Win32::Foundation::WPARAM(0),
+                    LPARAM(0),
+                );
+            });
+        }
         renderer.set_start_style(if build == 0 || build >= 22000 {
             StartMenuStyle::Windows11
         } else {
@@ -295,7 +330,18 @@ impl DockApp {
             hwnd,
             presenter,
             hit_shapes: Vec::new(),
+            presented_ids: Vec::new(),
+            presented_offset: 0,
+            presented_clip: None,
+            presented_slide: 0,
+            presented_glint: None,
+            failed_frames: 0,
+            retire_glass: false,
+            pending_glass: None,
+            menu_failures: 0,
             input_region: None,
+            #[cfg(test)]
+            fail_input_region: false,
             renderer,
             store,
             config_writer,
@@ -316,6 +362,8 @@ impl DockApp {
             error_spring: dock_core::ScalarSpring::new(0.0, 430.0, 0.86),
             menu_spring: dock_core::ScalarSpring::new(0.0, 540.0, 0.84),
             reveal_spring: dock_core::ScalarSpring::new(1.0, 480.0, 0.88),
+            liquid_glint_x: dock_core::ScalarSpring::new(0.5, 280.0, 0.86),
+            liquid_glint_opacity: dock_core::ScalarSpring::new(0.0, 340.0, 0.88),
             dock_motion_active: false,
             palette,
             theme,
@@ -336,6 +384,9 @@ impl DockApp {
             device_profile: OnceCell::new(),
             static_diagnostics: None,
             working_set_buf: Vec::new(),
+            diagnostics_rx: None,
+            diagnostics_cache: Default::default(),
+            copy_report: false,
             monitor,
             frames: crate::render_loop::FrameScheduler::new(hwnd, monitor.refresh_hz),
             frame_stats: FrameStats::from_env(),
@@ -395,6 +446,13 @@ impl DockApp {
             glass_z_sync_queued: false,
             glass_z_repair_streak: 0,
             last_glass_z_repair: None,
+            wallpaper_service: OnceCell::new(),
+            liquid_wallpaper: None,
+            liquid_wallpaper_rect: None,
+            liquid_wallpaper_gen: 0,
+            wallpaper_request: None,
+            wallpaper_screen: None,
+            liquid_wallpaper_blocked: false,
             settings: SettingsHost::default(),
             updater,
             font_service: OnceCell::new(),
@@ -497,6 +555,11 @@ impl DockApp {
         })
     }
 
+    pub(super) fn wallpaper_service(&self) -> &WallpaperService {
+        self.wallpaper_service
+            .get_or_init(|| WallpaperService::spawn(self.hwnd))
+    }
+
     pub(super) fn font_service(&self) -> &crate::font_manager::FontManageService {
         self.font_service.get_or_init(|| {
             let route = self.updater.snapshot().route_mode;
@@ -509,8 +572,8 @@ impl DockApp {
             || (!self.active_dock_font_en.is_system() && !self.active_dock_font_en.is_follow_zh())
     }
 
-    fn now(&self) -> f32 {
-        self.animation_epoch.elapsed().as_secs_f32()
+    fn now(&self) -> f64 {
+        self.animation_epoch.elapsed().as_secs_f64()
     }
 
     fn visible_items(&self) -> &[dock_core::DockItem] {
@@ -538,9 +601,19 @@ impl DockApp {
         )
     }
 
+    fn reset_glint(&mut self) {
+        self.liquid_glint_opacity.set_target(0.0);
+        self.liquid_glint_opacity.settle();
+        self.liquid_glint_x.set_target(0.5);
+        self.liquid_glint_x.settle();
+    }
+
     fn apply_motion_config(&mut self) {
         let tuning = self.motion_tuning();
         self.motion.apply_config(tuning, self.now());
+        if !tuning.enabled {
+            self.reset_glint();
+        }
     }
 
     fn set_theme(&mut self, theme: ThemeMode) {
@@ -562,7 +635,9 @@ impl DockApp {
             return;
         }
         self.config.appearance.background_style = style;
+        self.reset_glint();
         self.refresh_glass_state();
+        self.sync_liquid_wallpaper(false);
         self.update_native_glass();
         self.mark_dirty();
         self.save_now();
@@ -699,6 +774,8 @@ impl DockApp {
         }
         self.shutdown_done = true;
         self.running_scan = None;
+        self.liquid_wallpaper = None;
+        self.liquid_wallpaper_rect = None;
         self.kill_all_timers();
         self.toggle_hotkey_reg = None;
         self.presenter.detach();

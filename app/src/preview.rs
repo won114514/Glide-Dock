@@ -375,7 +375,7 @@ pub fn render_previews_with_mode(
     )?;
     bg_menu_desktop.save_png(directory.join("28-dock-bg-menu.png"))?;
 
-    // 29 + 38..=40: Background material variations (`Translucent`, `Crystal`, `ClearGlass`, `Transparent`).
+    // 29 + 38..=42: Background material variations (`Translucent`, `Crystal`, `ClearGlass`, `Transparent`, `LiquidGlass`).
     for (style, style_theme, filename) in [
         (
             BackgroundStyle::Translucent,
@@ -392,6 +392,16 @@ pub fn render_previews_with_mode(
             BackgroundStyle::Transparent,
             dark,
             "40-dock-transparent-dark.png",
+        ),
+        (
+            BackgroundStyle::LiquidGlass,
+            dark,
+            "41-dock-liquid-glass-dark.png",
+        ),
+        (
+            BackgroundStyle::LiquidGlass,
+            light,
+            "42-dock-liquid-glass-light.png",
         ),
     ] {
         let mut style_config = config.clone();
@@ -1065,6 +1075,8 @@ fn prepare_dock_sample(
         palette: palette_for(config, theme),
         icons,
         native_glass,
+        liquid_glint: None,
+        liquid_backdrop: None,
         tooltip_progress: if sample.tooltip { 1.0 } else { 0.0 },
         item_offset: 0,
         error: sample.error,
@@ -1108,7 +1120,7 @@ fn sample_motion(
         MotionSample::Resting => {
             if drag.is_some() {
                 for _ in 0..35 {
-                    now += dt;
+                    now += f64::from(dt);
                     snapshot = engine.update(now, dt, &config.items, geometry, metrics, running);
                 }
             }
@@ -1116,14 +1128,14 @@ fn sample_motion(
         MotionSample::SettledHover => {
             engine.set_pointer(0.0, cursor, hover_index);
             for _ in 0..45 {
-                now += dt;
+                now += f64::from(dt);
                 snapshot = engine.update(now, dt, &config.items, geometry, metrics, running);
             }
         }
         MotionSample::HoverFrames(frames) => {
             engine.set_pointer(0.0, cursor, hover_index);
             for _ in 0..frames.max(1) {
-                now += dt;
+                now += f64::from(dt);
                 snapshot = engine.update(now, dt, &config.items, geometry, metrics, running);
             }
         }
@@ -1133,8 +1145,8 @@ fn sample_motion(
             {
                 engine.set_pointer(0.0, cursor, Some(index));
                 engine.pointer_down(0.0, item.id);
-                while now < target_elapsed {
-                    now += dt;
+                while now < f64::from(target_elapsed) {
+                    now += f64::from(dt);
                     snapshot = engine.update(now, dt, &config.items, geometry, metrics, running);
                 }
             }
@@ -1152,8 +1164,8 @@ fn sample_motion(
                 engine.pointer_up(now, id);
                 engine.update(now, 0.0, &config.items, geometry, metrics, running);
                 engine.begin_launch(now, id, true);
-                while now < 0.075 + target_elapsed {
-                    now += dt;
+                while now < 0.075 + f64::from(target_elapsed) {
+                    now += f64::from(dt);
                     snapshot = engine.update(now, dt, &config.items, geometry, metrics, running);
                 }
             }
@@ -1782,5 +1794,31 @@ mod tests {
         )
         .expect("crystal hovered");
         assert!(crystal.frame.interactive_dock_backdrop.is_some());
+
+        config.appearance.background_style = BackgroundStyle::LiquidGlass;
+        let liquid = prepare_dock_sample(
+            &mut renderer,
+            &config,
+            &icons,
+            ResolvedTheme::Dark,
+            DockSample {
+                hover_index: Some(primary_hover_index(&config)),
+                cursor_offset: Point::default(),
+                tooltip: false,
+                drag: None,
+                running: &running,
+                unresolved: None,
+                error: None,
+                motion: MotionSample::SettledHover,
+            },
+        )
+        .expect("liquid hovered");
+        assert!(liquid.frame.interactive_dock_backdrop.is_some());
+        assert!(liquid.frame.commands.iter().any(|cmd| matches!(
+            cmd,
+            dock_render::DrawCommand::Bitmap { pixels, .. }
+                if pixels.width() == liquid.layout.dock.width.round().max(1.0) as u32
+                    && pixels.height() == liquid.layout.dock.height.round().max(1.0) as u32
+        )));
     }
 }

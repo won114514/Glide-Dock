@@ -34,6 +34,7 @@ pub mod system_items;
 pub mod text;
 pub mod tracker;
 pub mod tray;
+pub mod wallpaper;
 pub mod window;
 pub mod winrt;
 
@@ -96,6 +97,10 @@ pub use tracker::{
     take_pending_foreground_hwnd,
 };
 pub use tray::{TrayEvent, TrayIcon, WM_APP_TRAY};
+pub use wallpaper::{
+    WM_APP_WALLPAPER_READY, WallpaperPosition, WallpaperRequest, WallpaperResult, WallpaperService,
+    has_dynamic_wallpaper_on,
+};
 pub use window::{
     DockZPlacement, HotkeyKeyboardSample, HotkeyRegistration, StackPlacementResult, StackSnapshot,
     apply_dwm_window_chrome, capture_mouse, copydata_payload, create_layered_popup,

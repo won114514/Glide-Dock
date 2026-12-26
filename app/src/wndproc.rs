@@ -3,7 +3,7 @@
 use std::cell::{Cell, RefCell};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-use dock_platform_windows::{WM_APP_GLASS_Z_DRIFT, WM_ICON_READY, wide};
+use dock_platform_windows::{WM_APP_GLASS_Z_DRIFT, WM_APP_WALLPAPER_READY, WM_ICON_READY, wide};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, GWLP_USERDATA, GetWindowLongPtrW, PostMessageW, RegisterWindowMessageW,
@@ -30,6 +30,8 @@ pub(crate) struct DockWindowState {
     paint_recovery_pending: Cell<bool>,
     icons_pending: Cell<bool>,
     running_pending: Cell<bool>,
+    wallpaper_pending: Cell<bool>,
+    diagnostics_pending: Cell<bool>,
     setting_changed: Cell<bool>,
     power_resumed: Cell<bool>,
 }
@@ -50,6 +52,8 @@ impl DockWindowState {
             paint_recovery_pending: Cell::new(false),
             icons_pending: Cell::new(false),
             running_pending: Cell::new(false),
+            wallpaper_pending: Cell::new(false),
+            diagnostics_pending: Cell::new(false),
             setting_changed: Cell::new(false),
             power_resumed: Cell::new(false),
         }
@@ -77,6 +81,8 @@ impl DockWindowState {
         let resumed = self.power_resumed.take();
         let icons = self.icons_pending.take();
         let running = self.running_pending.take();
+        let wallpaper = self.wallpaper_pending.take();
+        let diagnostics = self.diagnostics_pending.take();
         if !(display
             || dwm
             || taskbar
@@ -85,7 +91,9 @@ impl DockWindowState {
             || setting
             || resumed
             || icons
-            || running)
+            || running
+            || wallpaper
+            || diagnostics)
         {
             return;
         }
@@ -95,6 +103,12 @@ impl DockWindowState {
         }
         if running {
             app.on_running_ready();
+        }
+        if diagnostics {
+            app.on_diagnostics_ready();
+        }
+        if wallpaper {
+            app.on_wallpaper_ready();
         }
         if taskbar {
             app.on_taskbar_created();
@@ -170,6 +184,8 @@ pub unsafe extern "system" fn dock_wndproc(
             match msg {
                 // Nested modal loops can consume the only wake for a batch.
                 WM_ICON_READY => window.queue_flag(&window.icons_pending),
+                crate::app::WM_APP_DIAGNOSTICS => window.queue_flag(&window.diagnostics_pending),
+                WM_APP_WALLPAPER_READY => window.queue_flag(&window.wallpaper_pending),
                 WM_WINDOWPOSCHANGED | WM_APP_GLASS_Z_DRIFT => {
                     window.queue_flag(&window.z_drift_pending);
                 }

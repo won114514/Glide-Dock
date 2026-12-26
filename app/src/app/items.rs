@@ -447,6 +447,7 @@ impl DockApp {
         let Some(index) = self.config.items.iter().position(|item| item.id == id) else {
             return;
         };
+        self.cancel_drag(true);
         self.config.items.remove(index);
         self.icons.remove(id);
         if let Some(service) = self.icon_service.get() {
@@ -722,6 +723,8 @@ impl DockApp {
             tracing::warn!("{warning}");
         }
         self.read_only = outcome.read_only;
+        self.cancel_drag(true);
+        self.reset_glint();
         self.config = outcome.config;
         self.state = DockState::default();
         self.schedule_unresolved_check();

@@ -21,8 +21,7 @@ use dock_core::settings_ipc::{
 };
 use dock_platform_windows::{
     find_catalog_entry, fonts_dir_writable, fonts_root, is_builtin_admin_without_approval,
-    is_elevated, is_window, open_path, prefers_light_theme, release_mouse, secure_random_hex,
-    send_copydata_from,
+    is_elevated, is_window, open_path, prefers_light_theme, secure_random_hex, send_copydata_from,
     startup::{self, StartupMode, StartupState},
     window_process_id,
 };
@@ -932,6 +931,29 @@ impl SettingsHost {
 }
 
 impl DockApp {
+    pub(super) fn publish_diagnostics(&mut self, view: SettingsDiagnosticsView, copy: bool) {
+        let startup = self
+            .static_diagnostics
+            .as_ref()
+            .and_then(|info| info.startup_state)
+            .map(|(enabled, mode)| (enabled, startup_choice(mode)));
+        let mut update = SettingsUpdate {
+            startup,
+            ..Default::default()
+        };
+        if copy {
+            match copy_diagnostics(self.hwnd, &view.report) {
+                Ok(()) => {
+                    update.error = Some("诊断报告已复制到剪贴板".into());
+                    update.tone = Some("success".into());
+                }
+                Err(e) => update.error = Some(format!("复制失败：{e}")),
+            }
+        }
+        update.diagnostics_view = Some(view);
+        self.settings.update(update);
+    }
+
     fn dispatch_settings_ui(
         &mut self,
         mode: UiLaunchMode,
@@ -954,7 +976,7 @@ impl DockApp {
         // A notice or update window never displays diagnostics. If the same
         // child later opens Settings it receives both fields in the show event.
         let (diagnostics_view, startup) = if matches!(mode, UiLaunchMode::Settings) {
-            let diagnostics = self.settings_diagnostics_view();
+            let diagnostics = self.diagnostics_cache.clone();
             let startup = self
                 .static_diagnostics
                 .as_ref()
@@ -1022,6 +1044,8 @@ impl DockApp {
         if let Err(error) = self.dispatch_settings_ui(UiLaunchMode::Settings, &snapshot) {
             tracing::error!(%error, "failed to open settings");
             self.set_error(format!("无法打开设置窗口：{error}"));
+        } else {
+            self.request_diagnostics();
         }
     }
 
@@ -1317,30 +1341,11 @@ impl DockApp {
                     self.font_catalog_loaded = false;
                 }
             }
-            SettingsCommand::RefreshDiagnostics => {
-                // Keep cached static diagnostics intact for the 2s live poll
-                // and skip formatting the clipboard report string until copied.
-                let diagnostics_view = self.settings_diagnostics_view();
-                self.settings.update(SettingsUpdate {
-                    diagnostics_view: Some(diagnostics_view),
-                    ..Default::default()
-                });
-            }
+            SettingsCommand::RefreshDiagnostics => self.request_diagnostics(),
             SettingsCommand::CopyDiagnostics => {
+                self.copy_report = true;
                 self.invalidate_static_diagnostics();
-                let diagnostics_view = self.settings_diagnostics_view_with_report(true);
-                match copy_diagnostics(self.hwnd, &diagnostics_view.report) {
-                    Ok(()) => self.settings.update(SettingsUpdate {
-                        diagnostics_view: Some(diagnostics_view),
-                        error: Some("诊断报告已复制到剪贴板".to_string()),
-                        tone: Some("success".to_string()),
-                        ..Default::default()
-                    }),
-                    Err(error) => self.settings.update(SettingsUpdate {
-                        error: Some(format!("复制失败：{error}")),
-                        ..Default::default()
-                    }),
-                }
+                self.request_diagnostics();
             }
             SettingsCommand::CopyMotionConfig => {
                 if let Err(error) = serde_json::to_string_pretty(&self.config.motion)
@@ -1439,7 +1444,9 @@ impl DockApp {
             }
             SettingsCommand::UiClosed => {
                 self.settings.clear_session();
-                self.static_diagnostics = None;
+                self.invalidate_static_diagnostics();
+                self.copy_report = false;
+                self.diagnostics_cache = Default::default();
                 self.working_set_buf = Vec::new();
                 if self.hotkeys_suspended {
                     self.hotkeys_suspended = false;
@@ -1555,16 +1562,8 @@ impl DockApp {
         if !effect.changed && !effect.relayout && !effect.sync_hotkeys && !effect.save {
             return;
         }
-        if effect.release_drag
-            && let Some(drag) = self.state.drag.take()
-        {
-            release_mouse();
-            self.drag_insertion_x = None;
-            if drag.active {
-                self.motion
-                    .set_drag(&self.config.items, &self.geometry, &self.metrics, None);
-            }
-            self.state.pressed = None;
+        if effect.release_drag {
+            self.cancel_drag(true);
         }
         if effect.reset_manual_hidden {
             self.manual_hidden = false;
@@ -1583,6 +1582,13 @@ impl DockApp {
                 self.geometry.radius = metrics.radius;
             }
             if effect.refresh_glass {
+                if self.config.appearance.background_style
+                    != dock_core::models::BackgroundStyle::LiquidGlass
+                {
+                    self.reset_glint();
+                } else {
+                    self.sync_liquid_wallpaper(false);
+                }
                 self.refresh_glass_state();
             }
             if effect.update_glass {

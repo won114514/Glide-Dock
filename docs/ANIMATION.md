@@ -245,6 +245,19 @@ cargo run --locked -p glide-dock -- --render-preview preview
 | `GLIDE_DOCK_FRAME_STATS=1` | 全构建 | 动效收敛时输出直方图统计（10,001 桶、0.1 ms 精度）：`wakes`、`submitted`、`busy`、`fps`、`p95_ms` 与 `cpu_ms_per_frame` |
 | `GLIDE_DOCK_FRAME_STATS=posted` | 仅 Debug | 开启统计并禁用 `TrackMouseEvent`，供固定轨迹投递 `WM_MOUSEMOVE` / `WM_MOUSELEAVE` 压测 |
 
+#### 帧统计口径
+
+- `p95_ms`、`p99_ms` 和 `longest_interval_ms` 统计相邻成功提交之间的时间。直方图以 0.1 ms 为一档，最长间隔保留实际测量值。
+- `longest_frame_ms` 和 `over_budget_ratio` 统计帧回调耗时及超过当前刷新周期的回调比例。连续失败峰值 `peak_failures` 在成功提交后重新计数，队列繁忙单列为 `busy`。
+- `glass_rebuild_ms` 累计本轮原生玻璃准备时间。`texture_requests`、`texture_hit_rate` 和 `texture_upload_bytes` 记录 Direct2D 位图缓存的访问量、命中率和上传字节数。
+- 每轮对照使用同一硬件、配置、窗口位置和 Release 构建参数。先记录 60、120、144、165、180、240 Hz 下的实际刷新率和 100% 至 200% 缩放，再分开测量 CPU、GPU 和故障恢复。未实测的组合单独标记。
+
+同机运行以下离屏基准时，`perf_baseline_microbench` 保留历史画布，`perf_viewport_microbench` 使用 3840 像素工作区、125% 缩放和 20、50、100、200 个图标。超出容量后每五帧滚动三项。`perf_glint_reuse` 在五档缩放下各采样 500 次，比较强制重新生成直线区域高光与复用纹理的开销。该测试不含桌面合成和 GPU 提交。
+
+```powershell
+cargo test --locked -p dock-render --release --lib -- --ignored --test-threads=1 --nocapture perf_
+```
+
 ### 7.3 性能验收门槛与实机基线
 
 验收标准（同机 20 图标、2× 放大、连续扫动 30 秒）：GPU 成功提交率 `>= 90%`、P95 提交间隔 `<= 1.5` 个刷新周期、每成功帧进程 CPU 耗时较 CPU 渲染降低 `>= 25%`、最终静止帧后无动画唤醒。

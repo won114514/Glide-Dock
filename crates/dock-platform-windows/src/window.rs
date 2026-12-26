@@ -512,7 +512,7 @@ pub fn move_dock_and_glass(
     dock: HWND,
     dock_pos: (i32, i32),
     glass: Option<(HWND, i32, i32, u32, u32)>,
-) {
+) -> bool {
     let valid_glass = glass.filter(|(g, ..)| *g != dock && is_window(*g));
     let count = if valid_glass.is_some() { 2 } else { 1 };
     if let Ok(hdwp) = unsafe { BeginDeferWindowPos(count) } {
@@ -553,7 +553,7 @@ pub fn move_dock_and_glass(
                     true
                 };
                 if ok && unsafe { EndDeferWindowPos(hdwp) }.is_ok() {
-                    return;
+                    return true;
                 }
             }
             Err(_) => {
@@ -563,7 +563,7 @@ pub fn move_dock_and_glass(
     }
 
     unsafe {
-        let _ = SetWindowPos(
+        let dock_ok = SetWindowPos(
             dock,
             None,
             dock_pos.0,
@@ -571,9 +571,10 @@ pub fn move_dock_and_glass(
             0,
             0,
             SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-        );
+        )
+        .is_ok();
         if let Some((g, gx, gy, gw, gh)) = valid_glass {
-            let _ = SetWindowPos(
+            return SetWindowPos(
                 g,
                 None,
                 gx,
@@ -581,8 +582,11 @@ pub fn move_dock_and_glass(
                 gw.max(1) as i32,
                 gh.max(1) as i32,
                 SWP_NOZORDER | SWP_NOACTIVATE,
-            );
+            )
+            .is_ok()
+                && dock_ok;
         }
+        dock_ok
     }
 }
 
@@ -733,8 +737,14 @@ fn demote_stack_from_topmost(
             let _ = set_z_with_flags(g, dock, z_flags);
         }
     }
+    // Another window can enter the topmost band during the batch. Verify
+    // both HWNDs before treating their relative order as a successful demotion.
+    let dock_still_topmost = is_topmost(dock);
+    if dock_still_topmost {
+        let _ = set_z_with_flags(dock, HWND_NOTOPMOST, z_flags);
+    }
     if let Some(g) = glass
-        && is_topmost(g)
+        && (dock_still_topmost || is_topmost(g))
     {
         let _ = set_z_with_flags(g, HWND_NOTOPMOST, z_flags);
         let _ = set_z_with_flags(g, dock, z_flags);
@@ -1475,6 +1485,14 @@ pub fn apply_dwm_window_chrome(hwnd: HWND, rounded: bool, dark: bool, suppress_d
     }
 }
 
+// Real Z-order tests share the desktop's global window list, even when the
+// HWNDs were created on distinct Rust test threads.
+#[cfg(test)]
+pub(crate) fn desktop_test_guard() -> std::sync::MutexGuard<'static, ()> {
+    static DESKTOP: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    DESKTOP.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 #[cfg(test)]
 mod tests {
     use windows::Win32::Foundation::LRESULT;
@@ -1493,6 +1511,7 @@ mod tests {
 
     #[test]
     fn reveal_detects_suppressed_dock_or_glass_visibility() {
+        let _desktop = crate::window::desktop_test_guard();
         unsafe extern "system" fn suppress_show(
             hwnd: HWND,
             msg: u32,
@@ -1538,6 +1557,7 @@ mod tests {
 
     #[test]
     fn place_dock_stack_keeps_glass_below_dock_across_layer_transitions() {
+        let _desktop = crate::window::desktop_test_guard();
         let class_name = format!("GlideDock.ZOrderTest.{}", std::process::id());
         let instance = register_class(&class_name, Some(test_wndproc)).expect("register class");
         let dock = create_layered_popup(instance, &class_name, "DockTest", 40, 20).expect("dock");
@@ -1685,6 +1705,7 @@ mod tests {
 
     #[test]
     fn place_dock_stack_promotes_non_topmost_pair_below_topmost_anchor() {
+        let _desktop = crate::window::desktop_test_guard();
         let class_name = format!("GlideDock.TopmostAnchorTest.{}", std::process::id());
         let instance = register_class(&class_name, Some(test_wndproc)).expect("register class");
         let anchor =
@@ -1729,6 +1750,7 @@ mod tests {
 
     #[test]
     fn place_dock_stack_heals_inverted_and_cross_band_glass() {
+        let _desktop = crate::window::desktop_test_guard();
         let class_name = format!("GlideDock.HealTest.{}", std::process::id());
         let instance = register_class(&class_name, Some(test_wndproc)).expect("register class");
         let dock = create_layered_popup(instance, &class_name, "DockTest", 40, 20).expect("dock");
@@ -1774,6 +1796,7 @@ mod tests {
 
     #[test]
     fn place_dock_stack_reshows_hidden_glass_when_dock_is_visible() {
+        let _desktop = crate::window::desktop_test_guard();
         let class_name = format!("GlideDock.ReshowGlassTest.{}", std::process::id());
         let instance = register_class(&class_name, Some(test_wndproc)).expect("register class");
         let dock = create_layered_popup(instance, &class_name, "DockTest", 40, 20).expect("dock");
@@ -1900,6 +1923,7 @@ mod tests {
 
     #[test]
     fn hide_dock_and_glass_and_above_check_work_together() {
+        let _desktop = crate::window::desktop_test_guard();
         let class_name = format!("GlideDock.HideAndAboveTest.{}", std::process::id());
         let instance = register_class(&class_name, Some(test_wndproc)).expect("register class");
         let dock = create_layered_popup(instance, &class_name, "DockTest", 40, 20).expect("dock");

@@ -316,6 +316,9 @@ impl GpuSurface {
         Ok(())
     }
 
+    pub(super) fn take_texture_stats(&mut self) -> super::TextureStats {
+        std::mem::take(&mut self.painter.texture_stats)
+    }
     pub(super) fn discard_textures(&mut self) {
         self.painter.discard_textures();
         if let Ok(dxgi3) = self.device.cast::<IDXGIDevice3>() {

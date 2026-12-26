@@ -178,11 +178,7 @@ impl DockApp {
             if self.window_visible && self.presenter.recover_on_paint() {
                 self.animate();
             }
-            let glass_wanted = self
-                .config
-                .appearance
-                .background_style
-                .uses_native_backdrop();
+            let glass_wanted = self.wants_native_glass();
             let glass_before = self.native_glass;
             self.check_glass_health(false);
             self.refresh_display_mode_state(false);
@@ -275,6 +271,7 @@ impl DockApp {
         self.startup.waiting_smart_hide = false;
         self.startup.waiting_reveal_retry = false;
         self.dock_hidden = false;
+        self.sync_liquid_wallpaper(false);
         if std::mem::take(&mut self.startup.defer_initial_glass) {
             // The desktop didn't settle. Stage a painted frame and let the
             // existing bounded glass retry take over after the first reveal.
@@ -282,8 +279,8 @@ impl DockApp {
         } else {
             self.ensure_native_glass();
         }
-        self.apply_window_slide_position();
-        let ready = self.geometry.window.width >= 1.0
+        let ready = self.apply_window_slide_position()
+            && self.geometry.window.width >= 1.0
             && self.geometry.window.height >= 1.0
             && std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.stage_frame()))
                 .unwrap_or_else(|_| {

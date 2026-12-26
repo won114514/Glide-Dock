@@ -36,6 +36,29 @@ pub fn draw_frosted_backdrop(canvas: &mut Pixmap, rect: Rect, radius: f32, spec:
     } else {
         BackgroundStyle::Frosted
     };
+    if effective_style == BackgroundStyle::LiquidGlass {
+        let Some(glass_patch) =
+            crate::liquid_glass::refract_backdrop(canvas, rect, radius, scale, spec.theme, opacity)
+        else {
+            return;
+        };
+        let x0 = rect.x.floor() as i32;
+        let y0 = rect.y.floor() as i32;
+        let paint = PixmapPaint {
+            opacity: 1.0,
+            blend_mode: BlendMode::SourceOver,
+            quality: FilterQuality::Nearest,
+        };
+        canvas.draw_pixmap(
+            x0,
+            y0,
+            glass_patch.as_ref(),
+            &paint,
+            Transform::identity(),
+            None,
+        );
+        return;
+    }
     let (min_r, max_r) = match effective_style {
         BackgroundStyle::Crystal => (2.0, 24.0),
         _ => (4.0, 48.0),
@@ -43,7 +66,7 @@ pub fn draw_frosted_backdrop(canvas: &mut Pixmap, rect: Rect, radius: f32, spec:
     let blur_radius = (effective_style.blur_radius_dip() * scale)
         .round()
         .clamp(min_r, max_r) as usize;
-    let Some(mut glass_patch) = blur_canvas_region(canvas, rect, blur_radius) else {
+    let Some(mut glass_patch) = crate::blur::blur_canvas_region(canvas, rect, blur_radius) else {
         return;
     };
 
@@ -86,71 +109,6 @@ pub fn draw_frosted_backdrop(canvas: &mut Pixmap, rect: Rect, radius: f32, spec:
         Transform::identity(),
         None,
     );
-}
-
-fn blur_canvas_region(canvas: &Pixmap, rect: Rect, blur_radius: usize) -> Option<Pixmap> {
-    let x0 = rect.x.floor() as i32;
-    let y0 = rect.y.floor() as i32;
-    let x1 = rect.right().ceil() as i32;
-    let y1 = rect.bottom().ceil() as i32;
-    let dst_w = (x1 - x0).max(1) as usize;
-    let dst_h = (y1 - y0).max(1) as usize;
-
-    let pad = (blur_radius * 2 + 4) as i32;
-    let sample_x0 = x0 - pad;
-    let sample_y0 = y0 - pad;
-    let sample_w = dst_w + (pad as usize) * 2;
-    let sample_h = dst_h + (pad as usize) * 2;
-    let len = sample_w * sample_h;
-
-    let cw = canvas.width() as i32;
-    let ch = canvas.height() as i32;
-    if cw <= 0 || ch <= 0 {
-        return None;
-    }
-    let src_pixels = canvas.pixels();
-
-    let mut r_plane = vec![0u8; len];
-    let mut g_plane = vec![0u8; len];
-    let mut b_plane = vec![0u8; len];
-
-    for sy in 0..sample_h {
-        let cy = (sample_y0 + sy as i32).clamp(0, ch - 1) as usize;
-        let src_row = cy * (cw as usize);
-        let dst_row = sy * sample_w;
-        for sx in 0..sample_w {
-            let cx = (sample_x0 + sx as i32).clamp(0, cw - 1) as usize;
-            let p = src_pixels[src_row + cx];
-            r_plane[dst_row + sx] = p.red();
-            g_plane[dst_row + sx] = p.green();
-            b_plane[dst_row + sx] = p.blue();
-        }
-    }
-
-    let mut scratch = vec![0u8; len];
-    for _ in 0..3 {
-        box_blur_horizontal(&r_plane, &mut scratch, sample_w, sample_h, blur_radius);
-        box_blur_vertical(&scratch, &mut r_plane, sample_w, sample_h, blur_radius);
-        box_blur_horizontal(&g_plane, &mut scratch, sample_w, sample_h, blur_radius);
-        box_blur_vertical(&scratch, &mut g_plane, sample_w, sample_h, blur_radius);
-        box_blur_horizontal(&b_plane, &mut scratch, sample_w, sample_h, blur_radius);
-        box_blur_vertical(&scratch, &mut b_plane, sample_w, sample_h, blur_radius);
-    }
-
-    let mut out = Pixmap::new(dst_w as u32, dst_h as u32)?;
-    let out_pixels = out.pixels_mut();
-    let pad_u = pad as usize;
-    for y in 0..dst_h {
-        let src_row = (y + pad_u) * sample_w + pad_u;
-        let dst_row = y * dst_w;
-        for x in 0..dst_w {
-            let idx = src_row + x;
-            out_pixels[dst_row + x] =
-                PremultipliedColorU8::from_rgba(r_plane[idx], g_plane[idx], b_plane[idx], 255)
-                    .unwrap_or(PremultipliedColorU8::TRANSPARENT);
-        }
-    }
-    Some(out)
 }
 
 fn apply_acrylic_tint_and_noise(
@@ -240,49 +198,6 @@ fn apply_mask_premultiplied(pixmap: &mut Pixmap, mask: &Mask) {
     }
 }
 
-fn box_blur_horizontal(src: &[u8], dst: &mut [u8], width: usize, height: usize, radius: usize) {
-    if width == 0 || height == 0 || radius == 0 {
-        dst.copy_from_slice(src);
-        return;
-    }
-    let diameter = (2 * radius + 1) as u32;
-    for y in 0..height {
-        let row = y * width;
-        let first = u32::from(src[row]);
-        let mut sum = first * (radius as u32 + 1);
-        for offset in 1..=radius {
-            sum += u32::from(src[row + offset.min(width - 1)]);
-        }
-        for x in 0..width {
-            dst[row + x] = (sum / diameter).min(255) as u8;
-            let incoming = src[row + (x + radius + 1).min(width - 1)];
-            let outgoing = src[row + x.saturating_sub(radius)];
-            sum = sum + u32::from(incoming) - u32::from(outgoing);
-        }
-    }
-}
-
-fn box_blur_vertical(src: &[u8], dst: &mut [u8], width: usize, height: usize, radius: usize) {
-    if width == 0 || height == 0 || radius == 0 {
-        dst.copy_from_slice(src);
-        return;
-    }
-    let diameter = (2 * radius + 1) as u32;
-    for x in 0..width {
-        let first = u32::from(src[x]);
-        let mut sum = first * (radius as u32 + 1);
-        for offset in 1..=radius {
-            sum += u32::from(src[offset.min(height - 1) * width + x]);
-        }
-        for y in 0..height {
-            dst[y * width + x] = (sum / diameter).min(255) as u8;
-            let incoming = src[(y + radius + 1).min(height - 1) * width + x];
-            let outgoing = src[y.saturating_sub(radius) * width + x];
-            sum = sum + u32::from(incoming) - u32::from(outgoing);
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -323,5 +238,40 @@ mod tests {
         assert!(corner.green() > 170);
         let far = canvas.pixel(5, 5).expect("far");
         assert_eq!(far.green(), 180);
+    }
+
+    #[test]
+    fn liquid_glass_backdrop_refracts_high_contrast_seam() {
+        let mut canvas = Pixmap::new(240, 120).expect("canvas");
+        for y in 0..120 {
+            for x in 0..240 {
+                let color = if x < 120 {
+                    PremultipliedColorU8::from_rgba(16, 190, 235, 255).expect("c")
+                } else {
+                    PremultipliedColorU8::from_rgba(24, 28, 56, 255).expect("c")
+                };
+                canvas.pixels_mut()[y * 240 + x] = color;
+            }
+        }
+        draw_frosted_backdrop(
+            &mut canvas,
+            Rect::new(40.0, 20.0, 160.0, 80.0),
+            24.0,
+            FrostedGlassSpec {
+                theme: ResolvedTheme::Dark,
+                style: BackgroundStyle::LiquidGlass,
+                opacity: 0.78,
+                scale: 1.0,
+            },
+        );
+        let left_inside = canvas.pixel(80, 60).expect("left");
+        let seam_inside = canvas.pixel(120, 60).expect("seam");
+        let right_inside = canvas.pixel(160, 60).expect("right");
+        assert!(left_inside.blue() > right_inside.blue());
+        assert!(
+            seam_inside.blue() < left_inside.blue() && seam_inside.blue() > right_inside.blue()
+        );
+        let corner = canvas.pixel(41, 21).expect("corner");
+        assert_eq!(corner.green(), 190);
     }
 }

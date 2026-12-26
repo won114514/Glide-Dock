@@ -16,10 +16,11 @@ pub const BOUNCE_LIFT_DIP: f32 = 10.0;
 /// State of the travelling Wave preset.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct WaveState {
-    started: f32,
+    started: f64,
     anchor: Option<usize>,
-    leaving_at: Option<f32>,
+    leaving_at: Option<f64>,
     weights: Vec<f32>,
+    range_slots: f32,
 }
 
 impl Default for WaveState {
@@ -29,13 +30,14 @@ impl Default for WaveState {
             anchor: None,
             leaving_at: None,
             weights: Vec::new(),
+            range_slots: 0.0,
         }
     }
 }
 
 impl WaveState {
     /// Starts a new wave at `anchor`, reusing the weight buffer capacity.
-    pub fn trigger(&mut self, now: f32, anchor: usize) {
+    pub fn trigger(&mut self, now: f64, anchor: usize) {
         self.started = now;
         self.anchor = Some(anchor);
         self.leaving_at = None;
@@ -43,7 +45,7 @@ impl WaveState {
     }
 
     /// Starts the decay of the current wave.
-    pub fn leave(&mut self, now: f32) {
+    pub fn leave(&mut self, now: f64) {
         if self.anchor.is_some() && self.leaving_at.is_none() {
             self.leaving_at = Some(now);
         }
@@ -62,32 +64,35 @@ impl WaveState {
     /// When the pointer leaves, the old weights are deliberately kept so the
     /// decay still starts from the last wave shape.
     pub fn sync_weights(&mut self, anchor: Option<usize>, count: usize, range_slots: f32) {
-        if let Some(anchor) = anchor
-            && (self.anchor != Some(anchor) || self.weights.len() != count)
+        if let Some(anchor) = anchor.or(self.anchor)
+            && (self.anchor != Some(anchor)
+                || self.weights.len() != count
+                || self.range_slots != range_slots)
         {
+            self.range_slots = range_slots;
             fill_wave_weights(&mut self.weights, anchor, count, range_slots);
         }
     }
 
     /// `true` while the wave still needs frames.
     #[must_use]
-    pub fn is_active(&self, now: f32, time_scale: f32) -> bool {
+    pub fn is_active(&self, now: f64, time_scale: f32) -> bool {
         if self.anchor.is_none() {
             return false;
         }
         let max_delay = self.max_delay(time_scale);
         let rise = 0.120 * time_scale;
         let decay = 0.220 * time_scale;
-        now - self.started < max_delay + rise
+        ((now - self.started) as f32) < max_delay + rise
             || self
                 .leaving_at
-                .is_some_and(|at| now - at < max_delay + decay)
+                .is_some_and(|at| ((now - at) as f32) < max_delay + decay)
     }
 
     /// Layout scales for every icon.
     #[cfg(test)]
     #[must_use]
-    pub fn sample(&self, now: f32, max_scale: f32, time_scale: f32, count: usize) -> Vec<f32> {
+    pub fn sample(&self, now: f64, max_scale: f32, time_scale: f32, count: usize) -> Vec<f32> {
         let mut scales = Vec::new();
         self.sample_into(now, max_scale, time_scale, count, &mut scales);
         scales
@@ -96,7 +101,7 @@ impl WaveState {
     /// Writes layout scales for every icon into `scales`, reusing its capacity.
     pub fn sample_into(
         &self,
-        now: f32,
+        now: f64,
         max_scale: f32,
         time_scale: f32,
         count: usize,
@@ -117,13 +122,13 @@ impl WaveState {
                 .weights
                 .get(index)
                 .copied()
-                .unwrap_or(1.0)
+                .unwrap_or(0.0)
                 .clamp(0.0, 1.0);
             let mut envelope =
-                ease_out_cubic(((now - self.started - delay) / rise).clamp(0.0, 1.0));
+                ease_out_cubic(((((now - self.started) as f32) - delay) / rise).clamp(0.0, 1.0));
             if let Some(leaving_at) = self.leaving_at {
-                let decay_at = leaving_at + delay * 0.75;
-                let t = ((now - decay_at) / decay).clamp(0.0, 1.0);
+                let decay_at = leaving_at + f64::from(delay * 0.75);
+                let t = ((now - decay_at) as f32 / decay).clamp(0.0, 1.0);
                 envelope *= 1.0 - ease_in_out_cubic(t);
             }
             *slot_scale = 1.0 + (max_scale - 1.0) * weight * envelope;
@@ -249,6 +254,37 @@ mod tests {
             &MotionConfig::default(),
             1.0,
         )
+    }
+
+    #[test]
+    fn wave_tracks_range_and_an_immediate_leave() {
+        let mut wave = WaveState::default();
+        wave.trigger(0.0, 2);
+        wave.leave(0.001);
+        wave.sync_weights(None, 5, 1.0);
+        assert_eq!(wave.weights, wave_weights(2, 5, 1.0));
+        assert!(wave.sample(0.04, 1.6, 1.0, 5)[2] > 1.0);
+        wave.sync_weights(Some(2), 5, 4.0);
+        assert_eq!(wave.weights, wave_weights(2, 5, 4.0));
+    }
+
+    #[test]
+    fn long_uptime_keeps_every_animation_sample() {
+        for hours in [24, 48, 72] {
+            for hz in [60, 120, 144, 165, 180, 240] {
+                let start = f64::from(hours) * 3600.0;
+                let mut wave = WaveState::default();
+                wave.trigger(start, 0);
+                wave.sync_weights(Some(0), 1, 2.0);
+                let mut prev = 1.0;
+                for i in 1..=hz / 10 {
+                    let now = start + f64::from(i) / f64::from(hz);
+                    let sample = wave.sample(now, 1.6, 1.0, 1)[0];
+                    assert!(sample > prev, "{hours}h {hz}Hz frame {i}");
+                    prev = sample;
+                }
+            }
+        }
     }
 
     #[test]
