@@ -17,8 +17,8 @@ use dock_core::settings_ipc::{
 use dock_core::theme::{AccentColor, ThemeMode};
 use dock_core::{ConfigExportKind, FontCatalogEntry, LockRecover};
 use dock_platform_windows::{
-    HotkeyKeyboardSample, animations_enabled, apply_dwm_window_chrome, metrics_for_window,
-    pick_open_path, pick_save_path,
+    HotkeyKeyboardSample, animations_enabled, apply_dwm_window_chrome, pick_open_path,
+    pick_save_path,
 };
 use slint::ComponentHandle;
 use slint::winit_030::WinitWindowAccessor;
@@ -54,9 +54,9 @@ pub(crate) fn create_settings_window(
     init: &SettingsWindowInit<'_>,
 ) -> Result<SettingsWindow, slint::PlatformError> {
     let window = SettingsWindow::new()?;
-    let monitor = metrics_for_window(HWND(init.dock_hwnd as *mut _));
-    window.set_available_width((monitor.work.width() as f32 / monitor.dpi_scale - 32.0).max(1.0));
-    window.set_available_height((monitor.work.height() as f32 / monitor.dpi_scale - 32.0).max(1.0));
+    let area = crate::appearance::WindowArea::for_dock(init.dock_hwnd);
+    window.set_available_width(area.width);
+    window.set_available_height(area.height);
     window.set_app_version(init.app_version.into());
     window.set_system_dark(init.system_dark);
     window.set_system_animations(animations_enabled());
@@ -105,6 +105,7 @@ pub(crate) fn create_settings_window(
         sync_slint_window_chrome(window.window(), dark);
         crate::sync_open_font_manager_appearance(&next, dark);
         crate::sync_open_update_window_appearance(&next, dark);
+        crate::sync_open_notice_appearance(&next, dark);
         let _ = changes.send(SettingsCommand::Apply(Box::new(next)));
     });
 

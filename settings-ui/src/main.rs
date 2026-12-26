@@ -9,7 +9,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::process::ExitCode;
 use std::sync::mpsc::Sender;
@@ -31,6 +31,11 @@ use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
 
+mod appearance;
+use appearance::{
+    WindowAppearance, sync_font_manager_appearance, sync_notice_appearance,
+    sync_update_window_appearance,
+};
 mod font_manager_window;
 mod fonts;
 mod ipc;
@@ -42,7 +47,6 @@ mod update_window;
 
 use font_manager_window::{
     FontManagerWindowInit, create_font_manager_window, show_font_manager_window,
-    sync_font_manager_appearance,
 };
 use fonts::{
     FontCatalogLists, FontManager, ResolvedFontPair, apply_font_catalog_to_font_manager,
@@ -56,8 +60,7 @@ use settings_window::{
     theme_mode_from_id,
 };
 use update_window::{
-    UpdateWindowAppearance, UpdateWindowInit, apply_update_window_view, create_update_window,
-    show_update_window, sync_update_window_appearance,
+    UpdateWindowInit, apply_update_window_view, create_update_window, show_update_window,
 };
 
 slint::include_modules!();
@@ -85,6 +88,10 @@ struct UiAppState {
     font_lists: Arc<FontCatalogLists>,
     font_manager: Arc<FontManager>,
     font_manage: SettingsFontManageView,
+    local_catalog_pending: bool,
+    font_loader: fonts::FontLoader,
+    font_request: (String, String),
+    font_rows: HashMap<String, usize>,
     selected_font_ids: HashSet<String>,
     update_view: SettingsUpdateView,
     diagnostics_view: SettingsDiagnosticsView,
@@ -101,6 +108,30 @@ struct UiAppState {
 }
 
 impl UiAppState {
+    fn request_fonts(&mut self, zh: &str, en: &str) {
+        self.font_request = (zh.into(), en.into());
+        self.font_loader.request(&self.font_manager, zh, en);
+    }
+    fn sync_notice(&self, system_dark: Option<bool>) {
+        if let Some(dialog) = &self.notice {
+            let values = self.latest_values.lock_recover();
+            let appearance = WindowAppearance {
+                theme_id: theme_id(values.appearance.theme),
+                accent_id: values.appearance.accent.id(),
+                system_dark: system_dark.unwrap_or_else(|| !prefers_light_theme()),
+                motion_enabled: values.motion.enabled,
+                respect_reduced_motion: values.motion.respect_reduced_motion,
+                font_family: &self.font_family,
+            };
+            sync_notice_appearance(dialog, &appearance, false);
+            if self.notice_open {
+                settings_window::sync_slint_window_chrome(
+                    dialog.window(),
+                    is_dark_mode(values.appearance.theme, appearance.system_dark),
+                );
+            }
+        }
+    }
     fn sync_live_timer(&mut self) {
         let needs_live = self.settings_open
             && self
@@ -218,11 +249,14 @@ impl UiAppState {
                 });
             sync_font_manager_appearance(
                 fm,
-                &theme_str,
-                sys_dark,
-                motion_enabled,
-                reduced,
-                &self.font_family,
+                &WindowAppearance {
+                    theme_id: &theme_str,
+                    accent_id: self.latest_values.lock_recover().appearance.accent.id(),
+                    system_dark: sys_dark,
+                    motion_enabled,
+                    respect_reduced_motion: reduced,
+                    font_family: &self.font_family,
+                },
                 nudge,
             );
         }
@@ -251,7 +285,7 @@ impl UiAppState {
                 });
             sync_update_window_appearance(
                 uw,
-                &UpdateWindowAppearance {
+                &WindowAppearance {
                     theme_id: &theme_str,
                     accent_id: &accent_str,
                     system_dark: sys_dark,
@@ -298,12 +332,13 @@ pub(crate) fn open_font_manager() {
         let Some(state) = slot.as_mut() else {
             return;
         };
-        let (theme_id_str, system_dark, motion_enabled, respect_reduced) = state
+        let (theme_id_str, accent_id_str, system_dark, motion_enabled, respect_reduced) = state
             .settings
             .as_ref()
             .map(|w| {
                 (
                     w.get_theme().to_string(),
+                    w.get_accent().to_string(),
                     w.get_system_dark(),
                     w.get_motion_enabled(),
                     w.get_respect_reduced_motion(),
@@ -313,6 +348,7 @@ pub(crate) fn open_font_manager() {
                 let guard = state.latest_values.lock_recover();
                 (
                     theme_id(guard.appearance.theme).to_string(),
+                    guard.appearance.accent.id().to_string(),
                     !prefers_light_theme(),
                     guard.motion.enabled,
                     guard.motion.respect_reduced_motion,
@@ -325,6 +361,7 @@ pub(crate) fn open_font_manager() {
                 commands: &state.commands,
                 font_family: &state.font_family,
                 theme_id: &theme_id_str,
+                accent_id: &accent_id_str,
                 system_dark,
                 motion_enabled,
                 respect_reduced_motion: respect_reduced,
@@ -349,11 +386,14 @@ pub(crate) fn open_font_manager() {
         if let Some(window) = state.font_manager_window.as_ref() {
             sync_font_manager_appearance(
                 window,
-                &theme_id_str,
-                system_dark,
-                motion_enabled,
-                respect_reduced,
-                &state.font_family,
+                &WindowAppearance {
+                    theme_id: &theme_id_str,
+                    accent_id: &accent_id_str,
+                    system_dark,
+                    motion_enabled,
+                    respect_reduced_motion: respect_reduced,
+                    font_family: &state.font_family,
+                },
                 false,
             );
             apply_font_catalog_to_font_manager(
@@ -406,11 +446,14 @@ pub(crate) fn sync_open_font_manager_appearance(values: &SettingsValues, dark: b
             .unwrap_or_else(|| !prefers_light_theme());
         sync_font_manager_appearance(
             window,
-            theme_id(values.appearance.theme),
-            sys_dark,
-            values.motion.enabled,
-            values.motion.respect_reduced_motion,
-            &state.font_family,
+            &WindowAppearance {
+                theme_id: theme_id(values.appearance.theme),
+                accent_id: values.appearance.accent.id(),
+                system_dark: sys_dark,
+                motion_enabled: values.motion.enabled,
+                respect_reduced_motion: values.motion.respect_reduced_motion,
+                font_family: &state.font_family,
+            },
             false,
         );
         if state.font_manager_open {
@@ -476,7 +519,7 @@ pub(crate) fn open_update_window() {
         if let Some(window) = state.update_window.as_ref() {
             sync_update_window_appearance(
                 window,
-                &UpdateWindowAppearance {
+                &WindowAppearance {
                     theme_id: &theme_id_str,
                     accent_id: &accent_id_str,
                     system_dark,
@@ -536,7 +579,7 @@ pub(crate) fn sync_open_update_window_appearance(values: &SettingsValues, dark: 
             .unwrap_or_else(|| !prefers_light_theme());
         sync_update_window_appearance(
             window,
-            &UpdateWindowAppearance {
+            &WindowAppearance {
                 theme_id: theme_id(values.appearance.theme),
                 accent_id: values.appearance.accent.id(),
                 system_dark: sys_dark,
@@ -548,6 +591,37 @@ pub(crate) fn sync_open_update_window_appearance(values: &SettingsValues, dark: 
         );
         if state.update_window_open {
             settings_window::sync_slint_window_chrome(window.window(), dark);
+        }
+    });
+}
+
+pub(crate) fn sync_open_notice_appearance(values: &SettingsValues, dark: bool) {
+    UI_STATE.with_borrow(|slot| {
+        let Some(state) = slot.as_ref() else {
+            return;
+        };
+        let Some(dialog) = state.notice.as_ref() else {
+            return;
+        };
+        let sys_dark = state
+            .settings
+            .as_ref()
+            .map(SettingsWindow::get_system_dark)
+            .unwrap_or_else(|| !prefers_light_theme());
+        sync_notice_appearance(
+            dialog,
+            &WindowAppearance {
+                theme_id: theme_id(values.appearance.theme),
+                accent_id: values.appearance.accent.id(),
+                system_dark: sys_dark,
+                motion_enabled: values.motion.enabled,
+                respect_reduced_motion: values.motion.respect_reduced_motion,
+                font_family: &state.font_family,
+            },
+            false,
+        );
+        if state.notice_open {
+            settings_window::sync_slint_window_chrome(dialog.window(), dark);
         }
     });
 }
@@ -658,14 +732,19 @@ pub(crate) fn on_font_toggle_select(id: &str) {
             return;
         }
         let normalized = dock_core::normalize_font_id(id);
+        let Some(&index) = state.font_rows.get(&normalized) else {
+            return;
+        };
         if !state.selected_font_ids.remove(&normalized) {
             state.selected_font_ids.insert(normalized);
         }
         if let Some(window) = state.font_manager_window.as_ref() {
-            apply_font_catalog_to_font_manager(
+            fonts::update_selection(
                 window,
                 &state.font_catalog,
+                &state.font_rows,
                 &state.selected_font_ids,
+                index,
             );
         }
     });
@@ -676,14 +755,16 @@ pub(crate) fn on_font_clear_selection() {
         let Some(state) = slot.as_mut() else {
             return;
         };
-        if state.font_manage.busy {
+        if state.font_manage.busy || state.selected_font_ids.is_empty() {
             return;
         }
-        state.selected_font_ids.clear();
+        let previous = std::mem::take(&mut state.selected_font_ids);
         if let Some(window) = state.font_manager_window.as_ref() {
-            apply_font_catalog_to_font_manager(
+            fonts::clear_selection(
                 window,
                 &state.font_catalog,
+                &state.font_rows,
+                &previous,
                 &state.selected_font_ids,
             );
         }
@@ -739,8 +820,7 @@ pub(crate) fn current_font_lists(fallback: &Arc<FontCatalogLists>) -> Arc<FontCa
 pub(crate) fn sync_ui_fonts_from_ids(zh_id: &str, en_id: &str) {
     UI_STATE.with_borrow_mut(|slot| {
         if let Some(state) = slot.as_mut() {
-            let resolved = state.font_manager.apply_pair(zh_id, en_id);
-            state.apply_resolved_font_pair(resolved);
+            state.request_fonts(zh_id, en_id);
         }
     });
 }
@@ -831,19 +911,13 @@ fn main() -> ExitCode {
     ipc::init_ipc_globals(dock_hwnd_arg, boot.session_token);
 
     let lazy_fonts = matches!(boot.mode, UiLaunchMode::Update | UiLaunchMode::Notice(_));
-    let font_catalog: Arc<[FontCatalogEntry]> =
-        if boot.available_fonts.is_empty() && !lazy_fonts && !boot.font_manage.catalog_loading {
-            Arc::from(load_font_catalog())
-        } else {
-            Arc::from(boot.available_fonts)
-        };
+    let load_local =
+        boot.available_fonts.is_empty() && !lazy_fonts && !boot.font_manage.catalog_loading;
+    let font_catalog: Arc<[FontCatalogEntry]> = Arc::from(boot.available_fonts);
     let font_lists = Arc::new(FontCatalogLists::from_catalog(&font_catalog));
     let font_manager = Arc::new(FontManager::new(Arc::clone(&font_catalog)));
-    let resolved_fonts = font_manager.apply_pair_with_mode(
-        boot.values.appearance.dock_font.as_id(),
-        boot.values.appearance.dock_font_en.as_id(),
-        lazy_fonts,
-    );
+    let initial_zh = boot.values.appearance.dock_font.as_id().to_string();
+    let initial_en = boot.values.appearance.dock_font_en.as_id().to_string();
     let (cmd_tx, ipc_threads) = ipc::spawn_ipc_threads(dock_hwnd_arg);
 
     let latest_values = Arc::new(Mutex::new(boot.values.clone()));
@@ -859,9 +933,13 @@ fn main() -> ExitCode {
         font_manager_open: false,
         update_window_open: false,
         notice_open: false,
-        font_id: resolved_fonts.zh_id,
-        font_en_id: resolved_fonts.en_id,
-        font_family: resolved_fonts.primary_family,
+        font_id: initial_zh.clone(),
+        font_en_id: initial_en.clone(),
+        font_family: "Segoe UI".into(),
+        local_catalog_pending: load_local,
+        font_loader: Default::default(),
+        font_request: (initial_zh.clone(), initial_en.clone()),
+        font_rows: fonts::font_rows(&font_catalog),
         font_catalog,
         font_lists,
         font_manager,
@@ -951,11 +1029,33 @@ fn main() -> ExitCode {
         }
     }
 
+    if initial_zh != "system" || !matches!(initial_en.as_str(), "system" | "follow_zh") {
+        state.request_fonts(&initial_zh, &initial_en);
+    }
+    state.sync_notice(Some(boot.system_dark));
     drop(boot.values);
     UI_STATE.with_borrow_mut(|slot| {
         *slot = Some(state);
     });
 
+    if load_local {
+        let _ = std::thread::Builder::new()
+            .name("glide-settings-catalog".into())
+            .spawn(|| {
+                let local = load_font_catalog();
+                let _ = slint::invoke_from_event_loop(move || {
+                    if UI_STATE
+                        .with_borrow(|slot| slot.as_ref().is_some_and(|s| s.local_catalog_pending))
+                    {
+                        let update = dock_core::settings_ipc::SettingsUpdate {
+                            available_fonts: Some(local),
+                            ..Default::default()
+                        };
+                        handle_dock_event(DockToUiEvent::UpdateSettings(Box::new(update)));
+                    }
+                });
+            });
+    }
     let exit_code = match slint::run_event_loop_until_quit() {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
@@ -1057,16 +1157,18 @@ pub(crate) fn handle_dock_event(event: DockToUiEvent) {
                 }
                 let mut catalog_updated = false;
                 if let Some(catalog) = update.available_fonts.take() {
+                    state.local_catalog_pending = false;
                     let catalog: Arc<[FontCatalogEntry]> = Arc::from(catalog);
                     catalog_updated = true;
                     let old_installed = state.font_catalog.iter().filter(|e| e.installed).count();
                     let new_installed = catalog.iter().filter(|e| e.installed).count();
                     let new_lists = FontCatalogLists::from_catalog(&catalog);
                     let lists_changed = !new_lists.same_entries(&state.font_lists);
+                    state.font_rows = fonts::font_rows(&catalog);
                     state.font_catalog = Arc::clone(&catalog);
                     state
                         .selected_font_ids
-                        .retain(|id| catalog.iter().any(|entry| &entry.id == id));
+                        .retain(|id| state.font_rows.contains_key(id));
                     if lists_changed {
                         state.font_lists = Arc::new(new_lists);
                     }
@@ -1102,9 +1204,11 @@ pub(crate) fn handle_dock_event(event: DockToUiEvent) {
                     values_for_sync = Some(values.clone());
                     let next_zh = values.appearance.dock_font.as_id();
                     let next_en = values.appearance.dock_font_en.as_id();
-                    if catalog_updated || next_zh != state.font_id || next_en != state.font_en_id {
-                        let resolved = state.font_manager.apply_pair(next_zh, next_en);
-                        state.apply_resolved_font_pair(resolved);
+                    if catalog_updated
+                        || next_zh != state.font_request.0
+                        || next_en != state.font_request.1
+                    {
+                        state.request_fonts(next_zh, next_en);
                     }
                 } else if catalog_updated {
                     let (cur_zh, cur_en) = {
@@ -1114,10 +1218,10 @@ pub(crate) fn handle_dock_event(event: DockToUiEvent) {
                             guard.appearance.dock_font_en.as_id().to_string(),
                         )
                     };
-                    let resolved = state.font_manager.apply_pair(&cur_zh, &cur_en);
-                    state.apply_resolved_font_pair(resolved);
+                    state.request_fonts(&cur_zh, &cur_en);
                 }
 
+                state.sync_notice(update.system_dark);
                 if state.settings.is_none() && update.show {
                     let values = update
                         .values
@@ -1145,11 +1249,14 @@ pub(crate) fn handle_dock_event(event: DockToUiEvent) {
                         );
                         sync_font_manager_appearance(
                             fm,
-                            window.get_theme().as_str(),
-                            window.get_system_dark(),
-                            window.get_motion_enabled(),
-                            window.get_respect_reduced_motion(),
-                            &state.font_family,
+                            &WindowAppearance {
+                                theme_id: window.get_theme().as_str(),
+                                accent_id: window.get_accent().as_str(),
+                                system_dark: window.get_system_dark(),
+                                motion_enabled: window.get_motion_enabled(),
+                                respect_reduced_motion: window.get_respect_reduced_motion(),
+                                font_family: &state.font_family,
+                            },
                             false,
                         );
                         if state.font_manager_open {
@@ -1163,7 +1270,7 @@ pub(crate) fn handle_dock_event(event: DockToUiEvent) {
                         );
                         sync_update_window_appearance(
                             uw,
-                            &UpdateWindowAppearance {
+                            &WindowAppearance {
                                 theme_id: window.get_theme().as_str(),
                                 accent_id: window.get_accent().as_str(),
                                 system_dark: window.get_system_dark(),
@@ -1183,11 +1290,14 @@ pub(crate) fn handle_dock_event(event: DockToUiEvent) {
                     if let Some(fm) = state.font_manager_window.as_ref() {
                         sync_font_manager_appearance(
                             fm,
-                            theme_id(values.appearance.theme),
-                            sys_dark,
-                            values.motion.enabled,
-                            values.motion.respect_reduced_motion,
-                            &state.font_family,
+                            &WindowAppearance {
+                                theme_id: theme_id(values.appearance.theme),
+                                accent_id: values.appearance.accent.id(),
+                                system_dark: sys_dark,
+                                motion_enabled: values.motion.enabled,
+                                respect_reduced_motion: values.motion.respect_reduced_motion,
+                                font_family: &state.font_family,
+                            },
                             false,
                         );
                         if state.font_manager_open {
@@ -1197,7 +1307,7 @@ pub(crate) fn handle_dock_event(event: DockToUiEvent) {
                     if let Some(uw) = state.update_window.as_ref() {
                         sync_update_window_appearance(
                             uw,
-                            &UpdateWindowAppearance {
+                            &WindowAppearance {
                                 theme_id: theme_id(values.appearance.theme),
                                 accent_id: values.appearance.accent.id(),
                                 system_dark: sys_dark,
@@ -1260,7 +1370,7 @@ pub(crate) fn handle_dock_event(event: DockToUiEvent) {
                     apply_update_window_view(uw, &state.update_view);
                     sync_update_window_appearance(
                         uw,
-                        &UpdateWindowAppearance {
+                        &WindowAppearance {
                             theme_id: theme_str,
                             accent_id: accent_str,
                             system_dark: sys_dark,
@@ -1291,6 +1401,7 @@ pub(crate) fn handle_dock_event(event: DockToUiEvent) {
                         state.notice = Some(dialog);
                     }
                 }
+                state.sync_notice(update.system_dark);
                 if let Some(dialog) = state.notice.as_ref() {
                     let showed = update.show;
                     apply_notice_update(dialog, state.dock_hwnd, update);
@@ -1850,7 +1961,7 @@ mod update_view_tests {
             "theme click must apply dark, got {sent:?}"
         );
 
-        // 外观: pick 晶透玻璃 from the material DockSelect, then enable GPU acceleration.
+        // 外观: pick 液态玻璃 from the material DockSelect, then enable GPU acceleration.
         click(&msw, &mut buffer, 100.0, 189.0, 360);
         drain();
         click(&msw, &mut buffer, 824.0, 294.0, 0);
@@ -1860,9 +1971,9 @@ mod update_view_tests {
             sent.iter().any(|command| matches!(
                 command,
                 SettingsCommand::Apply(values)
-                    if values.appearance.background_style == BackgroundStyle::Crystal
+                    if values.appearance.background_style == BackgroundStyle::LiquidGlass
             )),
-            "material click must apply crystal, got {sent:?}"
+            "material click must apply liquid glass, got {sent:?}"
         );
         click(&msw, &mut buffer, 910.0, 433.0, 0);
         let sent = drain();

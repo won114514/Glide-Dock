@@ -139,7 +139,139 @@ struct FontManagerState {
     active_fallback_family: Option<slint::fontique_012::fontique::FamilyId>,
 }
 
+type Stamp = (std::path::PathBuf, std::time::SystemTime);
+struct PreparedFile {
+    path: std::path::PathBuf,
+    modified: Option<std::time::SystemTime>,
+    bytes: Vec<u8>,
+}
+type PreparedFiles = HashMap<String, Vec<PreparedFile>>;
+
+fn stamps_changed(stamps: &[Stamp]) -> bool {
+    stamps.iter().any(|(path, modified)| {
+        std::fs::metadata(path).and_then(|m| m.modified()).ok() != Some(*modified)
+    })
+}
+
+struct FontJob {
+    version: u64,
+    zh: String,
+    en: String,
+    catalog: Arc<[FontCatalogEntry]>,
+    stamps: Vec<Stamp>,
+    registered: HashSet<String>,
+}
+
+impl FontJob {
+    fn read(&self, reset: bool) -> PreparedFiles {
+        let mut prepared = PreparedFiles::new();
+        for id in [&self.zh, &self.en] {
+            if prepared.contains_key(id) || !reset && self.registered.contains(id) {
+                continue;
+            }
+            let Some(entry) = find_font_by_id(&self.catalog, id).filter(|e| e.installed) else {
+                continue;
+            };
+            let files = resolve_font_files(entry)
+                .into_iter()
+                .filter_map(|path| {
+                    use std::io::Read;
+                    let file = std::fs::File::open(&path).ok()?;
+                    let meta = file.metadata().ok()?;
+                    if meta.len() == 0 || meta.len() > MAX_FONT_FILE_BYTES {
+                        return None;
+                    }
+                    let mut bytes = Vec::with_capacity(meta.len() as usize);
+                    file.take(MAX_FONT_FILE_BYTES + 1)
+                        .read_to_end(&mut bytes)
+                        .ok()?;
+                    if bytes.len() as u64 != meta.len() {
+                        return None;
+                    }
+                    Some(PreparedFile {
+                        path,
+                        modified: meta.modified().ok(),
+                        bytes,
+                    })
+                })
+                .collect();
+            prepared.insert(id.clone(), files);
+        }
+        prepared
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct FontLoader {
+    version: u64,
+    next: Arc<Mutex<Option<FontJob>>>,
+    wake: Option<std::sync::mpsc::SyncSender<()>>,
+}
+
+impl FontLoader {
+    pub(crate) fn request(&mut self, manager: &FontManager, zh: &str, en: &str) {
+        self.version = self.version.wrapping_add(1);
+        let job = manager.make_job(self.version, zh, en);
+        if self.wake.is_none() {
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            let next = self.next.clone();
+            let spawn = std::thread::Builder::new()
+                .name("glide-settings-fonts".into())
+                .spawn(move || {
+                    while rx.recv().is_ok() {
+                        let Some(job) = next.lock_recover().take() else {
+                            continue;
+                        };
+                        let reset = stamps_changed(&job.stamps);
+                        let files = job.read(reset);
+                        if next.lock_recover().is_some() {
+                            continue;
+                        }
+                        let _ = slint::invoke_from_event_loop(move || {
+                            crate::UI_STATE.with_borrow_mut(|slot| {
+                                let Some(state) = slot
+                                    .as_mut()
+                                    .filter(|s| s.font_loader.version == job.version)
+                                else {
+                                    return;
+                                };
+                                let pair = state
+                                    .font_manager
+                                    .apply_prepared(&job.zh, &job.en, files, reset);
+                                state.apply_resolved_font_pair(pair);
+                            })
+                        });
+                    }
+                });
+            if spawn.is_err() {
+                return;
+            }
+            self.wake = Some(tx);
+        }
+        *self.next.lock_recover() = Some(job);
+        if let Some(wake) = self.wake.as_ref() {
+            let _ = wake.try_send(());
+        }
+    }
+}
+
 impl FontManager {
+    fn make_job(&self, version: u64, zh: &str, en: &str) -> FontJob {
+        let state = self.inner.lock_recover();
+        FontJob {
+            version,
+            zh: normalize_font_id(zh),
+            en: normalize_en_font_id(en),
+            catalog: state.catalog.clone(),
+            stamps: state
+                .registered
+                .values()
+                .flat_map(|r| r.stamps.iter().cloned())
+                .collect(),
+            registered: state.registered.keys().cloned().collect(),
+        }
+    }
+
     pub(crate) fn new(catalog: Arc<[FontCatalogEntry]>) -> Self {
         Self {
             inner: Mutex::new(FontManagerState {
@@ -156,30 +288,27 @@ impl FontManager {
 
     pub(crate) fn update_catalog(&self, catalog: Arc<[FontCatalogEntry]>) {
         let mut state = self.inner.lock_recover();
-        let stale = state.registered.iter().any(|(id, info)| {
+        let stale = state.registered.keys().any(|id| {
             let previous = find_font_by_id(&state.catalog, id);
             let next = find_font_by_id(&catalog, id);
-            next.is_none()
-                || previous != next
-                || info.stamps.iter().any(|(path, modified)| {
-                    std::fs::metadata(path)
-                        .and_then(|meta| meta.modified())
-                        .ok()
-                        != Some(*modified)
-                })
+            next.is_none() || previous != next
         });
         if stale {
-            // fontique may share a family across several files. Reset our custom
-            // registrations together and let apply_pair reload the active pair.
-            if let Some(collection) = state.collection.as_mut() {
-                collection.clear();
-            }
-            state.registered.clear();
-            state.registered_paths.clear();
-            state.active_fallback_family = None;
-            state.registrations_reset = true;
+            Self::reset_registrations(&mut state);
         }
         state.catalog = catalog;
+    }
+
+    fn reset_registrations(state: &mut FontManagerState) {
+        // fontique may share a family across several files. Reset our custom
+        // registrations together and let apply_pair reload the active pair.
+        if let Some(collection) = state.collection.as_mut() {
+            collection.clear();
+        }
+        state.registered.clear();
+        state.registered_paths.clear();
+        state.active_fallback_family = None;
+        state.registrations_reset = true;
     }
 
     fn ensure_collection(state: &mut FontManagerState) -> bool {
@@ -204,34 +333,31 @@ impl FontManager {
     fn register_entry(
         state: &mut FontManagerState,
         entry: &FontCatalogEntry,
+        prepared: &mut PreparedFiles,
     ) -> Option<(slint::fontique_012::fontique::FamilyId, String)> {
         if let Some(cached) = state.registered.get(&entry.id) {
             return Some((cached.family_id, cached.family_name.clone()));
         }
         let collection = state.collection.as_mut()?;
-        let paths = resolve_font_files(entry);
-        if !entry.installed || paths.is_empty() {
+        let files = prepared.remove(&entry.id)?;
+        if files.is_empty() {
             return None;
         }
         let mut first_family = None;
         let mut stamps = Vec::new();
-        for path in paths {
+        for PreparedFile {
+            path,
+            modified,
+            bytes,
+        } in files
+        {
             let key = path.to_string_lossy().to_ascii_lowercase();
-            let Ok(meta) = std::fs::metadata(&path) else {
-                continue;
-            };
-            if meta.len() > MAX_FONT_FILE_BYTES {
-                continue;
-            }
-            if let Ok(modified) = meta.modified() {
-                stamps.push((path.clone(), modified));
+            if let Some(modified) = modified {
+                stamps.push((path, modified));
             }
             if state.registered_paths.contains(&key) {
                 continue;
             }
-            let Ok(bytes) = std::fs::read(&path) else {
-                continue;
-            };
             let registered = collection.register_fonts(
                 slint::fontique_012::fontique::Blob::new(Arc::new(bytes)),
                 None,
@@ -258,15 +384,20 @@ impl FontManager {
         Some((fid, family_name))
     }
 
-    pub(crate) fn apply_pair(&self, requested_zh: &str, requested_en: &str) -> ResolvedFontPair {
-        self.apply_pair_with_mode(requested_zh, requested_en, false)
+    #[cfg(any(debug_assertions, feature = "preview"))]
+    pub(crate) fn apply_pair(&self, zh: &str, en: &str) -> ResolvedFontPair {
+        let job = self.make_job(0, zh, en);
+        let reset = stamps_changed(&job.stamps);
+        let files = job.read(reset);
+        self.apply_prepared(&job.zh, &job.en, files, reset)
     }
 
-    pub(crate) fn apply_pair_with_mode(
+    fn apply_prepared(
         &self,
         requested_zh: &str,
         requested_en: &str,
-        lazy_only: bool,
+        mut prepared: PreparedFiles,
+        reset: bool,
     ) -> ResolvedFontPair {
         use slint::fontique_012::fontique::{FallbackKey, Script};
 
@@ -275,7 +406,10 @@ impl FontManager {
         let mut state = self.inner.lock_recover();
         let all_system =
             zh_req == SYSTEM_FONT_ID && (en_req == SYSTEM_FONT_ID || en_req == FOLLOW_ZH_FONT_ID);
-        if lazy_only && all_system && state.collection.is_none() {
+        if reset {
+            Self::reset_registrations(&mut state);
+        }
+        if all_system && state.collection.is_none() {
             return ResolvedFontPair {
                 zh_id: SYSTEM_FONT_ID.to_string(),
                 en_id: en_req,
@@ -291,7 +425,7 @@ impl FontManager {
             && let Some(entry) = find_font_by_id(&state.catalog, &zh_req).cloned()
             && entry.language.supports_chinese()
             && has_collection
-            && let Some(info) = Self::register_entry(&mut state, &entry)
+            && let Some(info) = Self::register_entry(&mut state, &entry, &mut prepared)
         {
             zh_id = entry.id.clone();
             zh_info = Some(info);
@@ -329,7 +463,7 @@ impl FontManager {
         } else if let Some(entry) = find_font_by_id(&state.catalog, &en_req).cloned()
             && entry.language.supports_english()
             && has_collection
-            && let Some((_, en_family)) = Self::register_entry(&mut state, &entry)
+            && let Some((_, en_family)) = Self::register_entry(&mut state, &entry, &mut prepared)
         {
             (entry.id.clone(), en_family)
         } else {
@@ -445,6 +579,84 @@ pub(crate) fn apply_font_catalog_to_font_manager(
     } else {
         window.set_items(Rc::new(slint::VecModel::from(rows)).into());
     }
+    update_totals(
+        window,
+        selected_install_count,
+        selected_remove_count,
+        selected_install_bytes,
+    );
+}
+
+pub(crate) fn font_rows(catalog: &[FontCatalogEntry]) -> HashMap<String, usize> {
+    catalog
+        .iter()
+        .enumerate()
+        .map(|(i, e)| (e.id.clone(), i))
+        .collect()
+}
+
+pub(crate) fn update_selection(
+    window: &FontManagerWindow,
+    catalog: &[FontCatalogEntry],
+    index: &HashMap<String, usize>,
+    selected: &HashSet<String>,
+    row: usize,
+) {
+    let model = window.get_items();
+    if let Some(mut item) = model.row_data(row)
+        && item.id.as_str() == catalog[row].id
+    {
+        item.selected = selected.contains(&catalog[row].id);
+        model.set_row_data(row, item);
+    } else {
+        apply_font_catalog_to_font_manager(window, catalog, selected);
+        return;
+    }
+    let (mut install, mut remove, mut bytes) = (0, 0, 0u64);
+    for id in selected {
+        if let Some(&i) = index.get(id) {
+            if catalog[i].installed {
+                remove += 1;
+            } else {
+                install += 1;
+                bytes = bytes.saturating_add(catalog[i].archive_bytes);
+            }
+        }
+    }
+    update_totals(window, install, remove, bytes);
+}
+
+pub(crate) fn clear_selection(
+    window: &FontManagerWindow,
+    catalog: &[FontCatalogEntry],
+    index: &HashMap<String, usize>,
+    previously_selected: &HashSet<String>,
+    selected: &HashSet<String>,
+) {
+    let model = window.get_items();
+    for id in previously_selected {
+        let Some(&row) = index.get(id) else {
+            continue;
+        };
+        if let Some(mut item) = model.row_data(row)
+            && item.id.as_str() == catalog[row].id
+        {
+            item.selected = false;
+            model.set_row_data(row, item);
+        } else {
+            apply_font_catalog_to_font_manager(window, catalog, selected);
+            return;
+        }
+    }
+    update_totals(window, 0, 0, 0);
+}
+
+fn update_totals(
+    window: &FontManagerWindow,
+    selected_install_count: i32,
+    selected_remove_count: i32,
+    selected_install_bytes: u64,
+) {
     if window.get_selected_install_count() != selected_install_count {
         window.set_selected_install_count(selected_install_count);
     }
@@ -577,8 +789,8 @@ mod tests {
                 let mut state = manager.inner.lock_recover();
                 state.registered.get_mut("custom-face").unwrap().stamps[0].1 =
                     std::time::SystemTime::UNIX_EPOCH;
-                drop(state);
-                manager.update_catalog(catalog.clone());
+                assert!(stamps_changed(&state.registered["custom-face"].stamps));
+                FontManager::reset_registrations(&mut state);
             }
             let state = manager.inner.lock_recover();
             assert!(state.registered.is_empty() && state.registered_paths.is_empty());

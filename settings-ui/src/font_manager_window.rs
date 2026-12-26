@@ -5,20 +5,20 @@ use std::sync::mpsc::Sender;
 
 use dock_core::FontCatalogEntry;
 use dock_core::settings_ipc::{SettingsCommand, SettingsFontManageView};
-use dock_platform_windows::{animations_enabled, metrics_for_window, pick_local_font_files};
+use dock_platform_windows::{animations_enabled, pick_local_font_files};
 use slint::ComponentHandle;
 use slint::winit_030::WinitWindowAccessor;
 use windows::Win32::Foundation::HWND;
 
 use crate::FontManagerWindow;
 use crate::fonts::{apply_font_catalog_to_font_manager, apply_font_manage_view_to_font_manager};
-use crate::settings_window::focus_and_sync_chrome;
 
 pub(crate) struct FontManagerWindowInit<'a> {
     pub(crate) dock_hwnd: isize,
     pub(crate) commands: &'a Sender<SettingsCommand>,
     pub(crate) font_family: &'a str,
     pub(crate) theme_id: &'a str,
+    pub(crate) accent_id: &'a str,
     pub(crate) system_dark: bool,
     pub(crate) motion_enabled: bool,
     pub(crate) respect_reduced_motion: bool,
@@ -31,10 +31,11 @@ pub(crate) fn create_font_manager_window(
     init: &FontManagerWindowInit<'_>,
 ) -> Result<FontManagerWindow, slint::PlatformError> {
     let window = FontManagerWindow::new()?;
-    let monitor = metrics_for_window(HWND(init.dock_hwnd as *mut _));
-    window.set_available_width((monitor.work.width() as f32 / monitor.dpi_scale - 32.0).max(1.0));
-    window.set_available_height((monitor.work.height() as f32 / monitor.dpi_scale - 32.0).max(1.0));
+    let area = crate::appearance::WindowArea::for_dock(init.dock_hwnd);
+    window.set_available_width(area.width);
+    window.set_available_height(area.height);
     window.set_theme(init.theme_id.into());
+    window.set_accent(init.accent_id.into());
     window.set_system_dark(init.system_dark);
     window.set_system_animations(animations_enabled());
     window.set_motion_enabled(init.motion_enabled);
@@ -140,70 +141,11 @@ pub(crate) fn show_font_manager_window(
     theme_id: &str,
     system_dark: bool,
 ) -> bool {
-    let monitor = metrics_for_window(HWND(dock_hwnd as *mut _));
-    let available_width = (monitor.work.width() as f32 / monitor.dpi_scale - 32.0).max(1.0);
-    let available_height = (monitor.work.height() as f32 / monitor.dpi_scale - 32.0).max(1.0);
-    window.set_available_width(available_width);
-    window.set_available_height(available_height);
-    let size = slint::LogicalSize::new(
-        740.0_f32.min(available_width),
-        600.0_f32.min(available_height),
-    );
-    let visible = window.window().is_visible();
-    if !visible {
-        window.window().set_size(size);
-        window.window().set_position(slint::PhysicalPosition::new(
-            monitor.work.left
-                + ((monitor.work.width() as f32 - size.width * monitor.dpi_scale) / 2.0) as i32,
-            monitor.work.top
-                + ((monitor.work.height() as f32 - size.height * monitor.dpi_scale) / 2.0) as i32,
-        ));
-        if let Err(error) = window.show() {
-            eprintln!("could not show font manager window: {error}");
-            return false;
-        }
-    }
+    let area = crate::appearance::WindowArea::for_dock(dock_hwnd);
+    window.set_available_width(area.width);
+    window.set_available_height(area.height);
+    window.set_system_animations(animations_enabled());
     window.set_theme(theme_id.into());
     window.set_system_dark(system_dark);
-    focus_and_sync_chrome(window.window(), theme_id, system_dark);
-    true
-}
-
-pub(crate) fn sync_font_manager_appearance(
-    window: &FontManagerWindow,
-    theme_id: &str,
-    system_dark: bool,
-    motion_enabled: bool,
-    respect_reduced_motion: bool,
-    font_family: &str,
-    nudge_relayout: bool,
-) {
-    if window.get_theme().as_str() != theme_id {
-        window.set_theme(theme_id.into());
-    }
-    if window.get_system_dark() != system_dark {
-        window.set_system_dark(system_dark);
-    }
-    let animations = animations_enabled();
-    if window.get_system_animations() != animations {
-        window.set_system_animations(animations);
-    }
-    if window.get_motion_enabled() != motion_enabled {
-        window.set_motion_enabled(motion_enabled);
-    }
-    if window.get_respect_reduced_motion() != respect_reduced_motion {
-        window.set_respect_reduced_motion(respect_reduced_motion);
-    }
-    if nudge_relayout {
-        window.set_font_family("".into());
-        let weak = window.as_weak();
-        let family = font_family.to_string();
-        let _ = slint::invoke_from_event_loop(move || {
-            if let Some(window) = weak.upgrade() {
-                window.set_font_family(family.into());
-            }
-        });
-    } else if window.get_font_family().as_str() != font_family {
-        window.set_font_family(font_family.into());
-    }
+    crate::appearance::show_auxiliary(window, &area, 740.0, 600.0, theme_id, system_dark)
 }

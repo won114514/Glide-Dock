@@ -1,4 +1,4 @@
-import { ScrollView } from "std-widgets.slint";
+import { Palette, ScrollView } from "std-widgets.slint";
 import {
     AccentProgressBar, DockButton, FontCatalogItem, StatusBadge, Toast,
 } from "components.slint";
@@ -18,6 +18,7 @@ export component FontManagerWindow inherits Window {
     default-font-family: root.font-family;
     default-font-size: 13px;
 
+    in property <string> accent:"blue";
     in property <string> theme: "system";
     in property <bool> system-dark: false;
     in property <bool> system-animations: true;
@@ -40,6 +41,19 @@ export component FontManagerWindow inherits Window {
     in property <string> selected-install-size: "";
     in-out property <string> error-toast: "";
     in-out property <int> selected-filter: 0; // 0 = 全部, 1 = 已安装, 2 = 云端可下载
+
+    property <bool> dark-mode: root.theme == "dark" || (root.theme == "system" && root.system-dark);
+    property <bool> effective-animations: root.motion-enabled && (!root.respect-reduced-motion || root.system-animations);
+    init => { root.sync-palette(); }
+    changed dark-mode => { root.sync-palette(); }
+    changed accent => { root.sync-palette(); }
+    changed effective-animations => { root.sync-palette(); }
+    function sync-palette() {
+        SettingsStyle.dark = root.dark-mode;
+        SettingsStyle.accent-id = root.accent;
+        SettingsStyle.animations-enabled = root.effective-animations;
+        Palette.color-scheme = root.dark-mode ? ColorScheme.dark : ColorScheme.light;
+    }
 
     callback close-requested();
     callback import-local-fonts();
