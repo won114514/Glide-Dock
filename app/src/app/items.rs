@@ -110,10 +110,11 @@ impl DockApp {
                 continue;
             };
             let mut replacement = resolved.into_item(id);
-            // A hand-set label outranks whatever the resolver derived.
+            // A hand-set label or custom icon outranks whatever the resolver derived.
             if !item.display_name.trim().is_empty() {
                 replacement.display_name = item.display_name.clone();
             }
+            replacement.custom_icon = item.custom_icon.clone();
             *item = replacement;
             self.icons.remove(id);
             if let Some(service) = self.icon_service.get() {
@@ -129,6 +130,7 @@ impl DockApp {
         self.schedule_unresolved_check();
         self.rebuild_running_targets();
         self.request_viewport_icons();
+        self.sync_settings_icons_if_open();
         self.mark_dirty();
         self.animate();
         tracing::info!(count = upgraded, "shortcut entries re-resolved");
@@ -379,6 +381,7 @@ impl DockApp {
         self.state.tooltip.index = None;
         self.state.unresolved.remove(&id);
         self.relayout_window(self.window_visible);
+        self.sync_settings_icons_if_open();
         self.mark_dirty();
         self.apply_dock_layer();
         self.animate();
@@ -438,6 +441,7 @@ impl DockApp {
         self.state.hovered = None;
         self.state.tooltip.index = None;
         self.relayout_window(self.window_visible);
+        self.sync_settings_icons_if_open();
         self.mark_dirty();
         self.animate();
         tracing::info!(count = added, "items added");
@@ -448,7 +452,19 @@ impl DockApp {
             return;
         };
         self.cancel_drag(true);
-        self.config.items.remove(index);
+        let removed_custom = self.config.items.remove(index).custom_icon;
+        if let Some(old) = removed_custom {
+            let still_used = self
+                .config
+                .items
+                .iter()
+                .any(|item| item.custom_icon.as_deref() == Some(old.as_str()));
+            dock_platform_windows::remove_unreferenced_custom_icon(
+                &dock_storage::custom_icons_dir(),
+                &old,
+                still_used,
+            );
+        }
         self.icons.remove(id);
         if let Some(service) = self.icon_service.get() {
             service.cancel(id);
@@ -465,6 +481,7 @@ impl DockApp {
         self.tooltip_spring.set_target(0.0);
         release_mouse();
         self.relayout_window(self.window_visible);
+        self.sync_settings_icons_if_open();
         self.mark_dirty();
         self.animate();
         tracing::info!(id, "item removed");
@@ -519,8 +536,157 @@ impl DockApp {
         let local_hovered = self.state.hovered.and_then(|i| self.to_visible_slot(i));
         self.motion
             .set_pointer(self.now(), self.state.cursor, local_hovered);
+        self.sync_settings_icons_if_open();
         self.mark_dirty();
         self.animate();
+    }
+
+    pub(super) fn begin_pick_custom_icon(&mut self, id: u32) {
+        if self.read_only {
+            self.set_error("配置为只读，无法修改图标".to_string());
+            return;
+        }
+        if !self
+            .config
+            .items
+            .iter()
+            .any(|item| item.id == id && item.kind != ItemKind::Separator)
+        {
+            return;
+        }
+        if !self.icon_picker_service().pick_for_item(id) {
+            self.set_error("已有图标选择对话框正在打开".to_string());
+        }
+    }
+
+    pub(crate) fn on_icon_picked(&mut self) {
+        let Some(service) = self.icon_picker_service.get() else {
+            return;
+        };
+        for (item_id, result) in service.drain() {
+            match result {
+                Ok(Some(icon_ref)) => {
+                    self.set_item_custom_icon_ref(item_id, icon_ref);
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    self.set_error(error);
+                }
+            }
+        }
+    }
+
+    pub(super) fn set_item_custom_icon_ref(&mut self, id: u32, icon_ref: String) -> bool {
+        self.set_item_custom_icon_ref_inner(id, icon_ref, true)
+    }
+
+    pub(super) fn set_item_custom_icon_ref_inner(
+        &mut self,
+        id: u32,
+        icon_ref: String,
+        sync_ui: bool,
+    ) -> bool {
+        if self.read_only {
+            self.set_error("配置为只读，无法修改图标".to_string());
+            return false;
+        }
+        let Some(normalized) =
+            dock_core::CustomIconRef::parse(&icon_ref).map(|r| r.to_storage_string())
+        else {
+            self.set_error("无效的自定义图标引用".to_string());
+            return false;
+        };
+        let old_ref = {
+            let Some(item) = self
+                .config
+                .items
+                .iter_mut()
+                .find(|item| item.id == id && item.kind != ItemKind::Separator)
+            else {
+                return false;
+            };
+            item.custom_icon.replace(normalized)
+        };
+        if let Some(old) = old_ref {
+            let still_used = self
+                .config
+                .items
+                .iter()
+                .any(|item| item.custom_icon.as_deref() == Some(old.as_str()));
+            dock_platform_windows::remove_unreferenced_custom_icon(
+                &dock_storage::custom_icons_dir(),
+                &old,
+                still_used,
+            );
+        }
+        self.reload_item_icon(id);
+        if sync_ui {
+            self.sync_settings_icons_if_open();
+        }
+        self.mark_dirty();
+        true
+    }
+
+    pub(super) fn reset_item_icon(&mut self, id: u32) -> bool {
+        self.reset_item_icon_inner(id, true)
+    }
+
+    pub(super) fn reset_item_icon_inner(&mut self, id: u32, sync_ui: bool) -> bool {
+        if self.read_only {
+            self.set_error("配置为只读，无法修改图标".to_string());
+            return false;
+        }
+        let old_ref = {
+            let Some(item) = self.config.items.iter_mut().find(|item| item.id == id) else {
+                return false;
+            };
+            item.custom_icon.take()
+        };
+        let Some(old) = old_ref else {
+            return false;
+        };
+        let still_used = self
+            .config
+            .items
+            .iter()
+            .any(|item| item.custom_icon.as_deref() == Some(old.as_str()));
+        dock_platform_windows::remove_unreferenced_custom_icon(
+            &dock_storage::custom_icons_dir(),
+            &old,
+            still_used,
+        );
+        self.reload_item_icon(id);
+        if sync_ui {
+            self.sync_settings_icons_if_open();
+        }
+        self.mark_dirty();
+        true
+    }
+
+    pub(super) fn reset_all_custom_icons_inner(&mut self, sync_ui: bool) -> usize {
+        if self.read_only {
+            self.set_error("配置为只读，无法修改图标".to_string());
+            return 0;
+        }
+        let mut removed = Vec::new();
+        for item in &mut self.config.items {
+            if let Some(old) = item.custom_icon.take() {
+                removed.push(old);
+            }
+        }
+        if removed.is_empty() {
+            return 0;
+        }
+        let custom_dir = dock_storage::custom_icons_dir();
+        for old in &removed {
+            dock_platform_windows::remove_unreferenced_custom_icon(&custom_dir, old, false);
+        }
+        self.reload_all_icons();
+        if sync_ui {
+            self.sync_settings_icons_if_open();
+        }
+        self.mark_dirty();
+        removed.len()
     }
 
     fn activate(&mut self, id: u32) {
@@ -734,6 +900,9 @@ impl DockApp {
         self.icons = IconMap::new();
         self.close_menu_immediately();
         self.sync_dock_font();
+        if !self.config.appearance.icon_pack.is_empty() {
+            self.ensure_icon_packs_loaded();
+        }
         self.theme = resolve_theme(self.config.appearance.theme);
         self.palette = palette_for(&self.config, self.theme);
         self.manual_hidden = false;
@@ -748,6 +917,7 @@ impl DockApp {
         self.sync_edge_poll_timer();
         self.rebuild_running_targets();
         self.sync_recycle_poll_timer();
+        self.sync_settings_icons_if_open();
         self.animate();
         tracing::info!("configuration reloaded");
     }

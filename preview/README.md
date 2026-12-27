@@ -2,7 +2,7 @@
 
 除 `13`/`14`/`25`/`26`/`27` 实机/浏览器截图外：
 
-- Dock 与动效预览图由 `glide-dock --render-preview` 驱动与实时 Dock 相同的 `DockGeometry::with_items`、`MotionEngine`、`DockScene`、`Renderer`、`DockPresenter`、`GlassBackdrop`（`Windows.UI.Composition` `HostBackdropBrush`）与 Windows DirectWrite 字体后端以 **2.0× HiDPI** 生成（在活动桌面会话中直接经实机 DWM 窗口栈捕获；无可用交互桌面截屏权限时自动退化为与 `glass.rs` 同参数的无边框、无阴影、无高光离屏毛玻璃合成），并叠加 Windows 11 Bloom 实景暗/亮双色壁纸。
+- `glide-dock --render-preview` 使用与主程序相同的布局、动效和渲染器，以 **2.0× HiDPI** 生成 Dock 预览。液态玻璃直接采样 Windows 11 Bloom 壁纸，展示桌面层的折射效果。其他材质优先捕获 DWM 窗口栈，捕获不可用时改为离屏合成。
 - 设置中心预览图（`11`/`12`/`30`–`37`）由 `glide-settings --render-preview` 通过 Slint 内置 `MinimalSoftwareWindow` 以 **1.5× HiDPI** 实时渲染当前全部 6 个设置页面、开源许可子页、字体资源管理器及独立更新窗口。
 
 - **桌面主展示图尺寸**：`1600×720`（2.0× HiDPI，启用毛玻璃时锁定固定尺寸 `dock_base`，仅放大图标自然探出顶边，无外扩方形 hover 框）
@@ -76,6 +76,8 @@ cargo run --release -p glide-dock -- --settings
 | `38-dock-crystal-dark.png` | 晶透玻璃（`background_style = crystal`）轻模糊高通透材质展示图 |
 | `39-dock-clear-glass-dark.png` | 清透玻璃（`background_style = clear_glass`）无模糊低浓度透明玻璃展示图 |
 | `40-dock-transparent-dark.png` | 纯透明（`background_style = transparent`）无背景桌面悬浮展示图 |
+| `41-dock-liquid-glass-dark.png` | 液态玻璃 · 深色壁纸折射，36 DIP 圆角 |
+| `42-dock-liquid-glass-light.png` | 液态玻璃 · 浅色壁纸折射，36 DIP 圆角 |
 | `41-settings-support-light.png` | Slint 设置中心 · 浅色 · 支持 Glide-Dock 子页（Microsoft Store 与微信 / 支付宝收款二维码，深色下仍保持白底可扫） |
 | `42-settings-support-dark.png` | Slint 设置中心 · 深色 · 支持 Glide-Dock 子页（二维码白底与深色卡片对比） |
 

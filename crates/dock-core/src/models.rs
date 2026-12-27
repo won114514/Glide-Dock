@@ -9,7 +9,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use crate::theme::{AccentColor, ThemeMode};
 
 /// Current configuration schema version.
-pub const CONFIG_VERSION: u32 = 5;
+pub const CONFIG_VERSION: u32 = 6;
 
 /// Largest supported hover magnification.
 pub const MAX_HOVER_SCALE: f32 = 3.5;
@@ -147,6 +147,12 @@ pub struct DockItem {
     /// target's own icon".
     #[serde(skip_serializing_if = "Option::is_none")]
     pub icon_location: Option<String>,
+    /// User-assigned custom icon override (`custom/<file>` or `pack/<pack_id>/<rel_path>`).
+    ///
+    /// Takes precedence over the active icon pack and the item's native icon.
+    /// `None` falls back to the active icon pack (if any), then the item's own icon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_icon: Option<String>,
     /// Arguments carried by the original shortcut.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub arguments: Option<String>,
@@ -223,11 +229,20 @@ impl DockItem {
     pub fn normalize(&mut self) {
         self.target_path = canonical_shell_target(&self.target_path);
         self.launch_type = self.infer_launch_type();
-        if self.kind == ItemKind::Separator || self.kind == ItemKind::Widget {
+        if self.kind == ItemKind::Separator {
             self.icon_location = None;
-        } else if let Some(location) = &self.icon_location {
-            let trimmed = location.trim();
-            self.icon_location = (!trimmed.is_empty()).then(|| trimmed.to_string());
+            self.custom_icon = None;
+        } else {
+            if self.kind == ItemKind::Widget {
+                self.icon_location = None;
+            } else if let Some(location) = &self.icon_location {
+                let trimmed = location.trim();
+                self.icon_location = (!trimmed.is_empty()).then(|| trimmed.to_string());
+            }
+            if let Some(custom) = &self.custom_icon {
+                self.custom_icon =
+                    crate::icon_packs::CustomIconRef::parse(custom).map(|r| r.to_storage_string());
+            }
         }
     }
 
@@ -430,15 +445,14 @@ impl<'de> Deserialize<'de> for DockFont {
 /// Visual material style of the dock background capsule.
 ///
 /// Every preset except [`Self::LiquidGlass`] preserves a flat borderless,
-/// shadowless silhouette; [`Self::LiquidGlass`] adds Fresnel specular edge
-/// highlights and an optional cursor-reactive glint over a clear optical base.
+/// shadowless silhouette. [`Self::LiquidGlass`] adds a curved lens, a contact
+/// shadow and a cursor-reactive reflection.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum BackgroundStyle {
     /// Live DWM `HostBackdropBrush` acrylic blur (`r = 18 * scale`) with theme tint.
     #[default]
     Frosted,
-    /// Live DWM `HostBackdropBrush` optical liquid glass (`r = 3.5 * scale`) with
-    /// vibrancy lift, Fresnel rim highlights, and cursor-reactive glint.
+    /// Clear lens with refracted desktop wallpaper or a live DWM backdrop.
     LiquidGlass,
     /// Live DWM `HostBackdropBrush` light crystal blur (`r = 6 * scale`) with sheer tint.
     Crystal,
@@ -505,7 +519,7 @@ impl BackgroundStyle {
     pub const fn blur_radius_dip(self) -> f32 {
         match self {
             Self::Frosted => 18.0,
-            Self::LiquidGlass => 2.4,
+            Self::LiquidGlass => 1.0,
             Self::Crystal => 6.0,
             Self::ClearGlass | Self::Translucent | Self::Transparent => 0.0,
         }
@@ -516,7 +530,7 @@ impl BackgroundStyle {
     pub const fn saturation(self) -> f32 {
         match self {
             Self::Frosted => 1.06,
-            Self::LiquidGlass => 1.28,
+            Self::LiquidGlass => 1.03,
             Self::Crystal => 1.12,
             Self::ClearGlass | Self::Translucent | Self::Transparent => 1.0,
         }
@@ -571,12 +585,18 @@ pub struct Appearance {
     pub edge_margin: f32,
     /// Background material style (`frosted`, `liquid_glass`, `crystal`, `clear_glass`, `translucent`, `transparent`).
     pub background_style: BackgroundStyle,
+    /// Allow Liquid Glass live DWM refraction to sample ordinary windows behind the Dock.
+    #[serde(default)]
+    pub liquid_window_refraction: bool,
     /// Prefer hardware rendering for the main Dock window.
     pub gpu_acceleration: bool,
     /// Chinese/CJK font used globally across the Dock, settings, update, and notice windows.
     pub dock_font: DockFont,
     /// Independent Latin/English font used globally (`"system"`, `"follow-zh"`, or catalog ID).
     pub dock_font_en: DockFont,
+    /// Active icon pack identifier; empty string uses native application icons.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub icon_pack: String,
 }
 
 impl<'de> Deserialize<'de> for Appearance {
@@ -596,9 +616,11 @@ impl<'de> Deserialize<'de> for Appearance {
             edge_margin: f32,
             background_style: Option<BackgroundStyle>,
             frosted_glass: Option<bool>,
+            liquid_window_refraction: bool,
             gpu_acceleration: bool,
             dock_font: DockFont,
             dock_font_en: DockFont,
+            icon_pack: String,
         }
 
         impl Default for AppearanceWire {
@@ -617,9 +639,11 @@ impl<'de> Deserialize<'de> for Appearance {
                     edge_margin: defaults.edge_margin,
                     background_style: None,
                     frosted_glass: None,
+                    liquid_window_refraction: defaults.liquid_window_refraction,
                     gpu_acceleration: defaults.gpu_acceleration,
                     dock_font: defaults.dock_font,
                     dock_font_en: defaults.dock_font_en,
+                    icon_pack: defaults.icon_pack,
                 }
             }
         }
@@ -644,9 +668,11 @@ impl<'de> Deserialize<'de> for Appearance {
             layer: wire.layer,
             edge_margin: wire.edge_margin,
             background_style,
+            liquid_window_refraction: wire.liquid_window_refraction,
             gpu_acceleration: wire.gpu_acceleration,
             dock_font: wire.dock_font,
             dock_font_en: wire.dock_font_en,
+            icon_pack: wire.icon_pack,
         })
     }
 }
@@ -665,9 +691,11 @@ impl Default for Appearance {
             layer: DockLayer::Desktop,
             edge_margin: 10.0,
             background_style: BackgroundStyle::Frosted,
+            liquid_window_refraction: true,
             gpu_acceleration: false,
             dock_font: DockFont::system(),
             dock_font_en: DockFont::system(),
+            icon_pack: String::new(),
         }
     }
 }
@@ -683,6 +711,7 @@ impl Appearance {
         self.edge_margin = clamp_finite(self.edge_margin, 0.0, 200.0, 10.0);
         self.dock_font = DockFont::from_id(self.dock_font.as_id());
         self.dock_font_en = DockFont::from_en_id(self.dock_font_en.as_id());
+        self.icon_pack = crate::icon_packs::normalize_icon_pack_id(&self.icon_pack);
     }
 }
 
@@ -870,8 +899,8 @@ impl Default for MotionConfig {
             respect_reduced_motion: true,
             hover_preset: HoverPreset::GlideZoom,
             launch_preset: LaunchPreset::GlideLaunch,
-            max_scale: 1.35,
-            range_slots: 1.7,
+            max_scale: 1.65,
+            range_slots: 2.5,
             hover_ms: 180,
             elasticity: 0.75,
         }
@@ -881,8 +910,8 @@ impl Default for MotionConfig {
 impl MotionConfig {
     /// Clamps every field into its supported range.
     pub fn normalize(&mut self) {
-        self.max_scale = clamp_finite(self.max_scale, 1.05, MAX_HOVER_SCALE, 1.35);
-        self.range_slots = clamp_finite(self.range_slots, 0.5, 8.0, 1.7);
+        self.max_scale = clamp_finite(self.max_scale, 1.05, MAX_HOVER_SCALE, 1.65);
+        self.range_slots = clamp_finite(self.range_slots, 0.5, 8.0, 2.5);
         self.hover_ms = clamp_u32(self.hover_ms, 80, 400, 180);
         self.elasticity = clamp_finite(self.elasticity, 0.0, 1.0, 0.75);
     }
@@ -1204,6 +1233,7 @@ impl DockConfig {
                 }
                 item.target_path.clear();
                 item.icon_location = None;
+                item.custom_icon = None;
                 item.arguments = None;
                 item.working_directory = None;
                 continue;
@@ -1574,9 +1604,11 @@ mod tests {
             display_name: "Projects".into(),
             target_path: "D:\\Projects".into(),
             icon_location: Some("C:\\Icons\\projects.ico,0".into()),
+            custom_icon: Some("custom/0123456789abcdef.png".into()),
             arguments: Some("--flag".into()),
             working_directory: Some("D:\\Projects".into()),
         });
+        config.appearance.icon_pack = "macos-rounded".into();
         config.normalize();
         let json = serde_json::to_string(&config).expect("serialize");
         let restored: DockConfig = serde_json::from_str(&json).expect("deserialize");
@@ -1690,6 +1722,32 @@ mod tests {
     }
 
     #[test]
+    fn liquid_window_refraction_defaults_on_and_round_trips() {
+        let legacy: DockConfig =
+            serde_json::from_str(r#"{"appearance":{"background_style":"liquid_glass"}}"#)
+                .expect("load legacy liquid_glass");
+        assert!(legacy.appearance.liquid_window_refraction);
+
+        let mut config = legacy;
+        config.appearance.liquid_window_refraction = true;
+        let saved = serde_json::to_string(&config).expect("serialize");
+        let reloaded: DockConfig = serde_json::from_str(&saved).expect("deserialize");
+        assert!(reloaded.appearance.liquid_window_refraction);
+
+        let values = crate::settings_ipc::SettingsValues::from_config(&reloaded);
+        let values_json = serde_json::to_string(&values).expect("serialize values");
+        let values_back: crate::settings_ipc::SettingsValues =
+            serde_json::from_str(&values_json).expect("deserialize values");
+        assert!(values_back.appearance.liquid_window_refraction);
+
+        let mut off = config;
+        off.appearance.liquid_window_refraction = false;
+        let off_json = serde_json::to_string(&off).expect("serialize off");
+        let off_back: DockConfig = serde_json::from_str(&off_json).expect("deserialize off");
+        assert!(!off_back.appearance.liquid_window_refraction);
+    }
+
+    #[test]
     fn label_falls_back_to_file_stem() {
         let item = sample_item(1, "", "C:\\Program Files\\My App\\my app.exe");
         assert_eq!(item.label(), "my app");
@@ -1718,8 +1776,8 @@ mod tests {
         let motion = MotionConfig::default();
         assert_eq!(motion.hover_preset, HoverPreset::GlideZoom);
         assert_eq!(motion.launch_preset, LaunchPreset::GlideLaunch);
-        assert!((motion.max_scale - 1.35).abs() < f32::EPSILON);
-        assert!((motion.range_slots - 1.7).abs() < f32::EPSILON);
+        assert!((motion.max_scale - 1.65).abs() < f32::EPSILON);
+        assert!((motion.range_slots - 2.5).abs() < f32::EPSILON);
         assert_eq!(motion.hover_ms, 180);
         assert!((motion.elasticity - 0.75).abs() < f32::EPSILON);
         assert!(motion.enabled);
@@ -1736,7 +1794,7 @@ mod tests {
             ..MotionConfig::default()
         };
         motion.normalize();
-        assert!((motion.max_scale - 1.35).abs() < f32::EPSILON);
+        assert!((motion.max_scale - 1.65).abs() < f32::EPSILON);
         assert!((motion.range_slots - 0.5).abs() < f32::EPSILON);
         assert_eq!(motion.hover_ms, 180);
         assert!((motion.elasticity - 1.0).abs() < f32::EPSILON);

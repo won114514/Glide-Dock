@@ -575,6 +575,8 @@ fn glyph_for(icon: MenuIcon) -> MenuGlyph {
         MenuIcon::Lock => MenuGlyph::Lock,
         MenuIcon::Shield => MenuGlyph::Shield,
         MenuIcon::NewWindow => MenuGlyph::NewWindow,
+        MenuIcon::Image => MenuGlyph::Image,
+        MenuIcon::Reset => MenuGlyph::Reset,
     }
 }
 

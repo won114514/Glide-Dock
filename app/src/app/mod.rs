@@ -15,11 +15,11 @@ use dock_core::theme::{Palette, ResolvedTheme, ThemeMode};
 use dock_core::{DockState, FontCatalogEntry, MotionEngine, MotionTuning};
 use dock_platform_windows::{
     DockZPlacement, GlassBackdrop, HotkeyRegistration, IconCache, IconImage, IconService,
-    MonitorMetrics, PlatformError, RecycleService, ResolveService, StoreAppService,
-    SystemItemService, TrayIcon, WallpaperService, WindowTracker, WorkArea, accept_files,
-    animations_enabled, is_foreground_fullscreen_on, is_low_integrity, is_remote_path,
-    load_font_catalog, metrics_for_window, prefers_light_theme, release_mouse,
-    set_window_activatable, set_window_visible, windows_build,
+    InstalledIconPack, MonitorMetrics, PlatformError, RecycleService, ResolveService,
+    StoreAppService, SystemItemService, TrayIcon, WallpaperService, WindowTracker, WorkArea,
+    accept_files, animations_enabled, is_foreground_fullscreen_on, is_low_integrity,
+    is_remote_path, load_font_catalog, metrics_for_window, prefers_light_theme, release_mouse,
+    scan_installed_icon_packs, set_window_activatable, set_window_visible, windows_build,
 };
 use dock_render::icons::IconMap;
 use dock_render::{HitShape, Renderer, StartMenuStyle};
@@ -53,6 +53,9 @@ pub(crate) const WM_APP_FONT_MANAGE: u32 = WM_APP + 10;
 pub(crate) const WM_APP_SETTINGS_COMMAND: u32 = WM_APP + 7;
 pub(crate) const WM_APP_DIAGNOSTICS: u32 = WM_APP + 18;
 pub(crate) const WM_APP_RUNNING_READY: u32 = WM_APP + 16;
+pub(crate) const WM_APP_ICON_MANAGE: u32 = WM_APP + 20;
+pub(crate) const WM_APP_ICON_PICKED: u32 = WM_APP + 21;
+pub(crate) const WM_APP_ANNOUNCEMENTS: u32 = WM_APP + 23;
 
 const TIMER_TOOLTIP: usize = 2;
 const TIMER_SAVE: usize = 3;
@@ -71,6 +74,8 @@ const TIMER_STARTUP: usize = 16;
 const TIMER_LAUNCH_WAIT: usize = 17;
 const TIMER_GPU_RETRY: usize = 18;
 const TIMER_LONG_HIDDEN_TRIM: usize = 19;
+const TIMER_LENS_SYNC: usize = 20;
+const TIMER_SNAP_WATCH: usize = 21;
 /// Interval for re-reading Recycle Bin contents while a bin entry is pinned.
 const RECYCLE_POLL_MS: u32 = 5_000;
 const CACHE_TRIM_DELAY_MS: u32 = 5_000;
@@ -96,6 +101,14 @@ const ERROR_LIFETIME_MS: u32 = 2_600;
 const DRAG_THRESHOLD_DIP: f32 = 8.0;
 const DRAG_REMOVE_GAP_DIP: f32 = 24.0;
 
+/// Cached wallpaper strip covering the dock's full horizontal stretch range.
+pub(in crate::app) struct CachedLiquidWallpaper {
+    pub(in crate::app) pixels: Arc<Pixmap>,
+    pub(in crate::app) crop_origin: (i32, i32),
+    pub(in crate::app) band_rect_screen: (i32, i32, u32, u32),
+    pub(in crate::app) generation: u64,
+}
+
 /// Errors raised while assembling the app.
 #[derive(Debug, thiserror::Error)]
 pub enum AppError {
@@ -116,7 +129,9 @@ pub struct DockApp {
     presented_offset: usize,
     presented_clip: Option<f32>,
     presented_slide: i32,
+    presented_dock_bounds: Option<(i32, i32, u32, u32)>,
     presented_glint: Option<(i32, u8)>,
+    pending_mouse_move: Option<Point>,
     failed_frames: u8,
     retire_glass: bool,
     pending_glass: Option<GlassBackdrop>,
@@ -155,6 +170,8 @@ pub struct DockApp {
     font_catalog: Vec<FontCatalogEntry>,
     font_catalog_loaded: bool,
     font_catalog_version: u64,
+    icon_packs: Vec<InstalledIconPack>,
+    icon_packs_loaded: bool,
     icons: IconMap,
     icon_cache: Option<IconCache>,
     icon_service: OnceCell<IconService>,
@@ -185,6 +202,9 @@ pub struct DockApp {
     auto_hide_timer: bool,
     edge_poll_timer: bool,
     display_sync_timer: bool,
+    lens_sync_timer: bool,
+    last_lens_sync: Option<Instant>,
+    snap: input::snap::SnapState,
     launch_wait_timer: bool,
     gpu_retry_timer: bool,
     gpu_busy_streak: u8,
@@ -230,15 +250,17 @@ pub struct DockApp {
     glass_z_repair_streak: u8,
     last_glass_z_repair: Option<Instant>,
     wallpaper_service: OnceCell<WallpaperService>,
-    liquid_wallpaper: Option<dock_render::LiquidBackdropSource>,
-    liquid_wallpaper_rect: Option<(i32, i32, u32, u32)>,
+    liquid_wallpaper: Option<CachedLiquidWallpaper>,
     liquid_wallpaper_gen: u64,
     wallpaper_screen: Option<WorkArea>,
     wallpaper_request: Option<(WorkArea, (i32, i32, u32, u32))>,
     liquid_wallpaper_blocked: bool,
     settings: SettingsHost,
     updater: crate::update::UpdateService,
+    announcements: crate::announcements::AnnouncementService,
     font_service: OnceCell<crate::font_manager::FontManageService>,
+    icon_manage_service: OnceCell<crate::icon_manager::IconManageService>,
+    icon_picker_service: OnceCell<crate::icon_manager::IconPickerService>,
     tray: Option<TrayIcon>,
     tray_menu: Option<TrayMenuView>,
     _window_tracker: Option<WindowTracker>,
@@ -293,6 +315,11 @@ impl DockApp {
         let icon_cache = persist.then(|| IconCache::new(dock_storage::icon_cache_dir()));
         let window_tracker = WindowTracker::install(hwnd);
         let updater = crate::update::UpdateService::new(persist, hwnd.0 as isize);
+        let announcements = crate::announcements::AnnouncementService::new(
+            persist,
+            hwnd.0 as isize,
+            updater.snapshot().route_mode,
+        );
         let dock_font = config.appearance.dock_font.clone();
         let dock_font_en = config.appearance.dock_font_en.clone();
         let needs_font_catalog =
@@ -304,6 +331,13 @@ impl DockApp {
         };
         let font_catalog_loaded = needs_font_catalog;
         let font_catalog_version = u64::from(needs_font_catalog);
+        let needs_icon_packs = persist && !config.appearance.icon_pack.is_empty();
+        let icon_packs = if needs_icon_packs {
+            scan_installed_icon_packs(&dock_storage::icon_packs_dir())
+        } else {
+            Vec::new()
+        };
+        let icon_packs_loaded = needs_icon_packs;
         let mut renderer = Renderer::with_text_backend(Arc::new(
             crate::text::NativeText::for_dock_fonts(&dock_font, &dock_font_en, &font_catalog),
         ));
@@ -334,7 +368,9 @@ impl DockApp {
             presented_offset: 0,
             presented_clip: None,
             presented_slide: 0,
+            presented_dock_bounds: None,
             presented_glint: None,
+            pending_mouse_move: None,
             failed_frames: 0,
             retire_glass: false,
             pending_glass: None,
@@ -372,6 +408,8 @@ impl DockApp {
             font_catalog,
             font_catalog_loaded,
             font_catalog_version,
+            icon_packs,
+            icon_packs_loaded,
             icons: IconMap::new(),
             icon_cache,
             icon_service: OnceCell::new(),
@@ -402,6 +440,9 @@ impl DockApp {
             auto_hide_timer: false,
             edge_poll_timer: false,
             display_sync_timer: false,
+            lens_sync_timer: false,
+            last_lens_sync: None,
+            snap: Default::default(),
             launch_wait_timer: false,
             gpu_retry_timer: false,
             gpu_busy_streak: 0,
@@ -448,14 +489,16 @@ impl DockApp {
             last_glass_z_repair: None,
             wallpaper_service: OnceCell::new(),
             liquid_wallpaper: None,
-            liquid_wallpaper_rect: None,
             liquid_wallpaper_gen: 0,
             wallpaper_request: None,
             wallpaper_screen: None,
             liquid_wallpaper_blocked: false,
             settings: SettingsHost::default(),
             updater,
+            announcements,
             font_service: OnceCell::new(),
+            icon_manage_service: OnceCell::new(),
+            icon_picker_service: OnceCell::new(),
             tray: None,
             tray_menu: None,
             _window_tracker: window_tracker,
@@ -511,6 +554,7 @@ impl DockApp {
             refresh_hz = self.monitor.refresh_hz,
             layer = ?self.config.appearance.layer,
             background_style = ?self.config.appearance.background_style,
+            liquid_window_refraction = self.config.appearance.liquid_window_refraction,
             auto_hide = self.config.behavior.auto_hide,
             auto_hide_mode = ?self.config.behavior.auto_hide_mode,
             gpu_acceleration = self.config.appearance.gpu_acceleration,
@@ -565,6 +609,20 @@ impl DockApp {
             let route = self.updater.snapshot().route_mode;
             crate::font_manager::FontManageService::new(self.hwnd.0 as isize, route)
         })
+    }
+
+    pub(super) fn icon_manage_service(&self) -> &crate::icon_manager::IconManageService {
+        self.icon_manage_service.get_or_init(|| {
+            crate::icon_manager::IconManageService::new(
+                self.hwnd.0 as isize,
+                self.config.appearance.icon_pack.clone(),
+            )
+        })
+    }
+
+    pub(super) fn icon_picker_service(&self) -> &crate::icon_manager::IconPickerService {
+        self.icon_picker_service
+            .get_or_init(|| crate::icon_manager::IconPickerService::new(self.hwnd.0 as isize))
     }
 
     pub(super) fn uses_custom_dock_fonts(&self) -> bool {
@@ -775,7 +833,8 @@ impl DockApp {
         self.shutdown_done = true;
         self.running_scan = None;
         self.liquid_wallpaper = None;
-        self.liquid_wallpaper_rect = None;
+        self.pending_mouse_move = None;
+        self.presented_dock_bounds = None;
         self.kill_all_timers();
         self.toggle_hotkey_reg = None;
         self.presenter.detach();

@@ -28,8 +28,8 @@ jobs:
         uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: "24"
-      - name: Test CNB publisher
-        run: node --test scripts/tests/publish-cnb.test.mjs scripts/tests/mirror-github-release.test.mjs
+      - name: Test CNB publisher and announcements
+        run: node scripts/announcements.mjs validate && node --test scripts/tests/publish-cnb.test.mjs scripts/tests/mirror-github-release.test.mjs scripts/tests/announcements.test.mjs
 
   rust-checks:
     runs-on: windows-latest

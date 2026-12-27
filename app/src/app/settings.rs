@@ -11,13 +11,15 @@ use std::time::{Duration, Instant};
 
 use dock_core::ConfigExportKind;
 use dock_core::FontCatalogEntry;
+use dock_core::icon_packs::{CustomIconRef, IconOrigin};
 use dock_core::layout::Metrics;
-use dock_core::models::{DockConfig, DockFont};
+use dock_core::models::{DockConfig, DockFont, ItemKind};
 use dock_core::settings_ipc::{
-    COPYDATA_UI_MAGIC, DockToUiEvent, DockToUiEventFrame, HotkeyStatusView, NoticeKind,
-    NoticeUpdate, SettingsCommand, SettingsCommandFrame, SettingsDiagnosticsView,
-    SettingsFontManageView, SettingsUpdate, SettingsUpdateView, SettingsValues, StartupChoice,
-    UiBootstrap, UiLaunchMode, UpdateWindowUpdate,
+    AnnouncementViewItem, AnnouncementWindowUpdate, COPYDATA_UI_MAGIC, DockItemIconView,
+    DockToUiEvent, DockToUiEventFrame, HotkeyStatusView, IconPackView, NoticeKind, NoticeUpdate,
+    SettingsAnnouncementsView, SettingsCommand, SettingsCommandFrame, SettingsDiagnosticsView,
+    SettingsFontManageView, SettingsIconManageView, SettingsUpdate, SettingsUpdateView,
+    SettingsValues, StartupChoice, UiBootstrap, UiLaunchMode, UpdateWindowUpdate,
 };
 use dock_platform_windows::{
     find_catalog_entry, fonts_dir_writable, fonts_root, is_builtin_admin_without_approval,
@@ -88,12 +90,25 @@ fn merge_settings_update(target: &mut SettingsUpdate, next: SettingsUpdate) {
     if next.font_manage.is_some() {
         target.font_manage = next.font_manage;
     }
+    if next.icon_packs.is_some() {
+        target.icon_packs = next.icon_packs;
+    }
+    if next.dock_item_icons.is_some() {
+        target.dock_item_icons = next.dock_item_icons;
+    }
+    if next.icon_manage.is_some() {
+        target.icon_manage = next.icon_manage;
+    }
     if next.system_dark.is_some() {
         target.system_dark = next.system_dark;
     }
     if next.update_view.is_some() {
         target.update_view = next.update_view;
     }
+    if next.announcements_view.is_some() {
+        target.announcements_view = next.announcements_view;
+    }
+    target.open_font_manager |= next.open_font_manager;
     if next.toggle_hotkey_status.is_some() {
         target.toggle_hotkey_status = next.toggle_hotkey_status;
     }
@@ -141,6 +156,32 @@ fn enqueue_coalesced(queue: &mut VecDeque<DockToUiEvent>, event: DockToUiEvent) 
                 queue.pop_front();
             }
             queue.push_back(DockToUiEvent::UpdateWindow(next));
+        }
+        DockToUiEvent::UpdateAnnouncementWindow(next) => {
+            if let Some(DockToUiEvent::UpdateAnnouncementWindow(existing)) = queue
+                .iter_mut()
+                .rev()
+                .find(|item| matches!(item, DockToUiEvent::UpdateAnnouncementWindow(_)))
+            {
+                if next.item.is_some() {
+                    existing.item = next.item;
+                }
+                if next.theme.is_some() {
+                    existing.theme = next.theme;
+                }
+                if next.accent.is_some() {
+                    existing.accent = next.accent;
+                }
+                if next.system_dark.is_some() {
+                    existing.system_dark = next.system_dark;
+                }
+                existing.show |= next.show;
+                return;
+            }
+            if queue.len() >= MAX_PENDING_EVENTS {
+                queue.pop_front();
+            }
+            queue.push_back(DockToUiEvent::UpdateAnnouncementWindow(next));
         }
         DockToUiEvent::UpdateNotice(next) => {
             if let Some(DockToUiEvent::UpdateNotice(existing)) = queue
@@ -294,10 +335,15 @@ pub(super) struct SettingsUiContext<'a> {
     pub(super) values: SettingsValues,
     pub(super) config_path: &'a Path,
     pub(super) update_snapshot: &'a UpdateSnapshot,
+    pub(super) announcements_view: &'a SettingsAnnouncementsView,
+    pub(super) popup_announcement: Option<&'a AnnouncementViewItem>,
     pub(super) font_catalog: &'a [FontCatalogEntry],
     pub(super) font_catalog_loaded: bool,
     pub(super) font_catalog_version: u64,
     pub(super) font_manage: &'a SettingsFontManageView,
+    pub(super) icon_packs: &'a [IconPackView],
+    pub(super) dock_item_icons: &'a [DockItemIconView],
+    pub(super) icon_manage: &'a SettingsIconManageView,
     pub(super) diagnostics_view: &'a SettingsDiagnosticsView,
     pub(super) startup: Option<(bool, StartupChoice)>,
     pub(super) toggle_hotkey_status: &'a HotkeyStatusView,
@@ -368,6 +414,8 @@ struct SettingsEffect {
     reset_manual_hidden: bool,
     /// The background style changed and the glass state must be recomputed.
     refresh_glass: bool,
+    /// Live window refraction policy for Liquid Glass changed.
+    liquid_window_refraction_changed: bool,
     /// Backdrop tint, opacity, radius, or theme changed for the live glass window.
     update_glass: bool,
     radius_changed: bool,
@@ -387,6 +435,8 @@ struct SettingsEffect {
     relayout: bool,
     /// A configuration section changed, so the file must be rewritten.
     save: bool,
+    /// The active icon pack changed, so loaded icon bitmaps must be refreshed.
+    icons_changed: bool,
     /// The toggle hotkey changed, so registrations must be re-synced.
     sync_hotkeys: bool,
     /// Push the editable sections back to the panel so it shows the restored defaults.
@@ -418,11 +468,13 @@ fn apply_values(
     let dpi_changed = (previous_metrics.scale - previous_layout_metrics.scale).abs() > f32::EPSILON;
     let previous_offset = config.monitor.offset;
     let previous_style = config.appearance.background_style;
+    let previous_window_refraction = config.appearance.liquid_window_refraction;
     let previous_opacity = config.appearance.opacity;
     let previous_radius = config.appearance.corner_radius;
     let previous_theme = config.appearance.theme;
     let previous_accent = config.appearance.accent;
     let previous_layer = config.appearance.layer;
+    let previous_icon_pack = config.appearance.icon_pack.clone();
     let previous_auto_hide = config.behavior.auto_hide;
     let previous_auto_hide_mode = config.behavior.auto_hide_mode;
     let previous_edge_reveal = config.behavior.edge_reveal;
@@ -448,12 +500,15 @@ fn apply_values(
     let theme_changed =
         config.appearance.theme != previous_theme || config.appearance.accent != previous_accent;
     let refresh_glass = config.appearance.background_style != previous_style;
+    let liquid_window_refraction_changed =
+        config.appearance.liquid_window_refraction != previous_window_refraction;
     let radius_changed = config.appearance.corner_radius != previous_radius;
     let update_glass = refresh_glass
         || theme_changed
         || (config.appearance.opacity - previous_opacity).abs() > f32::EPSILON
         || radius_changed;
     let layer_style_changed = config.appearance.layer != previous_layer;
+    let icons_changed = config.appearance.icon_pack != previous_icon_pack;
     let refresh_fullscreen = config.behavior.yield_to_fullscreen != previous_yield;
     let layer_changed = layer_style_changed
         || config.behavior.auto_hide != previous_auto_hide
@@ -474,6 +529,7 @@ fn apply_values(
                 || config.behavior.toggle_hotkey.enabled != previous_hotkey.enabled
                 || !config.behavior.auto_hide),
         refresh_glass,
+        liquid_window_refraction_changed,
         update_glass,
         radius_changed,
         motion_changed,
@@ -486,6 +542,7 @@ fn apply_values(
             || next_layout_metrics != previous_layout_metrics
             || (config.monitor.offset - previous_offset).abs() > f32::EPSILON,
         save: changed,
+        icons_changed,
         sync_hotkeys: hotkey_changed,
         push_values: false,
         push_diagnostics: false,
@@ -544,13 +601,40 @@ fn scope_label(scope: ConfigExportKind) -> &'static str {
     }
 }
 
+/// Whether a command targets icon packs or custom item icons.
+fn is_icon_command(command: &SettingsCommand) -> bool {
+    matches!(
+        command,
+        SettingsCommand::RefreshIconPacks
+            | SettingsCommand::ImportIconPackFolder(_)
+            | SettingsCommand::ImportIconPackZip(_)
+            | SettingsCommand::ApplyIconPack(_)
+            | SettingsCommand::DeleteIconPack(_)
+            | SettingsCommand::SetItemCustomIcon { .. }
+            | SettingsCommand::SetItemPackIcon { .. }
+            | SettingsCommand::ResetItemIcon(_)
+            | SettingsCommand::ResetAllCustomIcons
+            | SettingsCommand::OpenIconsDirectory
+    )
+}
+
 /// Whether a command must be refused while the configuration is read-only.
 ///
 /// Export is deliberately absent: a read-only file can still be backed up.
 fn blocked_in_read_only(command: &SettingsCommand) -> bool {
     matches!(
         command,
-        SettingsCommand::Apply(_) | SettingsCommand::Reset | SettingsCommand::ImportConfig { .. }
+        SettingsCommand::Apply(_)
+            | SettingsCommand::Reset
+            | SettingsCommand::ImportConfig { .. }
+            | SettingsCommand::ImportIconPackFolder(_)
+            | SettingsCommand::ImportIconPackZip(_)
+            | SettingsCommand::ApplyIconPack(_)
+            | SettingsCommand::DeleteIconPack(_)
+            | SettingsCommand::SetItemCustomIcon { .. }
+            | SettingsCommand::SetItemPackIcon { .. }
+            | SettingsCommand::ResetItemIcon(_)
+            | SettingsCommand::ResetAllCustomIcons
     )
 }
 
@@ -714,7 +798,20 @@ impl SettingsHost {
             store: cfg!(feature = "store"),
             system_dark: !prefers_light_theme(),
             update_view: update_view_from_snapshot(ctx.update_snapshot),
+            announcements_view: ctx.announcements_view.clone(),
+            popup_announcement: ctx.popup_announcement.cloned(),
             font_manage: ctx.font_manage.clone(),
+            icon_packs: if matches!(mode, UiLaunchMode::Settings) {
+                ctx.icon_packs.to_vec()
+            } else {
+                Vec::new()
+            },
+            dock_item_icons: if matches!(mode, UiLaunchMode::Settings) {
+                ctx.dock_item_icons.to_vec()
+            } else {
+                Vec::new()
+            },
+            icon_manage: ctx.icon_manage.clone(),
             diagnostics_view: ctx.diagnostics_view.clone(),
             toggle_hotkey_status: ctx.toggle_hotkey_status.clone(),
             session_token: session_token.clone(),
@@ -778,7 +875,11 @@ impl SettingsHost {
             startup: ctx.startup,
             available_fonts,
             font_manage: Some(ctx.font_manage.clone()),
+            icon_packs: Some(ctx.icon_packs.to_vec()),
+            dock_item_icons: Some(ctx.dock_item_icons.to_vec()),
+            icon_manage: Some(ctx.icon_manage.clone()),
             update_view: Some(update_view_from_snapshot(ctx.update_snapshot)),
+            announcements_view: Some(ctx.announcements_view.clone()),
             diagnostics_view: Some(ctx.diagnostics_view.clone()),
             toggle_hotkey_status: Some(ctx.toggle_hotkey_status.clone()),
             show: true,
@@ -808,6 +909,23 @@ impl SettingsHost {
             return Ok(());
         }
         self.spawn_helper(UiLaunchMode::Update, ctx)
+    }
+
+    pub(super) fn open_announcement_window(
+        &mut self,
+        ctx: &SettingsUiContext<'_>,
+    ) -> Result<(), SettingsLaunchError> {
+        let update = AnnouncementWindowUpdate {
+            item: ctx.popup_announcement.cloned(),
+            theme: Some(ctx.values.appearance.theme),
+            accent: Some(ctx.values.appearance.accent),
+            system_dark: Some(!prefers_light_theme()),
+            show: true,
+        };
+        if self.send_event(DockToUiEvent::UpdateAnnouncementWindow(Box::new(update))) {
+            return Ok(());
+        }
+        self.spawn_helper(UiLaunchMode::Announcement, ctx)
     }
 
     pub(super) fn open_notice(
@@ -877,6 +995,12 @@ impl SettingsHost {
             system_dark: Some(dark),
             ..Default::default()
         })));
+        let _ = self.send_event(DockToUiEvent::UpdateAnnouncementWindow(Box::new(
+            AnnouncementWindowUpdate {
+                system_dark: Some(dark),
+                ..Default::default()
+            },
+        )));
         let _ = self.send_event(DockToUiEvent::UpdateNotice(NoticeUpdate {
             system_dark: Some(dark),
             ..Default::default()
@@ -904,6 +1028,17 @@ impl SettingsHost {
                 ..Default::default()
             }));
         }
+    }
+
+    pub(super) fn update_announcements_view(&mut self, view: SettingsAnnouncementsView) {
+        self.poll_child();
+        if self.child.is_none() {
+            return;
+        }
+        self.update(SettingsUpdate {
+            announcements_view: Some(view),
+            ..Default::default()
+        });
     }
 
     pub(super) fn update_update_view(&mut self, snapshot: &UpdateSnapshot) {
@@ -959,6 +1094,15 @@ impl DockApp {
         mode: UiLaunchMode,
         update_snapshot: &UpdateSnapshot,
     ) -> Result<(), SettingsLaunchError> {
+        self.dispatch_settings_ui_with_popup(mode, update_snapshot, None)
+    }
+
+    fn dispatch_settings_ui_with_popup(
+        &mut self,
+        mode: UiLaunchMode,
+        update_snapshot: &UpdateSnapshot,
+        popup_announcement: Option<&AnnouncementViewItem>,
+    ) -> Result<(), SettingsLaunchError> {
         let has_child = self.settings.has_live_child();
         if !has_child && self.hotkeys_suspended {
             self.hotkeys_suspended = false;
@@ -973,28 +1117,52 @@ impl DockApp {
                     service.snapshot()
                 })
         };
+        let announcements_view = if matches!(mode, UiLaunchMode::Settings) {
+            self.announcements.view()
+        } else {
+            SettingsAnnouncementsView::default()
+        };
         // A notice or update window never displays diagnostics. If the same
         // child later opens Settings it receives both fields in the show event.
-        let (diagnostics_view, startup) = if matches!(mode, UiLaunchMode::Settings) {
-            let diagnostics = self.diagnostics_cache.clone();
-            let startup = self
-                .static_diagnostics
-                .as_ref()
-                .and_then(|info| info.startup_state)
-                .map(|(enabled, mode)| (enabled, startup_choice(mode)));
-            (diagnostics, startup)
-        } else {
-            (SettingsDiagnosticsView::default(), None)
-        };
+        let (diagnostics_view, startup, icon_packs, dock_item_icons, icon_manage) =
+            if matches!(mode, UiLaunchMode::Settings) {
+                let diagnostics = self.diagnostics_cache.clone();
+                let startup = self
+                    .static_diagnostics
+                    .as_ref()
+                    .and_then(|info| info.startup_state)
+                    .map(|(enabled, mode)| (enabled, startup_choice(mode)));
+                (
+                    diagnostics,
+                    startup,
+                    self.build_icon_pack_views(),
+                    self.build_dock_item_icon_views(),
+                    self.icon_manage_service()
+                        .snapshot(&self.config.appearance.icon_pack),
+                )
+            } else {
+                (
+                    SettingsDiagnosticsView::default(),
+                    None,
+                    Vec::new(),
+                    Vec::new(),
+                    SettingsIconManageView::default(),
+                )
+            };
         let ctx = SettingsUiContext {
             owner: self.hwnd,
             values: SettingsValues::from_config(&self.config),
             config_path: self.store.path(),
             update_snapshot,
+            announcements_view: &announcements_view,
+            popup_announcement,
             font_catalog: &self.font_catalog,
             font_catalog_loaded: self.font_catalog_loaded,
             font_catalog_version: self.font_catalog_version,
             font_manage: &font_manage,
+            icon_packs: &icon_packs,
+            dock_item_icons: &dock_item_icons,
+            icon_manage: &icon_manage,
             diagnostics_view: &diagnostics_view,
             startup,
             toggle_hotkey_status: &self.toggle_hotkey_status,
@@ -1005,6 +1173,7 @@ impl DockApp {
         match mode {
             UiLaunchMode::Settings => self.settings.open(&ctx),
             UiLaunchMode::Update => self.settings.open_update_window(&ctx),
+            UiLaunchMode::Announcement => self.settings.open_announcement_window(&ctx),
             UiLaunchMode::Notice(kind) => self.settings.open_notice(kind, &ctx),
         }
     }
@@ -1038,8 +1207,10 @@ impl DockApp {
             self.font_service().request_local_catalog();
         }
         self.font_service().refresh_catalog(false);
+        self.ensure_icon_packs_loaded();
         self.invalidate_static_diagnostics();
         self.updater.check_if_needed();
+        self.announcements.check_if_needed();
         let snapshot = self.updater.snapshot();
         if let Err(error) = self.dispatch_settings_ui(UiLaunchMode::Settings, &snapshot) {
             tracing::error!(%error, "failed to open settings");
@@ -1079,6 +1250,256 @@ impl DockApp {
         if let Err(error) = self.dispatch_settings_ui(UiLaunchMode::Update, &popup_snapshot) {
             tracing::warn!(%error, "failed to open update window");
         }
+    }
+
+    pub(super) fn on_announcements_ready(&mut self) {
+        let view = self.announcements.view();
+        self.settings.update_announcements_view(view);
+        if is_builtin_admin_without_approval() || is_elevated() {
+            return;
+        }
+        let Some(popup_item) = self.announcements.take_pending_popup() else {
+            return;
+        };
+        let snapshot = self.updater.snapshot();
+        if let Err(error) = self.dispatch_settings_ui_with_popup(
+            UiLaunchMode::Announcement,
+            &snapshot,
+            Some(&popup_item),
+        ) {
+            tracing::warn!(%error, "failed to open announcement popup");
+        }
+    }
+
+    fn icon_manage_snapshot(&self) -> SettingsIconManageView {
+        self.icon_manage_service
+            .get()
+            .map(|service| service.snapshot(&self.config.appearance.icon_pack))
+            .unwrap_or_else(|| SettingsIconManageView {
+                active_pack_id: self.config.appearance.icon_pack.clone(),
+                icons_dir: dock_storage::icons_dir().to_string_lossy().into_owned(),
+                ..Default::default()
+            })
+    }
+
+    pub(super) fn sync_settings_icons_if_open(&mut self) {
+        self.sync_settings_icons_with_toast(None);
+    }
+
+    pub(super) fn sync_settings_icons_with_toast(&mut self, toast: Option<(String, bool)>) {
+        if !self.settings.has_live_child() {
+            return;
+        }
+        let icon_packs = self.build_icon_pack_views();
+        let dock_item_icons = self.build_dock_item_icon_views();
+        let icon_manage = self.icon_manage_snapshot();
+        let (error, tone) = match toast {
+            Some((msg, success)) => (
+                Some(msg),
+                Some(if success { "success" } else { "error" }.to_string()),
+            ),
+            None => (None, None),
+        };
+        self.settings.update(SettingsUpdate {
+            values: Some(SettingsValues::from_config(&self.config)),
+            icon_packs: Some(icon_packs),
+            dock_item_icons: Some(dock_item_icons),
+            icon_manage: Some(icon_manage),
+            error,
+            tone,
+            ..Default::default()
+        });
+    }
+
+    pub(super) fn build_icon_pack_views(&self) -> Vec<IconPackView> {
+        let active_id = self.config.appearance.icon_pack.as_str();
+        let bin_full = self.recycle_bin_full();
+        let matchable_items: Vec<&dock_core::DockItem> = self
+            .config
+            .items
+            .iter()
+            .filter(|item| item.kind != ItemKind::Separator)
+            .collect();
+        let total_matchable = matchable_items.len() as u32;
+        self.icon_packs
+            .iter()
+            .map(|pack| {
+                let manifest = pack.index.manifest();
+                let matched_count = matchable_items
+                    .iter()
+                    .filter(|item| {
+                        let manual_same = item
+                            .custom_icon
+                            .as_deref()
+                            .and_then(CustomIconRef::parse)
+                            .is_some_and(|r| match r {
+                                CustomIconRef::Pack { pack_id, rel_path } => {
+                                    pack_id == manifest.id && pack.index.contains_file(&rel_path)
+                                }
+                                CustomIconRef::Custom(_) => false,
+                            });
+                        manual_same || pack.index.match_item(item, bin_full).is_some()
+                    })
+                    .count() as u32;
+                IconPackView {
+                    id: manifest.id.clone(),
+                    name: manifest.name.clone(),
+                    author: manifest.author.clone(),
+                    description: manifest.description.clone(),
+                    license: manifest.license.clone(),
+                    source: manifest.source,
+                    icon_count: pack.index.files().len() as u32,
+                    matched_count,
+                    total_matchable,
+                    active: !active_id.is_empty() && manifest.id.eq_ignore_ascii_case(active_id),
+                    preview_paths: pack
+                        .preview_paths
+                        .iter()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .collect(),
+                }
+            })
+            .collect()
+    }
+
+    pub(super) fn build_dock_item_icon_views(&self) -> Vec<DockItemIconView> {
+        let icons_dir = dock_storage::icons_dir();
+        let active_pack = self.active_icon_pack();
+        let has_active_pack = active_pack.is_some();
+        let bin_full = self.recycle_bin_full();
+        self.config
+            .items
+            .iter()
+            .filter(|item| item.kind != ItemKind::Separator)
+            .map(|item| {
+                let (origin, override_path) = super::render::resolve_item_icon_override(
+                    item,
+                    &icons_dir,
+                    active_pack,
+                    bin_full,
+                );
+                let resolved_icon_path = match override_path {
+                    Some(path) => path.to_string_lossy().into_owned(),
+                    None if item.kind == ItemKind::Widget => String::new(),
+                    None if item.launch_type == dock_core::LaunchType::PackagedApp => {
+                        let aumid = item.target_path.trim();
+                        if aumid.is_empty() {
+                            String::new()
+                        } else {
+                            format!("shell:AppsFolder\\{aumid}")
+                        }
+                    }
+                    None => item
+                        .icon_location
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or(item.target_path.trim())
+                        .to_string(),
+                };
+                let target_summary = if item.kind == ItemKind::Widget {
+                    "系统小组件".to_string()
+                } else if item.launch_type == dock_core::LaunchType::PackagedApp {
+                    "商店应用".to_string()
+                } else if item.launch_type == dock_core::LaunchType::ShellItem {
+                    "系统项".to_string()
+                } else if item.kind == ItemKind::Folder {
+                    "文件夹".to_string()
+                } else {
+                    std::path::Path::new(&item.target_path)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or(item.target_path.as_str())
+                        .to_string()
+                };
+                let unmatched = has_active_pack && origin == IconOrigin::Default;
+                DockItemIconView {
+                    id: item.id,
+                    display_name: item.label().to_string(),
+                    target_summary,
+                    kind: item.kind,
+                    custom_icon: item.custom_icon.clone(),
+                    origin,
+                    resolved_icon_path,
+                    unmatched,
+                }
+            })
+            .collect()
+    }
+
+    pub(crate) fn on_icon_manage_updated(&mut self) {
+        let Some(service) = self.icon_manage_service.get() else {
+            return;
+        };
+        let updates = service.take_updates(&self.config.appearance.icon_pack);
+        let packs_changed = updates.loaded_packs.is_some();
+        if let Some(packs) = updates.loaded_packs {
+            self.icon_packs = packs;
+            self.icon_packs_loaded = true;
+        }
+        let mut config_changed = false;
+        let mut reload_all = false;
+        if let Some(deleted_id) = updates.deleted_pack_id.as_deref() {
+            if self
+                .config
+                .appearance
+                .icon_pack
+                .eq_ignore_ascii_case(deleted_id)
+            {
+                self.config.appearance.icon_pack.clear();
+                config_changed = true;
+                reload_all = true;
+            }
+            for item in &mut self.config.items {
+                if let Some(raw) = item.custom_icon.as_deref()
+                    && let Some(CustomIconRef::Pack { pack_id, .. }) = CustomIconRef::parse(raw)
+                    && pack_id.eq_ignore_ascii_case(deleted_id)
+                {
+                    item.custom_icon = None;
+                    config_changed = true;
+                    reload_all = true;
+                }
+            }
+        }
+        let mut custom_changed = false;
+        for (item_id, icon_ref) in updates.imported_custom {
+            custom_changed |= self.set_item_custom_icon_ref_inner(item_id, icon_ref, false);
+        }
+        if let Some(imported_id) = updates.imported_pack_id.as_deref()
+            && self
+                .config
+                .appearance
+                .icon_pack
+                .eq_ignore_ascii_case(imported_id)
+        {
+            reload_all = true;
+        }
+        if config_changed {
+            self.config.normalize();
+            self.mark_dirty();
+        }
+        if reload_all {
+            self.reload_all_icons();
+        }
+        let (error, tone) = match updates.toast {
+            Some((msg, success)) => (
+                Some(msg),
+                Some(if success { "success" } else { "error" }.to_string()),
+            ),
+            None => (None, None),
+        };
+        let mut view = updates.view;
+        view.active_pack_id = self.config.appearance.icon_pack.clone();
+        self.settings.update(SettingsUpdate {
+            values: (config_changed || custom_changed)
+                .then(|| SettingsValues::from_config(&self.config)),
+            icon_packs: (packs_changed || custom_changed).then(|| self.build_icon_pack_views()),
+            dock_item_icons: (packs_changed || reload_all || custom_changed)
+                .then(|| self.build_dock_item_icon_views()),
+            icon_manage: Some(view),
+            error,
+            tone,
+            ..Default::default()
+        });
     }
 
     pub(super) fn on_font_manage_updated(&mut self) {
@@ -1174,6 +1595,8 @@ impl DockApp {
             self.set_error(msg.clone());
             self.settings.update(SettingsUpdate {
                 error: Some(msg),
+                tone: Some("error".to_string()),
+                icon_manage: is_icon_command(&command).then(|| self.icon_manage_snapshot()),
                 ..Default::default()
             });
             return;
@@ -1341,6 +1764,106 @@ impl DockApp {
                     self.font_catalog_loaded = false;
                 }
             }
+            SettingsCommand::RefreshIconPacks => {
+                self.icon_manage_service().scan_packs(true);
+            }
+            SettingsCommand::ImportIconPackFolder(path) => {
+                self.icon_manage_service()
+                    .import_folder(PathBuf::from(path));
+            }
+            SettingsCommand::ImportIconPackZip(path) => {
+                self.icon_manage_service().import_zip(PathBuf::from(path));
+            }
+            SettingsCommand::ApplyIconPack(pack_id) => {
+                self.ensure_icon_packs_loaded();
+                let normalized = dock_core::normalize_icon_pack_id(&pack_id);
+                if !normalized.is_empty()
+                    && !self
+                        .icon_packs
+                        .iter()
+                        .any(|pack| pack.index.manifest().id.eq_ignore_ascii_case(&normalized))
+                {
+                    self.sync_settings_icons_with_toast(Some((
+                        "未找到所选图标包，请刷新后重试".to_string(),
+                        false,
+                    )));
+                    return;
+                }
+                if self.config.appearance.icon_pack != normalized {
+                    self.config.appearance.icon_pack = normalized.clone();
+                    self.config.normalize();
+                    self.reload_all_icons();
+                    self.mark_dirty();
+                }
+                let msg = if normalized.is_empty() {
+                    "已切回程序默认图标".to_string()
+                } else if let Some(pack) = self.active_icon_pack() {
+                    format!("已应用图标包「{}」", pack.index.manifest().name)
+                } else {
+                    "图标包已切换".to_string()
+                };
+                self.sync_settings_icons_with_toast(Some((msg, true)));
+            }
+            SettingsCommand::DeleteIconPack(pack_id) => {
+                self.icon_manage_service().delete_pack(pack_id);
+            }
+            SettingsCommand::SetItemCustomIcon {
+                item_id,
+                source_path,
+            } => {
+                self.icon_manage_service()
+                    .import_custom_icon(item_id, PathBuf::from(source_path));
+            }
+            SettingsCommand::SetItemPackIcon {
+                item_id,
+                pack_id,
+                rel_path,
+            } => {
+                let raw = CustomIconRef::Pack { pack_id, rel_path }.to_storage_string();
+                if dock_platform_windows::resolve_custom_icon_path(&dock_storage::icons_dir(), &raw)
+                    .is_none()
+                {
+                    self.sync_settings_icons_with_toast(Some((
+                        "图标包中未找到该图片文件".to_string(),
+                        false,
+                    )));
+                    return;
+                }
+                if self.set_item_custom_icon_ref_inner(item_id, raw, false) {
+                    self.sync_settings_icons_with_toast(Some((
+                        "已应用所选图标包图标".to_string(),
+                        true,
+                    )));
+                }
+            }
+            SettingsCommand::ResetItemIcon(item_id) => {
+                if self.reset_item_icon_inner(item_id, false) {
+                    self.sync_settings_icons_with_toast(Some((
+                        "已恢复默认/图标包图标".to_string(),
+                        true,
+                    )));
+                }
+            }
+            SettingsCommand::ResetAllCustomIcons => {
+                let count = self.reset_all_custom_icons_inner(false);
+                if count > 0 {
+                    self.sync_settings_icons_with_toast(Some((
+                        format!("已恢复 {count} 项自定义图标"),
+                        true,
+                    )));
+                }
+            }
+            SettingsCommand::OpenIconsDirectory => {
+                let dir = dock_storage::icons_dir();
+                let _ = std::fs::create_dir_all(dir.join("custom"));
+                let _ = std::fs::create_dir_all(dir.join("packs"));
+                if let Err(error) = open_path(&dir.to_string_lossy()) {
+                    self.sync_settings_icons_with_toast(Some((
+                        format!("无法打开图标目录：{error}"),
+                        false,
+                    )));
+                }
+            }
             SettingsCommand::RefreshDiagnostics => self.request_diagnostics(),
             SettingsCommand::CopyDiagnostics => {
                 self.copy_report = true;
@@ -1387,6 +1910,7 @@ impl DockApp {
                 if let Some(service) = self.font_service.get() {
                     service.set_route_mode(route_mode);
                 }
+                self.announcements.set_route_mode(route_mode);
                 let snapshot = self.updater.snapshot();
                 self.settings.update(SettingsUpdate {
                     update_view: Some(update_view_from_snapshot(&snapshot)),
@@ -1395,6 +1919,75 @@ impl DockApp {
             }
             SettingsCommand::InstallUpdate => {
                 self.updater.launch_update();
+            }
+            SettingsCommand::RefreshAnnouncements => {
+                self.announcements.check_now();
+                self.settings
+                    .update_announcements_view(self.announcements.view());
+            }
+            SettingsCommand::CheckAnnouncementsIfNeeded => {
+                self.announcements.check_if_needed();
+                self.settings
+                    .update_announcements_view(self.announcements.view());
+            }
+            SettingsCommand::MarkAnnouncementRead(id) => {
+                self.announcements.mark_read(&id);
+                self.settings
+                    .update_announcements_view(self.announcements.view());
+            }
+            SettingsCommand::MarkAllAnnouncementsRead => {
+                self.announcements.mark_all_read();
+                self.settings
+                    .update_announcements_view(self.announcements.view());
+            }
+            SettingsCommand::DismissAnnouncement(id) => {
+                self.announcements.dismiss(&id);
+                self.settings
+                    .update_announcements_view(self.announcements.view());
+            }
+            SettingsCommand::SnoozeAnnouncement { id, hours } => {
+                self.announcements.snooze(&id, hours);
+                self.settings
+                    .update_announcements_view(self.announcements.view());
+            }
+            SettingsCommand::TriggerAnnouncementAction(id) => {
+                self.announcements.mark_read(&id);
+                let resolved = self.announcements.resolve_action(&id);
+                self.settings
+                    .update_announcements_view(self.announcements.view());
+                if let Some(action) = resolved {
+                    match action {
+                        crate::announcements::ResolvedAnnouncementAction::AppAction(app_action) => {
+                            match app_action {
+                                dock_core::AnnouncementAppAction::OpenUpdate => {
+                                    self.updater.check_now();
+                                }
+                                dock_core::AnnouncementAppAction::OpenSettings => {
+                                    self.open_settings();
+                                }
+                                dock_core::AnnouncementAppAction::OpenFonts => {
+                                    self.open_settings();
+                                    self.settings.update(SettingsUpdate {
+                                        open_font_manager: true,
+                                        show: true,
+                                        ..Default::default()
+                                    });
+                                }
+                            }
+                        }
+                        crate::announcements::ResolvedAnnouncementAction::OpenUrl(url) => {
+                            let _ = open_path(&url);
+                        }
+                    }
+                }
+            }
+            SettingsCommand::SetAnnouncementConfig {
+                enabled,
+                popup_enabled,
+            } => {
+                self.announcements.set_config(enabled, popup_enabled);
+                self.settings
+                    .update_announcements_view(self.announcements.view());
             }
             SettingsCommand::OpenCnbReleases => {
                 let _ = open_path("https://cnb.cool/won114514/Glide-Dock/-/releases");
@@ -1594,6 +2187,12 @@ impl DockApp {
             if effect.update_glass {
                 self.update_native_glass();
             }
+            if effect.update_glass
+                || effect.refresh_glass
+                || effect.liquid_window_refraction_changed
+            {
+                self.sync_live_lens();
+            }
             if effect.refresh_fullscreen {
                 self.refresh_fullscreen_state();
             }
@@ -1611,6 +2210,11 @@ impl DockApp {
                 self.sync_edge_poll_timer();
             }
             self.sync_dock_font();
+            if effect.icons_changed {
+                self.ensure_icon_packs_loaded();
+                self.reload_all_icons();
+                self.sync_settings_icons_if_open();
+            }
         } else if effect.sync_hotkeys {
             self.sync_hotkeys(true);
         }
@@ -1763,6 +2367,13 @@ mod tests {
         assert!(blocked_in_read_only(&SettingsCommand::ImportConfig {
             path: "x.json".into(),
         }));
+        assert!(blocked_in_read_only(&SettingsCommand::ApplyIconPack(
+            "demo".into()
+        )));
+        assert!(blocked_in_read_only(&SettingsCommand::ImportIconPackZip(
+            "demo.zip".into()
+        )));
+        assert!(blocked_in_read_only(&SettingsCommand::ResetAllCustomIcons));
         assert!(blocked_in_read_only(&SettingsCommand::Reset));
         assert!(blocked_in_read_only(
             &SettingsCommand::Apply(Box::default())
@@ -1846,9 +2457,20 @@ mod tests {
         let effect = apply_values(&mut config.clone(), styled, before, 1.0);
         assert!(effect.changed);
         assert!(effect.refresh_glass);
+        assert!(!effect.icons_changed);
         assert!(!effect.relayout);
         assert!(!effect.release_drag);
         assert!(!effect.sync_hotkeys);
+        assert!(effect.save);
+
+        // Changing icon_pack reloads icons without triggering layout or glass work.
+        let mut packed = SettingsValues::from_config(&config);
+        packed.appearance.icon_pack = "macos".into();
+        let effect = apply_values(&mut config.clone(), packed, before, 1.0);
+        assert!(effect.changed);
+        assert!(effect.icons_changed);
+        assert!(!effect.relayout);
+        assert!(!effect.refresh_glass);
         assert!(effect.save);
 
         // Re-applying unchanged values skips relayout, hotkey sync, and saving.
@@ -2107,7 +2729,9 @@ mod tests {
         );
 
         let update_snapshot = UpdateSnapshot::default();
+        let announcements_view = SettingsAnnouncementsView::default();
         let font_manage = SettingsFontManageView::default();
+        let icon_manage = SettingsIconManageView::default();
         let diagnostics_view = SettingsDiagnosticsView::default();
         let hotkey_status = HotkeyStatusView::default();
         let ctx = SettingsUiContext {
@@ -2115,10 +2739,15 @@ mod tests {
             values: SettingsValues::default(),
             config_path: Path::new("config.json"),
             update_snapshot: &update_snapshot,
+            announcements_view: &announcements_view,
+            popup_announcement: None,
             font_catalog: &catalog,
             font_catalog_loaded: true,
             font_catalog_version: 2,
             font_manage: &font_manage,
+            icon_packs: &[],
+            dock_item_icons: &[],
+            icon_manage: &icon_manage,
             diagnostics_view: &diagnostics_view,
             startup: None,
             toggle_hotkey_status: &hotkey_status,
@@ -2141,6 +2770,38 @@ mod tests {
     }
 
     #[test]
+    fn icon_pack_view_ignores_stale_manual_pack_file_references() {
+        crate::app::with_test_dock(2, |app| {
+            let mut manifest = dock_core::icon_packs::IconPackManifest {
+                id: "demo".into(),
+                name: "Demo".into(),
+                ..Default::default()
+            };
+            manifest.normalize().expect("manifest");
+            let index = dock_core::icon_packs::IconPackIndex::build(
+                manifest,
+                vec!["apps/existing.png".into()],
+            );
+            app.icon_packs = vec![dock_platform_windows::InstalledIconPack {
+                root_dir: PathBuf::from("demo"),
+                index,
+                preview_paths: Vec::new(),
+            }];
+            app.icon_packs_loaded = true;
+            app.config.items[0].custom_icon = Some("pack/demo/apps/existing.png".into());
+            app.config.items[1].custom_icon = Some("pack/demo/apps/deleted.png".into());
+
+            let views = app.build_icon_pack_views();
+            assert_eq!(views.len(), 1);
+            assert_eq!(views[0].total_matchable, 2);
+            assert_eq!(
+                views[0].matched_count, 1,
+                "deleted pack file reference must not inflate matched_count"
+            );
+        });
+    }
+
+    #[test]
     fn startup_query_failure_falls_back_to_the_requested_mode() {
         let (error, enabled, mode) = startup_outcome(
             Ok(None),
@@ -2153,5 +2814,22 @@ mod tests {
         );
         assert!(!enabled);
         assert_eq!(mode, StartupMode::Task);
+    }
+
+    #[test]
+    fn toggling_liquid_window_refraction_saves_and_updates_without_relayout() {
+        let mut config = DockConfig::default();
+        config.appearance.background_style = BackgroundStyle::LiquidGlass;
+        config.appearance.liquid_window_refraction = false;
+        let previous_metrics = metrics_of(&config, 1.0);
+        let mut values = SettingsValues::from_config(&config);
+        values.appearance.liquid_window_refraction = true;
+
+        let effect = apply_values(&mut config, values, previous_metrics, 1.0);
+        assert!(effect.changed);
+        assert!(effect.save);
+        assert!(effect.liquid_window_refraction_changed);
+        assert!(!effect.relayout);
+        assert!(config.appearance.liquid_window_refraction);
     }
 }

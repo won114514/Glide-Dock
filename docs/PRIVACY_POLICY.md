@@ -1,7 +1,7 @@
-# Glide-Dock 隐私政策（v1.6）
+# Glide-Dock 隐私政策（v1.7）
 
-> **版本信息**：v1.6（对应软件版本 `v0.6.8`）  
-> **生效日期**：2026 年 12 月 20 日  
+> **版本信息**：v1.7（对应软件版本 `v0.7.0`）  
+> **生效日期**：2026 年 12 月 27 日  
 > **适用范围**：Glide-Dock Windows 桌面客户端（含 `glide-dock.exe`、`glide-settings.exe`、在线引导安装器 `Glide-Dock-WebSetup.exe`、安装向导与卸载程序），涵盖 GitHub/CNB 安装版与 Microsoft Store 分发渠道（商店版特别约定见第五条）。
 
 ---
@@ -36,6 +36,7 @@ Glide-Dock **完全取消账号体系、设备硬件指纹（HWID）计算、启
 | 本地设备与运行态诊断 | 操作系统、CPU/内存、显卡、显示器、渲染引擎与进程状态 | 在「诊断与维护」页展示或由用户手动复制排障 | **零上报**；仅在本地展示或经用户手动点击复制 |
 | 会话运行日志 | `tracing` 运行日志（单次会话上限 `2 MiB`） | 本地排障、追踪图标解析或 GPU 降级原因 | 本机最多保留最近 **5 次**会话，永不自动上传 |
 | 图标缓存与字体缓存 | `.gdi` 图标缓存、`fonts-catalog-cache.json` 与字体包 | 加速图标加载与本地/云端字体切换 | 仅保留于本机，不上传 |
+| 官方公告缓存与已读状态 | `announcements-state.json`（公告内容缓存、已读/不再提示 ID 与延后提醒时间） | 避免重复弹窗并支持离线查看已获取的官方公告 | 仅保留于本机，**零上报** |
 
 ---
 
@@ -49,6 +50,7 @@ Glide-Dock **完全取消账号体系、设备硬件指纹（HWID）计算、启
 | 用户主动导出的配置 | 用户在保存对话框中自选路径的 `glide-dock-full.json` / `glide-dock-settings.json` | 仅在用户点击导出时写入；完整档含 Dock 条目路径，设置档只含外观/行为/动画/显示器。请自行妥善保管，其中可能包含本机文件路径 |
 | 会话运行日志 | `%LOCALAPPDATA%\Glide-Dock\logs\glide-dock-YYYYMMDD-HHMMSS-<pid>.log` | 按启动会话分文件记录，单文件上限 `2 MiB`；自动轮转仅保留最近 **5 次** |
 | 图标缓存与字体目录缓存 | `%LOCALAPPDATA%\Glide-Dock\icon-cache\*.gdi`、`fonts-catalog-cache.json` | 缓存满 `256` 项自动裁剪至 `192` 项；随卸载清理 |
+| 官方公告本地状态 | `%LOCALAPPDATA%\Glide-Dock\announcements-state.json` | 已读与不再提示列表各上限 **200 项**，过期延后记录自动清理；随卸载清理 |
 | 更新与字体暂存 | `%LOCALAPPDATA%\Glide-Dock\Updates\`（在线引导安装器与主程序更新器共用）与安装包 `.download` 断点文件 | 更新完成或安装成功后自动清理过期目录 |
 | 开机自启与卸载项 | `HKCU\...\Run` 或计划任务 `Glide-Dock`、`HKCU/HKLM\...\Uninstall\Glide-Dock`（仅安装版；商店版见第五条） | 禁用自启或卸载程序时自动删除 |
 | Microsoft Store 版数据（仅商店渠道） | `%LOCALAPPDATA%\Packages\<PackageFamilyName>\LocalCache\{Roaming\|Local}\Glide-Dock\`（逻辑路径仍为 `%APPDATA%\Glide-Dock` 与 `%LOCALAPPDATA%\Glide-Dock`，由 Windows 包虚拟化重定向） | 随商店版卸载一并清除；跨渠道迁移请使用设置中心的导出/导入配置 |
@@ -62,7 +64,9 @@ Glide-Dock **完全取消账号体系、设备硬件指纹（HWID）计算、启
 1. **版本更新与云端开源字体（`github.com` / `cnb.cool`）**：
    - 检查、下载软件更新安装包及 `won114514/fonts` 开源字体包时，仅访问 `github.com`、`api.github.com`、`objects.githubusercontent.com`、`release-assets.githubusercontent.com` 与 `cnb.cool`、`api.cnb.cool`、`*.cnb.cool`、`*.cnbcdn.com`；所有下载文件均执行**全量 SHA-256 完整性校验**。
    - 在设置中心“关于”页中，您可以随时关闭“启动时检查更新”与“定时检查”，使软件保持完全离线运行。
-2. **问题反馈渠道（GitHub Issues）**：
+2. **官方公告只读拉取（`cnb.cool` / `raw.githubusercontent.com`）**：
+   - 桌面端按需通过上述同一白名单域名只读获取 `announcements/announcements.json` 纯静态公告清单，不包含任何设备标识、账号凭据或用户请求参数；您可在「设置中心 → 关于 → 官方公告」随时关闭「自动接收官方公告」与弹窗提醒。
+3. **问题反馈渠道（GitHub Issues）**：
    - 本软件不内置后台工单上报接口。如需反馈 Bug 或建议，请点击官网「问题反馈」页或桌面端内的 GitHub 链接前往公开仓库的 Issues 页面自主提交，由您自行决定附带的文字、诊断报告与本地日志内容。
 
 ---
@@ -71,7 +75,7 @@ Glide-Dock **完全取消账号体系、设备硬件指纹（HWID）计算、启
 
 通过 Microsoft Store 分发的 Glide-Dock（MSIX 包）除遵守本政策全部条款外，还适用以下约定：
 
-1. **更新交付**：商店版的外部安装器更新器已在编译期禁用，版本更新**仅由 Microsoft Store 交付**。关于页的「检查更新」通过 Microsoft Store 接口（Windows.Services.Store）查询可用更新，并可交由商店下载安装；软件不会从 GitHub/CNB 检查或下载应用更新安装包。可选开源字体下载仍遵循第四条白名单。GitHub/CNB 安装版不受此影响，继续使用内置更新器。
+1. **更新交付**：商店版的外部安装器更新器已在编译期禁用，版本更新**仅由 Microsoft Store 交付**。关于页的「检查更新」通过 Microsoft Store 接口（Windows.Services.Store）查询可用更新，并可交由商店下载安装；软件不会从 GitHub/CNB 检查或下载应用更新安装包。可选开源字体下载仍遵循第四条白名单，官方公告按渠道过滤且不展示外部安装包下载链接。GitHub/CNB 安装版不受此影响，继续使用内置更新器。
 2. **数据存储与卸载**：商店版的配置、日志与缓存由 Windows 包虚拟化机制重定向至包私有目录（见第三条表格）。**卸载商店版会一并清除上述数据**，与安装版“卸载默认保留用户数据”的行为不同；如需在两个渠道之间迁移配置，请使用「设置中心 → 导出/导入配置」。
 3. **开机自启**：商店版通过 Windows「启动应用」（StartupTask）机制登记自启，可在「任务管理器 → 启动应用」中查看与管理；不写入注册表 Run 键，也不创建计划任务。
 4. **微软的数据处理**：商店版的购买、下载与更新交付由 Microsoft Store 完成，该过程涉及的个人数据（如购买记录、设备诊断）受[《Microsoft 隐私声明》](https://privacy.microsoft.com/privacystatement)约束。本软件自身不访问、不收集商店的购买或用户数据，零遥测承诺不变。

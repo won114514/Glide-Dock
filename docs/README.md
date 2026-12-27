@@ -10,6 +10,7 @@
 | [代码开发规范](CODING_STANDARDS.md) | 所有贡献者 | 工作区依赖隔离、模块拆分与 rustdoc 要求、`unsafe` 边界与 RAII 生命周期、事件循环与内存治理、状态规范化与持久化、IPC/WinHTTP/路径/提权安全红线、Slint 原生设置/安装器与 Win32/Direct2D 引导器规范、提测检查清单 |
 | [动效、帧调度与渲染管线](ANIMATION.md) | 动效与图形渲染开发者 | `MotionEngine` 五层架构、`Glide Zoom` 连续放大场、6 套悬停与 4 套启动预设、高精度帧调度、`DockFrame` / `DrawCommand` 双后端呈现、GPU 单向回退与性能验收基准 |
 | [应用启动、图标缓存与商店应用](LAUNCHER.md) | Shell/启动器与性能开发者 | `LaunchType` 分派矩阵、`LauncherService` 异步启动队列、`ResolveService` 快捷方式解析、`StoreAppService` `AppsFolder` 扫描、`.gdi` 图标磁盘缓存与延迟 COM 卸载、`WindowTracker` 运行态追踪 |
+| [图标包制作规范](ICON_PACKS.md) | 图标包作者、设计师、贡献者 | 目录结构、`pack.json` 清单与预留云端 Schema、三级匹配优先级、系统键与内置应用别名表、WIC 格式与 ZIP 安全限制及视觉一致性设计建议 |
 | [GitHub 与 CNB 双平台发布](RELEASING.md) | 维护者与发版负责人 | CI/CD 7 任务流水线、离线包完整性与体积门禁、官网直链 `Glide-Dock-WebSetup.exe` 分发、GitHub Release 与 CNB Release 双源发布及故障恢复 |
 | [版本发布说明](releases/) | 用户与维护者 | `v0.4.2` 至 `v0.6.9` 各版本变更记录（供 GitHub / CNB Release 自动引用） |
 | [隐私政策](PRIVACY_POLICY.md) | 所有用户与合规审查者 | 零后台遥测承诺、桌面端按需授权与反馈数据范围、磁盘与注册表存储路径、HTTPS 白名单请求与清理机制 |

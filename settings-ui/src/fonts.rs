@@ -579,6 +579,21 @@ pub(crate) fn apply_font_catalog_to_font_manager(
     } else {
         window.set_items(Rc::new(slint::VecModel::from(rows)).into());
     }
+    let mut installed_count = 0i32;
+    let mut cloud_count = 0i32;
+    for entry in catalog {
+        if entry.installed {
+            installed_count += 1;
+        } else {
+            cloud_count += 1;
+        }
+    }
+    if window.get_installed_count() != installed_count {
+        window.set_installed_count(installed_count);
+    }
+    if window.get_cloud_count() != cloud_count {
+        window.set_cloud_count(cloud_count);
+    }
     update_totals(
         window,
         selected_install_count,

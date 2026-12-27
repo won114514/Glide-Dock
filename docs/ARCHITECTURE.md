@@ -70,7 +70,7 @@ flowchart TD
 | 成员 | 产物名 | `unsafe` 策略 | 关键职责与子模块 |
 | --- | --- | --- | --- |
 | `crates/dock-core` | library | `#![forbid(unsafe_code)]` | `models`、`state`、`layout`、`geometry`、`animation`、`events`、`fonts`、`settings_ipc`、`sync`、`theme`、`motion/*`、`magnification/*` |
-| `crates/dock-storage` | library | 0 `unsafe` | `ConfigStore` 原子写入、Schema `v0→v1→v2→v3→v4→v5` 迁移、只读高版本保护、损坏备份、配置导出/导入校验、`config_dir`/`log_dir`/`icon_cache_dir` |
+| `crates/dock-storage` | library | 0 `unsafe` | `ConfigStore` 原子写入、Schema `v0→v1→v2→v3→v4→v5→v6` 迁移、只读高版本保护、损坏备份、配置导出/导入校验、`config_dir`/`log_dir`/`icon_cache_dir`/`icons_dir` |
 | `crates/dock-render` | library | 0 `unsafe` | `scene`、`frame`（`DockFrame`/`DrawCommand`/`HitShape`）、`painter`、`cache`、`icons`、`menu`、`shadow`、`text`、`text_backend`、`glyphs`、`preview` |
 | `crates/dock-platform-windows` | library | Win32/COM/WUC/WinHTTP 封装层 | `window`、`surface`、`glass`、`monitor`、`text`、`icons`、`icon_cache`、`resolver`、`shell`、`store`、`tracker`、`tray`、`dragdrop`、`startup`、`http`、`release`、`font_release`、`fonts`、`registry`、`process`、`system`、`com`、`error` |
 | `app` | `glide-dock.exe` | 系统胶水 + D3D11/D2D/DComp 边界 | `main`、`wndproc`、`render_loop`、`guard`、`launcher`、`font_manager`、`text`、`preview`、`presenter/{mod,gpu,d2d,mask}`、`update/{mod,provider,storage}`、`app/{mod,input,items,menu,tray_menu,render,settings,diagnostics,frame_stats}` |
@@ -178,6 +178,8 @@ flowchart TD
 | 自定义消息 | `WM_APP_OPEN_SETTINGS` | `WM_APP + 8` | 二次运行 `--settings` 唤醒已有实例打开设置 |
 | 自定义消息 | `WM_APP_ENSURE_TRAY` | `WM_APP + 9` | `--autostart` 唤醒已有实例补建托盘 |
 | 自定义消息 | `WM_APP_FONT_MANAGE` | `WM_APP + 10` | `FontManageService` 字体安装/卸载进度回传 |
+| 自定义消息 | `WM_APP_ICON_MANAGE` | `WM_APP + 20` | `IconManageService` 图标包导入/删除/扫描及单图校验进度回传 |
+| 自定义消息 | `WM_APP_ICON_PICKED` | `WM_APP + 21` | `IconPickerService` 右键非阻塞自定义图标选择结果回传 |
 | 定时器 | `TIMER_FRAME` (`1`) | 随显示器刷新率 | `FrameScheduler` 回退帧定时 |
 | 定时器 | `TIMER_TOOLTIP` (`2`) | `420 ms` | 悬停提示气泡延迟显示 |
 | 定时器 | `TIMER_SAVE` (`3`) | `300 ms` | `config.json` 写盘防抖 |
@@ -386,3 +388,13 @@ flowchart TD
 - **模块划分**：`main.rs`（窗口创建、消息入口与单实例/参数转发）、`downloader.rs`（复用 `dock-platform-windows::{http,release}` 与 SHA-256 校验，读写共享缓存目录 `%LOCALAPPDATA%\Glide-Dock\Updates\`）、`ui.rs`（Win32 + Direct2D/DirectWrite 自绘 UI、Delta-time 弹簧/三次缓动动效引擎、缓存画刷、`IDC_HAND` 光标与源切换滑动指示条）。
 - **状态机与缓存复用**：`Checking`（并发探测 CNB / GitHub 最新稳定版元信息与 `.sha256`）→ `Ready`（显示版本/来源切换与大小；命中本地校验通过缓存直接显示「启动安装」，否则显示「确认下载」/「继续下载」）→ `Downloading`（HTTP Range 断点续传与实时进度/速率）→ `Verifying`（全量 SHA-256 校验）→ 自动拉起离线 `Setup.exe` 并退出。
 - **并发与生命周期安全**：后台线程通过 `worker_gen` 代数令牌防止过期异步消息覆盖新状态；COM/Direct2D 资源通过 `thread_local!` 限定于 UI 线程，避免跨线程析构。
+
+---
+
+## 11. 双端联动官方公告系统
+
+官方公告采用单一纯静态源 `announcements/announcements.json`（Schema v1，`256 KiB` / `100` 条上限），通过 `scripts/announcements.mjs` 维护创建、校验、过期、紧急撤回与双源发布：
+
+- **纯领域判定（`dock-core::announcements`）**：零外部依赖实现 RFC 3339 时间解析、SemVer 核心区间匹配、白名单 URL 校验（仅放行 `github.com/won114514/...`、`cnb.cool/won114514/...` 与商店 PDP URI；商店版禁用外部安装包链接）、置顶/严重度/时间确定性排序及弹窗去重/延后规则。
+- **桌面端拉取与状态（`dock-platform-windows::announcements` + `app/src/announcements/`）**：复用 WinHTTP HTTPS 白名单并发竞速读取 CNB 与 GitHub Raw 文件；状态与缓存原子落盘于 `%LOCALAPPDATA%\Glide-Dock\announcements-state.json`（`read_ids` / `dismissed_ids` 各有界上限 `200`）；`settings-ui` 仅回传公告 ID，所有跳转与内置动作统一由 `glide-dock.exe` 复核执行。
+- **桌面端界面与官网同步**：桌面端提供独立弹窗 `AnnouncementWindow` 与设置中心「关于 → 官方公告」子页；官网由 `scripts/sync-content.mjs` 同步生成构建期 `src/content/generated/announcements.json` 与静态 `/announcements.json`，挂载可关闭横幅 `AnnouncementBanner` 与 `/announcements` 归档页。详见 [ANNOUNCEMENTS.md](ANNOUNCEMENTS.md)。

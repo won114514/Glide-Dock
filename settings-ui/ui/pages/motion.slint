@@ -1,6 +1,6 @@
 import {
     AccentSwitch, ActionBar, DockButton, DockSelect, SectionLabel, SettingRow, SettingsGroup,
-    SliderRow,
+    SliderPairRow,
 } from "../components.slint";
 import { SettingsStyle } from "../styles.slint";
 
@@ -26,6 +26,7 @@ export component MotionPage inherits VerticalLayout {
         SettingRow { title: "跟随系统减少动态效果"; divider: root.motion-enabled; AccentSwitch { accessible-label: "跟随系统减少动态效果"; checked <=> root.respect-reduced-motion; toggled => { root.settings-changed(); } } }
         if root.motion-enabled: SettingRow {
             title: "悬停动效";
+            description: "Glide Zoom 会随放大同步向两侧拉伸底板，响应时间以 180 ms 为基准等比例缩放";
             divider: true;
             DockSelect {
                 width: SettingsStyle.control-width;
@@ -54,10 +55,43 @@ export component MotionPage inherits VerticalLayout {
     }
     if root.motion-enabled: SectionLabel { text: "效果参数"; }
     if root.motion-enabled: SettingsGroup {
-        SliderRow { title: "最大放大倍率"; minimum: 1.05; maximum: 3.5; step: 0.05; value <=> root.max-scale; value-label: round(root.max-scale * 100) / 100 + " ×"; enabled: root.magnification; divider: true; edited => { root.settings-changed(); } }
-        SliderRow { title: "动画响应时间"; minimum: 80; maximum: 400; step: 5; value: root.hover-ms; value-label: root.hover-ms + " ms"; divider: true; edited => { root.hover-ms = round(self.value); root.settings-changed(); } }
-        SliderRow { title: "弹性强度"; minimum: 0; maximum: 100; value <=> root.elasticity; value-label: round(root.elasticity) + " %"; divider: true; edited => { root.settings-changed(); } }
-        SliderRow { title: "悬停影响范围"; minimum: 0.5; maximum: 8; step: 0.1; value <=> root.range-slots; value-label: round(root.range-slots * 10) / 10 + " 个图标"; enabled: root.magnification; edited => { root.settings-changed(); } }
+        SliderPairRow {
+            divider: true;
+            left-title: "最大放大倍率";
+            left-minimum: 1.05;
+            left-maximum: 3.5;
+            left-step: 0.05;
+            left-value <=> root.max-scale;
+            left-value-label: round(root.max-scale * 100) / 100 + " ×";
+            left-enabled: root.magnification;
+            left-edited => { root.settings-changed(); }
+            right-title: "动画响应时间";
+            right-minimum: 80;
+            right-maximum: 400;
+            right-step: 5;
+            right-value: root.hover-ms;
+            right-value-label: root.hover-ms + " ms";
+            right-edited => {
+                root.hover-ms = round(self.right-value);
+                root.settings-changed();
+            }
+        }
+        SliderPairRow {
+            left-title: "弹性强度";
+            left-minimum: 0;
+            left-maximum: 100;
+            left-value <=> root.elasticity;
+            left-value-label: round(root.elasticity) + " %";
+            left-edited => { root.settings-changed(); }
+            right-title: "悬停影响范围";
+            right-minimum: 0.5;
+            right-maximum: 8;
+            right-step: 0.1;
+            right-value <=> root.range-slots;
+            right-value-label: round(root.range-slots * 10) / 10 + " 个图标";
+            right-enabled: root.magnification;
+            right-edited => { root.settings-changed(); }
+        }
     }
     ActionBar {
         DockButton { text: "复制动画配置"; clicked => { root.action("copy-motion"); } }

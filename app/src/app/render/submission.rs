@@ -19,10 +19,11 @@ impl DockApp {
             &self.state.running,
             std::mem::take(&mut self.snapshot),
         );
-        let layout = FrameLayout::compute_reusing(
+        let layout = FrameLayout::compute_reusing_with_mode(
             &self.geometry,
             &self.metrics,
             &snapshot.layout_scales,
+            snapshot.layout_mode,
             std::mem::take(&mut self.layout_buffer),
         );
         (snapshot, layout)
@@ -62,10 +63,8 @@ impl DockApp {
         let liquid_glint = self
             .glint_sample(layout)
             .map(|(x, a)| (layout.dock.x.round() + x as f32, f32::from(a) / 255.0));
-        let use_liquid = self.active_liquid_backdrop().is_some();
-        let liquid_backdrop = use_liquid
-            .then_some(self.liquid_wallpaper.as_ref())
-            .flatten();
+        let liquid_backdrop = self.build_liquid_backdrop_for(layout.dock);
+        let (dock_x, dock_y, dock_w, dock_h) = dock_core::snapped_dock_bounds(layout.dock);
         let scene = DockScene {
             config: &self.config,
             metrics: &self.metrics,
@@ -78,7 +77,7 @@ impl DockApp {
             native_glass: self.pending_glass.is_some()
                 || (self.native_glass && (!self.retire_glass || liquid_backdrop.is_some())),
             liquid_glint,
-            liquid_backdrop,
+            liquid_backdrop: liquid_backdrop.as_ref(),
             tooltip_progress: self.tooltip_spring.value(),
             item_offset: self.viewport_offset.min(self.config.items.len()),
             error: self.error_message.as_deref(),
@@ -86,6 +85,20 @@ impl DockApp {
             drag,
         };
         let mut frame = self.renderer.prepare_frame(&scene);
+        if let Some(rim) = self.snap_rim_for(layout.dock)
+            && rim.width() == dock_w
+            && rim.height() == dock_h
+        {
+            frame.commands.insert(
+                0,
+                dock_render::DrawCommand::Bitmap {
+                    pixels: rim,
+                    src_rect: None,
+                    transform: tiny_skia::Transform::from_translate(dock_x as f32, dock_y as f32),
+                    opacity: 1.0,
+                },
+            );
+        }
         frame.clip_bottom = self.current_clip_bottom();
         frame
     }
@@ -150,11 +163,21 @@ impl DockApp {
         };
         if result == Submission::Presented {
             let slide = self.current_slide_offset_px();
-            if self.apply_input_region(&frame)
-                && (staging || slide == self.presented_slide || self.apply_window_slide_position())
-            {
-                self.commit_glass();
+            let dock_bounds = dock_core::snapped_dock_bounds(layout.dock);
+            let input_ok = self.apply_input_region(&frame);
+            let bounds_ok = if !input_ok {
+                false
+            } else if !staging && slide != self.presented_slide {
+                self.apply_window_slide_position_for(layout.dock)
+            } else if !staging && Some(dock_bounds) != self.presented_dock_bounds {
+                self.sync_native_glass_bounds_for(layout.dock)
+            } else {
+                true
+            };
+            if input_ok && bounds_ok {
+                self.commit_glass_for(layout.dock);
                 self.presented_slide = slide;
+                self.presented_dock_bounds = Some(dock_bounds);
                 self.presented_glint = self.glint_sample(&layout);
                 self.presented_clip = self.current_clip_bottom();
                 self.presented_offset = self.viewport_offset;

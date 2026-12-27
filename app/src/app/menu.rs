@@ -155,6 +155,27 @@ impl DockApp {
         self.kill_timer(TIMER_MENU);
     }
 
+    fn icon_menu_entries(&self, item: &dock_core::DockItem) -> Vec<MenuEntry> {
+        let mut entries = vec![MenuEntry::action(
+            "自定义图标...",
+            MenuAction::CustomizeIcon(item.id),
+            MenuIcon::Image,
+        )];
+        if item.custom_icon.is_some() {
+            let label = if self.config.appearance.icon_pack.is_empty() {
+                "恢复默认图标"
+            } else {
+                "恢复图标包/默认"
+            };
+            entries.push(MenuEntry::action(
+                label,
+                MenuAction::ResetIcon(item.id),
+                MenuIcon::Reset,
+            ));
+        }
+        entries
+    }
+
     fn build_menu_entries(&self, target: MenuTarget) -> Vec<MenuEntry> {
         let locked = self.config.behavior.locked;
         match target {
@@ -165,17 +186,19 @@ impl DockApp {
                     MenuEntry::danger("从 Dock 移除", MenuAction::Remove(id), MenuIcon::Trash)
                 };
                 let item = self.config.items.iter().find(|item| item.id == id);
-                if item.is_some_and(|item| is_recycle_bin_target(&item.target_path)) {
-                    return vec![
+                if let Some(bin) = item.filter(|item| is_recycle_bin_target(&item.target_path)) {
+                    let mut entries = vec![
                         MenuEntry::action("打开", MenuAction::Activate(id), MenuIcon::Open),
                         MenuEntry::action(
                             "清空回收站",
                             MenuAction::EmptyRecycleBin,
                             MenuIcon::Trash,
                         ),
-                        MenuEntry::Separator,
-                        remove_entry,
                     ];
+                    entries.extend(self.icon_menu_entries(bin));
+                    entries.push(MenuEntry::Separator);
+                    entries.push(remove_entry);
+                    return entries;
                 }
                 let is_app = item.is_some_and(|item| item.kind == ItemKind::Application);
                 let is_packaged =
@@ -183,11 +206,19 @@ impl DockApp {
                 let is_running = self.state.running.contains(&id);
                 match item.map(|item| item.kind) {
                     Some(ItemKind::Separator) => vec![remove_entry],
-                    Some(ItemKind::Widget) => vec![
-                        MenuEntry::action("打开", MenuAction::Activate(id), MenuIcon::Open),
-                        MenuEntry::Separator,
-                        remove_entry,
-                    ],
+                    Some(ItemKind::Widget) => {
+                        let mut entries = vec![MenuEntry::action(
+                            "打开",
+                            MenuAction::Activate(id),
+                            MenuIcon::Open,
+                        )];
+                        if let Some(widget) = item {
+                            entries.extend(self.icon_menu_entries(widget));
+                        }
+                        entries.push(MenuEntry::Separator);
+                        entries.push(remove_entry);
+                        entries
+                    }
                     _ => {
                         let mut entries = Vec::new();
                         if is_app && is_running && self.config.behavior.focus_running_window {
@@ -220,6 +251,9 @@ impl DockApp {
                             MenuAction::OpenLocation(id),
                             MenuIcon::Folder,
                         ));
+                        if let Some(entry_item) = item {
+                            entries.extend(self.icon_menu_entries(entry_item));
+                        }
                         entries.push(MenuEntry::Separator);
                         entries.push(remove_entry);
                         entries
@@ -246,6 +280,7 @@ impl DockApp {
     }
 
     pub(super) fn open_menu(&mut self, target: MenuTarget, point: Point) {
+        self.pending_mouse_move = None;
         if self.menu.is_some() {
             self.close_menu_immediately();
         }
@@ -551,6 +586,10 @@ impl DockApp {
             MenuAction::LaunchNewWindow(id) => self.launch_new_window(id),
             MenuAction::RunAsAdmin(id) => self.run_as_admin(id),
             MenuAction::OpenLocation(id) => self.dispatch(DockCommand::OpenItemLocation { id }),
+            MenuAction::CustomizeIcon(id) => self.begin_pick_custom_icon(id),
+            MenuAction::ResetIcon(id) => {
+                self.reset_item_icon(id);
+            }
             MenuAction::Remove(id) => self.dispatch(DockCommand::RemoveItem { id }),
             MenuAction::OpenSettings => self.open_settings(),
             MenuAction::AddStartWidget => self.add_start_widget(insert_at),

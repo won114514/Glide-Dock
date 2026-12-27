@@ -1,7 +1,7 @@
 //! Bounded frame raster, layout, backdrop, and shadow caches owned by `Renderer`.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use dock_core::Color as ThemeColor;
 use dock_core::theme::Palette;
@@ -415,10 +415,9 @@ impl RasterCache {
     }
 }
 
-/// Cache key for the static Liquid Glass optical overlay `Pixmap`.
+/// Cache key for the width-independent Liquid Glass 3-slice optical overlay.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct LiquidOverlayKey {
-    pub width: u32,
     pub height: u32,
     pub radius_bits: u32,
     pub scale_bits: u32,
@@ -426,26 +425,26 @@ pub(crate) struct LiquidOverlayKey {
     pub opacity_u8: u8,
 }
 
-/// Single-entry cache for the capsule-sized Liquid Glass specular overlay.
+/// Single-entry cache for the width-independent Liquid Glass 3-slice overlay.
 #[derive(Default)]
 pub(crate) struct LiquidOverlayCache {
-    pub(crate) entry: Option<(LiquidOverlayKey, Arc<Pixmap>)>,
+    pub(crate) entry: Option<(LiquidOverlayKey, crate::liquid_glass::LiquidOverlaySlices)>,
 }
 
 impl LiquidOverlayCache {
     pub(crate) fn get_or_render(
         &mut self,
         key: LiquidOverlayKey,
-        render: impl FnOnce() -> Option<Pixmap>,
-    ) -> Option<Arc<Pixmap>> {
-        if let Some((cached_key, pixmap)) = &self.entry
+        render: impl FnOnce() -> Option<crate::liquid_glass::LiquidOverlaySlices>,
+    ) -> Option<crate::liquid_glass::LiquidOverlaySlices> {
+        if let Some((cached_key, slices)) = &self.entry
             && *cached_key == key
         {
-            return Some(Arc::clone(pixmap));
+            return Some(slices.clone());
         }
-        let pixmap = Arc::new(render()?);
-        self.entry = Some((key, Arc::clone(&pixmap)));
-        Some(pixmap)
+        let slices = render()?;
+        self.entry = Some((key, slices.clone()));
+        Some(slices)
     }
 
     pub(crate) fn clear(&mut self) {
@@ -453,42 +452,181 @@ impl LiquidOverlayCache {
     }
 }
 
-/// Cache key for the refracted Liquid Glass capsule `Pixmap`.
+/// Cache key for the pre-blurred, pre-refracted Liquid Glass wallpaper band.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct LiquidRefractedKey {
     pub generation: u64,
-    pub width: u32,
-    pub height: u32,
+    pub band_x_bits: u32,
+    pub band_y_bits: u32,
+    pub band_w: u32,
+    pub band_h: u32,
     pub radius_bits: u32,
     pub scale_bits: u32,
     pub dark: bool,
     pub opacity_u8: u8,
 }
 
-/// Single-entry cache for the refracted Liquid Glass wallpaper capsule.
+/// Single-entry cache for the pre-refracted Liquid Glass wallpaper band.
 #[derive(Default)]
 pub(crate) struct LiquidRefractedCache {
-    pub(crate) entry: Option<(LiquidRefractedKey, Arc<Pixmap>)>,
+    pub(crate) entry: Option<(
+        LiquidRefractedKey,
+        Arc<crate::liquid_glass::LiquidRefractedBand>,
+    )>,
 }
 
 impl LiquidRefractedCache {
     pub(crate) fn get_or_render(
         &mut self,
         key: LiquidRefractedKey,
-        render: impl FnOnce() -> Option<Pixmap>,
-    ) -> Option<Arc<Pixmap>> {
-        if let Some((cached_key, pixmap)) = &self.entry
+        render: impl FnOnce() -> Option<Arc<crate::liquid_glass::LiquidRefractedBand>>,
+    ) -> Option<Arc<crate::liquid_glass::LiquidRefractedBand>> {
+        if let Some((cached_key, band)) = &self.entry
             && *cached_key == key
         {
-            return Some(Arc::clone(pixmap));
+            return Some(Arc::clone(band));
         }
-        let pixmap = Arc::new(render()?);
-        self.entry = Some((key, Arc::clone(&pixmap)));
-        Some(pixmap)
+        let band = render()?;
+        self.entry = Some((key, Arc::clone(&band)));
+        Some(band)
     }
 
     pub(crate) fn clear(&mut self) {
         self.entry = None;
+    }
+}
+
+/// Cache key for the left/right rounded caps sliced out of a refracted band.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LiquidCapsKey {
+    pub generation: u64,
+    pub band_key: LiquidRefractedKey,
+    pub rel_x: u32,
+    pub dock_w: u32,
+}
+
+/// Single-entry cache for the refracted rounded caps at the current `(rel_x, dock_w)`.
+#[derive(Default)]
+pub(crate) struct LiquidCapsCache {
+    pub(crate) entry: Option<(LiquidCapsKey, Arc<Pixmap>, Arc<Pixmap>)>,
+}
+
+impl LiquidCapsCache {
+    pub(crate) fn get_or_render(
+        &mut self,
+        key: LiquidCapsKey,
+        render: impl FnOnce() -> Option<(Pixmap, Pixmap)>,
+    ) -> Option<(Arc<Pixmap>, Arc<Pixmap>)> {
+        if let Some((cached_key, left, right)) = &self.entry
+            && *cached_key == key
+        {
+            return Some((Arc::clone(left), Arc::clone(right)));
+        }
+        let (left, right) = render()?;
+        let left = Arc::new(left);
+        let right = Arc::new(right);
+        self.entry = Some((key, Arc::clone(&left), Arc::clone(&right)));
+        Some((left, right))
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.entry = None;
+    }
+}
+
+const MAX_ICON_RASTER_ENTRIES: usize = 128;
+const MAX_ICON_RASTER_BYTES: usize = 6 * 1024 * 1024;
+
+struct IconRasterEntry {
+    source: Weak<Pixmap>,
+    raster: Arc<Pixmap>,
+    bytes: usize,
+    last_used: u64,
+}
+
+/// Bounded LRU cache of resting/downscaled CPU icon rasters keyed by source
+/// pointer identity and target integer pixel size.
+#[derive(Default)]
+pub(crate) struct IconRasterCache {
+    entries: HashMap<(usize, u32, u32), IconRasterEntry>,
+    total_bytes: usize,
+    tick: u64,
+}
+
+impl IconRasterCache {
+    pub(crate) fn get_or_render(
+        &mut self,
+        source: &Arc<Pixmap>,
+        dst_w: u32,
+        dst_h: u32,
+        render: impl FnOnce() -> Option<Pixmap>,
+    ) -> Option<Arc<Pixmap>> {
+        self.tick = self.tick.wrapping_add(1);
+        let key = (Arc::as_ptr(source) as usize, dst_w, dst_h);
+        if let Some(entry) = self.entries.get_mut(&key) {
+            if entry
+                .source
+                .upgrade()
+                .is_some_and(|alive| Arc::ptr_eq(&alive, source))
+            {
+                entry.last_used = self.tick;
+                return Some(Arc::clone(&entry.raster));
+            }
+            let dead = self.entries.remove(&key);
+            if let Some(removed) = dead {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
+            }
+        }
+        let raster = Arc::new(render()?);
+        let bytes = pixmap_bytes(&raster);
+        if bytes > MAX_ICON_RASTER_BYTES {
+            return Some(raster);
+        }
+        self.prune_dead();
+        while self.entries.len() >= MAX_ICON_RASTER_ENTRIES
+            || self.total_bytes.saturating_add(bytes) > MAX_ICON_RASTER_BYTES
+        {
+            let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(&k, _)| k)
+            else {
+                break;
+            };
+            if let Some(removed) = self.entries.remove(&oldest) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
+            }
+        }
+        self.entries.insert(
+            key,
+            IconRasterEntry {
+                source: Arc::downgrade(source),
+                raster: Arc::clone(&raster),
+                bytes,
+                last_used: self.tick,
+            },
+        );
+        self.total_bytes = self.total_bytes.saturating_add(bytes);
+        Some(raster)
+    }
+
+    fn prune_dead(&mut self) {
+        let mut bytes = self.total_bytes;
+        self.entries.retain(|_, entry| {
+            let alive = entry.source.strong_count() != 0;
+            if !alive {
+                bytes = bytes.saturating_sub(entry.bytes);
+            }
+            alive
+        });
+        self.total_bytes = bytes;
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
+        self.total_bytes = 0;
+        self.tick = 0;
     }
 }
 
@@ -502,6 +640,8 @@ pub(crate) struct RenderCaches {
     pub glint: Option<crate::liquid_glass::GlintCache>,
     pub liquid_overlay: LiquidOverlayCache,
     pub liquid_refracted: LiquidRefractedCache,
+    pub liquid_caps: LiquidCapsCache,
+    pub icon_rasters: IconRasterCache,
 }
 
 impl RenderCaches {
@@ -510,6 +650,7 @@ impl RenderCaches {
         self.raster.clear();
         self.layout.clear();
         self.shadows.clear();
+        self.icon_rasters.clear();
     }
 
     pub(crate) fn clear_text(&mut self) {
@@ -561,25 +702,31 @@ mod tests {
     fn liquid_overlay_cache_hits_and_clears() {
         let mut cache = LiquidOverlayCache::default();
         let key = LiquidOverlayKey {
-            width: 120,
             height: 40,
             radius_bits: 16.0_f32.to_bits(),
             scale_bits: 1.0_f32.to_bits(),
             dark: true,
             opacity_u8: 200,
         };
-        let first = cache
-            .get_or_render(key, || Pixmap::new(120, 40))
-            .expect("first");
+        let make = || {
+            crate::liquid_glass::render_static_overlay_slices(
+                40,
+                16.0,
+                1.0,
+                dock_core::theme::ResolvedTheme::Dark,
+                200.0 / 255.0,
+            )
+        };
+        let first = cache.get_or_render(key, make).expect("first");
         let second = cache
             .get_or_render(key, || panic!("expected liquid overlay cache hit"))
             .expect("second");
-        assert!(Arc::ptr_eq(&first, &second));
+        assert!(Arc::ptr_eq(&first.left, &second.left));
+        assert!(Arc::ptr_eq(&first.middle, &second.middle));
+        assert!(Arc::ptr_eq(&first.right, &second.right));
         cache.clear();
-        let third = cache
-            .get_or_render(key, || Pixmap::new(120, 40))
-            .expect("rebuilt after clear");
-        assert!(!Arc::ptr_eq(&first, &third));
+        let third = cache.get_or_render(key, make).expect("rebuilt after clear");
+        assert!(!Arc::ptr_eq(&first.left, &third.left));
     }
 
     #[test]

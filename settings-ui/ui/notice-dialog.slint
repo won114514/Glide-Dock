@@ -9,6 +9,7 @@ export component NoticeDialog inherits Window {
     in property <string> theme: "system";
     in property <bool> system-dark: false;
     in property <bool> system-animations: true;
+    in property <bool> dwm-rounded: false;
     in property <string> font-family: "Segoe UI";
     in property <length> available-width: 1920px;
     in property <length> available-height: 1080px;
@@ -53,11 +54,9 @@ export component NoticeDialog inherits Window {
         width: root.width;
         height: root.height;
         background: SettingsStyle.canvas;
-        border-color: SettingsStyle.line;
-        border-width: 1px;
-        border-radius: 8px;
+        border-radius: root.dwm-rounded ? 0px : 8px;
         clip: true;
-        animate background, border-color { duration: SettingsStyle.color-duration; easing: ease-out; }
+        animate background { duration: SettingsStyle.color-duration; easing: ease-out; }
 
         VerticalLayout {
             spacing: 0px;
@@ -259,6 +258,17 @@ export component NoticeDialog inherits Window {
                     }
                 }
             }
+        }
+        if !root.dwm-rounded : Rectangle {
+            x: 0px;
+            y: 0px;
+            width: parent.width;
+            height: parent.height;
+            border-radius: 8px;
+            border-width: 1px;
+            border-color: SettingsStyle.line;
+            background: transparent;
+            animate border-color { duration: SettingsStyle.color-duration; easing: ease-out; }
         }
     }
 }

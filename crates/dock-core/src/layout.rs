@@ -103,10 +103,10 @@ impl Metrics {
         // Reserve room above the dock only for magnification overhang and hover
         // tooltips; the live context menu now renders in its own popup window.
         let headroom = extra + tooltip_reserve + 8.0 * scale;
-        // The magnified row can grow by roughly `extra * influence` in total.
-        // Split that budget across both sides so high factors/ranges do not
-        // push icons outside the layered window.
-        let influence = (2.0 * range_slots + 1.0).min(9.0);
+        // The smoothstep integral across integer slots sums to roughly `range_slots`.
+        // Keep half a slot of headroom so peak magnification stretches symmetrically
+        // without pushing icons outside the layered window.
+        let influence = (range_slots.max(1.0) + 0.5).min(9.0);
         let slack = extra * influence * 0.5 + 8.0 * scale;
 
         Self {
@@ -164,7 +164,7 @@ impl Metrics {
         let headroom_reserve = (self.headroom - old_extra).max(8.0 * self.scale);
         let extra = (self.max_factor - 1.0) * min_icon;
         let headroom = extra + headroom_reserve;
-        let influence = (2.0 * self.range_slots + 1.0).min(9.0);
+        let influence = (self.range_slots.max(1.0) + 0.5).min(9.0);
         let slack = extra * influence * 0.5 + 8.0 * self.scale;
         let min_height = (self.shadow + headroom + min_icon + 2.0 * self.padding + self.shadow)
             .ceil()
@@ -187,7 +187,7 @@ impl Metrics {
         }
         let old_extra = (self.max_factor - 1.0) * self.icon;
         let headroom_reserve = (self.headroom - old_extra).max(8.0 * self.scale);
-        let influence = (2.0 * self.range_slots + 1.0).min(9.0);
+        let influence = (self.range_slots.max(1.0) + 0.5).min(9.0);
         for _ in 0..8 {
             let cap = max_width.min(self.max_allocatable_width());
             let width = self.window_width(item_count);
@@ -353,6 +353,33 @@ impl DockGeometry {
         self.item_count == 0
     }
 
+    /// Returns `true` when slot `index` is a narrow separator.
+    #[must_use]
+    pub fn is_separator(&self, index: usize) -> bool {
+        self.slot_widths
+            .get(index)
+            .is_some_and(|&width| width < self.icon)
+    }
+
+    /// Maximum extra horizontal width the dock capsule may expand while keeping
+    /// half a shadow margin clear on both window edges.
+    #[must_use]
+    pub fn max_stretch_width(&self, metrics: &Metrics) -> f32 {
+        (self.window.width - self.dock_base.width - metrics.shadow).max(0.0)
+    }
+
+    /// Centered bounding rectangle covering the dock at full horizontal stretch.
+    #[must_use]
+    pub fn max_stretched_dock(&self, metrics: &Metrics) -> Rect {
+        let extra = self.max_stretch_width(metrics);
+        Rect::new(
+            self.dock_base.x - extra * 0.5,
+            self.dock_base.y,
+            self.dock_base.width + extra,
+            self.dock_base.height,
+        )
+    }
+
     /// Precomputed horizontal center of every icon slot at rest.
     #[must_use]
     pub fn slot_centers_slice(&self) -> &[f32] {
@@ -421,28 +448,75 @@ fn reflow_group(
     }
 }
 
+/// Controls whether magnification stretches the dock capsule horizontally or
+/// reflows icons inside the static capsule width.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum LayoutMode {
+    /// Apple-style lateral expansion: gaps, padding and height stay fixed while
+    /// the dock stretches symmetrically from its center.
+    #[default]
+    Stretch,
+    /// Legacy static capsule reflow used by secondary hover presets.
+    FixedCapsule,
+}
+
+/// Snaps a dock capsule rectangle to integer device-pixel bounds shared across
+/// native glass, Liquid Glass overlays, Snap rims, and glint strips.
+#[must_use]
+pub fn snapped_dock_bounds(dock: Rect) -> (i32, i32, u32, u32) {
+    (
+        dock.x.round() as i32,
+        dock.y.round() as i32,
+        dock.width.round().max(1.0) as u32,
+        dock.height.round().max(1.0) as u32,
+    )
+}
+
 /// One rendered frame: icon rectangles and dock background.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FrameLayout {
     /// Animated icon rectangles, indexed like `config.items`.
     pub icons: Vec<Rect>,
-    /// Static dock background rectangle.
+    /// Live animated dock background rectangle (`dock_base` at rest).
     pub dock: Rect,
 }
 
 impl FrameLayout {
-    /// Computes the layout for the given spring values.
+    /// Computes the layout using [`LayoutMode::Stretch`].
     #[must_use]
     pub fn compute(geometry: &DockGeometry, metrics: &Metrics, scales: &[f32]) -> Self {
-        Self::compute_reusing(geometry, metrics, scales, Vec::new())
+        Self::compute_with_mode(geometry, metrics, scales, LayoutMode::Stretch)
     }
 
-    /// Computes a fresh layout in a recycled buffer of icon rectangles.
+    /// Computes the layout using an explicit [`LayoutMode`].
+    #[must_use]
+    pub fn compute_with_mode(
+        geometry: &DockGeometry,
+        metrics: &Metrics,
+        scales: &[f32],
+        mode: LayoutMode,
+    ) -> Self {
+        Self::compute_reusing_with_mode(geometry, metrics, scales, mode, Vec::new())
+    }
+
+    /// Computes a fresh layout in a recycled buffer using [`LayoutMode::Stretch`].
     #[must_use]
     pub fn compute_reusing(
         geometry: &DockGeometry,
         metrics: &Metrics,
         scales: &[f32],
+        icons: Vec<Rect>,
+    ) -> Self {
+        Self::compute_reusing_with_mode(geometry, metrics, scales, LayoutMode::Stretch, icons)
+    }
+
+    /// Computes a fresh layout in a recycled buffer using an explicit [`LayoutMode`].
+    #[must_use]
+    pub fn compute_reusing_with_mode(
+        geometry: &DockGeometry,
+        metrics: &Metrics,
+        scales: &[f32],
+        mode: LayoutMode,
         mut icons: Vec<Rect>,
     ) -> Self {
         icons.clear();
@@ -454,8 +528,55 @@ impl FrameLayout {
             };
         }
 
-        let centers = geometry.slot_centers_slice();
         let bottom = geometry.dock_base.bottom() - metrics.padding;
+        if mode == LayoutMode::Stretch {
+            let mut raw_total_extra = 0.0f32;
+            for (index, &raw_scale) in scales.iter().enumerate().take(count) {
+                let base = geometry.slot_widths[index];
+                if base >= geometry.icon {
+                    let scale = raw_scale.clamp(1.0, MAX_HOVER_SCALE);
+                    raw_total_extra += base * (scale - 1.0);
+                }
+            }
+            if raw_total_extra <= 1e-5 {
+                let mut x = geometry.content_base.x;
+                for index in 0..count {
+                    let width = geometry.slot_widths[index];
+                    let height = geometry.icon;
+                    icons.push(Rect::new(x, bottom - height, width, height));
+                    x += width + geometry.gaps.get(index).copied().unwrap_or(0.0);
+                }
+                return Self {
+                    icons,
+                    dock: geometry.dock_base,
+                };
+            }
+            let max_extra = geometry.max_stretch_width(metrics);
+            let stretch_fraction = (max_extra / raw_total_extra).clamp(0.0, 1.0);
+            let applied_extra = raw_total_extra * stretch_fraction;
+            let dock = Rect::new(
+                geometry.dock_base.x - applied_extra * 0.5,
+                geometry.dock_base.y,
+                geometry.dock_base.width + applied_extra,
+                geometry.dock_base.height,
+            );
+            let mut x = geometry.content_base.x - applied_extra * 0.5;
+            for (index, &raw_scale) in scales.iter().enumerate().take(count) {
+                let base = geometry.slot_widths[index];
+                let (width, height) = if base < geometry.icon {
+                    (base, geometry.icon)
+                } else {
+                    let scale = raw_scale.clamp(1.0, MAX_HOVER_SCALE);
+                    let size = base + base * (scale - 1.0) * stretch_fraction;
+                    (size, size)
+                };
+                icons.push(Rect::new(x, bottom - height, width, height));
+                x += width + geometry.gaps.get(index).copied().unwrap_or(0.0);
+            }
+            return Self { icons, dock };
+        }
+
+        let centers = geometry.slot_centers_slice();
         let mut all_unit = true;
         icons.extend((0..count).map(|index| {
             let base = geometry.slot_widths[index];
@@ -890,9 +1011,11 @@ mod tests {
             DockItem::separator(4),
         ];
         let g = DockGeometry::with_items(&items, &m);
-        let gap_used = FrameLayout::compute(&g, &m, &[1.0, 1.5, 1.5, 1.0]);
+        let gap_used =
+            FrameLayout::compute_with_mode(&g, &m, &[1.0, 1.5, 1.5, 1.0], LayoutMode::FixedCapsule);
         assert!((gap_used.icons[1].width - m.icon * 1.5).abs() < 0.01);
-        let squeezed = FrameLayout::compute(&g, &m, &[2.0, 2.0, 1.5, 2.0]);
+        let squeezed =
+            FrameLayout::compute_with_mode(&g, &m, &[2.0, 2.0, 1.5, 2.0], LayoutMode::FixedCapsule);
         let icons = squeezed.icons;
         assert!(icons[1].width < m.icon * 2.0);
         assert!(((icons[1].width - m.icon) / (icons[2].width - m.icon) - 2.0).abs() < 0.01);
@@ -912,9 +1035,9 @@ mod tests {
         let behavior = Behavior::default();
         let cursor = Point::new(geometry.slot_centers()[3], geometry.content_base.center().y);
         let scales = target_scales(6, Some(cursor), &geometry, &m, &behavior);
-        assert!((scales[3] - 1.35).abs() < 0.001);
+        assert!((scales[3] - 1.65).abs() < 0.001);
         assert!((scales[0] - 1.0).abs() < 0.001);
-        assert!(scales.iter().all(|scale| *scale >= 1.0 && *scale <= 1.35));
+        assert!(scales.iter().all(|scale| *scale >= 1.0 && *scale <= 1.65));
     }
 
     #[test]
@@ -949,13 +1072,152 @@ mod tests {
         let behavior = Behavior::default();
         let cursor = Point::new(geometry.slot_centers()[2], geometry.content_base.center().y);
         let scales = target_scales(5, Some(cursor), &geometry, &m, &behavior);
-        let frame = FrameLayout::compute(&geometry, &m, &scales);
         let base_bottom = geometry.slot_rects()[0].bottom();
-        for (index, icon) in frame.icons.iter().enumerate() {
-            assert!((icon.center().x - geometry.slot_centers()[index]).abs() < 0.01);
+
+        let small_motion = MotionConfig {
+            max_scale: 1.35,
+            range_slots: 1.7,
+            ..MotionConfig::default()
+        };
+        let small_m = Metrics::new(&Appearance::default(), &behavior, &small_motion, 1.0);
+        let small_geometry = DockGeometry::new(5, &small_m);
+        let small_cursor = Point::new(
+            small_geometry.slot_centers()[2],
+            small_geometry.content_base.center().y,
+        );
+        let small_scales =
+            target_scales(5, Some(small_cursor), &small_geometry, &small_m, &behavior);
+        let small_bottom = small_geometry.slot_rects()[0].bottom();
+        let fixed = FrameLayout::compute_with_mode(
+            &small_geometry,
+            &small_m,
+            &small_scales,
+            LayoutMode::FixedCapsule,
+        );
+        assert_eq!(fixed.dock, small_geometry.dock_base);
+        for (index, icon) in fixed.icons.iter().enumerate() {
+            assert!((icon.center().x - small_geometry.slot_centers()[index]).abs() < 0.01);
+            assert!((icon.bottom() - small_bottom).abs() < 0.01);
+        }
+
+        let stretch = FrameLayout::compute_with_mode(&geometry, &m, &scales, LayoutMode::Stretch);
+        assert!(stretch.dock.width > geometry.dock_base.width);
+        assert!((stretch.dock.height - geometry.dock_base.height).abs() < 0.01);
+        assert!((stretch.dock.bottom() - geometry.dock_base.bottom()).abs() < 0.01);
+        assert!((stretch.dock.center().x - geometry.dock_base.center().x).abs() < 0.01);
+        assert!((stretch.icons[0].left() - stretch.dock.left() - m.padding).abs() < 0.01);
+        assert!((stretch.dock.right() - stretch.icons[4].right() - m.padding).abs() < 0.01);
+        for pair in stretch.icons.windows(2) {
+            assert!((pair[1].left() - pair[0].right() - m.gap).abs() < 0.01);
+        }
+        for icon in &stretch.icons {
             assert!((icon.bottom() - base_bottom).abs() < 0.01);
         }
-        assert!(frame.icons[2].width > m.icon);
+        assert!(stretch.icons[2].width > m.icon);
+    }
+
+    #[test]
+    fn stretch_seven_icon_theoretical_values() {
+        let appearance = Appearance {
+            icon_size: 48.0,
+            spacing: 18.0,
+            padding: 14.0,
+            ..Appearance::default()
+        };
+        let behavior = Behavior::default();
+        let motion = MotionConfig {
+            max_scale: 1.65,
+            range_slots: 2.5,
+            ..MotionConfig::default()
+        };
+        let m = Metrics::new(&appearance, &behavior, &motion, 1.0);
+        let geometry = DockGeometry::new(7, &m);
+        assert!((geometry.dock_base.width - 472.0).abs() < 0.01);
+        assert!((geometry.dock_base.height - 76.0).abs() < 0.01);
+
+        let cursor = Point::new(geometry.slot_centers()[3], geometry.content_base.center().y);
+        let scales = target_scales(7, Some(cursor), &geometry, &m, &behavior);
+        let frame = FrameLayout::compute(&geometry, &m, &scales);
+        assert!((frame.icons[3].width - 79.2).abs() < 0.05);
+        assert!((frame.icons[2].width - 68.22).abs() < 0.05);
+        assert!((frame.icons[4].width - 68.22).abs() < 0.05);
+        assert!((frame.icons[1].width - 51.24).abs() < 0.05);
+        assert!((frame.icons[5].width - 51.24).abs() < 0.05);
+        assert!((frame.icons[0].width - 48.0).abs() < 0.01);
+        assert!((frame.icons[6].width - 48.0).abs() < 0.01);
+        assert!((frame.dock.width - 550.12).abs() < 0.1);
+        let side_ext = (frame.dock.width - geometry.dock_base.width) * 0.5;
+        assert!((side_ext - 39.06).abs() < 0.1);
+        assert!((frame.dock.height - 76.0).abs() < 0.01);
+        assert!((frame.dock.bottom() - geometry.dock_base.bottom()).abs() < 0.01);
+        assert!((frame.dock.center().x - geometry.dock_base.center().x).abs() < 0.01);
+        assert!((frame.icons[0].left() - frame.dock.left() - 14.0).abs() < 0.01);
+        assert!((frame.dock.right() - frame.icons[6].right() - 14.0).abs() < 0.01);
+        for pair in frame.icons.windows(2) {
+            assert!((pair[1].left() - pair[0].right() - 18.0).abs() < 0.01);
+        }
+    }
+
+    #[test]
+    fn separator_moves_with_stretch_and_keeps_own_size() {
+        let m = metrics();
+        let items = [
+            DockItem::application(1, "One", "C:\\one.exe"),
+            DockItem::application(2, "Two", "C:\\two.exe"),
+            DockItem::separator(3),
+            DockItem::application(4, "Four", "C:\\four.exe"),
+        ];
+        let geometry = DockGeometry::with_items(&items, &m);
+        let scales = [1.65, 1.4, 1.0, 1.0];
+        let frame = FrameLayout::compute(&geometry, &m, &scales);
+        assert!((frame.icons[2].width - m.separator_width).abs() < 0.01);
+        assert!((frame.icons[2].height - m.icon).abs() < 0.01);
+        assert!(frame.icons[2].center().x > geometry.slot_centers()[2] + 5.0);
+        assert!((frame.icons[2].left() - frame.icons[1].right() - geometry.gaps[1]).abs() < 0.01);
+        assert!((frame.icons[3].left() - frame.icons[2].right() - geometry.gaps[2]).abs() < 0.01);
+    }
+
+    #[test]
+    fn stretch_clamps_proportionally_when_window_space_is_tight() {
+        let appearance = Appearance::default();
+        let behavior = Behavior::default();
+        let motion = MotionConfig {
+            max_scale: 3.5,
+            range_slots: 8.0,
+            ..MotionConfig::default()
+        };
+        let mut m = Metrics::new(&appearance, &behavior, &motion, 1.0);
+        m.fit_to_width(900.0, 12);
+        let geometry = DockGeometry::new(12, &m);
+        let frame = FrameLayout::compute(&geometry, &m, &[3.5; 12]);
+        assert!(frame.dock.left() >= m.shadow * 0.5 - 0.05);
+        assert!(frame.dock.right() <= geometry.window.width - m.shadow * 0.5 + 0.05);
+        assert!(
+            frame
+                .icons
+                .windows(2)
+                .all(|pair| pair[0].right() <= pair[1].left() + 0.01)
+        );
+        // Every icon shares the same proportional clamp factor.
+        let first_ratio = (frame.icons[0].width - m.icon) / (2.5 * m.icon);
+        for icon in &frame.icons {
+            let ratio = (icon.width - m.icon) / (2.5 * m.icon);
+            assert!((ratio - first_ratio).abs() < 0.01);
+        }
+    }
+
+    #[test]
+    fn stretch_returns_exactly_to_rest_geometry() {
+        let m = metrics();
+        let items = [
+            DockItem::application(1, "One", "C:\\one.exe"),
+            DockItem::separator(2),
+            DockItem::application(3, "Three", "C:\\three.exe"),
+        ];
+        let geometry = DockGeometry::with_items(&items, &m);
+        let frame = FrameLayout::compute(&geometry, &m, &[1.0; 3]);
+        assert_eq!(frame.dock, geometry.dock_base);
+        assert_eq!(frame.icons, geometry.slot_rects());
     }
 
     #[test]

@@ -5,6 +5,7 @@
 
 #![warn(missing_docs)]
 
+pub mod announcements;
 pub mod com;
 pub mod device;
 pub mod dragdrop;
@@ -15,6 +16,7 @@ pub mod fonts;
 pub mod glass;
 pub mod http;
 pub mod icon_cache;
+pub mod icon_packs;
 pub mod icons;
 pub mod monitor;
 #[cfg(any(debug_assertions, feature = "preview"))]
@@ -25,6 +27,7 @@ pub mod registry;
 pub mod release;
 pub mod resolver;
 pub mod shell;
+pub mod snap_backdrop;
 pub mod startup;
 mod startup_store;
 pub mod store;
@@ -38,11 +41,15 @@ pub mod wallpaper;
 pub mod window;
 pub mod winrt;
 
+pub use announcements::{RemoteAnnouncementFeed, fetch_remote_announcements};
 pub use com::ComGuard;
 pub use device::{DeviceProfile, DisplaySnapshot, collect_device_profile};
 pub use dragdrop::{DropPayload, accept_files, parse_drop};
 pub use error::{PlatformError, Result};
-pub use file_dialog::{pick_files, pick_open_path, pick_save_path};
+pub use file_dialog::{
+    pick_custom_icon_file, pick_files, pick_folder, pick_icon_pack_zip, pick_open_path,
+    pick_save_path,
+};
 pub use fonts::{
     CachedCloudFontCatalog, find_catalog_entry, find_font_by_id, font_catalog_cache_path,
     font_download_cache_dir, fonts_dir_writable, fonts_root, load_cached_cloud_catalog,
@@ -51,7 +58,15 @@ pub use fonts::{
 };
 pub use glass::{GlassBackdrop, GlassSpec, WM_APP_GLASS_Z_DRIFT, clear_glass_z_drift_pending};
 pub use icon_cache::IconCache;
-pub use icons::{IconImage, IconResult, IconService, WM_ICON_READY, extract_icon};
+pub use icon_packs::{
+    InstalledIconPack, collect_referenced_custom_icons, delete_icon_pack, import_custom_icon_file,
+    import_icon_pack_from_folder, import_icon_pack_from_zip, list_pack_icon_entries,
+    remove_unreferenced_custom_icon, resolve_custom_icon_path, scan_installed_icon_packs,
+};
+pub use icons::{
+    IconImage, IconResult, IconService, WM_ICON_READY, decode_image_file, extract_icon,
+    extract_icon_thumbnail, resize_icon_to_fit,
+};
 pub use monitor::{
     MenuPlacement, MonitorMetrics, VsyncPacer, WorkArea, metrics_for_point, metrics_for_window,
     place_dock, place_menu_bubble, primary_work_area,
@@ -92,9 +107,9 @@ pub use text::{
     LocalFontMetadata, TextBitmap, TextRenderer, TextWeight, centered_baseline, inspect_font_file,
 };
 pub use tracker::{
-    WM_APP_DISPLAY_STATE, WM_APP_FOREGROUND_CHANGED, WM_APP_LAUNCH_RESULT, WM_APP_WINDOW_EVENT,
-    WindowTracker, clear_display_event_pending, clear_window_event_pending,
-    take_pending_foreground_hwnd,
+    WM_APP_DISPLAY_STATE, WM_APP_FOREGROUND_CHANGED, WM_APP_LAUNCH_RESULT, WM_APP_MOVE_SIZE,
+    WM_APP_SNAP_PREVIEW, WM_APP_WINDOW_EVENT, WindowTracker, clear_display_event_pending,
+    clear_window_event_pending, take_pending_foreground_hwnd,
 };
 pub use tray::{TrayEvent, TrayIcon, WM_APP_TRAY};
 pub use wallpaper::{
@@ -103,14 +118,15 @@ pub use wallpaper::{
 };
 pub use window::{
     DockZPlacement, HotkeyKeyboardSample, HotkeyRegistration, StackPlacementResult, StackSnapshot,
-    apply_dwm_window_chrome, capture_mouse, copydata_payload, create_layered_popup,
-    create_message_window, cursor_position, focus_dock_window, foreground_window,
-    hide_dock_and_glass, inspect_dock_stack, is_desktop_or_taskbar_window, is_glass_above_dock,
-    is_glass_immediately_below, is_window, is_window_topmost, last_error, move_dock_and_glass,
+    apply_dwm_window_chrome, capture_mouse, clear_window_region, copydata_payload,
+    create_layered_popup, create_message_window, cursor_position, focus_dock_window,
+    foreground_window, hide_dock_and_glass, inspect_dock_stack, is_desktop_or_taskbar_window,
+    is_glass_above_dock, is_glass_immediately_below, is_window, is_window_iconic,
+    is_window_in_move_size, is_window_topmost, is_window_visible, last_error, move_dock_and_glass,
     place_dock_stack, raise_topmost, register_class, release_mouse, restore_foreground_window,
-    sample_hotkey_keyboard, screen_to_client, send_copydata_from, set_bounds,
-    set_window_activatable, set_window_input_region, set_window_visible, wide, window_class_name,
-    window_process_id,
+    sample_hotkey_keyboard, screen_to_client, send_copydata_from, set_bounds, set_dwm_border_color,
+    set_rounded_window_region, set_window_activatable, set_window_input_region, set_window_visible,
+    wide, window_class_name, window_process_id,
 };
 
 /// Window class name for the dock window.

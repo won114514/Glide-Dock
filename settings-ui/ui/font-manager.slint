@@ -1,6 +1,7 @@
 import { Palette, ScrollView } from "std-widgets.slint";
 import {
-    AccentProgressBar, DockButton, FontCatalogItem, StatusBadge, Toast,
+    AccentProgressBar, DockButton, EmptyStateCard, FilterChip, FontCatalogItem, StatusBadge,
+    Toast,
 } from "components.slint";
 import { SettingsStyle } from "styles.slint";
 import { CaptionButton } from "window-controls.slint";
@@ -22,10 +23,13 @@ export component FontManagerWindow inherits Window {
     in property <string> theme: "system";
     in property <bool> system-dark: false;
     in property <bool> system-animations: true;
+    in property <bool> dwm-rounded: false;
     in property <bool> motion-enabled: true;
     in property <bool> respect-reduced-motion: true;
     in property <string> font-family: "Segoe UI";
     in property <[FontCatalogItem]> items: [];
+    in property <int> installed-count: 0;
+    in property <int> cloud-count: 0;
     in property <bool> busy: false;
     in property <string> active-id: "";
     in property <float> progress: 0;
@@ -91,11 +95,9 @@ export component FontManagerWindow inherits Window {
         width: root.width;
         height: root.height;
         background: SettingsStyle.canvas;
-        border-radius: 8px;
-        border-width: 1px;
-        border-color: SettingsStyle.line;
+        border-radius: root.dwm-rounded ? 0px : 8px;
         clip: true;
-        animate background, border-color { duration: SettingsStyle.color-duration; easing: ease-out; }
+        animate background { duration: SettingsStyle.color-duration; easing: ease-out; }
 
         VerticalLayout {
             spacing: 0px;
@@ -158,26 +160,32 @@ export component FontManagerWindow inherits Window {
                     alignment: space-between;
                     HorizontalLayout {
                         spacing: 6px;
-                        DockButton {
-                            text: "全部";
-                            height: 30px;
-                            horizontal-padding: 12px;
-                            primary: root.selected-filter == 0;
-                            clicked => { root.selected-filter = 0; }
+                        VerticalLayout {
+                            alignment: center;
+                            FilterChip {
+                                label: "全部";
+                                count-text: root.items.length;
+                                active: root.selected-filter == 0;
+                                clicked => { root.selected-filter = 0; }
+                            }
                         }
-                        DockButton {
-                            text: "已安装";
-                            height: 30px;
-                            horizontal-padding: 12px;
-                            primary: root.selected-filter == 1;
-                            clicked => { root.selected-filter = 1; }
+                        VerticalLayout {
+                            alignment: center;
+                            FilterChip {
+                                label: "已安装";
+                                count-text: root.installed-count;
+                                active: root.selected-filter == 1;
+                                clicked => { root.selected-filter = 1; }
+                            }
                         }
-                        DockButton {
-                            text: "云端可下载";
-                            height: 30px;
-                            horizontal-padding: 12px;
-                            primary: root.selected-filter == 2;
-                            clicked => { root.selected-filter = 2; }
+                        VerticalLayout {
+                            alignment: center;
+                            FilterChip {
+                                label: "云端可下载";
+                                count-text: root.cloud-count;
+                                active: root.selected-filter == 2;
+                                clicked => { root.selected-filter = 2; }
+                            }
                         }
                     }
                     HorizontalLayout {
@@ -290,187 +298,202 @@ export component FontManagerWindow inherits Window {
                 background: transparent;
                 clip: true;
 
-                ScrollView {
+                font-scroll := ScrollView {
                     width: 100%;
                     height: 100%;
                     horizontal-scrollbar-policy: always-off;
                     content-width: self.width;
 
-                    VerticalLayout {
-                        padding-left: 20px;
-                        padding-right: 20px;
-                        padding-top: 14px;
-                        padding-bottom: 12px;
-                        spacing: 0px;
+                    Rectangle {
+                        width: font-scroll.visible-width;
+                        height: max(font-scroll.visible-height, font-inner.preferred-height);
+                        background: transparent;
 
-                        if root.items.length == 0 : Rectangle {
-                            min-height: 120px;
-                            border-radius: SettingsStyle.control-radius;
-                            border-width: 1px;
-                            border-color: SettingsStyle.line-subtle;
-                            background: SettingsStyle.surface;
-                            Text {
-                                text: root.catalog-loading ? "正在加载字体目录…" : "暂无字体文件，可点击「导入本地字体」加载 .ttf / .otf";
-                                color: SettingsStyle.muted;
-                                font-size: 12.5px;
-                                horizontal-alignment: center;
-                                vertical-alignment: center;
-                                wrap: word-wrap;
+                        font-inner := VerticalLayout {
+                            x: 0px;
+                            y: 0px;
+                            width: parent.width;
+                            padding-left: 20px;
+                            padding-right: 20px;
+                            padding-top: 14px;
+                            padding-bottom: 16px;
+                            spacing: 0px;
+                            alignment: start;
+
+                            if root.items.length == 0 : EmptyStateCard {
+                                title: root.catalog-loading ? "正在加载字体目录…" : "暂无字体文件";
+                                description: root.catalog-loading ? "请稍候。" : "可点击「导入本地字体」加载 .ttf / .otf 字体文件。";
                             }
-                        }
-
-                        for item in root.items : VerticalLayout {
-                            private property <bool> matches-filter: root.selected-filter == 0
-                                || (root.selected-filter == 1 && item.installed)
-                                || (root.selected-filter == 2 && !item.installed);
-                            padding-bottom: self.matches-filter ? 8px : 0px;
-                            vertical-stretch: 0;
-
-                            if self.matches-filter : Rectangle {
-                            min-height: 50px;
-                            border-radius: SettingsStyle.control-radius;
-                            border-width: 1px;
-                            border-color: item.selected ? SettingsStyle.accent : SettingsStyle.line;
-                            background: item.selected ? SettingsStyle.accent-soft : SettingsStyle.surface;
-                            animate background, border-color { duration: SettingsStyle.color-duration; easing: ease-out; }
-
-                            HorizontalLayout {
-                                padding-left: 12px;
-                                padding-right: 12px;
-                                padding-top: 9px;
-                                padding-bottom: 9px;
-                                spacing: 10px;
-
-                                VerticalLayout {
-                                    alignment: center;
-                                    horizontal-stretch: 0;
-                                    Rectangle {
-                                        width: 18px;
-                                        height: 18px;
-                                        border-radius: 5px;
-                                        border-width: item.selected ? 0px : 1.5px;
-                                        border-color: SettingsStyle.line-hover;
-                                        background: item.selected ? SettingsStyle.accent : SettingsStyle.surface-subtle;
-                                        opacity: root.busy ? 0.5 : 1.0;
-                                        if item.selected : Path {
-                                            width: 12px;
-                                            height: 12px;
-                                            x: 3px;
-                                            y: 3px;
-                                            viewbox-width: 12;
-                                            viewbox-height: 12;
-                                            fill: transparent;
-                                            stroke: SettingsStyle.accent-fg;
-                                            stroke-width: 1.8px;
-                                            commands: "M 2.2 6.2 L 4.9 9 L 9.8 3.2";
-                                        }
-                                        TouchArea {
-                                            enabled: !root.busy;
-                                            mouse-cursor: root.busy ? default : pointer;
-                                            clicked => { root.toggle-select(item.id); }
-                                        }
-                                    }
-                                }
-
-                                VerticalLayout {
-                                    horizontal-stretch: 1;
-                                    min-width: 0px;
-                                    alignment: center;
-                                    spacing: 2px;
-                                    Text {
-                                        text: item.name;
-                                        color: SettingsStyle.text;
-                                        font-size: 13px;
-                                        font-weight: 600;
-                                        overflow: elide;
-                                    }
-                                    if item.detail != "" : Text {
-                                        text: item.detail;
-                                        color: SettingsStyle.muted;
-                                        font-size: 11.5px;
-                                        overflow: elide;
-                                    }
-                                }
-
-                                HorizontalLayout {
-                                    horizontal-stretch: 0;
-                                    spacing: 6px;
-                                    VerticalLayout {
-                                        alignment: center;
-                                        Rectangle {
-                                            width: lang-badge.preferred-width + 14px;
-                                            height: 22px;
-                                            border-radius: SettingsStyle.pill-radius;
-                                            background: SettingsStyle.dark ? #26303d : #e6edf5;
-                                            lang-badge := Text {
-                                                text: item.badge;
-                                                color: SettingsStyle.muted;
-                                                font-size: 11px;
-                                                font-weight: 600;
-                                                horizontal-alignment: center;
-                                                vertical-alignment: center;
-                                            }
-                                        }
-                                    }
-                                    if item.size-text != "" : VerticalLayout {
-                                        alignment: center;
-                                        Rectangle {
-                                            width: size-badge.preferred-width + 12px;
-                                            height: 22px;
-                                            border-radius: SettingsStyle.pill-radius;
-                                            background: SettingsStyle.dark ? #222934 : #eef2f6;
-                                            size-badge := Text {
-                                                text: item.size-text;
-                                                color: SettingsStyle.muted;
-                                                font-size: 11px;
-                                                font-weight: 500;
-                                                horizontal-alignment: center;
-                                                vertical-alignment: center;
-                                            }
-                                        }
-                                    }
-                                    if item.installed : VerticalLayout {
-                                        alignment: center;
-                                        Rectangle {
-                                            width: inst-badge.preferred-width + 14px;
-                                            height: 22px;
-                                            border-radius: SettingsStyle.pill-radius;
-                                            background: item.local ? SettingsStyle.accent-soft : SettingsStyle.success-bg;
-                                            inst-badge := Text {
-                                                text: item.local ? "本地" : "已安装";
-                                                color: item.local ? SettingsStyle.accent : SettingsStyle.success-fg;
-                                                font-size: 11px;
-                                                font-weight: 600;
-                                                horizontal-alignment: center;
-                                                vertical-alignment: center;
-                                            }
-                                        }
-                                    }
-                                }
-
-                                VerticalLayout {
-                                    alignment: center;
-                                    horizontal-stretch: 0;
-                                    if item.installed : DockButton {
-                                        text: root.busy && (root.active-id == item.id || root.active-id == "batch") ? "处理中…" : "移除";
-                                        height: 28px;
-                                        min-width: 78px;
-                                        horizontal-padding: 12px;
-                                        enabled: !root.busy;
-                                        clicked => { root.remove-font(item.id); }
-                                    }
-                                    if !item.installed : DockButton {
-                                        text: root.busy && (root.active-id == item.id || root.active-id == "batch") ? "下载中…" : "下载安装";
-                                        height: 28px;
-                                        min-width: 78px;
-                                        horizontal-padding: 12px;
-                                        primary: true;
-                                        enabled: !root.busy;
-                                        clicked => { root.download-font(item.id); }
-                                    }
+                            if root.items.length > 0 && root.selected-filter == 1 && root.installed-count == 0 : EmptyStateCard {
+                                title: "尚未安装扩展字体";
+                                description: "可从「云端可下载」列表下载，或点击「导入本地字体」。";
+                                DockButton {
+                                    text: "查看云端可下载";
+                                    subtle-accent: true;
+                                    height: 30px;
+                                    clicked => { root.selected-filter = 2; }
                                 }
                             }
-                        }
+                            if root.items.length > 0 && root.selected-filter == 2 && root.cloud-count == 0 : EmptyStateCard {
+                                title: "云端字体已全部安装";
+                                tone: "good";
+                            }
+
+                            for item in root.items : VerticalLayout {
+                                private property <bool> matches-filter: root.selected-filter == 0
+                                    || (root.selected-filter == 1 && item.installed)
+                                    || (root.selected-filter == 2 && !item.installed);
+                                padding-bottom: self.matches-filter ? 8px : 0px;
+                                vertical-stretch: 0;
+
+                                if self.matches-filter : Rectangle {
+                                    vertical-stretch: 0;
+                                    height: max(54px, font-row.preferred-height);
+                                    border-radius: SettingsStyle.control-radius;
+                                    border-width: 1px;
+                                    border-color: item.selected ? SettingsStyle.accent : SettingsStyle.line;
+                                    background: item.selected ? SettingsStyle.accent-soft : SettingsStyle.surface;
+                                    animate background, border-color { duration: SettingsStyle.color-duration; easing: ease-out; }
+
+                                    font-row := HorizontalLayout {
+                                        padding-left: 12px;
+                                        padding-right: 12px;
+                                        padding-top: 9px;
+                                        padding-bottom: 9px;
+                                        spacing: 10px;
+
+                                        VerticalLayout {
+                                            alignment: center;
+                                            horizontal-stretch: 0;
+                                            Rectangle {
+                                                width: 18px;
+                                                height: 18px;
+                                                border-radius: 5px;
+                                                border-width: item.selected ? 0px : 1.5px;
+                                                border-color: SettingsStyle.line-hover;
+                                                background: item.selected ? SettingsStyle.accent : SettingsStyle.surface-subtle;
+                                                opacity: root.busy ? 0.5 : 1.0;
+                                                if item.selected : Path {
+                                                    width: 12px;
+                                                    height: 12px;
+                                                    x: 3px;
+                                                    y: 3px;
+                                                    viewbox-width: 12;
+                                                    viewbox-height: 12;
+                                                    fill: transparent;
+                                                    stroke: SettingsStyle.accent-fg;
+                                                    stroke-width: 1.8px;
+                                                    commands: "M 2.2 6.2 L 4.9 9 L 9.8 3.2";
+                                                }
+                                                TouchArea {
+                                                    enabled: !root.busy;
+                                                    mouse-cursor: root.busy ? default : pointer;
+                                                    clicked => { root.toggle-select(item.id); }
+                                                }
+                                            }
+                                        }
+
+                                        VerticalLayout {
+                                            horizontal-stretch: 1;
+                                            min-width: 0px;
+                                            alignment: center;
+                                            spacing: 2px;
+                                            Text {
+                                                text: item.name;
+                                                color: SettingsStyle.text;
+                                                font-size: 13px;
+                                                font-weight: 600;
+                                                overflow: elide;
+                                            }
+                                            if item.detail != "" : Text {
+                                                text: item.detail;
+                                                color: SettingsStyle.muted;
+                                                font-size: 11.5px;
+                                                overflow: elide;
+                                            }
+                                        }
+
+                                        HorizontalLayout {
+                                            horizontal-stretch: 0;
+                                            spacing: 6px;
+                                            VerticalLayout {
+                                                alignment: center;
+                                                Rectangle {
+                                                    width: lang-badge.preferred-width + 14px;
+                                                    height: 22px;
+                                                    border-radius: SettingsStyle.pill-radius;
+                                                    background: SettingsStyle.dark ? #26303d : #e6edf5;
+                                                    lang-badge := Text {
+                                                        text: item.badge;
+                                                        color: SettingsStyle.muted;
+                                                        font-size: 11px;
+                                                        font-weight: 600;
+                                                        horizontal-alignment: center;
+                                                        vertical-alignment: center;
+                                                    }
+                                                }
+                                            }
+                                            if item.size-text != "" : VerticalLayout {
+                                                alignment: center;
+                                                Rectangle {
+                                                    width: size-badge.preferred-width + 12px;
+                                                    height: 22px;
+                                                    border-radius: SettingsStyle.pill-radius;
+                                                    background: SettingsStyle.dark ? #222934 : #eef2f6;
+                                                    size-badge := Text {
+                                                        text: item.size-text;
+                                                        color: SettingsStyle.muted;
+                                                        font-size: 11px;
+                                                        font-weight: 500;
+                                                        horizontal-alignment: center;
+                                                        vertical-alignment: center;
+                                                    }
+                                                }
+                                            }
+                                            if item.installed : VerticalLayout {
+                                                alignment: center;
+                                                Rectangle {
+                                                    width: inst-badge.preferred-width + 14px;
+                                                    height: 22px;
+                                                    border-radius: SettingsStyle.pill-radius;
+                                                    background: item.local ? SettingsStyle.accent-soft : SettingsStyle.success-bg;
+                                                    inst-badge := Text {
+                                                        text: item.local ? "本地" : "已安装";
+                                                        color: item.local ? SettingsStyle.accent : SettingsStyle.success-fg;
+                                                        font-size: 11px;
+                                                        font-weight: 600;
+                                                        horizontal-alignment: center;
+                                                        vertical-alignment: center;
+                                                    }
+                                                }
+                                            }
+                                        }
+
+                                        VerticalLayout {
+                                            alignment: center;
+                                            horizontal-stretch: 0;
+                                            if item.installed : DockButton {
+                                                text: root.busy && (root.active-id == item.id || root.active-id == "batch") ? "处理中…" : "移除";
+                                                height: 28px;
+                                                min-width: 78px;
+                                                horizontal-padding: 12px;
+                                                danger: true;
+                                                enabled: !root.busy;
+                                                clicked => { root.remove-font(item.id); }
+                                            }
+                                            if !item.installed : DockButton {
+                                                text: root.busy && (root.active-id == item.id || root.active-id == "batch") ? "下载中…" : "下载安装";
+                                                height: 28px;
+                                                min-width: 78px;
+                                                horizontal-padding: 12px;
+                                                primary: true;
+                                                enabled: !root.busy;
+                                                clicked => { root.download-font(item.id); }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -484,6 +507,17 @@ export component FontManagerWindow inherits Window {
                     dismissed => { root.error-toast = ""; }
                 }
             }
+        }
+        if !root.dwm-rounded : Rectangle {
+            x: 0px;
+            y: 0px;
+            width: parent.width;
+            height: parent.height;
+            border-radius: 8px;
+            border-width: 1px;
+            border-color: SettingsStyle.line;
+            background: transparent;
+            animate border-color { duration: SettingsStyle.color-duration; easing: ease-out; }
         }
     }
 }

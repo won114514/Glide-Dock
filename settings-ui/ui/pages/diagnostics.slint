@@ -26,12 +26,25 @@ export component DiagnosticsPage inherits VerticalLayout {
 
     callback action(string);
 
+    private property <bool> compact: self.width < 480px;
+
     spacing: 10px;
-    ActionBar {
+    if !root.compact: ActionBar {
         DockButton { text: "打开配置目录"; clicked => { root.action("open-config"); } }
         DockButton { text: "打开日志目录"; clicked => { root.action("open-logs"); } }
         DockButton { text: "GitHub 问题反馈"; clicked => { root.action("open-github-issues"); } }
         DockButton { text: "复制诊断报告"; primary: true; clicked => { root.action("copy-diagnostics"); } }
+    }
+    if root.compact: VerticalLayout {
+        spacing: 8px;
+        ActionBar {
+            DockButton { text: "打开配置目录"; clicked => { root.action("open-config"); } }
+            DockButton { text: "打开日志目录"; clicked => { root.action("open-logs"); } }
+        }
+        ActionBar {
+            DockButton { text: "GitHub 问题反馈"; clicked => { root.action("open-github-issues"); } }
+            DockButton { text: "复制诊断报告"; primary: true; clicked => { root.action("copy-diagnostics"); } }
+        }
     }
     SectionLabel { text: "硬件与设备信息"; first: true; }
     SettingsGroup {

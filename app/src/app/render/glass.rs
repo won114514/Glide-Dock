@@ -2,11 +2,14 @@ use super::*;
 
 impl DockApp {
     pub(in crate::app) fn glass_spec(&self) -> GlassSpec {
-        let base = self.geometry.dock_base;
+        self.glass_spec_for(self.layout.dock)
+    }
+
+    pub(in crate::app) fn glass_spec_for(&self, dock: dock_core::Rect) -> GlassSpec {
+        let (local_x, local_y, width, height) = dock_core::snapped_dock_bounds(dock);
         let slide_y = self.current_slide_offset_px();
-        let x = self.window_origin.0 + base.x.round() as i32;
-        let y = self.window_origin.1 + slide_y + base.y.round() as i32;
-        let height = base.height.round().max(1.0) as u32;
+        let x = self.window_origin.0 + local_x;
+        let y = self.window_origin.1 + slide_y + local_y;
         let clip_bottom_px = if self.reveal_spring.value() >= 0.999 && !self.dock_hidden {
             None
         } else {
@@ -20,7 +23,7 @@ impl DockApp {
         GlassSpec {
             x,
             y,
-            width: base.width.round().max(1.0) as u32,
+            width,
             height,
             radius: self.metrics.radius,
             style: self.config.appearance.background_style,
@@ -31,34 +34,65 @@ impl DockApp {
         }
     }
 
-    pub(in crate::app) fn dock_capsule_screen_rect(&self) -> (i32, i32, u32, u32) {
-        let base = self.geometry.dock_base;
-        let x = self.window_origin.0 + base.x.round() as i32;
-        let y = self.window_origin.1 + base.y.round() as i32;
-        let width = base.width.round().max(1.0) as u32;
-        let height = base.height.round().max(1.0) as u32;
-        (x, y, width, height)
+    pub(in crate::app) fn dock_max_stretch_screen_rect(&self) -> (i32, i32, u32, u32) {
+        let (local_x, local_y, width, height) =
+            dock_core::snapped_dock_bounds(self.geometry.max_stretched_dock(&self.metrics));
+        (
+            self.window_origin.0 + local_x,
+            self.window_origin.1 + local_y,
+            width,
+            height,
+        )
     }
 
     pub(in crate::app) fn wants_liquid_wallpaper_refraction(&self) -> bool {
         self.persist
             && self.config.appearance.background_style == BackgroundStyle::LiquidGlass
             && self.desired_placement() == DockZPlacement::Desktop
+            && !self.snap.covered
             && !self.liquid_wallpaper_blocked
     }
 
-    pub(in crate::app) fn active_liquid_backdrop(
-        &self,
-    ) -> Option<&dock_render::LiquidBackdropSource> {
+    pub(in crate::app) fn active_liquid_backdrop(&self) -> Option<&CachedLiquidWallpaper> {
         if !self.wants_liquid_wallpaper_refraction()
             || self.wallpaper_screen != Some(self.monitor.screen)
         {
             return None;
         }
-        if self.liquid_wallpaper_rect != Some(self.dock_capsule_screen_rect()) {
+        let cached = self.liquid_wallpaper.as_ref()?;
+        if cached.band_rect_screen != self.dock_max_stretch_screen_rect() {
             return None;
         }
-        self.liquid_wallpaper.as_ref()
+        Some(cached)
+    }
+
+    pub(in crate::app) fn build_liquid_backdrop_for(
+        &self,
+        dock: dock_core::Rect,
+    ) -> Option<dock_render::LiquidBackdropSource> {
+        let cached = self.active_liquid_backdrop()?;
+        let (local_x, local_y, dock_w, dock_h) = dock_core::snapped_dock_bounds(dock);
+        let sx = self.window_origin.0 + local_x;
+        let sy = self.window_origin.1 + local_y;
+        let band = cached.band_rect_screen;
+        let band_rect = dock_core::Rect::new(
+            (band.0 - cached.crop_origin.0) as f32,
+            (band.1 - cached.crop_origin.1) as f32,
+            band.2 as f32,
+            band.3 as f32,
+        );
+        let dock_rect = dock_core::Rect::new(
+            (sx - cached.crop_origin.0) as f32,
+            (sy - cached.crop_origin.1) as f32,
+            dock_w as f32,
+            dock_h as f32,
+        );
+        Some(dock_render::LiquidBackdropSource {
+            pixels: Arc::clone(&cached.pixels),
+            dock_rect,
+            band_rect,
+            generation: cached.generation,
+        })
     }
 
     pub(in crate::app) fn wants_native_glass(&self) -> bool {
@@ -73,7 +107,6 @@ impl DockApp {
         if self.config.appearance.background_style != BackgroundStyle::LiquidGlass || !self.persist
         {
             self.liquid_wallpaper = None;
-            self.liquid_wallpaper_rect = None;
             self.liquid_wallpaper_blocked = false;
             self.wallpaper_request = None;
             return;
@@ -84,10 +117,12 @@ impl DockApp {
         if !self.wants_liquid_wallpaper_refraction() {
             return;
         }
-        let rect = self.dock_capsule_screen_rect();
+        let rect = self.dock_max_stretch_screen_rect();
         let has_current_strip = self.wallpaper_screen == Some(self.monitor.screen)
-            && self.liquid_wallpaper_rect == Some(rect)
-            && self.liquid_wallpaper.is_some();
+            && self
+                .liquid_wallpaper
+                .as_ref()
+                .is_some_and(|w| w.band_rect_screen == rect);
         let key = (self.monitor.screen, rect);
         if !force && (self.wallpaper_request == Some(key) || has_current_strip) {
             return;
@@ -123,7 +158,8 @@ impl DockApp {
         let Some(latest) = service.take_latest() else {
             return;
         };
-        if self.wallpaper_request != Some((self.monitor.screen, self.dock_capsule_screen_rect())) {
+        let expected = self.dock_max_stretch_screen_rect();
+        if self.wallpaper_request != Some((self.monitor.screen, expected)) {
             return;
         }
         match latest {
@@ -134,30 +170,21 @@ impl DockApp {
                 width,
                 height,
                 rgba,
-            } if generation == self.liquid_wallpaper_gen
-                && dock_rect == self.dock_capsule_screen_rect() =>
-            {
+            } if generation == self.liquid_wallpaper_gen && dock_rect == expected => {
                 self.wallpaper_request = None;
                 if let Some(size) = tiny_skia::IntSize::from_wh(width, height)
                     && let Some(pixmap) = tiny_skia::Pixmap::from_vec(rgba, size)
                 {
-                    let local_dock_rect = dock_core::Rect::new(
-                        (dock_rect.0 - crop_origin.0) as f32,
-                        (dock_rect.1 - crop_origin.1) as f32,
-                        dock_rect.2 as f32,
-                        dock_rect.3 as f32,
-                    );
-                    self.liquid_wallpaper = Some(dock_render::LiquidBackdropSource {
+                    self.liquid_wallpaper = Some(CachedLiquidWallpaper {
                         pixels: std::sync::Arc::new(pixmap),
-                        dock_rect: local_dock_rect,
+                        crop_origin,
+                        band_rect_screen: dock_rect,
                         generation,
                     });
                     self.wallpaper_screen = Some(self.monitor.screen);
-                    self.liquid_wallpaper_rect = Some(dock_rect);
                     self.liquid_wallpaper_blocked = false;
                 } else {
                     self.liquid_wallpaper = None;
-                    self.liquid_wallpaper_rect = None;
                     self.wallpaper_request = None;
                 }
                 if self.config.appearance.background_style == BackgroundStyle::LiquidGlass {
@@ -170,7 +197,6 @@ impl DockApp {
             {
                 self.liquid_wallpaper_blocked = true;
                 self.liquid_wallpaper = None;
-                self.liquid_wallpaper_rect = None;
                 self.wallpaper_request = None;
                 if self.config.appearance.background_style == BackgroundStyle::LiquidGlass {
                     self.refresh_glass_state();
@@ -181,7 +207,6 @@ impl DockApp {
                 if generation == self.liquid_wallpaper_gen =>
             {
                 self.liquid_wallpaper = None;
-                self.liquid_wallpaper_rect = None;
                 self.wallpaper_request = None;
                 if self.config.appearance.background_style == BackgroundStyle::LiquidGlass {
                     self.refresh_glass_state();
@@ -277,7 +302,7 @@ impl DockApp {
     }
 
     // Only retire the previous HWND after pixels and the input mask have both landed.
-    pub(super) fn commit_glass(&mut self) {
+    pub(super) fn commit_glass_for(&mut self, dock: dock_core::Rect) {
         if self.retire_glass
             && self.renderer.liquid_pending()
             && self.active_liquid_backdrop().is_some()
@@ -285,7 +310,7 @@ impl DockApp {
             return;
         }
         if let Some(mut next) = self.pending_glass.take() {
-            if !next.update(self.glass_spec()) {
+            if !next.update(self.glass_spec_for(dock)) {
                 self.invalidate_native_glass();
                 return;
             }
@@ -300,6 +325,7 @@ impl DockApp {
                 self.invalidate_native_glass();
             } else {
                 self.reset_glass_retry();
+                self.sync_live_lens();
             }
         } else if std::mem::take(&mut self.retire_glass) {
             self.glass = None;
@@ -356,6 +382,22 @@ impl DockApp {
         self.ensure_native_glass();
     }
 
+    pub(in crate::app) fn sync_native_glass_bounds_for(&mut self, dock: dock_core::Rect) -> bool {
+        let keeping_glass =
+            self.renderer.liquid_pending() && self.active_liquid_backdrop().is_some();
+        if !(self.native_glass && (!self.retire_glass || keeping_glass)) {
+            return true;
+        }
+        let spec = self.glass_spec_for(dock);
+        if let Some(glass) = &mut self.glass
+            && !glass.update_animated_bounds(spec)
+        {
+            self.invalidate_native_glass();
+            return false;
+        }
+        true
+    }
+
     pub(in crate::app) fn update_native_glass(&mut self) {
         if !self.native_glass || self.retire_glass || self.pending_glass.is_some() {
             return;
@@ -380,8 +422,12 @@ impl DockApp {
     pub(in crate::app) fn refresh_glass_state(&mut self) {
         self.reset_glass_retry();
         if self.config.appearance.background_style != BackgroundStyle::LiquidGlass {
+            self.reset_snap_watch();
+            self.clear_lens_sync_timer();
+            if let Some(glass) = &mut self.glass {
+                glass.clear_live_lens();
+            }
             self.liquid_wallpaper = None;
-            self.liquid_wallpaper_rect = None;
             self.liquid_wallpaper_blocked = false;
             self.wallpaper_request = None;
             self.renderer.clear_liquid();

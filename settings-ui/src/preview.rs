@@ -14,22 +14,29 @@ use std::time::Duration;
 
 use dock_core::fonts::FontCatalogEntry;
 use dock_core::settings_ipc::{
-    ReleaseRouteMode, SettingsDiagnosticsView, SettingsFontManageView, SettingsUpdateView,
-    SettingsValues, StartupChoice,
+    DockItemIconView, IconPackView, ReleaseRouteMode, SettingsDiagnosticsView,
+    SettingsFontManageView, SettingsIconManageView, SettingsUpdateView, SettingsValues,
+    StartupChoice,
 };
+use dock_core::{IconOrigin, IconPackSource, ItemKind};
 use dock_platform_windows::fonts::load_font_catalog;
 use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
 use slint::platform::{Platform, WindowAdapter, WindowEvent};
-use slint::{ComponentHandle, PhysicalSize, Rgb8Pixel, SharedPixelBuffer};
+use slint::{ComponentHandle, Image, PhysicalSize, Rgb8Pixel, Rgba8Pixel, SharedPixelBuffer};
 
 use crate::fonts::{
     FontCatalogLists, FontManager, apply_font_catalog_to_font_manager,
     apply_font_manage_view_to_font_manager, apply_font_pickers_to_settings_window,
     apply_settings_font_family,
 };
+use crate::icon_manager_window::{
+    DOCK_ITEM_LOGICAL_PX, IconPackLists, IconThumbCache, IconThumbLoader, PACK_PREVIEW_LOGICAL_PX,
+    PICKER_CELL_LOGICAL_PX, PackPickerState, apply_icon_manager_data,
+    apply_icon_picker_to_settings_window, refresh_filtered_dock_items, thumb_size_for_window,
+};
 use crate::settings_window::{apply_diagnostics_view, apply_update_view, populate_values};
 use crate::update_window::apply_update_window_view;
-use crate::{FontManagerWindow, SettingsWindow, UpdateWindow};
+use crate::{FontManagerWindow, IconManagerWindow, SettingsWindow, UpdateWindow};
 
 const PREVIEW_SCALE_FACTOR: f32 = 1.5;
 const PREVIEW_LOGICAL_W: f32 = 980.0;
@@ -102,6 +109,16 @@ pub(crate) fn render_settings_previews(directory: &Path) -> Result<(), Box<dyn s
     window.set_startup_mode(StartupChoice::Task.as_id().into());
     apply_settings_font_family(&window, &resolved_fonts.primary_family, false);
     window.set_error_toast("".into());
+    let sample_packs = preview_icon_packs();
+    let sample_items = preview_dock_item_icons();
+    let sample_pack_lists = IconPackLists::from_packs(&sample_packs);
+    apply_icon_picker_to_settings_window(
+        &window,
+        "minimal-rounded",
+        &sample_packs,
+        &sample_items,
+        &sample_pack_lists,
+    );
     apply_diagnostics_view(&window, &preview_diagnostics_view());
     apply_update_view(&window, &preview_update_view());
 
@@ -265,7 +282,298 @@ pub(crate) fn render_settings_previews(directory: &Path) -> Result<(), Box<dyn s
         &preview_ready_update_view(),
     )?;
 
+    // Render IconManagerWindow previews (`43` packs light, `44` items dark, `45` picker light).
+    render_icon_manager_previews(
+        directory,
+        &elapsed_ms,
+        &resolved_fonts.primary_family,
+        &sample_packs,
+        &sample_items,
+    )?;
+
     Ok(())
+}
+
+fn synthetic_icon(r: u8, g: u8, b: u8, size: u32) -> Image {
+    let mut buf = SharedPixelBuffer::<Rgba8Pixel>::new(size, size);
+    let edge = size as f32;
+    let rad = edge * 0.24;
+    let pad = edge * 0.08;
+    let ring_r = edge * 0.21;
+    let ring_w = (edge * 0.065).max(1.5);
+    let slice = buf.make_mut_slice();
+    for y in 0..size {
+        for x in 0..size {
+            let fx = x as f32 + 0.5;
+            let fy = y as f32 + 0.5;
+            let cx = fx - edge * 0.5;
+            let cy = fy - edge * 0.5;
+            let dx = cx.abs() - (edge * 0.5 - pad - rad);
+            let dy = cy.abs() - (edge * 0.5 - pad - rad);
+            let dist = dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0) - rad;
+            let cov = (0.5 - dist).clamp(0.0, 1.0);
+            let shade = 1.0 - (fy / edge) * 0.22;
+            let mut cr = r as f32 * shade;
+            let mut cg = g as f32 * shade;
+            let mut cb = b as f32 * shade;
+            // Crisp white ring emblem inside so edge sharpness is obvious at a glance.
+            let ring_dist = (cx.hypot(cy) - ring_r).abs() - ring_w * 0.5;
+            let ring_cov = (0.5 - ring_dist).clamp(0.0, 1.0) * 0.92;
+            cr = cr * (1.0 - ring_cov) + 255.0 * ring_cov;
+            cg = cg * (1.0 - ring_cov) + 255.0 * ring_cov;
+            cb = cb * (1.0 - ring_cov) + 255.0 * ring_cov;
+            let a = (cov * 255.0).round() as u8;
+            let max_rgb = f32::from(a);
+            let pr = (cr * cov).round().clamp(0.0, max_rgb) as u8;
+            let pg = (cg * cov).round().clamp(0.0, max_rgb) as u8;
+            let pb = (cb * cov).round().clamp(0.0, max_rgb) as u8;
+            slice[(y * size + x) as usize] = Rgba8Pixel::new(pr, pg, pb, a);
+        }
+    }
+    Image::from_rgba8_premultiplied(buf)
+}
+
+fn render_icon_manager_previews(
+    directory: &Path,
+    elapsed_ms: &Arc<AtomicU64>,
+    font_family: &str,
+    packs: &[IconPackView],
+    items: &[DockItemIconView],
+) -> Result<(), Box<dyn std::error::Error>> {
+    let im = IconManagerWindow::new()?;
+    let msw = LAST_PREVIEW_ADAPTER
+        .with(|slot| slot.borrow().clone())
+        .ok_or("missing IconManagerWindow software adapter")?;
+    let w = (860.0 * PREVIEW_SCALE_FACTOR).round() as u32;
+    let h = (650.0 * PREVIEW_SCALE_FACTOR).round() as u32;
+    msw.window()
+        .dispatch_event(WindowEvent::ScaleFactorChanged {
+            scale_factor: PREVIEW_SCALE_FACTOR,
+        });
+    msw.set_size(PhysicalSize::new(w, h));
+    im.set_font_family(font_family.into());
+
+    let pack_px = thumb_size_for_window(&im, PACK_PREVIEW_LOGICAL_PX);
+    let item_px = thumb_size_for_window(&im, DOCK_ITEM_LOGICAL_PX);
+    let picker_px = thumb_size_for_window(&im, PICKER_CELL_LOGICAL_PX);
+    let mut cache = IconThumbCache::default();
+    let colors: [(u8, u8, u8); 6] = [
+        (59, 130, 246),
+        (16, 185, 129),
+        (139, 92, 246),
+        (249, 115, 22),
+        (236, 72, 153),
+        (14, 165, 233),
+    ];
+    for (i, pack) in packs.iter().enumerate() {
+        for (slot, p) in pack.preview_paths.iter().enumerate() {
+            let (r, g, b) = colors[(i * 2 + slot) % colors.len()];
+            cache.insert(p.clone(), pack_px, synthetic_icon(r, g, b, pack_px));
+        }
+    }
+    for (i, item) in items.iter().enumerate() {
+        if !item.resolved_icon_path.is_empty() {
+            let (r, g, b) = colors[i % colors.len()];
+            cache.insert(
+                item.resolved_icon_path.clone(),
+                item_px,
+                synthetic_icon(r, g, b, item_px),
+            );
+        }
+    }
+    let loader = IconThumbLoader::default();
+    let manage = SettingsIconManageView {
+        busy: false,
+        status: String::new(),
+        error: String::new(),
+        active_pack_id: "minimal-rounded".into(),
+        icons_dir: String::new(),
+    };
+    apply_icon_manager_data(&im, packs, items, &manage, &cache, &loader);
+    im.show()?;
+
+    let mut buffer = SharedPixelBuffer::<Rgb8Pixel>::new(w, h);
+    let draw = |name: &str,
+                buf: &mut SharedPixelBuffer<Rgb8Pixel>|
+     -> Result<(), Box<dyn std::error::Error>> {
+        for _ in 0..6 {
+            elapsed_ms.fetch_add(120, Ordering::Relaxed);
+            slint::platform::update_timers_and_animations();
+        }
+        msw.window().request_redraw();
+        let redrawn = msw.draw_if_needed(|renderer| {
+            let stride = buf.width() as usize;
+            renderer.render(buf.make_mut_slice(), stride);
+        });
+        if !redrawn {
+            return Err(format!("Slint did not render {name}").into());
+        }
+        std::fs::write(directory.join(name), encode_png_rgb(w, h, buf.as_bytes()))?;
+        Ok(())
+    };
+
+    // 43: Tab 0 (Icon Packs) - Light
+    im.set_theme("light".into());
+    im.set_system_dark(false);
+    im.set_active_tab(0);
+    im.set_picker_open(false);
+    draw("43-icon-manager-packs-light.png", &mut buffer)?;
+
+    // 44: Tab 1 (Dock Items) - Dark
+    im.set_theme("dark".into());
+    im.set_system_dark(true);
+    im.set_active_tab(1);
+    im.set_item_filter(0);
+    im.set_item_query("".into());
+    refresh_filtered_dock_items(&im, items, 0, "", &cache, &loader);
+    draw("44-icon-manager-items-dark.png", &mut buffer)?;
+
+    // 45: Pack Picker Modal (5-column grid) - Light
+    im.set_theme("light".into());
+    im.set_system_dark(false);
+    let sample_entries: Vec<(String, std::path::PathBuf)> = [
+        "apps/vscode.png",
+        "apps/chrome.png",
+        "apps/msedge.png",
+        "apps/wechat.png",
+        "apps/telegram.png",
+        "apps/steam.png",
+        "apps/spotify.png",
+        "apps/obsidian.png",
+        "apps/figma.png",
+        "apps/notion.png",
+        "system/start_menu.png",
+        "system/recycle_bin_empty.png",
+        "system/this_pc.png",
+        "generic/folder.png",
+        "generic/file.png",
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(i, rel)| {
+        let (r, g, b) = colors[i % colors.len()];
+        let abs = std::path::PathBuf::from(format!("preview-icon://{rel}"));
+        cache.insert(
+            abs.to_string_lossy().into_owned(),
+            picker_px,
+            synthetic_icon(r, g, b, picker_px),
+        );
+        (rel.to_string(), abs)
+    })
+    .collect();
+    let picker = Arc::new(std::sync::Mutex::new(PackPickerState {
+        target_item_id: 4,
+        target_name: "OBS Studio".into(),
+        pack_id: "minimal-rounded".into(),
+        all_entries: sample_entries,
+        query: String::new(),
+        limit: 80,
+    }));
+    im.set_picker_target_name("OBS Studio".into());
+    im.set_picker_query("".into());
+    crate::icon_manager_window::refresh_picker_rows(&im, &picker, &cache, &loader);
+    im.set_picker_open(true);
+    draw("45-icon-manager-picker-light.png", &mut buffer)?;
+
+    Ok(())
+}
+
+fn preview_icon_packs() -> Vec<IconPackView> {
+    vec![
+        IconPackView {
+            id: "minimal-rounded".into(),
+            name: "Minimal Rounded 极简圆角".into(),
+            author: "Glide Studio".into(),
+            description: "统一 256×256 正视圆角矩形与柔和光影，适配浅色与深色主题。".into(),
+            license: "CC-BY-4.0".into(),
+            source: IconPackSource::Local,
+            icon_count: 186,
+            matched_count: 4,
+            total_matchable: 6,
+            active: true,
+            preview_paths: (0..4)
+                .map(|i| format!("preview-pack://minimal/{i}"))
+                .collect(),
+        },
+        IconPackView {
+            id: "fluent-mono".into(),
+            name: "Fluent Mono 单色线稿".into(),
+            author: "Community".into(),
+            description: "极简低饱和图标风格，适合清透玻璃与液态玻璃材质。".into(),
+            license: "MIT".into(),
+            source: IconPackSource::Local,
+            icon_count: 94,
+            matched_count: 3,
+            total_matchable: 6,
+            active: false,
+            preview_paths: (0..4).map(|i| format!("preview-pack://mono/{i}")).collect(),
+        },
+    ]
+}
+
+fn preview_dock_item_icons() -> Vec<DockItemIconView> {
+    vec![
+        DockItemIconView {
+            id: 1,
+            display_name: "开始菜单".into(),
+            target_summary: "系统小组件".into(),
+            kind: ItemKind::Widget,
+            custom_icon: None,
+            origin: IconOrigin::Default,
+            resolved_icon_path: String::new(),
+            unmatched: true,
+        },
+        DockItemIconView {
+            id: 2,
+            display_name: "Visual Studio Code".into(),
+            target_summary: "Code.exe".into(),
+            kind: ItemKind::Application,
+            custom_icon: None,
+            origin: IconOrigin::PackAuto,
+            resolved_icon_path: "preview-item://code".into(),
+            unmatched: false,
+        },
+        DockItemIconView {
+            id: 3,
+            display_name: "Microsoft Edge".into(),
+            target_summary: "msedge.exe".into(),
+            kind: ItemKind::Application,
+            custom_icon: None,
+            origin: IconOrigin::PackAuto,
+            resolved_icon_path: "preview-item://edge".into(),
+            unmatched: false,
+        },
+        DockItemIconView {
+            id: 4,
+            display_name: "OBS Studio".into(),
+            target_summary: "obs64.exe".into(),
+            kind: ItemKind::Application,
+            custom_icon: None,
+            origin: IconOrigin::Default,
+            resolved_icon_path: "preview-item://obs".into(),
+            unmatched: true,
+        },
+        DockItemIconView {
+            id: 5,
+            display_name: "网易云音乐".into(),
+            target_summary: "cloudmusic.exe".into(),
+            kind: ItemKind::Application,
+            custom_icon: Some("custom/0123456789abcdef.png".into()),
+            origin: IconOrigin::CustomFile,
+            resolved_icon_path: "preview-item://music".into(),
+            unmatched: false,
+        },
+        DockItemIconView {
+            id: 6,
+            display_name: "下载".into(),
+            target_summary: "文件夹".into(),
+            kind: ItemKind::Folder,
+            custom_icon: Some("pack/minimal-rounded/generic/folder.png".into()),
+            origin: IconOrigin::PackManual,
+            resolved_icon_path: "preview-item://folder".into(),
+            unmatched: false,
+        },
+    ]
 }
 
 fn render_update_preview(

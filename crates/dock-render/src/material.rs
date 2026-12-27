@@ -2,13 +2,12 @@
 use crate::{
     LiquidBackdropSource,
     cache::{LiquidOverlayKey, LiquidRefractedKey},
-    liquid_glass,
+    liquid_glass::{self, LiquidOverlaySlices, LiquidRefractedBand},
 };
 use dock_core::LockRecover;
 use dock_core::theme::ResolvedTheme;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
-use tiny_skia::Pixmap;
 
 type Key = (LiquidOverlayKey, Option<LiquidRefractedKey>);
 struct Job {
@@ -18,8 +17,8 @@ struct Job {
 }
 struct Layers {
     key: Key,
-    overlay: Option<Pixmap>,
-    refracted: Option<Pixmap>,
+    overlay: Option<LiquidOverlaySlices>,
+    refracted: Option<Arc<LiquidRefractedBand>>,
 }
 impl Job {
     fn render(self) -> Layers {
@@ -33,12 +32,20 @@ impl Job {
             ResolvedTheme::Light
         };
         let overlay = if self.overlay {
-            liquid_glass::render_static_overlay(k.width, k.height, radius, scale, theme, opacity)
+            liquid_glass::render_static_overlay_slices(k.height, radius, scale, theme, opacity)
         } else {
             None
         };
         let refracted = self.source.and_then(|s| {
-            liquid_glass::refract_backdrop(&s.pixels, s.dock_rect, radius, scale, theme, opacity)
+            liquid_glass::build_refracted_band(
+                &s.pixels,
+                s.band_rect,
+                radius,
+                scale,
+                theme,
+                opacity,
+            )
+            .map(Arc::new)
         });
         Layers {
             key: self.key,
@@ -99,14 +106,17 @@ impl MaterialWorker {
         true
     }
 
-    // A key includes wallpaper generation, physical dimensions, scale and theme.
+    // A key includes wallpaper generation, band dimensions, scale and theme.
     pub fn prepare(
         &mut self,
         key: Key,
         source: Option<&LiquidBackdropSource>,
         needs_overlay: bool,
         needs_refraction: bool,
-    ) -> (Option<Pixmap>, Option<Pixmap>) {
+    ) -> (
+        Option<LiquidOverlaySlices>,
+        Option<Arc<LiquidRefractedBand>>,
+    ) {
         if !needs_overlay && !needs_refraction {
             self.pending = None;
             self.completed = None;

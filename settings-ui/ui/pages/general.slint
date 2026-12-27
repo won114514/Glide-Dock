@@ -1,6 +1,6 @@
 import {
-    AccentSwitch, ActionBar, BodyText, ContentCard, DockButton, DockSelect, FontPairCard,
-    NavLinkRow, SectionLabel, SettingRow, SettingsGroup,
+    AccentSwitch, ActionBar, BodyText, ContentCard, DockButton, DockSelect,
+    FontPairRow, NavLinkRow, SectionLabel, SettingRow, SettingsGroup,
 } from "../components.slint";
 import { SettingsStyle } from "../styles.slint";
 
@@ -20,9 +20,12 @@ export component GeneralPage inherits VerticalLayout {
     callback font-zh-selected(int);
     callback font-en-selected(int);
     callback open-font-manager();
+    callback reset-requested();
+
+    private property <bool> stacked-fonts: self.width < 560px;
 
     spacing: 10px;
-    SectionLabel { text: "外观"; first: true; }
+    SectionLabel { text: "主题"; first: true; }
     SettingsGroup {
         SettingRow {
             title: "颜色主题";
@@ -38,17 +41,25 @@ export component GeneralPage inherits VerticalLayout {
         }
     }
     SectionLabel { text: "字体"; }
-    FontPairCard {
-        title: "界面字体";
-        description: "";
-        zh-labels: root.font-zh-labels;
-        zh-index: root.font-zh-index;
-        en-labels: root.font-en-labels;
-        en-index: root.font-en-index;
-        zh-selected(idx) => { root.font-zh-selected(idx); }
-        en-selected(idx) => { root.font-en-selected(idx); }
-    }
     SettingsGroup {
+        FontPairRow {
+            label: "中文字体";
+            model: root.font-zh-labels;
+            current-index: root.font-zh-index;
+            stacked: root.stacked-fonts;
+            horizontal-padding: SettingsStyle.card-padding;
+            divider: true;
+            selected(idx) => { root.font-zh-selected(idx); }
+        }
+        FontPairRow {
+            label: "英文字体";
+            model: root.font-en-labels;
+            current-index: root.font-en-index;
+            stacked: root.stacked-fonts;
+            horizontal-padding: SettingsStyle.card-padding;
+            divider: true;
+            selected(idx) => { root.font-en-selected(idx); }
+        }
         NavLinkRow {
             title: "字体资源管理器";
             value: root.installed-fonts-summary;
@@ -84,7 +95,11 @@ export component GeneralPage inherits VerticalLayout {
         ActionBar {
             DockButton { text: "打开配置目录"; clicked => { root.action("open-config"); } }
             DockButton { text: "重新加载"; clicked => { root.action("reload"); } }
-            DockButton { text: "恢复默认"; clicked => { root.action("reset"); } }
+            DockButton {
+                text: "恢复默认";
+                danger: true;
+                clicked => { root.reset-requested(); }
+            }
         }
         Rectangle { height: 1px; background: SettingsStyle.line-subtle; }
         ActionBar {

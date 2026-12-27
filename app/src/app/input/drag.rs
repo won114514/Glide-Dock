@@ -29,7 +29,8 @@ impl DockApp {
                 if drag.origin.distance(point) > threshold {
                     drag.active = true;
                     self.state.hovered = None;
-                    self.motion.set_pointer(self.now(), Some(point), None);
+                    // Decay magnification smoothly out once drag-reorder takes over.
+                    self.motion.set_pointer(self.now(), None, None);
                     self.cancel_interaction(drag.item_id);
                     self.hide_tooltip(true);
                 }

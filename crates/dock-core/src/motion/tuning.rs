@@ -99,7 +99,7 @@ impl MotionTuning {
             exit_s: (hover_s * 0.78).clamp(0.070, 0.320),
             stiffness,
             damping,
-            time_scale: (hover_s / BASE_HOVER_S).clamp(0.5, 2.5),
+            time_scale: hover_s / BASE_HOVER_S,
             bounce_stiffness,
             perspective_stiffness,
         }
@@ -164,7 +164,8 @@ mod tests {
     fn defaults_produce_the_spec_timing() {
         let tuning = MotionTuning::new(&Behavior::default(), &MotionConfig::default(), true);
         assert!(tuning.enabled);
-        assert!((tuning.max_scale - 1.35).abs() < f32::EPSILON);
+        assert!((tuning.max_scale - 1.65).abs() < f32::EPSILON);
+        assert!((tuning.range_slots - 2.5).abs() < f32::EPSILON);
         assert!((tuning.hover_s - 0.180).abs() < f32::EPSILON);
         assert!((tuning.exit_s - 0.140).abs() < 0.001);
         assert!((tuning.time_scale - 1.0).abs() < f32::EPSILON);

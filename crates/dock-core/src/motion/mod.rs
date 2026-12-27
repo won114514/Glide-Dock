@@ -24,7 +24,7 @@ use std::collections::{BTreeSet, HashMap};
 
 use crate::animation::{MAX_FRAME_DT, Spring};
 use crate::geometry::Point;
-use crate::layout::{DockGeometry, Metrics, drag_preview_slot_centers};
+use crate::layout::{DockGeometry, LayoutMode, Metrics, drag_preview_slot_centers};
 use crate::magnification::{MagnificationController, MagnificationSettings};
 use crate::models::{DockItem, HoverPreset, ItemKind, LaunchPreset};
 
@@ -96,6 +96,8 @@ impl Default for IconMotion {
 pub struct MotionSnapshot {
     /// Hover scales aligned with the item list, fed to `FrameLayout`.
     pub layout_scales: Vec<f32>,
+    /// Layout mode matching the active hover preset.
+    pub layout_mode: LayoutMode,
     /// Per-icon render transforms aligned with the item list.
     pub icons: Vec<IconMotion>,
     /// `true` when any channel changed on this tick (including the final settle frame).
@@ -147,9 +149,11 @@ pub struct MotionEngine {
     wave: WaveState,
     was_wave_active: bool,
     had_active_channel: bool,
+    drag_active: bool,
     magnification: MagnificationController,
     nudges_scratch: Vec<f32>,
     wave_scales_scratch: Vec<f32>,
+    prev_wave_scales: Vec<f32>,
 }
 
 impl MotionEngine {
@@ -167,9 +171,11 @@ impl MotionEngine {
             wave: WaveState::default(),
             was_wave_active: false,
             had_active_channel: false,
+            drag_active: false,
             magnification: MagnificationController::new(),
             nudges_scratch: Vec::new(),
             wave_scales_scratch: Vec::new(),
+            prev_wave_scales: Vec::new(),
         }
     }
 
@@ -204,7 +210,9 @@ impl MotionEngine {
     pub fn clear_interactions(&mut self) {
         self.cursor = None;
         self.hovered = None;
+        self.drag_active = false;
         self.was_wave_active = false;
+        self.prev_wave_scales.clear();
         self.magnification.reset();
         self.settle_all();
     }
@@ -325,6 +333,7 @@ impl MotionEngine {
 
     /// Cancels displacement without resynchronizing the visible item list.
     pub fn clear_drag_preview(&mut self) {
+        self.drag_active = false;
         for state in &mut self.item_states {
             state.drag_offset_x.set_target(0.0);
             if !self.tuning.enabled {
@@ -362,6 +371,7 @@ impl MotionEngine {
             self.clear_drag_preview();
             return None;
         };
+        self.drag_active = true;
         let (targets, insertion_x) =
             drag_preview_slot_centers(items, geometry, metrics, from, insertion, removing);
         let rest_centers = geometry.slot_centers_slice();
@@ -523,7 +533,11 @@ impl MotionEngine {
         }
         let dt = dt.clamp(0.0, MAX_FRAME_DT);
         let count = items.len();
-        let hovered = self.hovered.filter(|index| *index < count);
+        let hovered = if self.drag_active {
+            None
+        } else {
+            self.hovered.filter(|index| *index < count)
+        };
         let wave_preset = self.tuning.hover_preset == HoverPreset::Wave;
         self.update_hover_targets(items, hovered, geometry, metrics);
         if wave_preset {
@@ -533,34 +547,41 @@ impl MotionEngine {
 
         let cursor = self.cursor;
 
-        // Glide Zoom is the Apple-style continuous field. It uses one pointer
-        // sample, fixed base anchors, and one real-time smoothing state for the
-        // whole dock. Other presets keep their own channel behaviour.
+        // Glide Zoom is the Apple-style continuous lateral-stretch field.
+        // It uses a shared focus, overall enter/exit progress, and static
+        // edge-compensated anchors; other presets keep FixedCapsule reflow.
         let classic = self.tuning.hover_preset == HoverPreset::GlideZoom;
-        let hovered_separator = hovered
-            .and_then(|index| items.get(index))
-            .is_some_and(|item| item.kind == ItemKind::Separator);
+        snapshot.layout_mode = if classic {
+            LayoutMode::Stretch
+        } else {
+            LayoutMode::FixedCapsule
+        };
         if classic {
-            let settings = MagnificationSettings::classic(
+            let settings = MagnificationSettings::classic_scaled(
                 self.tuning.max_scale,
                 metrics.range_slots * (metrics.icon + metrics.gap),
+                self.tuning.time_scale,
             );
+            let max_dock = geometry.max_stretched_dock(metrics);
+            let pad_x = 8.0 * metrics.scale;
             let classic_top = geometry.dock_base.top()
                 - (self.tuning.max_scale - 1.0).max(0.0) * metrics.icon
                 - metrics.icon * 0.5;
             let classic_in_band = cursor.is_some_and(|point| {
                 point.x.is_finite()
                     && point.y.is_finite()
+                    && point.x >= max_dock.left() - pad_x
+                    && point.x <= max_dock.right() + pad_x
                     && point.y >= classic_top
                     && point.y <= geometry.window.height
             });
-            let cursor_x = if self.tuning.hover_enabled && classic_in_band && !hovered_separator {
+            let cursor_x = if self.tuning.hover_enabled && classic_in_band && !self.drag_active {
                 cursor.map(|point| point.x)
             } else {
                 None
             };
             self.magnification
-                .update_slice(dt, cursor_x, geometry.slot_centers_slice(), &settings);
+                .update_for_geometry(dt, cursor_x, geometry, metrics, &settings);
         } else {
             self.magnification.reset();
         }
@@ -653,17 +674,40 @@ impl MotionEngine {
                 changed = true;
             }
         }
+        let wave_active = self.tuning.hover_enabled && wave_preset;
+        if wave_active {
+            self.wave.sample_into(
+                now,
+                self.tuning.max_scale,
+                self.tuning.time_scale,
+                count,
+                &mut self.wave_scales_scratch,
+            );
+        }
+
         if wave_preset {
-            let wave_active = self.wave.is_active(now, self.tuning.time_scale);
-            if wave_active {
+            let wave_running = self.wave.is_active(now, self.tuning.time_scale);
+            if wave_running {
                 active = true;
-                changed = true;
-            } else if self.was_wave_active {
+            }
+            if wave_active {
+                if self.wave_scales_scratch != self.prev_wave_scales {
+                    changed = true;
+                    self.prev_wave_scales.clear();
+                    self.prev_wave_scales
+                        .extend_from_slice(&self.wave_scales_scratch);
+                }
+            } else if !self.prev_wave_scales.is_empty() {
+                self.prev_wave_scales.clear();
                 changed = true;
             }
-            self.was_wave_active = wave_active;
+            if !wave_running && self.was_wave_active {
+                changed = true;
+            }
+            self.was_wave_active = wave_running;
         } else if self.was_wave_active {
             self.was_wave_active = false;
+            self.prev_wave_scales.clear();
             changed = true;
         }
         if self.tuning.hover_preset == HoverPreset::Glow
@@ -704,17 +748,6 @@ impl MotionEngine {
                     *nudge = nudge.clamp(-nudge_limit, nudge_limit);
                 }
             }
-        }
-
-        let wave_active = self.tuning.hover_enabled && wave_preset;
-        if wave_active {
-            self.wave.sample_into(
-                now,
-                self.tuning.max_scale,
-                self.tuning.time_scale,
-                count,
-                &mut self.wave_scales_scratch,
-            );
         }
 
         if self.had_active_channel && !active {
@@ -847,6 +880,7 @@ impl MotionEngine {
                 max_offset_px: MAX_OFFSET_DIP * metrics.scale,
             });
         }
+        snapshot.layout_mode = LayoutMode::Stretch;
         snapshot.changed = changed;
         snapshot.next_deadline_s = next_deadline_s;
         snapshot
@@ -1277,9 +1311,9 @@ mod tests {
                 &BTreeSet::new(),
             )
             .layout_scales[2];
-        assert!(before > 1.34);
+        assert!(before > 1.60);
         assert!(after > 1.0 && after < before, "{before} -> {after}");
-        assert!(after <= 1.3501);
+        assert!(after <= 1.6501);
     }
 
     #[test]
@@ -1776,5 +1810,146 @@ mod tests {
         let settled = engine.update(0.5, 0.016, &items, &geometry, &metrics, &running);
         assert!(!settled.active);
         assert!(settled.changed);
+    }
+
+    #[test]
+    fn hovering_separator_in_glide_zoom_preserves_adjacent_magnification() {
+        let mut items = items(5);
+        items[2] = DockItem::separator(3);
+        let metrics = metrics();
+        let geometry = DockGeometry::with_items(&items, &metrics);
+        let mut engine = engine(HoverPreset::GlideZoom, LaunchPreset::GlideLaunch, 5);
+        let cursor = Point::new(geometry.slot_centers()[2], geometry.content_base.center().y);
+        engine.set_pointer(0.0, Some(cursor), Some(2));
+        let mut snapshot = MotionSnapshot::default();
+        for frame in 0..45 {
+            snapshot = engine.update(
+                frame as f64 / 60.0,
+                1.0 / 60.0,
+                &items,
+                &geometry,
+                &metrics,
+                &BTreeSet::new(),
+            );
+        }
+        assert!((snapshot.layout_scales[2] - 1.0).abs() < 1e-4);
+        assert!(snapshot.layout_scales[1] > 1.25);
+        assert!(snapshot.layout_scales[3] > 1.25);
+    }
+
+    #[test]
+    fn drag_start_smoothly_exits_magnification_without_snapping() {
+        let items = items(5);
+        let metrics = metrics();
+        let geometry = DockGeometry::with_items(&items, &metrics);
+        let mut engine = engine(HoverPreset::GlideZoom, LaunchPreset::GlideLaunch, 5);
+        let cursor = Point::new(geometry.slot_centers()[2], geometry.content_base.center().y);
+        engine.set_pointer(0.0, Some(cursor), Some(2));
+        for frame in 0..45 {
+            engine.update(
+                frame as f64 / 60.0,
+                1.0 / 60.0,
+                &items,
+                &geometry,
+                &metrics,
+                &BTreeSet::new(),
+            );
+        }
+        let _ = engine.set_drag_preview(&items, &geometry, &metrics, Some((2, 3, false)));
+        let first = engine.update(
+            0.76,
+            1.0 / 60.0,
+            &items,
+            &geometry,
+            &metrics,
+            &BTreeSet::new(),
+        );
+        assert!(first.layout_scales[2] > 1.1 && first.layout_scales[2] < 1.65);
+        let mut settled = first;
+        for frame in 1..60 {
+            settled = engine.update(
+                0.76 + frame as f64 / 60.0,
+                1.0 / 60.0,
+                &items,
+                &geometry,
+                &metrics,
+                &BTreeSet::new(),
+            );
+        }
+        assert!(settled.layout_scales.iter().all(|&s| s == 1.0));
+    }
+
+    #[test]
+    fn glide_zoom_uses_stretch_mode_and_other_presets_use_fixed_capsule() {
+        let items = items(4);
+        let metrics = metrics();
+        let geometry = DockGeometry::with_items(&items, &metrics);
+        for preset in HoverPreset::ALL {
+            let mut engine = engine(preset, LaunchPreset::GlideLaunch, 4);
+            let snapshot = engine.update(0.0, 0.0, &items, &geometry, &metrics, &BTreeSet::new());
+            let expected = if preset == HoverPreset::GlideZoom {
+                LayoutMode::Stretch
+            } else {
+                LayoutMode::FixedCapsule
+            };
+            assert_eq!(snapshot.layout_mode, expected, "{preset:?}");
+        }
+    }
+
+    #[test]
+    fn glide_zoom_respects_hover_ms_response_time() {
+        let items = items(5);
+        let make = |hover_ms| {
+            let motion = MotionConfig {
+                hover_preset: HoverPreset::GlideZoom,
+                hover_ms,
+                ..MotionConfig::default()
+            };
+            let behavior = Behavior::default();
+            let metrics = Metrics::new(&Appearance::default(), &behavior, &motion, 1.0);
+            let geometry = DockGeometry::with_items(&items, &metrics);
+            let mut engine = MotionEngine::new(MotionTuning::new(&behavior, &motion, true));
+            let cursor = Point::new(geometry.slot_centers()[2], geometry.content_base.center().y);
+            engine.set_pointer(0.0, Some(cursor), Some(2));
+            let snap = engine.update(0.025, 0.025, &items, &geometry, &metrics, &BTreeSet::new());
+            snap.layout_scales[2]
+        };
+        let fast = make(80);
+        let mid = make(180);
+        let slow = make(400);
+        assert!(
+            fast > mid && mid > slow,
+            "fast={fast} mid={mid} slow={slow}"
+        );
+    }
+
+    #[test]
+    fn stationary_settled_pointer_marks_changed_false_and_active_false() {
+        let items = items(5);
+        let metrics = metrics();
+        let geometry = DockGeometry::with_items(&items, &metrics);
+        let mut engine = engine(HoverPreset::GlideZoom, LaunchPreset::GlideLaunch, 5);
+        let cursor = Point::new(geometry.slot_centers()[2], geometry.content_base.center().y);
+        engine.set_pointer(0.0, Some(cursor), Some(2));
+        for frame in 0..90 {
+            engine.update(
+                frame as f64 / 60.0,
+                1.0 / 60.0,
+                &items,
+                &geometry,
+                &metrics,
+                &BTreeSet::new(),
+            );
+        }
+        let idle = engine.update(
+            2.0,
+            1.0 / 60.0,
+            &items,
+            &geometry,
+            &metrics,
+            &BTreeSet::new(),
+        );
+        assert!(!idle.active);
+        assert!(!idle.changed);
     }
 }

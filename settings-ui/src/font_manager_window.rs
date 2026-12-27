@@ -41,6 +41,22 @@ pub(crate) fn create_font_manager_window(
     window.set_motion_enabled(init.motion_enabled);
     window.set_respect_reduced_motion(init.respect_reduced_motion);
     window.set_font_family(init.font_family.into());
+    window.set_dwm_rounded(crate::settings_window::dwm_rounded_supported());
+    {
+        let weak = window.as_weak();
+        crate::settings_window::install_window_chrome_hook(
+            window.window(),
+            move || {
+                weak.upgrade().is_some_and(|w| {
+                    crate::settings_window::is_dark_mode(
+                        crate::settings_window::theme_mode_from_id(w.get_theme().as_str()),
+                        w.get_system_dark(),
+                    )
+                })
+            },
+            || false,
+        );
+    }
 
     apply_font_catalog_to_font_manager(&window, init.font_catalog, init.selected_font_ids);
     apply_font_manage_view_to_font_manager(&window, init.font_manage, false);

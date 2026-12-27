@@ -5,8 +5,8 @@
 //! `DockPresenter` (D2D/DirectComposition or `LayeredSurface`), and
 //! `GlassBackdrop` (`Windows.UI.Composition` `HostBackdropBrush`) over real
 //! Windows desktop wallpapers, capturing the composited DWM desktop region.
-//! When no interactive desktop session is available, it falls back seamlessly
-//! to borderless/shadowless offline composition using the exact same scenes.
+//! Desktop Liquid Glass uses the decoded wallpaper for refraction. Other
+//! materials also support offline composition without an interactive session.
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -406,6 +406,9 @@ pub fn render_previews_with_mode(
     ] {
         let mut style_config = config.clone();
         style_config.appearance.background_style = style;
+        if style == BackgroundStyle::LiquidGlass {
+            style_config.appearance.corner_radius = 36.0;
+        }
         let (style_desktop, _) = host.render_desktop_scene(
             &mut renderer,
             &style_config,
@@ -705,8 +708,7 @@ impl PreviewStageHost {
     ) -> Result<(Pixmap, FrostedDockPlacement), Box<dyn std::error::Error>> {
         let prepared = prepare_dock_sample(renderer, config, icons, theme, sample)
             .ok_or("failed to prepare dock frame")?;
-        let placement =
-            placement_for_dock_base(width, height, bottom_margin, prepared.geometry.dock_base);
+        let placement = placement_for_dock_base(width, height, bottom_margin, prepared.layout.dock);
 
         let prepared_menu = menu_kind.and_then(|kind| {
             build_menu_overlay(
@@ -717,7 +719,11 @@ impl PreviewStageHost {
         let backdrop = self.wallpaper_for(width, height, theme);
 
         let style = config.appearance.background_style;
-        if let Some(live) = &mut self.live {
+        // The desktop lens refracts the wallpaper directly. A HostBackdropBrush
+        // here would show the live-window fallback instead of that material.
+        if style != BackgroundStyle::LiquidGlass
+            && let Some(live) = &mut self.live
+        {
             let glass = style.uses_native_backdrop().then(|| StageGlassSpec {
                 x: placement.dock_rect.x.round() as i32,
                 y: placement.dock_rect.y.round() as i32,
@@ -797,7 +803,7 @@ impl PreviewStageHost {
             }
         }
 
-        // Offline fallback (still borderless/shadowless and sharing exact geometry).
+        // Compose the same geometry against the wallpaper pixels.
         let dock_pixmap = renderer
             .render_frame_reusing(&prepared.frame)
             .ok_or("failed to render offscreen dock frame")?
@@ -810,17 +816,12 @@ impl PreviewStageHost {
                 style,
                 config.appearance.opacity,
                 PREVIEW_SCALE,
-                prepared.geometry.dock_base,
+                prepared.layout.dock,
                 prepared.geometry.radius,
                 &dock_pixmap,
             )
         } else {
-            compose_fallback_dock_over(
-                backdrop,
-                bottom_margin,
-                prepared.geometry.dock_base,
-                &dock_pixmap,
-            )
+            compose_fallback_dock_over(backdrop, bottom_margin, prepared.layout.dock, &dock_pixmap)
         };
         if let Some(menu) = prepared_menu {
             dock_render::preview::overlay(
@@ -1026,7 +1027,12 @@ fn prepare_dock_sample(
         sample.motion,
     );
 
-    let layout = FrameLayout::compute(&geometry, &metrics, &snapshot.layout_scales);
+    let layout = FrameLayout::compute_with_mode(
+        &geometry,
+        &metrics,
+        &snapshot.layout_scales,
+        snapshot.layout_mode,
+    );
     let native_glass = config.appearance.background_style.uses_native_backdrop();
 
     let mut state = DockState {
@@ -1075,7 +1081,7 @@ fn prepare_dock_sample(
         palette: palette_for(config, theme),
         icons,
         native_glass,
-        liquid_glint: None,
+        liquid_glint: cursor.map(|p| (p.x, 1.0)),
         liquid_backdrop: None,
         tooltip_progress: if sample.tooltip { 1.0 } else { 0.0 },
         item_offset: 0,
@@ -1725,8 +1731,10 @@ mod tests {
             },
         )
         .expect("hovered");
-        assert_eq!(resting.layout.dock, hovered.layout.dock);
-        assert_eq!(hovered.layout.dock, hovered.geometry.dock_base);
+        assert!(hovered.layout.dock.width > resting.layout.dock.width);
+        assert!((hovered.layout.dock.height - resting.layout.dock.height).abs() < 0.01);
+        assert!((hovered.layout.dock.y - resting.layout.dock.y).abs() < 0.01);
+        assert!((hovered.layout.dock.center().x - resting.layout.dock.center().x).abs() < 0.01);
         let hover_icon = hovered.layout.icons[primary_hover_index(&config)];
         assert!(hover_icon.top() < hovered.layout.dock.top());
     }
@@ -1761,7 +1769,13 @@ mod tests {
                 },
             )
             .expect("hovered");
-            assert_eq!(hovered.layout.dock, hovered.geometry.dock_base);
+            assert!(hovered.layout.dock.width > hovered.geometry.dock_base.width);
+            assert!((hovered.layout.dock.height - hovered.geometry.dock_base.height).abs() < 0.01);
+            assert!((hovered.layout.dock.y - hovered.geometry.dock_base.y).abs() < 0.01);
+            assert!(
+                (hovered.layout.dock.center().x - hovered.geometry.dock_base.center().x).abs()
+                    < 0.01
+            );
             assert_eq!(
                 hovered.frame.interactive_dock_backdrop.is_some(),
                 style == BackgroundStyle::Transparent
@@ -1814,11 +1828,32 @@ mod tests {
         )
         .expect("liquid hovered");
         assert!(liquid.frame.interactive_dock_backdrop.is_some());
-        assert!(liquid.frame.commands.iter().any(|cmd| matches!(
-            cmd,
-            dock_render::DrawCommand::Bitmap { pixels, .. }
-                if pixels.width() == liquid.layout.dock.width.round().max(1.0) as u32
-                    && pixels.height() == liquid.layout.dock.height.round().max(1.0) as u32
-        )));
+        let (dock_x, dock_y, dock_w, dock_h) = dock_core::snapped_dock_bounds(liquid.layout.dock);
+        let pad = (6.0 * PREVIEW_SCALE).ceil();
+        let mut union: Option<(f32, f32, f32, f32)> = None;
+        let mut overlay_count = 0usize;
+        for cmd in &liquid.frame.commands {
+            if let dock_render::DrawCommand::Bitmap {
+                pixels, transform, ..
+            } = cmd
+                && pixels.height() as f32 > dock_h as f32
+            {
+                let x0 = transform.tx;
+                let y0 = transform.ty;
+                let x1 = x0 + pixels.width() as f32 * transform.sx;
+                let y1 = y0 + pixels.height() as f32 * transform.sy;
+                union = Some(match union {
+                    Some((a, b, c, d)) => (a.min(x0), b.min(y0), c.max(x1), d.max(y1)),
+                    None => (x0, y0, x1, y1),
+                });
+                overlay_count += 1;
+            }
+        }
+        assert_eq!(overlay_count, 3, "expected 3-slice Liquid Glass overlay");
+        let (x0, y0, x1, y1) = union.expect("overlay bounds");
+        assert!((x0 - (dock_x as f32 - pad)).abs() < 0.5);
+        assert!((y0 - (dock_y as f32 - pad)).abs() < 0.5);
+        assert!((x1 - (dock_x as f32 + dock_w as f32 + pad)).abs() < 0.5);
+        assert!((y1 - (dock_y as f32 + dock_h as f32 + pad)).abs() < 0.5);
     }
 }

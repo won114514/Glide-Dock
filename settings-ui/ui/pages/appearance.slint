@@ -1,12 +1,13 @@
 import {
-    AccentSwatchButton, AccentSwitch, CardHeader, ContentCard, DockSelect, SectionLabel,
-    SettingRow, SettingsGroup, SliderRow,
+    AccentSwatchButton, AccentSwitch, CardHeader, ContentCard, DockSelect, NavLinkRow,
+    SectionLabel, SettingRow, SettingsGroup, SliderPairRow, SliderRow,
 } from "../components.slint";
 import { SettingsStyle } from "../styles.slint";
 
 export component AppearancePage inherits VerticalLayout {
     in-out property <string> accent;
     in-out property <string> background-style;
+    in-out property <bool> liquid-window-refraction;
     in-out property <float> dock-opacity;
     in-out property <bool> gpu-acceleration;
     in-out property <float> icon-size;
@@ -15,8 +16,16 @@ export component AppearancePage inherits VerticalLayout {
     in-out property <float> corner-radius;
     in-out property <float> edge-margin;
     in-out property <float> monitor-offset;
+    in-out property <[string]> icon-pack-labels: ["程序默认图标"];
+    in property <int> icon-pack-index: 0;
+    in property <string> icon-pack-summary: "";
+    in property <int> icon-unmatched-count: 0;
 
     callback settings-changed();
+    callback icon-pack-selected(int);
+    callback open-icon-manager();
+
+    private property <bool> narrow-swatches: self.width < 430px;
 
     spacing: 10px;
     SectionLabel { text: "颜色与材质"; first: true; }
@@ -24,13 +33,27 @@ export component AppearancePage inherits VerticalLayout {
         CardHeader {
             title: "强调色";
         }
-        HorizontalLayout {
+        if !root.narrow-swatches: HorizontalLayout {
             spacing: 8px;
             AccentSwatchButton { label: "蓝色"; swatch: SettingsStyle.dark ? #60cdff : #0067c0; selected: root.accent == "blue"; clicked => { root.accent = "blue"; root.settings-changed(); } }
             AccentSwatchButton { label: "青绿"; swatch: SettingsStyle.dark ? #2dd4bf : #0f766e; selected: root.accent == "teal"; clicked => { root.accent = "teal"; root.settings-changed(); } }
             AccentSwatchButton { label: "紫罗兰"; swatch: SettingsStyle.dark ? #b69cff : #6d28d9; selected: root.accent == "violet"; clicked => { root.accent = "violet"; root.settings-changed(); } }
             AccentSwatchButton { label: "暖橙"; swatch: SettingsStyle.dark ? #ffa45c : #c2410c; selected: root.accent == "orange"; clicked => { root.accent = "orange"; root.settings-changed(); } }
             AccentSwatchButton { label: "玫瑰"; swatch: SettingsStyle.dark ? #ff8fc7 : #be185d; selected: root.accent == "pink"; clicked => { root.accent = "pink"; root.settings-changed(); } }
+        }
+        if root.narrow-swatches: VerticalLayout {
+            spacing: 8px;
+            HorizontalLayout {
+                spacing: 8px;
+                AccentSwatchButton { label: "蓝色"; swatch: SettingsStyle.dark ? #60cdff : #0067c0; selected: root.accent == "blue"; clicked => { root.accent = "blue"; root.settings-changed(); } }
+                AccentSwatchButton { label: "青绿"; swatch: SettingsStyle.dark ? #2dd4bf : #0f766e; selected: root.accent == "teal"; clicked => { root.accent = "teal"; root.settings-changed(); } }
+                AccentSwatchButton { label: "紫罗兰"; swatch: SettingsStyle.dark ? #b69cff : #6d28d9; selected: root.accent == "violet"; clicked => { root.accent = "violet"; root.settings-changed(); } }
+            }
+            HorizontalLayout {
+                spacing: 8px;
+                AccentSwatchButton { label: "暖橙"; swatch: SettingsStyle.dark ? #ffa45c : #c2410c; selected: root.accent == "orange"; clicked => { root.accent = "orange"; root.settings-changed(); } }
+                AccentSwatchButton { label: "玫瑰"; swatch: SettingsStyle.dark ? #ff8fc7 : #be185d; selected: root.accent == "pink"; clicked => { root.accent = "pink"; root.settings-changed(); } }
+            }
         }
     }
     SettingsGroup {
@@ -41,7 +64,7 @@ export component AppearancePage inherits VerticalLayout {
                 width: SettingsStyle.control-width;
                 model: [
                     "毛玻璃 · 亚克力模糊",
-                    "液态玻璃 · 通透折射高光",
+                    "液态玻璃 · 清透透镜",
                     "晶透玻璃 · 轻柔微模糊",
                     "清透玻璃 · 无模糊透明",
                     "极简半透 · 柔和着色",
@@ -57,6 +80,16 @@ export component AppearancePage inherits VerticalLayout {
                     root.background-style = ["frosted", "liquid_glass", "crystal", "clear_glass", "translucent", "transparent"][idx];
                     root.settings-changed();
                 }
+            }
+        }
+        if root.background-style == "liquid_glass": SettingRow {
+            title: "实时折射";
+            description: "让玻璃边缘折射后方窗口的文字与图像。贴靠时会在本机临时读取 Dock 背后的画面，不保存截图。";
+            divider: true;
+            AccentSwitch {
+                accessible-label: "实时折射";
+                checked <=> root.liquid-window-refraction;
+                toggled => { root.settings-changed(); }
             }
         }
         SliderRow {
@@ -78,16 +111,75 @@ export component AppearancePage inherits VerticalLayout {
             }
         }
     }
+    SectionLabel { text: "图标与图标包"; }
+    SettingsGroup {
+        SettingRow {
+            title: "当前图标包";
+            description: "统一替换 Dock 应用图标，未匹配项保留原图标";
+            divider: true;
+            DockSelect {
+                width: SettingsStyle.control-width;
+                model: root.icon-pack-labels;
+                current-index: root.icon-pack-index;
+                selected(idx) => { root.icon-pack-selected(idx); }
+            }
+        }
+        NavLinkRow {
+            title: "图标与图标包管理器";
+            description: "导入本地图标包、查看匹配度或单独更换应用图标";
+            value: root.icon-pack-summary;
+            badge-text: root.icon-unmatched-count > 0 ? ("未匹配 " + root.icon-unmatched-count) : "";
+            badge-tone: "warn";
+            clicked => { root.open-icon-manager(); }
+        }
+    }
     SectionLabel { text: "尺寸与间距"; }
     SettingsGroup {
-        SliderRow { title: "图标大小"; minimum: 24; maximum: 128; value <=> root.icon-size; value-label: round(root.icon-size) + " DIP"; divider: true; edited => { root.settings-changed(); } }
-        SliderRow { title: "图标间距"; minimum: 0; maximum: 48; value <=> root.spacing-val; value-label: round(root.spacing-val) + " DIP"; divider: true; edited => { root.settings-changed(); } }
-        SliderRow { title: "背景内边距"; minimum: 4; maximum: 48; value <=> root.dock-padding; value-label: round(root.dock-padding) + " DIP"; divider: true; edited => { root.settings-changed(); } }
-        SliderRow { title: "背景圆角"; minimum: 0; maximum: 64; value <=> root.corner-radius; value-label: round(root.corner-radius) + " DIP"; edited => { root.settings-changed(); } }
+        SliderPairRow {
+            divider: true;
+            left-title: "图标大小";
+            left-minimum: 24;
+            left-maximum: 128;
+            left-value <=> root.icon-size;
+            left-value-label: round(root.icon-size) + " DIP";
+            left-edited => { root.settings-changed(); }
+            right-title: "图标间距";
+            right-minimum: 0;
+            right-maximum: 48;
+            right-value <=> root.spacing-val;
+            right-value-label: round(root.spacing-val) + " DIP";
+            right-edited => { root.settings-changed(); }
+        }
+        SliderPairRow {
+            left-title: "背景内边距";
+            left-minimum: 4;
+            left-maximum: 48;
+            left-value <=> root.dock-padding;
+            left-value-label: round(root.dock-padding) + " DIP";
+            left-edited => { root.settings-changed(); }
+            right-title: "背景圆角";
+            right-minimum: 0;
+            right-maximum: 64;
+            right-value <=> root.corner-radius;
+            right-value-label: round(root.corner-radius) + " DIP";
+            right-edited => { root.settings-changed(); }
+        }
     }
     SectionLabel { text: "屏幕位置"; }
     SettingsGroup {
-        SliderRow { title: "屏幕边缘距离"; minimum: 0; maximum: 200; value <=> root.edge-margin; value-label: round(root.edge-margin) + " DIP"; divider: true; edited => { root.settings-changed(); } }
-        SliderRow { title: "水平位置微调"; minimum: -500; maximum: 500; value <=> root.monitor-offset; value-label: round(root.monitor-offset) + " DIP"; edited => { root.settings-changed(); } }
+        SliderPairRow {
+            left-title: "屏幕边缘距离";
+            left-minimum: 0;
+            left-maximum: 200;
+            left-value <=> root.edge-margin;
+            left-value-label: round(root.edge-margin) + " DIP";
+            left-edited => { root.settings-changed(); }
+            right-title: "水平位置微调";
+            right-minimum: -500;
+            right-maximum: 500;
+            right-value <=> root.monitor-offset;
+            right-value-label: round(root.monitor-offset) + " DIP";
+            right-edited => { root.settings-changed(); }
+        }
     }
 }

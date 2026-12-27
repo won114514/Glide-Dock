@@ -12,13 +12,21 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use dock_core::LockRecover;
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, SIZE, WPARAM};
+use windows::Win32::Foundation::{GENERIC_READ, HINSTANCE, HWND, LPARAM, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS,
     DeleteDC, DeleteObject, GetDC, GetDIBits, GetObjectW, HBITMAP, HGDIOBJ, ReleaseDC,
     SelectObject,
 };
-use windows::Win32::System::Com::{CoFreeUnusedLibrariesEx, IBindCtx};
+use windows::Win32::Graphics::Imaging::{
+    CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPRGBA, IWICBitmapFrameDecode,
+    IWICBitmapScaler, IWICBitmapSource, IWICFormatConverter, IWICImagingFactory,
+    WICBitmapDitherTypeNone, WICBitmapInterpolationModeHighQualityCubic,
+    WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnDemand,
+};
+use windows::Win32::System::Com::{
+    CLSCTX_INPROC_SERVER, CoCreateInstance, CoFreeUnusedLibrariesEx, IBindCtx,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Shell::{
     IShellItemImageFactory, SHCreateItemFromParsingName, SHDefExtractIconW, SIIGBF,
@@ -505,11 +513,186 @@ pub fn load_icon_resource(width: i32, height: i32) -> Option<HICON> {
     (!icon.is_invalid()).then_some(icon)
 }
 
-/// Extracts a single icon, honouring an `icon_location` resource index.
-pub fn extract_icon(path: &str, size: u32) -> Result<IconImage> {
-    if let Some((file, index)) = crate::icon_cache::split_icon_location(path) {
-        return extract_icon_at(file, index, size);
+/// Maximum allowed file size when decoding a standalone icon image (16 MiB).
+const MAX_ICON_IMAGE_FILE_BYTES: u64 = 16 * 1024 * 1024;
+/// Maximum allowed decoded single-frame width or height in pixels.
+const MAX_ICON_SOURCE_DIM: u32 = 8192;
+
+/// Clamps RGB channels so premultiplied invariants (`r, g, b <= a`) always hold.
+fn clamp_premultiplied_rgba(rgba: &mut [u8]) {
+    for px in rgba.as_chunks_mut::<4>().0 {
+        let a = px[3];
+        px[0] = px[0].min(a);
+        px[1] = px[1].min(a);
+        px[2] = px[2].min(a);
     }
+}
+
+/// Decodes a local bitmap or icon container (`.png`, `.ico`, `.webp`, `.jpg`,
+/// `.jpeg`, `.bmp`) into a premultiplied RGBA [`IconImage`] via Windows Imaging
+/// Component (WIC).
+///
+/// For multi-frame `.ico` files this inspects every frame and selects the
+/// sharpest frame `>= size` (or the largest available frame when all are
+/// smaller) instead of blindly reading frame `0`.
+pub fn decode_image_file(path: &Path, size: u32) -> Result<IconImage> {
+    decode_image_file_inner(path, size, false)
+}
+
+fn decode_image_file_inner(path: &Path, size: u32, allow_upscale: bool) -> Result<IconImage> {
+    let meta = std::fs::metadata(path)
+        .map_err(|error| PlatformError::Icon(format!("cannot read icon metadata: {error}")))?;
+    if !meta.is_file() {
+        return Err(PlatformError::Icon("icon path is not a file".to_string()));
+    }
+    if meta.len() == 0 || meta.len() > MAX_ICON_IMAGE_FILE_BYTES {
+        return Err(PlatformError::Icon(format!(
+            "icon file size {} exceeds 16 MiB limit",
+            meta.len()
+        )));
+    }
+    let target_edge = size.clamp(1, MAX_EXTRACTED_ICON_EDGE);
+
+    let factory: IWICImagingFactory =
+        unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }
+            .map_err(|error| PlatformError::com(&error))?;
+    let wide_path = wide(&path.to_string_lossy());
+    let decoder = unsafe {
+        factory.CreateDecoderFromFilename(
+            PCWSTR::from_raw(wide_path.as_ptr()),
+            None,
+            GENERIC_READ,
+            WICDecodeMetadataCacheOnDemand,
+        )
+    }
+    .map_err(|error| PlatformError::icon(&error))?;
+
+    let frame_count = unsafe { decoder.GetFrameCount() }
+        .map_err(|error| PlatformError::icon(&error))?
+        .max(1);
+    let mut best: Option<(u8, u32, u32, u32, IWICBitmapFrameDecode)> = None;
+    for idx in 0..frame_count {
+        let Ok(frame) = (unsafe { decoder.GetFrame(idx) }) else {
+            continue;
+        };
+        let (mut w, mut h) = (0u32, 0u32);
+        if unsafe { frame.GetSize(&mut w, &mut h) }.is_err() || w == 0 || h == 0 {
+            continue;
+        }
+        let max_dim = w.max(h);
+        // Prefer the smallest frame >= target_edge (rank 0); otherwise the
+        // largest frame below target_edge (rank 1).
+        let (rank, metric) = if max_dim >= target_edge {
+            (0u8, max_dim)
+        } else {
+            (1u8, u32::MAX - max_dim)
+        };
+        let replace = match &best {
+            None => true,
+            Some((best_rank, best_metric, best_w, best_h, _)) => {
+                (rank, metric) < (*best_rank, *best_metric)
+                    || ((rank, metric) == (*best_rank, *best_metric)
+                        && (w as u64 * h as u64) > (*best_w as u64 * *best_h as u64))
+            }
+        };
+        if replace {
+            best = Some((rank, metric, w, h, frame));
+        }
+    }
+
+    let Some((_, _, src_w, src_h, frame)) = best else {
+        return Err(PlatformError::Icon(
+            "image contains no readable frames".to_string(),
+        ));
+    };
+    if src_w > MAX_ICON_SOURCE_DIM || src_h > MAX_ICON_SOURCE_DIM {
+        return Err(PlatformError::Icon(format!(
+            "image dimensions {src_w}x{src_h} exceed {MAX_ICON_SOURCE_DIM}px limit"
+        )));
+    }
+
+    // Convert to premultiplied RGBA before scaling so transparent boundaries
+    // do not bleed RGB values from zero-alpha pixels into dark halos.
+    let converter: IWICFormatConverter =
+        unsafe { factory.CreateFormatConverter() }.map_err(|error| PlatformError::icon(&error))?;
+    unsafe {
+        converter.Initialize(
+            &frame,
+            &GUID_WICPixelFormat32bppPRGBA,
+            WICBitmapDitherTypeNone,
+            None,
+            0.0,
+            WICBitmapPaletteTypeCustom,
+        )
+    }
+    .map_err(|error| PlatformError::icon(&error))?;
+
+    let max_src = src_w.max(src_h);
+    let needs_scale = if allow_upscale {
+        max_src != target_edge
+    } else {
+        max_src > target_edge
+    };
+    let source: IWICBitmapSource = if needs_scale {
+        let scale = target_edge as f32 / max_src as f32;
+        let (dst_w, dst_h) = if src_w >= src_h {
+            (
+                target_edge,
+                ((src_h as f32 * scale).round() as u32).clamp(1, target_edge),
+            )
+        } else {
+            (
+                ((src_w as f32 * scale).round() as u32).clamp(1, target_edge),
+                target_edge,
+            )
+        };
+        let scaler: IWICBitmapScaler =
+            unsafe { factory.CreateBitmapScaler() }.map_err(|error| PlatformError::icon(&error))?;
+        unsafe {
+            scaler.Initialize(
+                &converter,
+                dst_w,
+                dst_h,
+                WICBitmapInterpolationModeHighQualityCubic,
+            )
+        }
+        .map_err(|error| PlatformError::icon(&error))?;
+        windows_core::Interface::cast(&scaler).map_err(|error| PlatformError::com(&error))?
+    } else {
+        windows_core::Interface::cast(&converter).map_err(|error| PlatformError::com(&error))?
+    };
+
+    let (mut out_w, mut out_h) = (0u32, 0u32);
+    unsafe { source.GetSize(&mut out_w, &mut out_h) }
+        .map_err(|error| PlatformError::icon(&error))?;
+    if out_w == 0
+        || out_h == 0
+        || out_w > MAX_EXTRACTED_ICON_EDGE
+        || out_h > MAX_EXTRACTED_ICON_EDGE
+    {
+        return Err(PlatformError::Icon(format!(
+            "decoded icon dimensions {out_w}x{out_h} are out of range"
+        )));
+    }
+    let stride = out_w
+        .checked_mul(4)
+        .ok_or_else(|| PlatformError::Icon("icon stride overflow".to_string()))?;
+    let total_bytes = (stride as usize)
+        .checked_mul(out_h as usize)
+        .ok_or_else(|| PlatformError::Icon("icon buffer overflow".to_string()))?;
+    let mut rgba = vec![0u8; total_bytes];
+    unsafe { source.CopyPixels(std::ptr::null(), stride, &mut rgba) }
+        .map_err(|error| PlatformError::icon(&error))?;
+    clamp_premultiplied_rgba(&mut rgba);
+
+    Ok(IconImage {
+        width: out_w,
+        height: out_h,
+        rgba,
+    })
+}
+
+fn extract_shell_item_image(path: &str, size: u32) -> Result<IconImage> {
     let wide_path = wide(path);
     let item: IShellItemImageFactory = unsafe {
         SHCreateItemFromParsingName(PCWSTR::from_raw(wide_path.as_ptr()), None::<&IBindCtx>)
@@ -538,12 +721,71 @@ pub fn extract_icon(path: &str, size: u32) -> Result<IconImage> {
     }
     .map_err(|error| PlatformError::icon(&error))?;
 
-    let image = hbitmap_to_image(hbitmap)
-        .map(|img| downscale_if_oversized(img, size.clamp(1, MAX_EXTRACTED_ICON_EDGE)));
+    let image = hbitmap_to_image(hbitmap);
     unsafe {
         let _ = DeleteObject(HGDIOBJ(hbitmap.0));
     }
     image
+}
+
+/// Extracts a single icon, honouring an `icon_location` resource index and
+/// decoding local image files directly via WIC.
+pub fn extract_icon(path: &str, size: u32) -> Result<IconImage> {
+    if let Some((file, index)) = crate::icon_cache::split_icon_location(path) {
+        return extract_icon_at(file, index, size);
+    }
+    if !crate::icon_cache::is_virtual_shell_path(path) && !crate::shell::is_remote_path(path) {
+        let local_path = Path::new(path);
+        if let Some(ext) = local_path.extension().and_then(|e| e.to_str())
+            && dock_core::is_supported_icon_image_extension(ext)
+        {
+            match decode_image_file(local_path, size) {
+                Ok(image) => return Ok(image),
+                Err(error) if ext.eq_ignore_ascii_case("ico") => {
+                    tracing::debug!(path, %error, "WIC ico decode failed; falling back to Shell");
+                    if let Ok(image) = extract_icon_at(path, 0, size) {
+                        return Ok(image);
+                    }
+                    return Err(error);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+    extract_shell_item_image(path, size)
+        .map(|img| downscale_if_oversized(img, size.clamp(1, MAX_EXTRACTED_ICON_EDGE)))
+}
+
+/// Extracts a crisp thumbnail whose longer edge exactly equals `target_edge`
+/// physical pixels (clamped to `1..=512`), sourcing high-resolution Shell/icon
+/// frames (`128..=256` px) and resampling in premultiplied RGBA so software
+/// UI renderers can blit 1:1 without nearest-neighbor aliasing.
+pub fn extract_icon_thumbnail(path: &str, target_edge: u32) -> Result<IconImage> {
+    let target_edge = target_edge.clamp(1, MAX_EXTRACTED_ICON_EDGE);
+    let fetch_size = target_edge.saturating_mul(2).clamp(128, 256);
+    if let Some((file, index)) = crate::icon_cache::split_icon_location(path) {
+        return extract_icon_at_raw(file, index, fetch_size)
+            .map(|img| resize_icon_to_fit(img, target_edge));
+    }
+    if !crate::icon_cache::is_virtual_shell_path(path) && !crate::shell::is_remote_path(path) {
+        let local_path = Path::new(path);
+        if let Some(ext) = local_path.extension().and_then(|e| e.to_str())
+            && dock_core::is_supported_icon_image_extension(ext)
+        {
+            match decode_image_file_inner(local_path, target_edge, true) {
+                Ok(image) => return Ok(image),
+                Err(error) if ext.eq_ignore_ascii_case("ico") => {
+                    tracing::debug!(path, %error, "WIC ico decode failed; falling back to Shell");
+                    if let Ok(image) = extract_icon_at_raw(path, 0, fetch_size) {
+                        return Ok(resize_icon_to_fit(image, target_edge));
+                    }
+                    return Err(error);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+    extract_shell_item_image(path, fetch_size).map(|img| resize_icon_to_fit(img, target_edge))
 }
 
 /// Extracts a specific icon resource from a container (`.ico`, `.exe`, `.dll`).
@@ -552,6 +794,11 @@ pub fn extract_icon(path: &str, size: u32) -> Result<IconImage> {
 /// `SHDefExtractIconW` and draws the result into a 32bpp DIB section: reading an
 /// icon's colour bitmap directly loses its alpha channel.
 fn extract_icon_at(file: &str, index: i32, size: u32) -> Result<IconImage> {
+    extract_icon_at_raw(file, index, size)
+        .map(|img| downscale_if_oversized(img, size.clamp(1, MAX_EXTRACTED_ICON_EDGE)))
+}
+
+fn extract_icon_at_raw(file: &str, index: i32, size: u32) -> Result<IconImage> {
     let wide_file = wide(file);
     let mut large = HICON::default();
     let mut small = HICON::default();
@@ -641,7 +888,143 @@ fn extract_icon_at(file: &str, index: i32, size: u32) -> Result<IconImage> {
         let _ = DestroyIcon(large);
         let _ = DestroyIcon(small);
     }
-    image.map(|img| downscale_if_oversized(img, size.clamp(1, MAX_EXTRACTED_ICON_EDGE)))
+    image
+}
+
+/// Resizes a premultiplied-RGBA icon bitmap so its longer edge matches
+/// `target_edge` (clamped to `1..=512`) while preserving aspect ratio.
+///
+/// Uses a two-pass separable Lanczos filter in floating-point premultiplied
+/// space to avoid stair-stepping and dark alpha halos during both downscaling
+/// and upscaling.
+#[must_use]
+pub fn resize_icon_to_fit(mut image: IconImage, target_edge: u32) -> IconImage {
+    let target_edge = target_edge.clamp(1, MAX_EXTRACTED_ICON_EDGE);
+    if image.width == 0 || image.height == 0 {
+        return image;
+    }
+    let max_src = image.width.max(image.height);
+    if max_src == target_edge {
+        clamp_premultiplied_rgba(&mut image.rgba);
+        return image;
+    }
+    let scale = target_edge as f32 / max_src as f32;
+    let (dst_w, dst_h) = if image.width >= image.height {
+        (
+            target_edge,
+            ((image.height as f32 * scale).round() as u32).clamp(1, target_edge),
+        )
+    } else {
+        (
+            ((image.width as f32 * scale).round() as u32).clamp(1, target_edge),
+            target_edge,
+        )
+    };
+    resize_premultiplied_lanczos(&image, dst_w, dst_h)
+}
+
+fn sinc(x: f32) -> f32 {
+    if x.abs() < 1e-6 {
+        1.0
+    } else {
+        let pi_x = std::f32::consts::PI * x;
+        pi_x.sin() / pi_x
+    }
+}
+
+fn build_lanczos_taps(src_len: usize, dst_len: usize) -> Vec<Vec<(usize, f32)>> {
+    if src_len == dst_len {
+        return (0..dst_len).map(|i| vec![(i, 1.0)]).collect();
+    }
+    let ratio = src_len as f32 / dst_len as f32;
+    let downscaling = dst_len < src_len;
+    let lobes = if downscaling { 3.0 } else { 2.0 };
+    let support_scale = if downscaling { ratio } else { 1.0 };
+    let radius = lobes * support_scale;
+    let mut table = Vec::with_capacity(dst_len);
+    for dst in 0..dst_len {
+        let center = (dst as f32 + 0.5) * ratio - 0.5;
+        let left = (center - radius).floor().max(0.0) as usize;
+        let right = (center + radius).ceil().min((src_len - 1) as f32) as usize;
+        let mut taps = Vec::with_capacity(right.saturating_sub(left) + 1);
+        let mut sum = 0.0f32;
+        for src in left..=right {
+            let x = (src as f32 - center) / support_scale;
+            if x.abs() < lobes {
+                let w = sinc(x) * sinc(x / lobes);
+                taps.push((src, w));
+                sum += w;
+            }
+        }
+        if sum.abs() > 1e-6 {
+            let inv = 1.0 / sum;
+            for (_, w) in &mut taps {
+                *w *= inv;
+            }
+        } else {
+            let nearest = center.round().clamp(0.0, (src_len - 1) as f32) as usize;
+            taps.clear();
+            taps.push((nearest, 1.0));
+        }
+        table.push(taps);
+    }
+    table
+}
+
+fn resize_premultiplied_lanczos(image: &IconImage, dst_w: u32, dst_h: u32) -> IconImage {
+    let src_w = image.width as usize;
+    let src_h = image.height as usize;
+    let dst_w_u = dst_w as usize;
+    let dst_h_u = dst_h as usize;
+    let x_taps = build_lanczos_taps(src_w, dst_w_u);
+    let y_taps = build_lanczos_taps(src_h, dst_h_u);
+
+    let mut tmp = vec![[0.0f32; 4]; dst_w_u * src_h];
+    for sy in 0..src_h {
+        let row_base = sy * src_w;
+        let out_row = sy * dst_w_u;
+        for (dx, taps) in x_taps.iter().enumerate() {
+            let mut acc = [0.0f32; 4];
+            for &(sx, w) in taps {
+                let off = (row_base + sx) * 4;
+                if off + 3 < image.rgba.len() {
+                    acc[0] += f32::from(image.rgba[off]) * w;
+                    acc[1] += f32::from(image.rgba[off + 1]) * w;
+                    acc[2] += f32::from(image.rgba[off + 2]) * w;
+                    acc[3] += f32::from(image.rgba[off + 3]) * w;
+                }
+            }
+            tmp[out_row + dx] = acc;
+        }
+    }
+
+    let mut out = vec![0u8; dst_w_u * dst_h_u * 4];
+    for (dy, taps) in y_taps.iter().enumerate() {
+        let out_row = dy * dst_w_u;
+        for dx in 0..dst_w_u {
+            let mut acc = [0.0f32; 4];
+            for &(sy, w) in taps {
+                let px = tmp[sy * dst_w_u + dx];
+                acc[0] += px[0] * w;
+                acc[1] += px[1] * w;
+                acc[2] += px[2] * w;
+                acc[3] += px[3] * w;
+            }
+            let a = acc[3].round().clamp(0.0, 255.0) as u8;
+            let max_rgb = f32::from(a);
+            let dst = (out_row + dx) * 4;
+            out[dst] = acc[0].round().clamp(0.0, max_rgb) as u8;
+            out[dst + 1] = acc[1].round().clamp(0.0, max_rgb) as u8;
+            out[dst + 2] = acc[2].round().clamp(0.0, max_rgb) as u8;
+            out[dst + 3] = a;
+        }
+    }
+
+    IconImage {
+        width: dst_w,
+        height: dst_h,
+        rgba: out,
+    }
 }
 
 /// Downscales an oversized premultiplied-RGBA icon bitmap while preserving aspect
@@ -651,55 +1034,7 @@ fn downscale_if_oversized(image: IconImage, max_edge: u32) -> IconImage {
     if image.width <= max_edge && image.height <= max_edge {
         return image;
     }
-    if image.width == 0 || image.height == 0 {
-        return image;
-    }
-    let scale = (max_edge as f32 / image.width.max(image.height) as f32).min(1.0);
-    let dst_w = ((image.width as f32 * scale).round() as u32).clamp(1, max_edge);
-    let dst_h = ((image.height as f32 * scale).round() as u32).clamp(1, max_edge);
-    let mut out = vec![0u8; (dst_w as usize) * (dst_h as usize) * 4];
-    let src_w = image.width as usize;
-    let src_h = image.height as usize;
-    for dy in 0..dst_h as usize {
-        let sy0 = dy * src_h / dst_h as usize;
-        let sy1 = ((dy + 1) * src_h)
-            .div_ceil(dst_h as usize)
-            .min(src_h)
-            .max(sy0 + 1);
-        for dx in 0..dst_w as usize {
-            let sx0 = dx * src_w / dst_w as usize;
-            let sx1 = ((dx + 1) * src_w)
-                .div_ceil(dst_w as usize)
-                .min(src_w)
-                .max(sx0 + 1);
-            let mut sum = [0u32; 4];
-            let mut count = 0u32;
-            for sy in sy0..sy1 {
-                for sx in sx0..sx1 {
-                    let off = (sy * src_w + sx) * 4;
-                    if off + 3 < image.rgba.len() {
-                        sum[0] += u32::from(image.rgba[off]);
-                        sum[1] += u32::from(image.rgba[off + 1]);
-                        sum[2] += u32::from(image.rgba[off + 2]);
-                        sum[3] += u32::from(image.rgba[off + 3]);
-                        count += 1;
-                    }
-                }
-            }
-            if let Some(cnt) = std::num::NonZeroU32::new(count) {
-                let dst = (dy * dst_w as usize + dx) * 4;
-                out[dst] = (sum[0] / cnt) as u8;
-                out[dst + 1] = (sum[1] / cnt) as u8;
-                out[dst + 2] = (sum[2] / cnt) as u8;
-                out[dst + 3] = (sum[3] / cnt) as u8;
-            }
-        }
-    }
-    IconImage {
-        width: dst_w,
-        height: dst_h,
-        rgba: out,
-    }
+    resize_icon_to_fit(image, max_edge)
 }
 
 fn hbitmap_to_image(hbitmap: HBITMAP) -> Result<IconImage> {
@@ -815,7 +1150,7 @@ fn normalize_bgra_in_place(mut buffer: Vec<u8>, width: u32, height: u32) -> Icon
     }
 }
 
-fn encode_straight_png(premultiplied_rgba: &[u8], width: u32, height: u32) -> Vec<u8> {
+pub(crate) fn encode_straight_png(premultiplied_rgba: &[u8], width: u32, height: u32) -> Vec<u8> {
     let row_bytes = (width as usize) * 4;
     let mut raw = Vec::with_capacity((row_bytes + 1) * (height as usize));
     for y in 0..(height as usize) {
@@ -949,6 +1284,33 @@ mod tests {
         let bgra = [10u8, 20, 30, 0];
         let image = normalize_bgra(&bgra, 1, 1);
         assert_eq!(image.rgba, vec![30, 20, 10, 255]);
+    }
+
+    #[test]
+    fn wic_decodes_and_scales_png_to_premultiplied_rgba() {
+        let _com = ComGuard::sta();
+        let dir = crate::test_data_dir().join(format!("wic-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let png_path = dir.join("sample.png");
+        // Premultiplied semi-transparent red 64x64 image -> straight PNG -> WIC back to premultiplied.
+        let mut rgba = vec![0u8; 64 * 64 * 4];
+        for px in rgba.as_chunks_mut::<4>().0 {
+            px.copy_from_slice(&[128, 0, 0, 128]);
+        }
+        let png_bytes = encode_straight_png(&rgba, 64, 64);
+        std::fs::write(&png_path, png_bytes).expect("write png");
+
+        let native = decode_image_file(&png_path, 96).expect("decode native");
+        assert_eq!((native.width, native.height), (64, 64));
+        assert!((i32::from(native.rgba[0]) - 128).abs() <= 2);
+        assert_eq!(native.rgba[3], 128);
+
+        let scaled = decode_image_file(&png_path, 32).expect("decode scaled");
+        assert_eq!((scaled.width, scaled.height), (32, 32));
+        assert_eq!(scaled.rgba[3], 128);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[ignore]
@@ -1384,5 +1746,148 @@ mod tests {
         };
         let untouched = downscale_if_oversized(small.clone(), 128);
         assert_eq!(untouched, small);
+    }
+
+    fn assert_premultiplied_valid(image: &IconImage) {
+        for px in image.rgba.as_chunks::<4>().0 {
+            assert!(
+                px[0] <= px[3] && px[1] <= px[3] && px[2] <= px[3],
+                "invalid premultiplied pixel {px:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn resize_icon_to_fit_downscales_and_upscales_exact_edge_with_valid_premultiplied_alpha() {
+        // Constant color preservation on downscale and aspect preservation.
+        let src_sq = IconImage {
+            width: 256,
+            height: 256,
+            rgba: vec![180; 256 * 256 * 4],
+        };
+        let down_sq = resize_icon_to_fit(src_sq, 40);
+        assert_eq!((down_sq.width, down_sq.height), (40, 40));
+        assert!(down_sq.rgba.iter().all(|&b| b == 180));
+        assert_premultiplied_valid(&down_sq);
+
+        let src_wide = IconImage {
+            width: 256,
+            height: 128,
+            rgba: vec![120; 256 * 128 * 4],
+        };
+        let down_wide = resize_icon_to_fit(src_wide, 40);
+        assert_eq!((down_wide.width, down_wide.height), (40, 20));
+        assert_premultiplied_valid(&down_wide);
+
+        // Upscaling a smaller icon reaches the exact target edge and produces smooth edges.
+        let mut small_rgba = vec![0u8; 32 * 32 * 4];
+        for y in 0..32usize {
+            for x in 0..32usize {
+                if (x as f32 - 15.5).hypot(y as f32 - 15.5) <= 10.0 {
+                    let off = (y * 32 + x) * 4;
+                    small_rgba[off..off + 4].copy_from_slice(&[255, 255, 255, 255]);
+                }
+            }
+        }
+        let up = resize_icon_to_fit(
+            IconImage {
+                width: 32,
+                height: 32,
+                rgba: small_rgba,
+            },
+            40,
+        );
+        assert_eq!((up.width, up.height), (40, 40));
+        assert_premultiplied_valid(&up);
+        assert!(
+            up.rgba
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|px| px[3] > 0 && px[3] < 255),
+            "upscaled circle edge should retain anti-aliased alpha"
+        );
+
+        // Exact-size image stays exact size while clamping invalid premultiplied RGB > A.
+        let clamped = resize_icon_to_fit(
+            IconImage {
+                width: 64,
+                height: 64,
+                rgba: [255u8, 200, 100, 128].repeat(64 * 64),
+            },
+            64,
+        );
+        assert_eq!((clamped.width, clamped.height), (64, 64));
+        assert_eq!(&clamped.rgba[0..4], &[128, 128, 100, 128]);
+    }
+
+    #[test]
+    fn decode_image_file_premultiplies_before_scaling_without_dark_halo() {
+        let _com = ComGuard::sta();
+        let dir = crate::test_data_dir().join(format!("wic-halo-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let png_path = dir.join("half_white.png");
+
+        // Half transparent black, half opaque white.
+        let mut rgba = vec![0u8; 64 * 64 * 4];
+        for y in 0..64usize {
+            for x in 32..64usize {
+                let off = (y * 64 + x) * 4;
+                rgba[off..off + 4].copy_from_slice(&[255, 255, 255, 255]);
+            }
+        }
+        let png_bytes = encode_straight_png(&rgba, 64, 64);
+        std::fs::write(&png_path, png_bytes).expect("write png");
+
+        for (img, expected) in [
+            (decode_image_file(&png_path, 32).expect("decode 32"), 32),
+            (
+                extract_icon_thumbnail(&png_path.to_string_lossy(), 40).expect("thumb 40"),
+                40,
+            ),
+        ] {
+            assert_eq!(img.width.max(img.height), expected);
+            assert_premultiplied_valid(&img);
+            let mut saw_boundary = false;
+            for px in img.rgba.as_chunks::<4>().0 {
+                if px[3] > 8 && px[3] < 247 {
+                    saw_boundary = true;
+                    for c in 0..3 {
+                        assert!(
+                            (i32::from(px[c]) - i32::from(px[3])).abs() <= 2,
+                            "dark halo detected in boundary pixel {px:?}"
+                        );
+                    }
+                }
+            }
+            assert!(saw_boundary, "expected semi-transparent boundary pixels");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extract_icon_thumbnail_returns_exact_target_edge() {
+        let _com = ComGuard::sta();
+        let candidates = [
+            "C:\\Windows\\System32\\notepad.exe",
+            "C:\\Windows\\System32\\shell32.dll,0",
+        ];
+        for path in candidates {
+            let file = path.split(',').next().unwrap_or(path);
+            if !Path::new(file).is_file() {
+                continue;
+            }
+            for target in [40u32, 45u32] {
+                let img = extract_icon_thumbnail(path, target).expect("extract thumbnail");
+                assert_eq!(
+                    img.width.max(img.height),
+                    target,
+                    "path={path} target={target}"
+                );
+                assert_premultiplied_valid(&img);
+            }
+        }
     }
 }

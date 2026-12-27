@@ -53,6 +53,19 @@ impl DockApp {
         self.mouse_tracked = false;
         self.cancel_drag(true);
         self.reset_glint();
+        self.pending_mouse_move = None;
+        self.presented_dock_bounds = None;
+        self.snapshot.layout_scales.clear();
+        self.snapshot
+            .layout_scales
+            .resize(self.geometry.item_count, 1.0);
+        self.layout = FrameLayout::compute_reusing_with_mode(
+            &self.geometry,
+            &self.metrics,
+            &self.snapshot.layout_scales,
+            dock_core::LayoutMode::Stretch,
+            std::mem::take(&mut self.layout_buffer),
+        );
         self.presented_ids.clear();
         self.pending_glass = None;
         self.retire_glass = false;
@@ -75,6 +88,10 @@ impl DockApp {
         self.state.keyboard_focused = false;
         self.state.keyboard_selected = None;
         self.reset_glass_retry();
+        self.clear_lens_sync_timer();
+        if let Some(glass) = &mut self.glass {
+            glass.clear_live_lens();
+        }
         self.clear_gpu_busy_backoff();
         self.dock_motion_active = false;
         self.native_glass = false;

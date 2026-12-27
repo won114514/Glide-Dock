@@ -300,6 +300,7 @@ impl DockApp {
         self.startup.displayed = true;
         self.startup.retries = 0;
         self.window_visible = true;
+        self.sync_live_lens();
         self.dock_dirty = false;
         if stack == StackPlacementResult::GlassOrderFailed {
             self.degrade_glass_to_fallback("reveal_z_order_failed");

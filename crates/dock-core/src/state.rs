@@ -49,6 +49,10 @@ pub enum MenuIcon {
     Shield,
     /// Launch a fresh window instance.
     NewWindow,
+    /// Custom image / icon picker.
+    Image,
+    /// Reset icon override back to default.
+    Reset,
 }
 
 /// Action attached to a context menu entry.
@@ -64,6 +68,10 @@ pub enum MenuAction {
     RunAsAdmin(u32),
     /// Reveal the item in Explorer.
     OpenLocation(u32),
+    /// Pick a custom icon image for the item.
+    CustomizeIcon(u32),
+    /// Clear the item's custom icon override.
+    ResetIcon(u32),
     /// Remove the item from the dock.
     Remove(u32),
     /// Open the settings window.

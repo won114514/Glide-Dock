@@ -42,6 +42,10 @@ pub enum MenuGlyph {
     Shield,
     /// New window / multi-window launch.
     NewWindow,
+    /// Custom picture / icon picker.
+    Image,
+    /// Reset back to default icon.
+    Reset,
 }
 
 fn round_stroke(width: f32) -> Stroke {
@@ -351,6 +355,49 @@ pub fn menu_glyph(pixmap: &mut Pixmap, kind: MenuGlyph, box_rect: Rect, glyph_co
             round_polyline(
                 pixmap,
                 &[p(5.6, 3.0), p(12.4, 3.0), p(13.0, 3.6), p(13.0, 10.2)],
+                w,
+                glyph_color,
+            );
+        }
+        MenuGlyph::Image => {
+            if let Some(path) = rounded_rect_path(
+                Rect::new(
+                    ox + 2.4 * scale,
+                    oy + 3.2 * scale,
+                    11.2 * scale,
+                    9.6 * scale,
+                ),
+                1.6 * scale,
+            ) {
+                stroke_round_path(pixmap, &path, w, glyph_color);
+            }
+            filled_circle(pixmap, p(5.7, 6.2), 1.05 * scale, glyph_color);
+            round_polyline(
+                pixmap,
+                &[
+                    p(3.2, 11.4),
+                    p(6.4, 8.4),
+                    p(8.6, 10.4),
+                    p(10.6, 8.2),
+                    p(12.9, 10.6),
+                ],
+                w * 0.9,
+                glyph_color,
+            );
+        }
+        MenuGlyph::Reset => {
+            round_arc(
+                pixmap,
+                p(8.2, 8.2),
+                4.4 * scale,
+                -0.82 * std::f32::consts::PI,
+                0.78 * std::f32::consts::PI,
+                w,
+                glyph_color,
+            );
+            round_polyline(
+                pixmap,
+                &[p(3.2, 3.8), p(4.5, 6.8), p(7.4, 5.6)],
                 w,
                 glyph_color,
             );

@@ -444,10 +444,11 @@ impl D2dPainter {
                 }
                 DrawCommand::Bitmap {
                     ref pixels,
+                    src_rect,
                     transform,
                     opacity,
                 } => {
-                    self.bitmap(pixels, transform, opacity)?;
+                    self.bitmap(pixels, src_rect, transform, opacity)?;
                 }
             }
         }
@@ -853,7 +854,13 @@ impl D2dPainter {
         Ok(())
     }
 
-    fn bitmap(&mut self, pixels: &Arc<Pixmap>, transform: Transform, opacity: f32) -> Result<()> {
+    fn bitmap(
+        &mut self,
+        pixels: &Arc<Pixmap>,
+        src_rect: Option<Rect>,
+        transform: Transform,
+        opacity: f32,
+    ) -> Result<()> {
         if opacity <= 0.001 {
             return Ok(());
         }
@@ -944,8 +951,31 @@ impl D2dPainter {
             } else {
                 D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC
             };
-            self.context
-                .DrawBitmap(&texture.bitmap, None, opacity, interpolation, None, None);
+            if let Some(src) = src_rect {
+                let dest = D2D_RECT_F {
+                    left: 0.0,
+                    top: 0.0,
+                    right: src.width,
+                    bottom: src.height,
+                };
+                let source = D2D_RECT_F {
+                    left: src.left(),
+                    top: src.top(),
+                    right: src.right(),
+                    bottom: src.bottom(),
+                };
+                self.context.DrawBitmap(
+                    &texture.bitmap,
+                    Some(&dest),
+                    opacity,
+                    interpolation,
+                    Some(&source),
+                    None,
+                );
+            } else {
+                self.context
+                    .DrawBitmap(&texture.bitmap, None, opacity, interpolation, None, None);
+            }
             self.context.SetTransform(&Matrix3x2::identity());
         }
         Ok(())
@@ -1084,14 +1114,17 @@ fn command_visible(command: &DrawCommand, width: f32, max_y: f32) -> bool {
         }
         DrawCommand::Bitmap {
             ref pixels,
+            src_rect,
             transform,
             opacity,
         } => {
             if opacity <= 0.001 {
                 return false;
             }
-            let pw = pixels.width() as f32;
-            let ph = pixels.height() as f32;
+            let (pw, ph) = match src_rect {
+                Some(src) => (src.width, src.height),
+                None => (pixels.width() as f32, pixels.height() as f32),
+            };
             let corners = [(0.0f32, 0.0f32), (pw, 0.0), (0.0, ph), (pw, ph)];
             let (mut min_x, mut min_y) = (f32::INFINITY, f32::INFINITY);
             let (mut max_x, mut max_y_p) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
@@ -1287,6 +1320,7 @@ mod tests {
             for pixels in items {
                 frame.commands.push(DrawCommand::Bitmap {
                     pixels: Arc::clone(pixels),
+                    src_rect: None,
                     transform: Transform::identity(),
                     opacity: 1.0,
                 });

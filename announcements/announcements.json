@@ -1,0 +1,72 @@
+{
+  "schema_version": 1,
+  "updated_at": "2026-12-27T03:38:36Z",
+  "announcements": [
+    {
+      "id": "2026-12-release-v0-7-0",
+      "title": "Glide-Dock v0.7.0 正式发布",
+      "summary": "全新上线 Apple 风格横向拉伸动效、液态玻璃实时折射、图标包管理器与双端官方公告系统。",
+      "body": "Glide-Dock v0.7.0 现已发布，本次主要更新：\n- 重构 Apple 风格 Glide Zoom 动效，支持底板与玻璃实时横向拉伸\n- 新增液态玻璃实时透镜折射与外观实时折射开关\n- 新增图标包与单应用自定义图标管理器\n- 上线零遥测、CNB 与 GitHub 双源联动的官方公告中心",
+      "level": "info",
+      "category": "release",
+      "pinned": true,
+      "popup": false,
+      "published_at": "2026-12-27T03:38:36Z",
+      "starts_at": null,
+      "expires_at": null,
+      "revoked": false,
+      "target": {
+        "surfaces": [
+          "desktop",
+          "web"
+        ],
+        "channels": [
+          "installer",
+          "portable",
+          "store"
+        ],
+        "min_version": null,
+        "max_version": null
+      },
+      "action": {
+        "label": "查看 v0.7.0 更新详情",
+        "app_action": "open_update",
+        "web_path": "/download#v0.7.0",
+        "url": "https://github.com/won114514/Glide-Dock/releases/tag/v0.7.0"
+      }
+    },
+    {
+      "id": "2026-12-welcome-announcements",
+      "title": "Glide-Dock 公告中心已上线",
+      "summary": "重要更新、安全提醒与兼容性说明将通过 CNB 与 GitHub 双源静态同步发布。",
+      "body": "Glide-Dock 现已支持零遥测的官方公告同步功能：\n- 桌面端与官方网站共享同一份纯静态公告源\n- 支持按版本区间与生效时间精准提醒\n- 可在设置中心「关于 → 官方公告」随时关闭自动检查或弹窗提醒",
+      "level": "info",
+      "category": "general",
+      "pinned": false,
+      "popup": false,
+      "published_at": "2026-12-27T08:00:00Z",
+      "starts_at": null,
+      "expires_at": null,
+      "revoked": false,
+      "target": {
+        "surfaces": [
+          "desktop",
+          "web"
+        ],
+        "channels": [
+          "installer",
+          "portable",
+          "store"
+        ],
+        "min_version": null,
+        "max_version": null
+      },
+      "action": {
+        "label": "查看项目仓库",
+        "app_action": null,
+        "web_path": "/announcements",
+        "url": "https://github.com/won114514/Glide-Dock"
+      }
+    }
+  ]
+}

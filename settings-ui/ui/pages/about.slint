@@ -24,11 +24,15 @@ export component AboutPage inherits VerticalLayout {
     in-out property <int> update-check-interval-hours;
     in-out property <bool> update-notify-popup;
     in-out property <string> update-route-mode;
+    in property <int> announcements-unread: 0;
+    in property <string> announcements-summary: "查看最新通知与版本提醒";
 
     callback action(string);
     callback update-config-changed();
     callback open-subpage(string);
     callback open-update-window();
+
+    private property <bool> compact: self.width < 460px;
 
     spacing: 10px;
     SectionLabel { text: "软件更新"; first: true; }
@@ -102,7 +106,7 @@ export component AboutPage inherits VerticalLayout {
                     }
                 }
             }
-            ActionBar {
+            if !root.compact: ActionBar {
                 if root.update-version != "": DockButton {
                     text: root.update-ready
                         ? "查看并安装"
@@ -120,6 +124,30 @@ export component AboutPage inherits VerticalLayout {
                 }
                 DockButton { text: "CNB 发布页"; clicked => { root.action("open-cnb-releases"); } }
                 DockButton { text: "GitHub 发布页"; clicked => { root.action("open-github-releases"); } }
+            }
+            if root.compact: VerticalLayout {
+                spacing: 8px;
+                ActionBar {
+                    if root.update-version != "": DockButton {
+                        text: root.update-ready
+                            ? "查看并安装"
+                            : root.update-downloading
+                                ? "查看下载进度"
+                                : "查看更新";
+                        primary: true;
+                        clicked => { root.open-update-window(); }
+                    }
+                    DockButton {
+                        text: root.update-checking ? "正在检查…" : "检查更新";
+                        primary: root.update-version == "";
+                        enabled: !root.update-checking && !root.update-downloading && !root.update-launching;
+                        clicked => { root.action("check-updates"); }
+                    }
+                }
+                ActionBar {
+                    DockButton { text: "CNB 发布页"; clicked => { root.action("open-cnb-releases"); } }
+                    DockButton { text: "GitHub 发布页"; clicked => { root.action("open-github-releases"); } }
+                }
             }
         }
         if root.update-store: ActionBar {
@@ -241,6 +269,14 @@ export component AboutPage inherits VerticalLayout {
     }
     SettingsGroup {
         NavLinkRow {
+            title: "官方公告";
+            value: root.announcements-summary;
+            badge-text: root.announcements-unread > 0 ? (root.announcements-unread + " 条未读") : "";
+            badge-tone: "good";
+            divider: true;
+            clicked => { root.open-subpage("announcements"); }
+        }
+        NavLinkRow {
             title: "支持 Glide-Dock";
             value: root.store-build ? "Microsoft Store" : "Microsoft Store / 微信 / 支付宝";
             badge-text: root.store-build ? "已赞助" : "";
@@ -250,7 +286,7 @@ export component AboutPage inherits VerticalLayout {
         }
         NavLinkRow {
             title: "开源鸣谢";
-            value: "38 项第三方组件";
+            value: "31 项第三方组件";
             clicked => { root.open-subpage("open-source"); }
         }
     }

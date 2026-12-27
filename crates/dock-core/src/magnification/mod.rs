@@ -17,5 +17,7 @@ pub use controller::MagnificationController;
 #[cfg(test)]
 pub use influence::target_scales;
 pub use influence::{target_scale, weight};
-pub use settings::{CLASSIC_ENTER_TAU_S, CLASSIC_EXIT_TAU_S, MagnificationSettings};
+pub use settings::{
+    CLASSIC_ENTER_TAU_S, CLASSIC_EXIT_TAU_S, CLASSIC_FOCUS_TAU_S, MagnificationSettings,
+};
 pub use smoothing::exponential_step;

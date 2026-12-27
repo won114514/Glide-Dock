@@ -3,9 +3,14 @@
 //! A borderless `WS_EX_NOREDIRECTIONBITMAP | WS_EX_TRANSPARENT` window hosts a
 //! composition visual whose brush feeds `CreateHostBackdropBrush` through a
 //! `CLSID_D2D1GaussianBlur` + `CLSID_D2D1Saturation` effect graph, topped by
-//! an acrylic tint brush. Keeping the root visual opaque and scaling only the
-//! tint alpha ensures sharp unblurred desktop pixels never bleed through.
+//! an acrylic tint brush. Liquid Glass mixes the live scene with this filtered
+//! layer because even a zero-radius host brush can already be blurred by DWM.
 
+mod desktop_lens;
+
+#[cfg(test)]
+use desktop_lens::collect_backdrop_sources;
+use desktop_lens::{LiveLens, collect_backdrop_sources_report};
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::ptr;
@@ -20,7 +25,7 @@ use windows::UI::Color;
 use windows::UI::Composition::Desktop::DesktopWindowTarget;
 use windows::UI::Composition::{
     CompositionBackdropBrush, CompositionBrush, CompositionColorBrush,
-    CompositionEffectFactoryLoadStatus, CompositionEffectSourceParameter, CompositionMappingMode,
+    CompositionEffectFactoryLoadStatus, CompositionEffectSourceParameter,
     CompositionRoundedRectangleGeometry, Compositor, ContainerVisual, SpriteVisual,
 };
 use windows::Win32::Foundation::{
@@ -45,6 +50,7 @@ use windows::Win32::Graphics::Gdi::{
     BeginPaint, CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, EndPaint, HGDIOBJ,
     PAINTSTRUCT, RGN_AND, SetWindowRgn,
 };
+use windows::Win32::System::Com::CoIncrementMTAUsage;
 use windows::Win32::System::WinRT::Composition::ICompositorDesktopInterop;
 use windows::Win32::System::WinRT::Graphics::Direct2D::{
     GRAPHICS_EFFECT_PROPERTY_MAPPING, GRAPHICS_EFFECT_PROPERTY_MAPPING_DIRECT,
@@ -435,15 +441,9 @@ impl IGraphicsEffectD2D1Interop_Impl for ColorMatrixEffect_Impl {
 }
 
 fn liquid_vibrancy_matrix(dark: bool) -> [f32; 20] {
-    let (scale, offset) = if dark { (1.04, 0.015) } else { (1.03, 0.018) };
-    [
-        scale, 0.0, 0.0, 0.0, 0.0, scale, 0.0, 0.0, 0.0, 0.0, scale, 0.0, 0.0, 0.0, 0.0, 1.0,
-        offset, offset, offset, 0.0,
-    ]
-}
-
-fn liquid_rim_vibrancy_matrix(dark: bool) -> [f32; 20] {
-    let (scale, offset) = if dark { (1.12, 0.038) } else { (1.07, 0.042) };
+    // Approximate the wallpaper renderer's faint reflected light without
+    // lifting the white point past the display range.
+    let (scale, offset) = if dark { (0.95, 0.05) } else { (0.96, 0.04) };
     [
         scale, 0.0, 0.0, 0.0, 0.0, scale, 0.0, 0.0, 0.0, 0.0, scale, 0.0, 0.0, 0.0, 0.0, 1.0,
         offset, offset, offset, 0.0,
@@ -456,7 +456,8 @@ fn liquid_rim_vibrancy_matrix(dark: bool) -> [f32; 20] {
 pub(crate) fn blur_sigma_for_style(style: BackgroundStyle, dpi_scale: f32) -> f32 {
     let scale = dpi_scale.clamp(0.5, 4.0);
     if style == BackgroundStyle::LiquidGlass {
-        return (1.8 * scale).clamp(1.0, 5.5);
+        let r = style.blur_radius_dip() * scale;
+        return (r * (r + 1.0)).sqrt().max(1.0);
     }
     let base = if style.uses_native_backdrop() {
         style.blur_radius_dip()
@@ -591,130 +592,18 @@ fn create_liquid_core_brush(
     create_frosted_brush(compositor, host_brush, blur_sigma, saturation)
 }
 
-fn create_liquid_bevel_and_mask(
-    compositor: &Compositor,
-    host_brush: &CompositionBackdropBrush,
-    height: u32,
-    dpi_scale: f32,
-    blur_sigma: f32,
-    dark: bool,
-) -> Option<(CompositionBrush, CompositionBrush)> {
-    let host_as_brush: CompositionBrush = host_brush.cast().ok()?;
-    let source_param =
-        CompositionEffectSourceParameter::Create(&HSTRING::from(BACKDROP_SOURCE_NAME)).ok()?;
-    let source: IGraphicsEffectSource = source_param.cast().ok()?;
-    let rim_blur: IGraphicsEffect = GaussianBlurEffect {
-        name: HSTRING::from("LiquidRimBlur"),
-        blur_sigma: (blur_sigma * 0.30).max(0.5),
-        source,
-    }
-    .into();
-    let rim_blur_as_source: IGraphicsEffectSource = rim_blur.cast().ok()?;
-    let rim_sat: IGraphicsEffect = SaturationEffect {
-        name: HSTRING::from("LiquidRimSaturation"),
-        saturation: 1.46,
-        source: rim_blur_as_source,
-    }
-    .into();
-    let rim_sat_as_source: IGraphicsEffectSource = rim_sat.cast().ok()?;
-    let rim_vibrant: IGraphicsEffect = ColorMatrixEffect {
-        name: HSTRING::from("LiquidRimVibrancy"),
-        matrix: liquid_rim_vibrancy_matrix(dark),
-        source: rim_sat_as_source,
-    }
-    .into();
-    let rim_brush = compile_effect_brush(
-        compositor,
-        &rim_vibrant,
-        &[(BACKDROP_SOURCE_NAME, &host_as_brush)],
-    )?;
-
-    let h = height.max(1) as f32;
-    let by = ((13.0 * dpi_scale.clamp(0.5, 4.0)) / h).clamp(0.10, 0.30);
-    let transparent = Color {
-        A: 0,
-        R: 255,
-        G: 255,
-        B: 255,
-    };
-    let opaque = Color {
-        A: 255,
-        R: 255,
-        G: 255,
-        B: 255,
-    };
-
-    let v_grad = compositor.CreateLinearGradientBrush().ok()?;
-    v_grad
-        .SetMappingMode(CompositionMappingMode::Relative)
-        .ok()?;
-    v_grad.SetStartPoint(Vector2::new(0.5, 0.0)).ok()?;
-    v_grad.SetEndPoint(Vector2::new(0.5, 1.0)).ok()?;
-    let v_stops = v_grad.ColorStops().ok()?;
-    v_stops
-        .Append(
-            &compositor
-                .CreateColorGradientStopWithOffsetAndColor(0.0, transparent)
-                .ok()?,
-        )
-        .ok()?;
-    v_stops
-        .Append(
-            &compositor
-                .CreateColorGradientStopWithOffsetAndColor(by, opaque)
-                .ok()?,
-        )
-        .ok()?;
-    v_stops
-        .Append(
-            &compositor
-                .CreateColorGradientStopWithOffsetAndColor(1.0 - by, opaque)
-                .ok()?,
-        )
-        .ok()?;
-    v_stops
-        .Append(
-            &compositor
-                .CreateColorGradientStopWithOffsetAndColor(1.0, transparent)
-                .ok()?,
-        )
-        .ok()?;
-
-    let mask_brush: CompositionBrush = v_grad.cast().ok()?;
-    Some((rim_brush, mask_brush))
-}
-
-fn build_backdrop_brushes(
+fn build_backdrop_brush(
     compositor: &Compositor,
     host_brush: &CompositionBackdropBrush,
     spec: GlassSpec,
     blur_sigma: f32,
     saturation: f32,
-) -> Option<(Option<CompositionBrush>, CompositionBrush)> {
+) -> Option<CompositionBrush> {
     if spec.style == BackgroundStyle::LiquidGlass {
-        let core =
-            create_liquid_core_brush(compositor, host_brush, blur_sigma, saturation, spec.dark)?;
-        if let Some((rim, mask)) = create_liquid_bevel_and_mask(
-            compositor,
-            host_brush,
-            spec.height.max(1),
-            spec.dpi_scale,
-            blur_sigma,
-            spec.dark,
-        ) && let Ok(masked_core) = compositor.CreateMaskBrush()
-            && masked_core.SetSource(&core).is_ok()
-            && masked_core.SetMask(&mask).is_ok()
-            && let Ok(masked_as_brush) = masked_core.cast::<CompositionBrush>()
-        {
-            return Some((Some(rim), masked_as_brush));
-        }
-        tracing::debug!(
-            "liquid glass dual-clarity bevel unavailable; using core optical backdrop brush"
-        );
-        return Some((None, core));
+        create_liquid_core_brush(compositor, host_brush, blur_sigma, saturation, spec.dark)
+    } else {
+        create_frosted_brush(compositor, host_brush, blur_sigma, saturation)
     }
-    let frosted = create_frosted_brush(compositor, host_brush, blur_sigma, saturation)?;
-    Some((None, frosted))
 }
 
 thread_local! {
@@ -759,6 +648,12 @@ fn ensure_winrt_apartment() -> bool {
     if WINRT_APARTMENT.with(|held| held.get()) {
         return true;
     }
+    static MTA_PIN: std::sync::Once = std::sync::Once::new();
+    MTA_PIN.call_once(|| {
+        // Keep the process COM/WinRT runtime alive across STA thread exits so
+        // `windows_core`'s process-global `FactoryCache` pointers never dangle.
+        let _ = unsafe { CoIncrementMTAUsage() };
+    });
     // An apartment another component opened (typically MTA) still resolves activation,
     // and the mode cannot be changed from here anyway.
     let initialized = match unsafe { RoInitialize(RO_INIT_SINGLETHREADED) } {
@@ -776,7 +671,7 @@ fn ensure_winrt_apartment() -> bool {
 /// A live host-backdrop glass rectangle.
 pub struct GlassBackdrop {
     hwnd: HWND,
-    _target: DesktopWindowTarget,
+    _target: Option<DesktopWindowTarget>,
     _root: ContainerVisual,
     _content: ContainerVisual,
     outer_clip_geom: windows::UI::Composition::CompositionRectangleGeometry,
@@ -787,9 +682,15 @@ pub struct GlassBackdrop {
     saturation: f32,
     style: BackgroundStyle,
     dark: bool,
-    rim_size: (u32, u32),
+    last_corner: f32,
+    lens_enabled: bool,
+    lens_allow_windows: bool,
+    lens_excluded: Vec<HWND>,
+    lens_scan_bounds: Option<windows::Win32::Foundation::RECT>,
+    cached_lens_sources: Vec<desktop_lens::BackdropSource>,
+    last_lens_meta: Option<(bool, usize, bool, usize)>,
+    live_lens: Option<LiveLens>,
     input_bounds: (u32, u32, u32, Option<u32>),
-    rim_backdrop: SpriteVisual,
     backdrop: SpriteVisual,
     _tint_visual: SpriteVisual,
     compositor: Compositor,
@@ -930,8 +831,6 @@ impl GlassBackdrop {
         let root = compositor.CreateContainerVisual().ok()?;
         root.SetRelativeSizeAdjustment(Vector2::new(1.0, 1.0))
             .ok()?;
-        // Keep the root visual fully opaque so unblurred background pixels never bleed through.
-        root.SetOpacity(1.0).ok()?;
         let outer_clip_geom = compositor.CreateRectangleGeometry().ok()?;
         outer_clip_geom
             .SetSize(Vector2::new(
@@ -973,24 +872,12 @@ impl GlassBackdrop {
         };
         let blur_sigma = blur_sigma_for_style(spec.style, spec.dpi_scale);
         let saturation = spec.style.saturation();
-        let Some((rim_brush, core_brush)) =
-            build_backdrop_brushes(&compositor, &host_brush, spec, blur_sigma, saturation)
+        let Some(core_brush) =
+            build_backdrop_brush(&compositor, &host_brush, spec, blur_sigma, saturation)
         else {
-            tracing::warn!("build_backdrop_brushes failed for glass backdrop");
+            tracing::warn!("build_backdrop_brush failed for glass backdrop");
             return None;
         };
-
-        let rim_backdrop = compositor.CreateSpriteVisual().ok()?;
-        rim_backdrop
-            .SetRelativeSizeAdjustment(Vector2::new(1.0, 1.0))
-            .ok()?;
-        if let Some(brush) = &rim_brush {
-            rim_backdrop.SetBrush(brush).ok()?;
-            rim_backdrop.SetIsVisible(true).ok()?;
-        } else {
-            rim_backdrop.SetIsVisible(false).ok()?;
-        }
-        content.Children().ok()?.InsertAtTop(&rim_backdrop).ok()?;
 
         let backdrop = compositor.CreateSpriteVisual().ok()?;
         backdrop
@@ -1012,7 +899,7 @@ impl GlassBackdrop {
 
         let mut glass = Self {
             hwnd,
-            _target: target,
+            _target: Some(target),
             _root: root,
             _content: content,
             outer_clip_geom,
@@ -1023,9 +910,15 @@ impl GlassBackdrop {
             saturation,
             style: spec.style,
             dark: spec.dark,
-            rim_size: (spec.width.max(1), spec.height.max(1)),
+            last_corner: -1.0,
+            lens_enabled: false,
+            lens_allow_windows: false,
+            lens_excluded: Vec::new(),
+            lens_scan_bounds: None,
+            cached_lens_sources: Vec::new(),
+            last_lens_meta: None,
+            live_lens: None,
             input_bounds: (0, 0, 0, None),
-            rim_backdrop,
             backdrop,
             _tint_visual: tint_visual,
             compositor,
@@ -1050,7 +943,7 @@ impl GlassBackdrop {
             && crate::window::is_window(self.hwnd)
             && unsafe { windows::Win32::Graphics::Dwm::DwmIsCompositionEnabled() }
                 .is_ok_and(|enabled| enabled.as_bool())
-            && self._target.Root().is_ok()
+            && self._target.as_ref().is_some_and(|t| t.Root().is_ok())
             && self._root.Opacity().is_ok()
             && self.outer_clip_geom.Size().is_ok()
             && self.geometry.Size().is_ok()
@@ -1105,6 +998,45 @@ impl GlassBackdrop {
         self.update_visuals_only(spec)
     }
 
+    /// Updates animated bounds (moving/resizing the glass HWND without
+    /// touching the main dock HWND) while reusing cached backdrop sources when
+    /// they already cover the scan bounds.
+    pub fn update_animated_bounds(&mut self, spec: GlassSpec) -> bool {
+        if self.last_spec == Some(spec) {
+            return true;
+        }
+        if self.last_spec.is_none_or(|prev| {
+            (prev.x, prev.y, prev.width, prev.height) != (spec.x, spec.y, spec.width, spec.height)
+        }) && unsafe {
+            SetWindowPos(
+                self.hwnd,
+                None,
+                spec.x,
+                spec.y,
+                spec.width.max(1) as i32,
+                spec.height.max(1) as i32,
+                SWP_NOACTIVATE | SWP_NOZORDER,
+            )
+        }
+        .is_err()
+        {
+            self.last_spec = None;
+            return false;
+        }
+        let prev = self.last_spec.take();
+        if let Err(error) = self.commit_visuals(prev, spec) {
+            tracing::warn!(%error, "could not update animated glass composition");
+            return false;
+        }
+        self.last_spec = Some(spec);
+        if self.can_reuse_cached_lens_sources(spec) {
+            self.update_live_lens_cached(spec);
+        } else {
+            self.update_live_lens(spec);
+        }
+        true
+    }
+
     /// Applies visual changes after a paired window move. A partial update
     /// invalidates all cached properties so the next attempt repairs them.
     pub fn update_visuals_only(&mut self, spec: GlassSpec) -> bool {
@@ -1117,7 +1049,32 @@ impl GlassBackdrop {
             return false;
         }
         self.last_spec = Some(spec);
+        let bounds_only = prev.is_some_and(|p| {
+            (p.style, p.dark, p.opacity, p.dpi_scale, p.radius)
+                == (
+                    spec.style,
+                    spec.dark,
+                    spec.opacity,
+                    spec.dpi_scale,
+                    spec.radius,
+                )
+        });
+        if bounds_only && self.can_reuse_cached_lens_sources(spec) {
+            self.update_live_lens_cached(spec);
+        } else {
+            self.update_live_lens(spec);
+        }
         true
+    }
+
+    fn can_reuse_cached_lens_sources(&self, spec: GlassSpec) -> bool {
+        !self.cached_lens_sources.is_empty()
+            && self.lens_scan_bounds.is_some_and(|bounds| {
+                spec.x >= bounds.left
+                    && spec.y >= bounds.top
+                    && spec.x + spec.width as i32 <= bounds.right
+                    && spec.y + spec.height as i32 <= bounds.bottom
+            })
     }
 
     fn commit_visuals(&mut self, prev: Option<GlassSpec>, spec: GlassSpec) -> Result<()> {
@@ -1143,38 +1100,34 @@ impl GlassBackdrop {
         {
             return Err(windows::core::Error::from(E_INVALIDARG));
         }
-        if resized || rounded {
+        if (corner - self.last_corner).abs() > 1e-3 {
             self.geometry
                 .SetCornerRadius(Vector2::new(corner / 2.0, corner / 2.0))?;
+            self.last_corner = corner;
         }
         if prev
             .is_none_or(|p| (p.style, p.dark, p.opacity) != (spec.style, spec.dark, spec.opacity))
         {
             self.tint
                 .SetColor(tint_color(spec.style, spec.dark, spec.opacity))?;
-        }
-        if prev.is_none() {
-            self._root.SetOpacity(1.0)?;
+            self._root
+                .SetOpacity(backdrop_opacity(spec.style, spec.opacity))?;
         }
         let sigma = blur_sigma_for_style(spec.style, spec.dpi_scale);
         let saturation = spec.style.saturation();
         if self.style != spec.style
-            || (spec.style == BackgroundStyle::LiquidGlass
-                && (self.dark != spec.dark || self.rim_size != (width, height)))
+            || (spec.style == BackgroundStyle::LiquidGlass && self.dark != spec.dark)
             || (sigma - self.blur_sigma).abs() > 0.25
             || (saturation - self.saturation).abs() > 0.01
         {
-            let (rim, core) =
-                build_backdrop_brushes(&self.compositor, &self.host_brush, spec, sigma, saturation)
+            let core =
+                build_backdrop_brush(&self.compositor, &self.host_brush, spec, sigma, saturation)
                     .ok_or_else(|| windows::core::Error::from(E_INVALIDARG))?;
-            self.rim_backdrop.SetBrush(rim.as_ref())?;
-            self.rim_backdrop.SetIsVisible(rim.is_some())?;
             self.backdrop.SetBrush(&core)?;
             self.blur_sigma = sigma;
             self.saturation = saturation;
             self.style = spec.style;
             self.dark = spec.dark;
-            self.rim_size = (width, height);
         }
         Ok(())
     }
@@ -1258,24 +1211,142 @@ impl GlassBackdrop {
         }
     }
 
+    /// Updates live DWM thumbnail refraction behind the glass window across
+    /// desktop and (when `allow_windows` is `true`) ordinary top-level windows.
+    /// When `scan_bounds` covers the dock's maximum stretch range, subsequent
+    /// animated width changes reuse the cached window list without re-running `EnumWindows`.
+    pub fn sync_live_lens(
+        &mut self,
+        allow_windows: bool,
+        excluded: &[HWND],
+        scan_bounds: Option<windows::Win32::Foundation::RECT>,
+    ) {
+        if self.style != BackgroundStyle::LiquidGlass {
+            self.clear_live_lens();
+            return;
+        }
+        self.lens_enabled = true;
+        self.lens_allow_windows = allow_windows;
+        self.lens_excluded.clear();
+        self.lens_excluded.extend_from_slice(excluded);
+        self.lens_scan_bounds = scan_bounds;
+        if let Some(spec) = self.last_spec {
+            self.update_live_lens(spec);
+        }
+    }
+
+    /// Detaches all live DWM thumbnails while leaving the native glass intact.
+    pub fn clear_live_lens(&mut self) {
+        crate::tracker::clear_lens_watch(self.hwnd);
+        self.lens_enabled = false;
+        self.lens_scan_bounds = None;
+        self.cached_lens_sources.clear();
+        self.last_lens_meta = None;
+        self.live_lens = None;
+    }
+
+    fn update_live_lens(&mut self, spec: GlassSpec) {
+        if !self.lens_enabled
+            || spec.style != BackgroundStyle::LiquidGlass
+            || spec.opacity <= 0.0
+            || spec.clip_bottom_px == Some(0)
+        {
+            crate::tracker::clear_lens_watch(self.hwnd);
+            self.cached_lens_sources.clear();
+            self.last_lens_meta = None;
+            self.live_lens = None;
+            return;
+        }
+        let scan = collect_backdrop_sources_report(
+            self.hwnd,
+            spec,
+            self.lens_allow_windows,
+            &self.lens_excluded,
+            self.lens_scan_bounds,
+        );
+        let watch_rect = self
+            .lens_scan_bounds
+            .unwrap_or(windows::Win32::Foundation::RECT {
+                left: spec.x,
+                top: spec.y,
+                right: spec.x + spec.width as i32,
+                bottom: spec.y + spec.height as i32,
+            });
+        crate::tracker::watch_lens(
+            self.hwnd,
+            watch_rect,
+            scan.sources
+                .iter()
+                .filter(|s| !s.is_desktop)
+                .map(|s| s.hwnd),
+        );
+        self.cached_lens_sources = scan.sources;
+        self.last_lens_meta = Some((
+            scan.seen_glass,
+            scan.visited,
+            scan.fully_covered,
+            scan.skipped_desktop_class,
+        ));
+        self.update_live_lens_cached(spec);
+    }
+
+    fn update_live_lens_cached(&mut self, spec: GlassSpec) {
+        if !self.lens_enabled
+            || spec.style != BackgroundStyle::LiquidGlass
+            || spec.opacity <= 0.0
+            || spec.clip_bottom_px == Some(0)
+        {
+            crate::tracker::clear_lens_watch(self.hwnd);
+            self.live_lens = None;
+            return;
+        }
+        let meta = self.last_lens_meta.map(|(seen, vis, full, skipped)| {
+            (seen, vis, full, skipped, self.lens_excluded.as_slice())
+        });
+        let lens = self.live_lens.get_or_insert_with(LiveLens::new);
+        lens.update(self.hwnd, spec, &self.cached_lens_sources, meta);
+    }
+
     #[cfg(test)]
-    pub(crate) fn rim_active(&self) -> bool {
-        self.rim_backdrop.IsVisible().unwrap_or(false)
+    fn update_live_lens_with_sources(
+        &mut self,
+        spec: GlassSpec,
+        sources: Vec<desktop_lens::BackdropSource>,
+    ) {
+        self.lens_enabled = true;
+        let lens = self.live_lens.get_or_insert_with(LiveLens::new);
+        lens.update(self.hwnd, spec, &sources, None);
     }
 }
 
 impl Drop for GlassBackdrop {
     fn drop(&mut self) {
-        // Detach the composition target before its HWND disappears.
-        let _ = self
-            ._target
-            .SetRoot(None::<&windows::UI::Composition::Visual>);
+        crate::tracker::clear_lens_watch(self.hwnd);
+        self.live_lens = None;
+        // Detach and close the composition target and compositor before the
+        // HWND disappears so DComp tears down cleanly before reuse.
+        if let Some(target) = self._target.take() {
+            let _ = target.SetRoot(None::<&windows::UI::Composition::Visual>);
+            let _ = target.Close();
+        }
+        let _ = self.compositor.Close();
         if !self.hwnd.is_invalid() {
             unsafe {
                 SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
                 let _ = DestroyWindow(self.hwnd);
             }
         }
+    }
+}
+
+/// DWM can remove almost all fine detail before our own blur runs. Keep
+/// most of the desktop visible through the center of the lens.
+/// The specular rim and icons are on the separate foreground HWND.
+fn backdrop_opacity(style: BackgroundStyle, opacity: f32) -> f32 {
+    if style == BackgroundStyle::LiquidGlass {
+        0.44 * opacity.clamp(0.0, 1.0).sqrt()
+    } else {
+        1.0
     }
 }
 
@@ -1381,10 +1452,24 @@ mod tests {
         let l1 = blur_sigma_for_style(BackgroundStyle::LiquidGlass, 1.0);
         let l15 = blur_sigma_for_style(BackgroundStyle::LiquidGlass, 1.5);
         let l2 = blur_sigma_for_style(BackgroundStyle::LiquidGlass, 2.0);
-        assert!((l1 - 1.8).abs() < 0.01);
-        assert!((l15 - 2.7).abs() < 0.01);
-        assert!((l2 - 3.6).abs() < 0.01);
+        assert!((l1 - 2.0_f32.sqrt()).abs() < 0.01);
+        assert!((l15 - 3.75_f32.sqrt()).abs() < 0.01);
+        assert!((l2 - 6.0_f32.sqrt()).abs() < 0.01);
         assert!(l1 < l15 && l15 < l2 && l1 < c1 && l2 < c2);
+    }
+
+    #[test]
+    fn only_the_live_lens_admits_unfiltered_detail() {
+        let liquid = BackgroundStyle::LiquidGlass;
+        assert_eq!(backdrop_opacity(liquid, 0.0), 0.0);
+        let low = backdrop_opacity(liquid, 0.2);
+        let high = backdrop_opacity(liquid, 0.78);
+        assert!((0.15..0.25).contains(&low));
+        assert!(low < high && high < backdrop_opacity(liquid, 1.0));
+        assert!(backdrop_opacity(liquid, 1.0) < 0.5);
+        for style in [BackgroundStyle::Frosted, BackgroundStyle::Crystal] {
+            assert_eq!(backdrop_opacity(style, 0.2), 1.0);
+        }
     }
 
     #[test]
@@ -1421,7 +1506,7 @@ mod tests {
         let liquid_dark = tint_color(BackgroundStyle::LiquidGlass, true, 0.78);
         assert_eq!(
             (liquid_dark.R, liquid_dark.G, liquid_dark.B, liquid_dark.A),
-            (22, 30, 52, 25)
+            (13, 18, 28, 25)
         );
         let liquid_light = tint_color(BackgroundStyle::LiquidGlass, false, 0.78);
         assert_eq!(
@@ -1555,7 +1640,7 @@ mod tests {
             let mut arr = windows::core::Array::new();
             p0.GetSingleArray(&mut arr).expect("matrix values");
             assert_eq!(arr.len(), 20);
-            assert!((arr[0] - 1.04).abs() < 1e-4);
+            assert!((arr[0] + arr[16] - 1.0).abs() < 1e-4);
             let p1 = matrix_interop.GetProperty(1).expect("alpha mode");
             assert_eq!(p1.Type().expect("type"), PropertyType::UInt32);
             let p2 = matrix_interop.GetProperty(2).expect("clamp");
@@ -1568,6 +1653,13 @@ mod tests {
     #[ignore = "live DWM visual probe for dual-clarity Liquid Glass"]
     fn probe_live_dwm_liquid_glass_dual_clarity() {
         let _desktop = crate::window::desktop_test_guard();
+        use windows::Win32::UI::HiDpi::{
+            DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
+        };
+        // Screen DC samples use device pixels. Avoid virtualized coordinates
+        // when probing a monitor that isn't at 100% scaling.
+        let previous_dpi =
+            unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
         use windows::Win32::Foundation::RECT;
         use windows::Win32::Graphics::Gdi::{
             BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleDC, CreateDIBSection,
@@ -1647,6 +1739,17 @@ mod tests {
                         },
                         yellow,
                     );
+                    // A narrow stripe 9..29 px below the top of the glass.
+                    let _ = FillRect(
+                        hdc,
+                        &RECT {
+                            left: 124,
+                            top: 69,
+                            right: 184,
+                            bottom: 89,
+                        },
+                        dark,
+                    );
                     let _ = DeleteObject(HGDIOBJ(cyan.0));
                     let _ = DeleteObject(HGDIOBJ(orange.0));
                     let _ = DeleteObject(HGDIOBJ(dark.0));
@@ -1700,18 +1803,7 @@ mod tests {
             dpi_scale: 1.0,
             clip_bottom_px: None,
         };
-        let glass = GlassBackdrop::create_hidden(spec).expect("liquid glass backdrop");
-        if let Some(core) = create_liquid_core_brush(
-            &glass.compositor,
-            &glass.host_brush,
-            glass.blur_sigma,
-            glass.saturation,
-            true,
-        ) && let Ok(mask_brush) = glass.compositor.CreateMaskBrush()
-        {
-            println!("mask_set_source={:?}", mask_brush.SetSource(&core));
-        }
-        println!("rim_active={}", glass.rim_active());
+        let mut glass = GlassBackdrop::create_hidden(spec).expect("liquid glass backdrop");
         println!("is_valid={}", glass.is_valid());
 
         unsafe {
@@ -1735,17 +1827,26 @@ mod tests {
                 gh as i32,
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
             );
-            let _ = SetWindowPos(
-                bg_hwnd,
-                Some(glass.hwnd()),
-                bx,
-                by,
-                bw,
-                bh,
-                SWP_NOACTIVATE | SWP_SHOWWINDOW,
-            );
         }
 
+        let mut bg_rect = RECT::default();
+        unsafe {
+            let _ = GetWindowRect(bg_hwnd, &mut bg_rect);
+        }
+        let bg_source = desktop_lens::BackdropSource {
+            hwnd: bg_hwnd,
+            visible_rect: bg_rect,
+            window_rect: bg_rect,
+            policy: desktop_lens::SourcePolicy::Refract,
+            is_desktop: true,
+        };
+        glass.update_live_lens_with_sources(spec, vec![bg_source]);
+        assert!(
+            glass
+                .live_lens
+                .as_ref()
+                .is_some_and(|l| l.handle_count() > 0)
+        );
         let pump = || unsafe {
             let mut msg = MSG::default();
             while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
@@ -1846,8 +1947,34 @@ mod tests {
             px_at(cw * 7 / 8, ch - 5),
             px_at(cw / 2, ch / 2)
         );
+        let contrast = || {
+            let left = px_at(cw / 2 - 3, ch / 4);
+            let right = px_at(cw / 2 + 2, ch / 4);
+            i32::from(right.0) - i32::from(left.0)
+        };
+        // Compare the same red-channel step at the default and low opacity
+        // against an unobstructed control. Only the test pattern is sampled.
+        let default_step = contrast();
+        let rim_profile = || [1, 5, 10, 15, 20, 35, 69, 75, 78].map(|y| px_at(cw / 8, y).2);
+        println!("rim profile {:?}", rim_profile());
+        let mut sample_step = |opacity| {
+            let updated = GlassSpec { opacity, ..spec };
+            assert!(glass.update(updated));
+            glass.update_live_lens_with_sources(updated, vec![bg_source]);
+            for _ in 0..5 {
+                pump();
+                glass.flush();
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            contrast()
+        };
+        let low_step = sample_step(0.2);
+        println!("low opacity rim profile {:?}", rim_profile());
+        let refracted = px_at(cw / 8, 1).2;
+        let core = px_at(cw / 8, 35).2;
+        let unfiltered = sample_step(0.0);
+        println!("contrast: default={default_step} low={low_step} control={unfiltered}");
         // Now compare Frosted control on the exact same HWND:
-        let mut glass = glass;
         glass.update(GlassSpec {
             style: BackgroundStyle::Frosted,
             ..spec
@@ -1864,34 +1991,483 @@ mod tests {
             px_at(cw * 7 / 8, ch - 5),
             px_at(cw / 2, ch / 2)
         );
-        // Also check pure core LiquidGlass (rim hidden):
-        let _ = glass.rim_backdrop.SetIsVisible(false);
-        glass.update(spec);
-        let _ = glass.rim_backdrop.SetIsVisible(false);
-        if let Some(core) = create_liquid_core_brush(
-            &glass.compositor,
-            &glass.host_brush,
-            glass.blur_sigma,
-            glass.saturation,
-            true,
-        ) {
-            let _ = glass.backdrop.SetBrush(&core);
+        let frosted_step = contrast();
+        assert!(glass.live_lens.is_none());
+        unsafe {
+            drop(glass);
+            let _ = DestroyWindow(bg_hwnd);
+            pump();
+            let _ = DwmFlush();
+            let _ = SetThreadDpiAwarenessContext(previous_dpi);
         }
+        assert!(
+            core.saturating_sub(refracted) > 70,
+            "desktop stripe missing on the rim (core={core} refracted={refracted})"
+        );
+        assert!(unfiltered > 200, "test pattern obscured");
+        assert!(
+            low_step * 3 > unfiltered * 2,
+            "live lens lost too much detail"
+        );
+        assert!(low_step >= default_step && default_step > frosted_step);
+    }
+
+    #[test]
+    #[ignore = "live DWM multi-source probe for side-by-side windows"]
+    fn probe_live_dwm_multi_source_window_and_desktop() {
+        let _desktop = crate::window::desktop_test_guard();
+        use windows::Win32::Foundation::RECT;
+        use windows::Win32::Graphics::Gdi::{
+            BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleDC, CreateDIBSection,
+            CreateSolidBrush, DIB_RGB_COLORS, DeleteDC, DeleteObject, FillRect, GetDC, ReleaseDC,
+            SRCCOPY, SelectObject, UpdateWindow,
+        };
+        use windows::Win32::UI::HiDpi::{
+            DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{
+            DispatchMessageW, GetWindowRect, HWND_TOPMOST, MSG, PM_REMOVE, PeekMessageW,
+            SWP_SHOWWINDOW, TranslateMessage,
+        };
+
+        unsafe extern "system" fn left_wndproc(
+            hwnd: HWND,
+            msg: u32,
+            wparam: WPARAM,
+            lparam: LPARAM,
+        ) -> LRESULT {
+            if msg == WM_PAINT {
+                let mut ps = PAINTSTRUCT::default();
+                let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
+                let brush = unsafe {
+                    CreateSolidBrush(windows::Win32::Foundation::COLORREF(0x00_F0_30_10))
+                };
+                let mut rc = RECT::default();
+                let _ = unsafe {
+                    windows::Win32::UI::WindowsAndMessaging::GetClientRect(hwnd, &mut rc)
+                };
+                unsafe {
+                    let _ = FillRect(hdc, &rc, brush);
+                    // A one-pixel black frame and an interior text-like mark.
+                    let ink = CreateSolidBrush(windows::Win32::Foundation::COLORREF(0));
+                    let _ = FillRect(
+                        hdc,
+                        &RECT {
+                            top: rc.bottom - 1,
+                            ..rc
+                        },
+                        ink,
+                    );
+                    let _ = FillRect(
+                        hdc,
+                        &RECT {
+                            left: 150,
+                            top: rc.bottom - 9,
+                            bottom: rc.bottom - 6,
+                            ..rc
+                        },
+                        ink,
+                    );
+                    let _ = DeleteObject(HGDIOBJ(ink.0));
+                    let _ = DeleteObject(HGDIOBJ(brush.0));
+                    let _ = EndPaint(hwnd, &ps);
+                }
+                return LRESULT(0);
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+
+        unsafe extern "system" fn right_wndproc(
+            hwnd: HWND,
+            msg: u32,
+            wparam: WPARAM,
+            lparam: LPARAM,
+        ) -> LRESULT {
+            if msg == WM_PAINT {
+                let mut ps = PAINTSTRUCT::default();
+                let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
+                let brush = unsafe {
+                    CreateSolidBrush(windows::Win32::Foundation::COLORREF(0x00_18_20_F5))
+                };
+                let mut rc = RECT::default();
+                let _ = unsafe {
+                    windows::Win32::UI::WindowsAndMessaging::GetClientRect(hwnd, &mut rc)
+                };
+                unsafe {
+                    let _ = FillRect(hdc, &rc, brush);
+                    let _ = DeleteObject(HGDIOBJ(brush.0));
+                    let _ = EndPaint(hwnd, &ps);
+                }
+                return LRESULT(0);
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+
+        let previous_dpi =
+            unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+        let left_class = "GlideDock.MultiProbeLeft";
+        let right_class = "GlideDock.MultiProbeRight";
+        let left_inst = register_class(left_class, Some(left_wndproc)).expect("left class");
+        let right_inst = register_class(right_class, Some(right_wndproc)).expect("right class");
+        let left_cls = wide(left_class);
+        let right_cls = wide(right_class);
+        let title = wide("MultiProbe");
+
+        let x = 220i32;
+        let y = 200i32;
+        let half_w = 220i32;
+        let h = 120i32;
+
+        // Omit WS_EX_TOOLWINDOW so collect_backdrop_sources treats both as ordinary windows.
+        let left_hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_NOACTIVATE,
+                PCWSTR::from_raw(left_cls.as_ptr()),
+                PCWSTR::from_raw(title.as_ptr()),
+                WS_POPUP,
+                x,
+                y,
+                half_w,
+                h,
+                None,
+                None,
+                Some(left_inst),
+                None,
+            )
+            .expect("left hwnd")
+        };
+        let right_hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_NOACTIVATE,
+                PCWSTR::from_raw(right_cls.as_ptr()),
+                PCWSTR::from_raw(title.as_ptr()),
+                WS_POPUP,
+                x + half_w,
+                y,
+                half_w,
+                h,
+                None,
+                None,
+                Some(right_inst),
+                None,
+            )
+            .expect("right hwnd")
+        };
+
+        let spec = GlassSpec {
+            x: x + 20,
+            y: y + 20,
+            width: 400,
+            height: 80,
+            radius: 28.0,
+            style: BackgroundStyle::LiquidGlass,
+            dark: true,
+            opacity: 0.25,
+            dpi_scale: 1.0,
+            clip_bottom_px: None,
+        };
+        let mut glass = GlassBackdrop::create_hidden(spec).expect("glass");
+
+        unsafe {
+            // Place in reverse Z-order using HWND_TOPMOST so all three occupy the
+            // same band with no existing desktop window sandwiched between them.
+            let r1 = SetWindowPos(
+                right_hwnd,
+                Some(HWND_TOPMOST),
+                x + half_w,
+                y,
+                half_w,
+                h,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+            let r2 = SetWindowPos(
+                left_hwnd,
+                Some(HWND_TOPMOST),
+                x,
+                y,
+                half_w,
+                h,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+            let r3 = SetWindowPos(
+                glass.hwnd(),
+                Some(HWND_TOPMOST),
+                spec.x,
+                spec.y,
+                spec.width as i32,
+                spec.height as i32,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+            assert!(
+                r1.is_ok() && r2.is_ok() && r3.is_ok(),
+                "SetWindowPos failed: {r1:?} {r2:?} {r3:?}"
+            );
+            for hwnd in [left_hwnd, right_hwnd] {
+                let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false);
+                let _ = UpdateWindow(hwnd);
+            }
+        }
+
+        let fallback_sources = collect_backdrop_sources(glass.hwnd(), spec, false, &[]);
+        for expected in [left_hwnd, right_hwnd] {
+            let src = fallback_sources
+                .iter()
+                .find(|s| s.hwnd == expected)
+                .expect("ordinary window should be collected when allow_windows=false");
+            assert_eq!(src.policy, desktop_lens::SourcePolicy::Fallback);
+        }
+
+        let refract_sources = collect_backdrop_sources(glass.hwnd(), spec, true, &[]);
+        for expected in [left_hwnd, right_hwnd] {
+            let src = refract_sources.iter().find(|s| s.hwnd == expected);
+            assert!(
+                src.is_some(),
+                "ordinary window {expected:?} missing when allow_windows=true; collected={refract_sources:?} left={left_hwnd:?} right={right_hwnd:?}"
+            );
+            assert_eq!(src.unwrap().policy, desktop_lens::SourcePolicy::Refract);
+        }
+
+        glass.sync_live_lens(true, &[], None);
+        let handles = glass.live_lens.as_ref().map_or(0, |l| l.handle_count());
+        assert!(handles > 0 && handles <= desktop_lens::MAX_TOTAL_THUMBNAILS);
+
+        let pump = || unsafe {
+            let mut msg = MSG::default();
+            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                let _ = TranslateMessage(&msg);
+                let _ = DispatchMessageW(&msg);
+            }
+        };
+        for _ in 0..8 {
+            pump();
+            glass.flush();
+            std::thread::sleep(std::time::Duration::from_millis(35));
+        }
+
+        let mut gr = RECT::default();
+        unsafe {
+            let _ = GetWindowRect(glass.hwnd(), &mut gr);
+        }
+        let cw = (gr.right - gr.left).max(1) as u32;
+        let ch = (gr.bottom - gr.top).max(1) as u32;
+        let px_at = |px: u32, py: u32| -> (u8, u8, u8) {
+            let mut bits = ptr::null_mut();
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: cw as i32,
+                    biHeight: -(ch as i32),
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let screen = unsafe { GetDC(None) };
+            let dc = unsafe { CreateCompatibleDC(Some(screen)) };
+            let dib = unsafe {
+                CreateDIBSection(Some(dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0).expect("dib")
+            };
+            let old = unsafe { SelectObject(dc, HGDIOBJ(dib.0)) };
+            let _ = unsafe {
+                BitBlt(
+                    dc,
+                    0,
+                    0,
+                    cw as i32,
+                    ch as i32,
+                    Some(screen),
+                    gr.left,
+                    gr.top,
+                    SRCCOPY,
+                )
+            };
+            let rgb = if !bits.is_null() {
+                let slice = unsafe {
+                    std::slice::from_raw_parts(bits as *const u8, (cw * ch * 4) as usize)
+                };
+                let i = ((py.min(ch - 1) * cw + px.min(cw - 1)) * 4) as usize;
+                (slice[i + 2], slice[i + 1], slice[i])
+            } else {
+                (0, 0, 0)
+            };
+            unsafe {
+                let _ = SelectObject(dc, old);
+                let _ = DeleteObject(HGDIOBJ(dib.0));
+                let _ = DeleteDC(dc);
+                let _ = ReleaseDC(None, screen);
+            }
+            rgb
+        };
+        let left_rim = px_at(cw / 4, 2);
+        let right_rim = px_at(cw * 3 / 4, 2);
+        println!(
+            "multi-source probe: handles={handles} left_rim={left_rim:?} right_rim={right_rim:?}"
+        );
+
+        glass.sync_live_lens(false, &[], None);
+        assert_eq!(
+            glass.live_lens.as_ref().map_or(0, |l| l.handle_count()),
+            0,
+            "disabling window refraction should fall back to native glass for covering windows"
+        );
+
+        // Reproduce the 125% scale screenshot with the application ending
+        // 18 pixels inside the top rim. A dark border should occur only once.
+        let spec = GlassSpec {
+            dpi_scale: 1.25,
+            opacity: 0.2,
+            ..spec
+        };
+        assert!(glass.update(spec));
+        unsafe {
+            SetWindowPos(
+                left_hwnd,
+                None,
+                x,
+                spec.y + 18 - h,
+                half_w,
+                h,
+                SWP_NOACTIVATE | windows::Win32::UI::WindowsAndMessaging::SWP_NOZORDER,
+            )
+            .unwrap();
+        }
+        glass.sync_live_lens(true, &[], None);
         for _ in 0..6 {
             pump();
             glass.flush();
             std::thread::sleep(std::time::Duration::from_millis(30));
         }
-        println!(
-            "core_only samples:    tl={:?} tr={:?} br={:?} mid={:?}",
-            px_at(cw / 8, 4),
-            px_at(cw * 7 / 8, 4),
-            px_at(cw * 7 / 8, ch - 5),
-            px_at(cw / 2, ch / 2)
-        );
+        let border: Vec<_> = (1..18).map(|y| px_at(100, y).2).collect();
+        let text: Vec<_> = (1..18).map(|y| px_at(170, y).2).collect();
+        println!("window ending 18px into rim: border={border:?}, mark={text:?}");
+
         unsafe {
             drop(glass);
-            let _ = DestroyWindow(bg_hwnd);
+            let _ = DestroyWindow(left_hwnd);
+            let _ = DestroyWindow(right_hwnd);
+            pump();
+            let _ = DwmFlush();
+            let _ = SetThreadDpiAwarenessContext(previous_dpi);
         }
+        assert!(
+            left_rim.2 > left_rim.0 + 100,
+            "left rim should refract blue window: {left_rim:?}"
+        );
+        assert!(
+            right_rim.0 > right_rim.2 + 100,
+            "right rim should refract red window: {right_rim:?}"
+        );
+        assert!(
+            border[..15].iter().all(|&v| v > 160),
+            "duplicated border: {border:?}"
+        );
+        assert!(border[16] < 100, "lost window border: {border:?}");
+        assert!(
+            text[..8].iter().any(|&v| v < 135),
+            "interior mark should bend: {text:?}"
+        );
+        assert!(
+            text[8..12].iter().all(|&v| v > 190),
+            "ghost of unbent mark: {text:?}"
+        );
+    }
+
+    #[test]
+    #[ignore = "live probe for maximized WS_OVERLAPPEDWINDOW behind Topmost glass"]
+    fn probe_live_maximized_window_sources() {
+        let _desktop = crate::window::desktop_test_guard();
+        use windows::Win32::UI::HiDpi::{
+            DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{
+            HWND_TOPMOST, SW_MAXIMIZE, SWP_SHOWWINDOW, WS_OVERLAPPEDWINDOW,
+        };
+        let previous_dpi =
+            unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+        let cls_name = "GlideDock.MaxProbeWin";
+        unsafe extern "system" fn def_proc(
+            hwnd: HWND,
+            msg: u32,
+            wparam: WPARAM,
+            lparam: LPARAM,
+        ) -> LRESULT {
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        let inst = register_class(cls_name, Some(def_proc)).expect("class");
+        let cls = wide(cls_name);
+        let title = wide("MaxProbe");
+        let max_hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_NOACTIVATE,
+                PCWSTR::from_raw(cls.as_ptr()),
+                PCWSTR::from_raw(title.as_ptr()),
+                WS_OVERLAPPEDWINDOW,
+                100,
+                100,
+                600,
+                400,
+                None,
+                None,
+                Some(inst),
+                None,
+            )
+            .expect("max hwnd")
+        };
+        let spec = GlassSpec {
+            x: 600,
+            y: 900,
+            width: 800,
+            height: 95,
+            radius: 40.0,
+            style: BackgroundStyle::LiquidGlass,
+            dark: true,
+            opacity: 0.20,
+            dpi_scale: 1.25,
+            clip_bottom_px: None,
+        };
+        let mut glass = GlassBackdrop::create_hidden(spec).expect("glass");
+        unsafe {
+            let _ = ShowWindow(max_hwnd, SW_MAXIMIZE);
+            let _ = SetWindowPos(
+                glass.hwnd(),
+                Some(HWND_TOPMOST),
+                spec.x,
+                spec.y,
+                spec.width as i32,
+                spec.height as i32,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+        }
+        let win_rect = crate::system::window_rect(max_hwnd);
+        let ext_rect = crate::system::extended_frame_bounds(max_hwnd);
+        let cloaked = crate::system::is_window_cloaked(max_hwnd);
+        let s_off = collect_backdrop_sources(glass.hwnd(), spec, false, &[]);
+        let s_on = collect_backdrop_sources(glass.hwnd(), spec, true, &[]);
+        glass.sync_live_lens(false, &[], None);
+        let h_off = glass.live_lens.as_ref().map_or(0, |l| l.handle_count());
+        glass.sync_live_lens(true, &[], None);
+        let h_on = glass.live_lens.as_ref().map_or(0, |l| l.handle_count());
+        println!(
+            "max_hwnd={max_hwnd:?} win_rect={win_rect:?} ext_rect={ext_rect:?} cloaked={cloaked}"
+        );
+        println!("sources(off)={s_off:?} handles={h_off}");
+        println!("sources(on)={s_on:?} handles={h_on}");
+        unsafe {
+            drop(glass);
+            let _ = DestroyWindow(max_hwnd);
+            let _ = SetThreadDpiAwarenessContext(previous_dpi);
+        }
+        assert_eq!(s_off.len(), 1);
+        assert_eq!(s_off[0].hwnd, max_hwnd);
+        assert_eq!(s_off[0].policy, desktop_lens::SourcePolicy::Fallback);
+        assert!(!s_off[0].is_desktop);
+        assert_eq!(h_off, 0);
+        assert_eq!(s_on.len(), 1);
+        assert_eq!(s_on[0].hwnd, max_hwnd);
+        assert_eq!(s_on[0].policy, desktop_lens::SourcePolicy::Refract);
+        assert!(!s_on[0].is_desktop);
+        assert!(h_on > 0 && h_on <= desktop_lens::MAX_TOTAL_THUMBNAILS);
     }
 }

@@ -21,6 +21,22 @@ pub(crate) fn create_notice_dialog(
     dialog.set_theme(theme_id(theme).into());
     dialog.set_system_dark(system_dark);
     dialog.set_system_animations(animations_enabled());
+    dialog.set_dwm_rounded(crate::settings_window::dwm_rounded_supported());
+    {
+        let weak = dialog.as_weak();
+        crate::settings_window::install_window_chrome_hook(
+            dialog.window(),
+            move || {
+                weak.upgrade().is_some_and(|d| {
+                    crate::settings_window::is_dark_mode(
+                        crate::settings_window::theme_mode_from_id(d.get_theme().as_str()),
+                        d.get_system_dark(),
+                    )
+                })
+            },
+            || false,
+        );
+    }
     dialog.window().on_close_requested(|| {
         crate::on_notice_closed();
         slint::CloseRequestResponse::HideWindow

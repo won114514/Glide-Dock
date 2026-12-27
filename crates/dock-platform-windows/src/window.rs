@@ -9,7 +9,7 @@ use windows::Win32::Graphics::Dwm::{
     DWMWCP_DONOTROUND, DWMWCP_ROUND, DWMWINDOWATTRIBUTE, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
-    CreateRectRgn, DeleteObject, HBRUSH, HGDIOBJ, ScreenToClient, SetWindowRgn,
+    CreateRectRgn, CreateRoundRectRgn, DeleteObject, HBRUSH, HGDIOBJ, ScreenToClient, SetWindowRgn,
 };
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -26,14 +26,15 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     BeginDeferWindowPos, BringWindowToTop, CreateWindowExW, DeferWindowPos, EndDeferWindowPos,
-    EnumWindows, FindWindowExW, FindWindowW, GW_HWNDNEXT, GW_HWNDPREV, GWL_EXSTYLE, GetClassNameW,
-    GetCursorPos, GetForegroundWindow, GetWindow, GetWindowLongPtrW, GetWindowThreadProcessId,
-    HDWP, HICON, HWND_MESSAGE, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, IsIconic, IsWindow,
-    IsWindowVisible, LoadCursorW, RegisterClassW, SMTO_ABORTIFHUNG, SMTO_BLOCK, SW_HIDE,
-    SW_SHOWNOACTIVATE, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SWP_SHOWWINDOW, SendMessageTimeoutW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
-    ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_COPYDATA, WNDCLASS_STYLES, WNDCLASSW, WNDPROC,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    EnumWindows, FindWindowExW, FindWindowW, GUI_INMOVESIZE, GUITHREADINFO, GW_HWNDNEXT,
+    GW_HWNDPREV, GWL_EXSTYLE, GetClassNameW, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo,
+    GetWindow, GetWindowLongPtrW, GetWindowThreadProcessId, HDWP, HICON, HWND_MESSAGE,
+    HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, IsIconic, IsWindow, IsWindowVisible, LoadCursorW,
+    RegisterClassW, SMTO_ABORTIFHUNG, SMTO_BLOCK, SW_HIDE, SW_SHOWNOACTIVATE, SWP_HIDEWINDOW,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageTimeoutW,
+    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, WINDOW_EX_STYLE,
+    WINDOW_STYLE, WM_COPYDATA, WNDCLASS_STYLES, WNDCLASSW, WNDPROC, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{BOOL, PCWSTR};
 
@@ -1150,6 +1151,39 @@ pub fn is_window(hwnd: HWND) -> bool {
     !hwnd.0.is_null() && unsafe { IsWindow(Some(hwnd)) }.as_bool()
 }
 
+/// Returns `true` when `hwnd` exists and is currently visible.
+#[must_use]
+pub fn is_window_visible(hwnd: HWND) -> bool {
+    is_window(hwnd) && unsafe { IsWindowVisible(hwnd) }.as_bool()
+}
+
+/// Returns `true` when `hwnd` exists and is currently minimized (iconic).
+#[must_use]
+pub fn is_window_iconic(hwnd: HWND) -> bool {
+    is_window(hwnd) && unsafe { IsIconic(hwnd) }.as_bool()
+}
+
+/// Queries whether the thread owning `hwnd` is in a Win32 move/size loop.
+/// Returns `Some(false)` for destroyed handles and `None` when the thread
+/// cannot be queried (e.g. an elevated window under UIPI).
+#[must_use]
+pub fn is_window_in_move_size(hwnd: HWND) -> Option<bool> {
+    if !is_window(hwnd) {
+        return Some(false);
+    }
+    let tid = unsafe { GetWindowThreadProcessId(hwnd, None) };
+    if tid == 0 {
+        return None;
+    }
+    let mut info = GUITHREADINFO {
+        cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    unsafe { GetGUIThreadInfo(tid, &raw mut info) }
+        .ok()
+        .map(|()| info.flags.contains(GUI_INMOVESIZE))
+}
+
 /// Returns the id of the process that owns `hwnd`.
 #[must_use]
 pub fn window_process_id(hwnd: HWND) -> Option<u32> {
@@ -1482,6 +1516,47 @@ pub fn apply_dwm_window_chrome(hwnd: HWND, rounded: bool, dark: bool, suppress_d
                 std::mem::size_of_val(&DWMWA_COLOR_NONE) as u32,
             );
         }
+    }
+}
+
+/// Sets the Windows 11 DWM border color (`COLORREF` as `0x00BBGGRR`).
+/// Safely ignored on Windows versions that do not support `DWMWA_BORDER_COLOR`.
+pub fn set_dwm_border_color(hwnd: HWND, colorref: u32) {
+    if hwnd.0.is_null() {
+        return;
+    }
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_BORDER_COLOR,
+            std::ptr::from_ref(&colorref).cast(),
+            std::mem::size_of_val(&colorref) as u32,
+        );
+    }
+}
+
+/// Clips a top-level window to a rounded rectangle region (for Windows 10 where
+/// DWM native rounding is unavailable).
+pub fn set_rounded_window_region(hwnd: HWND, width: i32, height: i32, radius_px: i32) {
+    if hwnd.0.is_null() || width <= 0 || height <= 0 {
+        return;
+    }
+    let diameter = radius_px.saturating_mul(2).max(2);
+    unsafe {
+        let region = CreateRoundRectRgn(0, 0, width + 1, height + 1, diameter, diameter);
+        if !region.is_invalid() && SetWindowRgn(hwnd, Some(region), true) == 0 {
+            let _ = DeleteObject(HGDIOBJ(region.0));
+        }
+    }
+}
+
+/// Removes any custom GDI window region, restoring the full rectangular window.
+pub fn clear_window_region(hwnd: HWND) {
+    if hwnd.0.is_null() {
+        return;
+    }
+    unsafe {
+        let _ = SetWindowRgn(hwnd, None, true);
     }
 }
 
@@ -1958,6 +2033,34 @@ mod tests {
         unsafe {
             let _ = DestroyWindow(glass);
             let _ = DestroyWindow(dock);
+        }
+    }
+
+    #[test]
+    fn window_state_helpers_report_visibility_and_idle_move_size() {
+        let _desktop = crate::window::desktop_test_guard();
+        assert_eq!(is_window_in_move_size(HWND::default()), Some(false));
+        assert!(!is_window_visible(HWND::default()));
+        assert!(!is_window_iconic(HWND::default()));
+
+        let class_name = format!("GlideDock.WindowStateTest.{}", std::process::id());
+        let instance = register_class(&class_name, Some(test_wndproc)).expect("register class");
+        let hwnd =
+            create_layered_popup(instance, &class_name, "StateTest", 40, 20).expect("window");
+
+        assert!(!is_window_visible(hwnd));
+        assert!(!is_window_iconic(hwnd));
+        assert_eq!(is_window_in_move_size(hwnd), Some(false));
+
+        set_bounds(hwnd, -32000, -32000, 40, 20, true);
+        assert!(is_window_visible(hwnd));
+        assert_eq!(is_window_in_move_size(hwnd), Some(false));
+
+        set_window_visible(hwnd, false);
+        assert!(!is_window_visible(hwnd));
+
+        unsafe {
+            let _ = DestroyWindow(hwnd);
         }
     }
 }

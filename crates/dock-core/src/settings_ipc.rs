@@ -5,8 +5,8 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    AccentColor, Appearance, Behavior, ConfigExportKind, DockConfig, FontCatalogEntry,
-    MonitorConfig, MotionConfig, ThemeMode,
+    AccentColor, Appearance, Behavior, ConfigExportKind, DockConfig, FontCatalogEntry, IconOrigin,
+    IconPackSource, ItemKind, MonitorConfig, MotionConfig, ThemeMode,
 };
 
 /// Magic `COPYDATASTRUCT.dwData` tag identifying Glide-Dock UI JSON frames.
@@ -149,6 +149,8 @@ pub enum UiLaunchMode {
     Settings,
     /// Open the standalone software update window.
     Update,
+    /// Open the standalone official announcement popup window.
+    Announcement,
     /// Open a startup privilege notice dialog.
     Notice(NoticeKind),
 }
@@ -345,6 +347,149 @@ pub struct HotkeyStatusView {
     pub status: String,
 }
 
+/// Lightweight summary of one installed icon pack exchanged over IPC.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct IconPackView {
+    /// Safe pack identifier.
+    pub id: String,
+    /// User-facing pack display name.
+    pub name: String,
+    /// Pack author credit.
+    pub author: String,
+    /// Short description of the icon pack.
+    pub description: String,
+    /// License summary string.
+    pub license: String,
+    /// Origin channel (`local` or future `cloud`).
+    pub source: IconPackSource,
+    /// Total valid icon files contained in the pack.
+    pub icon_count: u32,
+    /// Number of current dock items matched automatically or manually by this pack.
+    pub matched_count: u32,
+    /// Total non-separator dock items considered for matching.
+    pub total_matchable: u32,
+    /// Whether this pack is currently selected in `appearance.icon_pack`.
+    pub active: bool,
+    /// Up to four local absolute file paths used for card thumbnail previews.
+    pub preview_paths: Vec<String>,
+}
+
+/// Icon resolution state for one non-separator dock item shown in the icon manager.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DockItemIconView {
+    /// Dock item identifier.
+    pub id: u32,
+    /// Label displayed in the icon manager list.
+    pub display_name: String,
+    /// Short target summary (for example filename, AUMID, or `"系统小组件"`).
+    pub target_summary: String,
+    /// Item kind (`Application`, `File`, `Folder`, `Widget`).
+    pub kind: ItemKind,
+    /// Persisted `custom_icon` override string when set.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub custom_icon: Option<String>,
+    /// Effective icon origin (`custom_file`, `pack_manual`, `pack_auto`, or `default`).
+    pub origin: IconOrigin,
+    /// Local path used by `settings-ui` to render the live thumbnail preview.
+    pub resolved_icon_path: String,
+    /// `true` when an icon pack is active and this item has no custom override or pack match.
+    pub unmatched: bool,
+}
+
+/// Status summary for background icon pack / custom icon operations.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SettingsIconManageView {
+    /// Whether an import, delete, or custom icon validation job is running.
+    pub busy: bool,
+    /// Localized status message.
+    pub status: String,
+    /// Non-empty when the last icon operation failed.
+    pub error: String,
+    /// Currently active icon pack ID (empty string for native icons).
+    pub active_pack_id: String,
+    /// Path to `%APPDATA%\Glide-Dock\icons`.
+    pub icons_dir: String,
+}
+
+/// Serializable announcement card item rendered in the popup and Settings subpage.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AnnouncementViewItem {
+    /// Unique stable announcement ID.
+    pub id: String,
+    /// Concise title.
+    pub title: String,
+    /// Short summary string.
+    pub summary: String,
+    /// Plain-text formatted body safe for Slint `Text`.
+    pub body: String,
+    /// Severity identifier (`"info"`, `"warning"`, or `"critical"`).
+    pub level: String,
+    /// Localized severity badge label.
+    pub level_label: String,
+    /// Localized category label.
+    pub category_label: String,
+    /// Whether this announcement is pinned to the top.
+    pub pinned: bool,
+    /// Human-readable publish date string.
+    pub published_text: String,
+    /// Optional human-readable expiry date string.
+    pub expires_text: String,
+    /// Optional formatted version range string (for example `"v0.6.0 – v0.6.9"`).
+    pub version_range_text: String,
+    /// Whether this announcement has not yet been read locally.
+    pub unread: bool,
+    /// Whether the user permanently dismissed popup reminders for this entry.
+    pub dismissed: bool,
+    /// Optional localized CTA button label.
+    pub action_label: String,
+    /// Whether clicking the CTA button performs an action.
+    pub has_action: bool,
+}
+
+/// Serializable summary of `AnnouncementService` state for Settings -> 官方公告.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SettingsAnnouncementsView {
+    /// Whether a remote announcement refresh is currently in flight.
+    pub checking: bool,
+    /// Whether automatic background fetching of announcements is enabled.
+    pub enabled: bool,
+    /// Whether popup reminders for important announcements are enabled.
+    pub popup_enabled: bool,
+    /// Localized status description.
+    pub status: String,
+    /// Source mirror label that supplied the current cache (`"CNB"` / `"GitHub"`).
+    pub source: String,
+    /// Human-readable timestamp of the last check.
+    pub last_check_text: String,
+    /// Number of currently active unread announcements.
+    pub unread_count: u32,
+    /// Non-empty when the most recent refresh failed.
+    pub error: String,
+    /// Active announcements ordered by pin/severity/date.
+    pub items: Vec<AnnouncementViewItem>,
+}
+
+/// Incremental update pushed from `glide-dock.exe` to the standalone announcement window.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AnnouncementWindowUpdate {
+    /// Announcement item to display when opening or refreshing the popup.
+    pub item: Option<AnnouncementViewItem>,
+    /// Active theme mode preference.
+    pub theme: Option<ThemeMode>,
+    /// Active accent color preference.
+    pub accent: Option<AccentColor>,
+    /// Whether Windows apps/system theme is dark.
+    pub system_dark: Option<bool>,
+    /// Whether the announcement window should be shown/focused.
+    pub show: bool,
+}
+
 /// Incremental update pushed from `glide-dock.exe` to the open settings window.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -371,12 +516,27 @@ pub struct SettingsUpdate {
     /// Updated font download/UAC progress snapshot.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub font_manage: Option<SettingsFontManageView>,
+    /// Refreshed installed icon pack summaries.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub icon_packs: Option<Vec<IconPackView>>,
+    /// Refreshed per-item icon resolution list.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dock_item_icons: Option<Vec<DockItemIconView>>,
+    /// Updated icon manager status view.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub icon_manage: Option<SettingsIconManageView>,
     /// Whether Windows apps/system theme is dark.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub system_dark: Option<bool>,
     /// Latest updater snapshot.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub update_view: Option<SettingsUpdateView>,
+    /// Latest announcements snapshot.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub announcements_view: Option<SettingsAnnouncementsView>,
+    /// Request the settings process to open the Font Manager window.
+    #[serde(default)]
+    pub open_font_manager: bool,
     /// Updated global summon hotkey status.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub toggle_hotkey_status: Option<HotkeyStatusView>,
@@ -439,9 +599,24 @@ pub struct UiBootstrap {
     pub system_dark: bool,
     /// Initial updater status snapshot.
     pub update_view: SettingsUpdateView,
+    /// Initial announcements state snapshot.
+    #[serde(default)]
+    pub announcements_view: SettingsAnnouncementsView,
+    /// Optional announcement shown immediately when launched in [`UiLaunchMode::Announcement`].
+    #[serde(default)]
+    pub popup_announcement: Option<AnnouncementViewItem>,
     /// Initial online font manager state and UAC hint.
     #[serde(default)]
     pub font_manage: SettingsFontManageView,
+    /// Installed icon pack summaries when opening settings.
+    #[serde(default)]
+    pub icon_packs: Vec<IconPackView>,
+    /// Current Dock items and their icon override/match states.
+    #[serde(default)]
+    pub dock_item_icons: Vec<DockItemIconView>,
+    /// Initial icon manager status snapshot.
+    #[serde(default)]
+    pub icon_manage: SettingsIconManageView,
     /// Initial structured diagnostics snapshot so the page renders immediately without manual refresh.
     #[serde(default)]
     pub diagnostics_view: SettingsDiagnosticsView,
@@ -536,6 +711,38 @@ pub enum SettingsCommand {
     },
     /// Opens `<exe_dir>/assets/fonts` in Windows Explorer.
     OpenFontsDirectory,
+    /// Rescans `%APPDATA%\Glide-Dock\icons\packs` for installed icon packs.
+    RefreshIconPacks,
+    /// Imports a local icon pack folder into `%APPDATA%\Glide-Dock\icons\packs`.
+    ImportIconPackFolder(String),
+    /// Imports a local icon pack `.zip` archive into `%APPDATA%\Glide-Dock\icons\packs`.
+    ImportIconPackZip(String),
+    /// Activates an installed icon pack by ID (empty string reverts to native icons).
+    ApplyIconPack(String),
+    /// Deletes an installed icon pack directory and clears stale references to it.
+    DeleteIconPack(String),
+    /// Copies and validates a local image or binary icon as a dock item's custom icon.
+    SetItemCustomIcon {
+        /// Target dock item identifier.
+        item_id: u32,
+        /// Source file path chosen by the user.
+        source_path: String,
+    },
+    /// Assigns an icon inside an installed pack to a specific dock item.
+    SetItemPackIcon {
+        /// Target dock item identifier.
+        item_id: u32,
+        /// Installed pack identifier.
+        pack_id: String,
+        /// Forward-slash relative path inside the pack.
+        rel_path: String,
+    },
+    /// Clears a single dock item's custom icon override.
+    ResetItemIcon(u32),
+    /// Clears custom icon overrides from all dock items.
+    ResetAllCustomIcons,
+    /// Opens `%APPDATA%\Glide-Dock\icons` in Windows Explorer.
+    OpenIconsDirectory,
     /// Requests a fresh runtime diagnostics report.
     RefreshDiagnostics,
     /// Copies runtime diagnostics to the clipboard.
@@ -562,8 +769,34 @@ pub enum SettingsCommand {
         #[serde(default)]
         route_mode: ReleaseRouteMode,
     },
-    /// Downloads/launches the downloaded update installer.
+    /// Launches/checks updates in the updater.
     InstallUpdate,
+    /// Triggers a manual refresh of the official announcement feed.
+    RefreshAnnouncements,
+    /// Triggers a cooldown-guarded passive announcement refresh.
+    CheckAnnouncementsIfNeeded,
+    /// Marks a single announcement as read locally.
+    MarkAnnouncementRead(String),
+    /// Marks all currently active announcements as read locally.
+    MarkAllAnnouncementsRead,
+    /// Permanently dismisses popup reminders for a single announcement ID.
+    DismissAnnouncement(String),
+    /// Suppresses popup reminders for a single announcement ID for `hours`.
+    SnoozeAnnouncement {
+        /// Announcement ID to snooze.
+        id: String,
+        /// Duration in hours (clamped by the host service).
+        hours: u32,
+    },
+    /// Executes the verified call-to-action bound to `announcement_id` on the host.
+    TriggerAnnouncementAction(String),
+    /// Updates local announcement auto-fetch and popup preferences.
+    SetAnnouncementConfig {
+        /// Enable background/startup fetching of official announcements.
+        enabled: bool,
+        /// Enable popup window reminders for critical/popup-flagged announcements.
+        popup_enabled: bool,
+    },
     /// Opens CNB releases page.
     OpenCnbReleases,
     /// Opens GitHub releases page.
@@ -591,6 +824,8 @@ pub enum DockToUiEvent {
     UpdateSettings(Box<SettingsUpdate>),
     /// Updates standalone update window state (and optionally shows/focuses it).
     UpdateWindow(Box<UpdateWindowUpdate>),
+    /// Updates standalone announcement popup state (and optionally shows/focuses it).
+    UpdateAnnouncementWindow(Box<AnnouncementWindowUpdate>),
     /// Updates notice dialog state (and optionally shows/focuses it).
     UpdateNotice(NoticeUpdate),
     /// Requests `glide-settings.exe` to close cleanly.
@@ -738,5 +973,110 @@ mod tests {
             serde_json::from_str(r#"{ "command": "Reload" }"#).unwrap();
         assert!(frame.token.is_empty());
         assert!(matches!(frame.command, SettingsCommand::Reload));
+    }
+
+    #[test]
+    fn icon_pack_ipc_commands_and_views_roundtrip() {
+        let cmds = vec![
+            SettingsCommand::RefreshIconPacks,
+            SettingsCommand::ImportIconPackFolder(r"C:\Packs\Demo".into()),
+            SettingsCommand::ImportIconPackZip(r"C:\Packs\demo.zip".into()),
+            SettingsCommand::ApplyIconPack("demo".into()),
+            SettingsCommand::DeleteIconPack("demo".into()),
+            SettingsCommand::SetItemCustomIcon {
+                item_id: 7,
+                source_path: r"C:\Icons\app.png".into(),
+            },
+            SettingsCommand::SetItemPackIcon {
+                item_id: 7,
+                pack_id: "demo".into(),
+                rel_path: "apps/code.png".into(),
+            },
+            SettingsCommand::ResetItemIcon(7),
+            SettingsCommand::ResetAllCustomIcons,
+            SettingsCommand::OpenIconsDirectory,
+        ];
+        for cmd in cmds {
+            let encoded = serde_json::to_vec(&cmd).expect("encode");
+            let _: SettingsCommand = serde_json::from_slice(&encoded).expect("decode");
+        }
+        let update = SettingsUpdate {
+            icon_packs: Some(vec![IconPackView {
+                id: "demo".into(),
+                name: "Demo".into(),
+                icon_count: 10,
+                matched_count: 6,
+                total_matchable: 8,
+                active: true,
+                ..Default::default()
+            }]),
+            dock_item_icons: Some(vec![DockItemIconView {
+                id: 1,
+                display_name: "Code".into(),
+                origin: IconOrigin::PackAuto,
+                unmatched: false,
+                ..Default::default()
+            }]),
+            ..Default::default()
+        };
+        let decoded: SettingsUpdate =
+            serde_json::from_slice(&serde_json::to_vec(&update).expect("encode")).expect("decode");
+        assert_eq!(decoded, update);
+    }
+
+    #[test]
+    fn announcement_ipc_commands_and_events_roundtrip() {
+        let mode: UiLaunchMode =
+            serde_json::from_str(&serde_json::to_string(&UiLaunchMode::Announcement).unwrap())
+                .unwrap();
+        assert_eq!(mode, UiLaunchMode::Announcement);
+
+        let cmds = vec![
+            SettingsCommand::RefreshAnnouncements,
+            SettingsCommand::CheckAnnouncementsIfNeeded,
+            SettingsCommand::MarkAnnouncementRead("2026-12-welcome".into()),
+            SettingsCommand::MarkAllAnnouncementsRead,
+            SettingsCommand::DismissAnnouncement("2026-12-welcome".into()),
+            SettingsCommand::SnoozeAnnouncement {
+                id: "2026-12-welcome".into(),
+                hours: 24,
+            },
+            SettingsCommand::TriggerAnnouncementAction("2026-12-welcome".into()),
+            SettingsCommand::SetAnnouncementConfig {
+                enabled: true,
+                popup_enabled: false,
+            },
+        ];
+        for cmd in cmds {
+            let encoded = serde_json::to_vec(&cmd).expect("encode");
+            let _: SettingsCommand = serde_json::from_slice(&encoded).expect("decode");
+        }
+
+        let item = AnnouncementViewItem {
+            id: "2026-12-welcome".into(),
+            title: "Welcome".into(),
+            level: "info".into(),
+            level_label: "官方公告".into(),
+            unread: true,
+            has_action: true,
+            action_label: "查看".into(),
+            ..Default::default()
+        };
+        let event = DockToUiEvent::UpdateAnnouncementWindow(Box::new(AnnouncementWindowUpdate {
+            item: Some(item.clone()),
+            theme: Some(ThemeMode::Dark),
+            accent: Some(AccentColor::Blue),
+            system_dark: Some(true),
+            show: true,
+        }));
+        let decoded: DockToUiEvent =
+            serde_json::from_slice(&serde_json::to_vec(&event).unwrap()).unwrap();
+        match decoded {
+            DockToUiEvent::UpdateAnnouncementWindow(update) => {
+                assert!(update.show);
+                assert_eq!(update.item, Some(item));
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
     }
 }

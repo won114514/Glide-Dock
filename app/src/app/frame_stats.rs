@@ -15,6 +15,7 @@ const BINS: usize = 10_001;
 pub(super) enum FrameOutcome {
     Dock(Submission),
     MenuOnly,
+    Skipped,
     Hidden,
 }
 
@@ -30,6 +31,7 @@ pub(super) struct FrameStats {
     failed: u32,
     run: RunMetrics,
     menu_only: u32,
+    skipped: u32,
     hidden: u32,
 }
 
@@ -69,6 +71,7 @@ impl FrameStats {
             failed: 0,
             run: Default::default(),
             menu_only: 0,
+            skipped: 0,
             hidden: 0,
         }
     }
@@ -124,6 +127,7 @@ impl FrameStats {
                 self.run.peak_failures = self.run.peak_failures.max(self.run.failures);
             }
             FrameOutcome::MenuOnly => self.menu_only += 1,
+            FrameOutcome::Skipped => self.skipped += 1,
             FrameOutcome::Hidden => self.hidden += 1,
         }
     }
@@ -157,6 +161,7 @@ impl FrameStats {
             failed = self.failed,
             submit_rate,
             menu_only = self.menu_only,
+            skipped = self.skipped,
             hidden = self.hidden,
             elapsed_s = elapsed,
             fps = f64::from(intervals) / elapsed.max(1e-9),
@@ -183,6 +188,7 @@ impl FrameStats {
         self.busy = 0;
         self.failed = 0;
         self.menu_only = 0;
+        self.skipped = 0;
         self.hidden = 0;
     }
 }

@@ -1,0 +1,231 @@
+import { Palette, ScrollView } from "std-widgets.slint";
+import { DockButton, StatusBadge } from "components.slint";
+import { SettingsStyle } from "styles.slint";
+import { CaptionButton } from "window-controls.slint";
+
+export component AnnouncementWindow inherits Window {
+    in property <length> available-width: 1920px;
+    in property <length> available-height: 1080px;
+    in property <string> theme: "system";
+    in property <string> accent: "blue";
+    in property <bool> system-dark: false;
+    in property <bool> system-animations: true;
+    in property <bool> dwm-rounded: false;
+    in property <bool> motion-enabled: true;
+    in property <bool> respect-reduced-motion: true;
+    in property <string> font-family: "Segoe UI";
+
+    in property <string> announcement-id: "";
+    in property <string> title-text: "";
+    in property <string> summary-text: "";
+    in property <string> body-text: "";
+    in property <string> level: "info";
+    in property <string> level-label: "官方公告";
+    in property <string> category-label: "";
+    in property <bool> pinned: false;
+    in property <string> published-text: "";
+    in property <string> expires-text: "";
+    in property <string> action-label: "";
+    in property <bool> has-action: false;
+
+    property <bool> dark-mode: root.theme == "dark" || (root.theme == "system" && root.system-dark);
+    property <bool> effective-animations: root.motion-enabled && (!root.respect-reduced-motion || root.system-animations);
+    property <string> badge-tone: (root.level == "critical" || root.level == "warning") ? "warn" : "good";
+    property <string> meta-line:
+        (root.category-label != "" ? root.category-label : "官方通知")
+        + (root.published-text != "" ? (" · 发布于 " + root.published-text) : "")
+        + (root.expires-text != "" ? (" · 有效期至 " + root.expires-text) : "");
+
+    title: root.title-text != "" ? root.title-text : "官方公告";
+    no-frame: true;
+    min-width: min(460px, root.available-width);
+    min-height: min(320px, root.available-height);
+    preferred-width: min(540px, root.available-width);
+    preferred-height: min(420px, root.available-height);
+    background: SettingsStyle.canvas;
+    default-font-family: root.font-family;
+    default-font-size: 13px;
+
+    callback action(string);
+
+    init => { root.sync-palette(); }
+    changed dark-mode => { root.sync-palette(); }
+    changed accent => { root.sync-palette(); }
+    changed effective-animations => { root.sync-palette(); }
+    function sync-palette() {
+        SettingsStyle.dark = root.dark-mode;
+        SettingsStyle.accent-id = root.accent;
+        SettingsStyle.animations-enabled = root.effective-animations;
+        Palette.color-scheme = root.dark-mode ? ColorScheme.dark : ColorScheme.light;
+    }
+
+    Rectangle {
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        height: root.height;
+        background: SettingsStyle.canvas;
+        border-radius: root.dwm-rounded ? 0px : 8px;
+        clip: true;
+        animate background { duration: SettingsStyle.color-duration; easing: ease-out; }
+
+        VerticalLayout {
+            spacing: 0px;
+
+            Rectangle {
+                height: 44px;
+                background: SettingsStyle.sidebar;
+                animate background { duration: SettingsStyle.color-duration; easing: ease-out; }
+                HorizontalLayout {
+                    spacing: 0px;
+                    WindowMoveArea {
+                        horizontal-stretch: 1;
+                        HorizontalLayout {
+                            padding-left: 16px;
+                            spacing: 9px;
+                            VerticalLayout {
+                                alignment: center;
+                                Image {
+                                    source: @image-url("../../assets/brand/01-Logo/Glide-Dock-Logo-Symbol.svg");
+                                    width: 17px;
+                                    height: 17px;
+                                }
+                            }
+                            Text {
+                                text: "官方公告";
+                                color: SettingsStyle.text;
+                                font-size: 12px;
+                                font-weight: 600;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+                    HorizontalLayout {
+                        padding: 6px;
+                        CaptionButton {
+                            icon: "close";
+                            label: "关闭";
+                            foreground: SettingsStyle.text;
+                            destructive: true;
+                            clicked => { root.action("close"); }
+                        }
+                    }
+                }
+            }
+
+            Rectangle { height: 1px; background: SettingsStyle.line; }
+
+            VerticalLayout {
+                vertical-stretch: 1;
+                padding-left: 24px;
+                padding-right: 24px;
+                padding-top: 20px;
+                padding-bottom: 20px;
+                spacing: 12px;
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: start;
+                    StatusBadge {
+                        text: root.level-label != "" ? root.level-label : "官方公告";
+                        tone: root.badge-tone;
+                    }
+                    if root.pinned: StatusBadge {
+                        text: "置顶";
+                        tone: "neutral";
+                    }
+                }
+
+                Text {
+                    text: root.title-text;
+                    color: SettingsStyle.text;
+                    font-size: 19px;
+                    font-weight: 700;
+                    wrap: word-wrap;
+                }
+
+                Text {
+                    text: root.meta-line;
+                    color: SettingsStyle.muted;
+                    font-size: 12px;
+                    wrap: word-wrap;
+                }
+
+                if root.summary-text != "": Text {
+                    text: root.summary-text;
+                    color: SettingsStyle.text;
+                    font-size: 13px;
+                    font-weight: 500;
+                    wrap: word-wrap;
+                }
+
+                Rectangle {
+                    vertical-stretch: 1;
+                    min-height: 96px;
+                    background: SettingsStyle.surface;
+                    border-color: SettingsStyle.line;
+                    border-width: 1px;
+                    border-radius: SettingsStyle.card-radius;
+                    ScrollView {
+                        width: 100%;
+                        height: 100%;
+                        horizontal-scrollbar-policy: always-off;
+                        content-width: self.width;
+                        VerticalLayout {
+                            alignment: start;
+                            padding: 14px;
+                            padding-right: 18px;
+                            Text {
+                                text: root.body-text != "" ? root.body-text : root.summary-text;
+                                color: SettingsStyle.muted;
+                                font-size: 12.5px;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    DockButton {
+                        text: "不再提示";
+                        height: 36px;
+                        clicked => { root.action("dismiss"); }
+                    }
+                    Rectangle { horizontal-stretch: 1; background: transparent; }
+                    DockButton {
+                        text: "稍后提醒";
+                        height: 36px;
+                        clicked => { root.action("snooze-24h"); }
+                    }
+                    if root.has-action && root.action-label != "": DockButton {
+                        text: root.action-label;
+                        primary: true;
+                        height: 36px;
+                        min-width: 112px;
+                        clicked => { root.action("trigger-action"); }
+                    }
+                    if !root.has-action || root.action-label == "": DockButton {
+                        text: "我知道了";
+                        primary: true;
+                        height: 36px;
+                        min-width: 108px;
+                        clicked => { root.action("dismiss"); }
+                    }
+                }
+            }
+        }
+
+        if !root.dwm-rounded: Rectangle {
+            x: 0px;
+            y: 0px;
+            width: parent.width;
+            height: parent.height;
+            border-radius: 8px;
+            border-width: 1px;
+            border-color: SettingsStyle.line;
+            background: transparent;
+            animate border-color { duration: SettingsStyle.color-duration; easing: ease-out; }
+        }
+    }
+}

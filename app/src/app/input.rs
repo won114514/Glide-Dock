@@ -13,12 +13,12 @@ use dock_core::settings_ipc::{COPYDATA_UI_MAGIC, MAX_COPYDATA_BYTES};
 use dock_core::state::{DragSession, MenuTarget};
 use dock_platform_windows::{
     DockZPlacement, DropPayload, GlassBackdrop, StackPlacementResult, WM_APP_DISPLAY_STATE,
-    WM_APP_FOREGROUND_CHANGED, WM_APP_GLASS_Z_DRIFT, WM_APP_LAUNCH_RESULT, WM_APP_RECYCLE_RESULT,
-    WM_APP_STORE_APPS, WM_APP_SYSTEM_ITEMS, WM_APP_WALLPAPER_READY, WM_APP_WINDOW_EVENT,
-    WM_ICON_READY, WM_PATHS_RESOLVED, WorkArea, animations_enabled, capture_mouse,
-    clear_display_event_pending, clear_glass_z_drift_pending, clear_window_event_pending,
-    copydata_payload, cursor_position, focus_dock_window, foreground_window,
-    has_window_overlapping_rect, is_desktop_or_taskbar_window, is_dock_occluded,
+    WM_APP_FOREGROUND_CHANGED, WM_APP_GLASS_Z_DRIFT, WM_APP_LAUNCH_RESULT, WM_APP_MOVE_SIZE,
+    WM_APP_RECYCLE_RESULT, WM_APP_SNAP_PREVIEW, WM_APP_STORE_APPS, WM_APP_SYSTEM_ITEMS,
+    WM_APP_WALLPAPER_READY, WM_APP_WINDOW_EVENT, WM_ICON_READY, WM_PATHS_RESOLVED, WorkArea,
+    animations_enabled, capture_mouse, clear_display_event_pending, clear_glass_z_drift_pending,
+    clear_window_event_pending, copydata_payload, cursor_position, focus_dock_window,
+    foreground_window, has_window_overlapping_rect, is_desktop_or_taskbar_window, is_dock_occluded,
     is_glass_above_dock, is_glass_immediately_below, parse_drop, place_dock_stack, release_mouse,
     restore_foreground_window, screen_to_client, take_pending_foreground_hwnd,
 };
@@ -46,9 +46,9 @@ use super::menu::MenuView;
 use super::{
     DISPLAY_SYNC_DEBOUNCE_MS, DRAG_REMOVE_GAP_DIP, DRAG_THRESHOLD_DIP, DockApp, EDGE_DWELL_SECS,
     EDGE_REWAKE_COOLDOWN_SECS, EDGE_WAKE_GRACE_SECS, HOTKEY_TOGGLE_ID, TIMER_DISPLAY_SYNC,
-    TIMER_TOOLTIP, WM_APP_DIAGNOSTICS, WM_APP_ENSURE_TRAY, WM_APP_FONT_MANAGE,
-    WM_APP_OPEN_SETTINGS, WM_APP_SETTINGS_COMMAND, WM_MOUSELEAVE, key_down, mouse_point,
-    screen_point,
+    TIMER_LENS_SYNC, TIMER_TOOLTIP, WM_APP_ANNOUNCEMENTS, WM_APP_DIAGNOSTICS, WM_APP_ENSURE_TRAY,
+    WM_APP_FONT_MANAGE, WM_APP_ICON_MANAGE, WM_APP_ICON_PICKED, WM_APP_OPEN_SETTINGS,
+    WM_APP_SETTINGS_COMMAND, WM_MOUSELEAVE, key_down, mouse_point, screen_point,
 };
 
 mod buttons;
@@ -56,6 +56,7 @@ mod drag;
 mod keyboard;
 mod layer;
 mod mouse;
+pub(super) mod snap;
 impl DockApp {
     /// Handles one window message. Unknown messages go to `DefWindowProc` by
     /// the window procedure wrapper.
@@ -97,6 +98,7 @@ impl DockApp {
                 LRESULT(0)
             }
             WM_MOUSEWHEEL => {
+                self.flush_pending_mouse_move();
                 let delta = ((wparam.0 >> 16) as u16) as i16;
                 self.on_mouse_wheel(delta);
                 LRESULT(0)
@@ -106,24 +108,28 @@ impl DockApp {
                 LRESULT(0)
             }
             WM_LBUTTONDOWN => {
+                self.flush_pending_mouse_move();
                 let point = mouse_point(lparam);
                 tracing::debug!(x = point.x, y = point.y, "left button down");
                 self.on_left_down(point);
                 LRESULT(0)
             }
             WM_LBUTTONUP => {
+                self.flush_pending_mouse_move();
                 let point = mouse_point(lparam);
                 tracing::debug!(x = point.x, y = point.y, "left button up");
                 self.on_left_up(point);
                 LRESULT(0)
             }
             WM_RBUTTONDOWN => {
+                self.flush_pending_mouse_move();
                 let point = mouse_point(lparam);
                 tracing::debug!(x = point.x, y = point.y, "right button down");
                 self.on_right_down(point);
                 LRESULT(0)
             }
             WM_RBUTTONUP => {
+                self.flush_pending_mouse_move();
                 let point = mouse_point(lparam);
                 tracing::debug!(x = point.x, y = point.y, "right button up");
                 self.on_right_up(point);
@@ -249,8 +255,20 @@ impl DockApp {
                 self.on_update_worker_ready();
                 LRESULT(0)
             }
+            WM_APP_ANNOUNCEMENTS => {
+                self.on_announcements_ready();
+                LRESULT(0)
+            }
             WM_APP_FONT_MANAGE => {
                 self.on_font_manage_updated();
+                LRESULT(0)
+            }
+            WM_APP_ICON_MANAGE => {
+                self.on_icon_manage_updated();
+                LRESULT(0)
+            }
+            WM_APP_ICON_PICKED => {
+                self.on_icon_picked();
                 LRESULT(0)
             }
             WM_APP_DIAGNOSTICS => {
@@ -279,8 +297,18 @@ impl DockApp {
                 self.on_foreground_changed(foreground);
                 LRESULT(0)
             }
+            WM_APP_MOVE_SIZE => {
+                self.on_external_move_size(HWND(lparam.0 as *mut c_void), wparam.0 != 0);
+                LRESULT(0)
+            }
+            WM_APP_SNAP_PREVIEW => {
+                self.on_snap_preview(HWND(lparam.0 as *mut c_void));
+                LRESULT(0)
+            }
             WM_APP_DISPLAY_STATE => {
                 clear_display_event_pending();
+                self.update_snap_coverage();
+                self.schedule_or_sync_live_lens(false);
                 self.on_display_state_event();
                 LRESULT(0)
             }
@@ -483,6 +511,7 @@ impl DockApp {
         if !self.persist || self.startup.waiting() {
             return;
         }
+        self.sync_live_lens();
         if self.should_auto_hide() {
             if self.manual_hidden {
                 self.begin_hide_animation();
@@ -611,6 +640,51 @@ fn compute_desired_placement(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dragging_and_display_events_never_pause_refraction() {
+        crate::app::with_test_dock(1, |app| {
+            let target = app.hwnd;
+            let send = |app: &mut DockApp, message, param| {
+                app.handle_message(target, message, WPARAM(param), LPARAM(target.0 as isize));
+            };
+            app.persist = true;
+            app.config.appearance.background_style = BackgroundStyle::LiquidGlass;
+
+            // Inactive / hidden window never schedules a sync timer.
+            send(app, WM_APP_MOVE_SIZE, 1);
+            send(app, WM_APP_DISPLAY_STATE, 0);
+            send(app, WM_APP_MOVE_SIZE, 0);
+            app.on_foreground_changed(HWND(0x5678 as *mut c_void));
+            assert!(!app.lens_sync_timer);
+
+            // Simulate active native Liquid Glass: dragging keeps refraction running
+            // without arming a 280 ms pause timer.
+            app.window_visible = true;
+            app.native_glass = true;
+            send(app, WM_APP_MOVE_SIZE, 1);
+            assert!(!app.lens_sync_timer);
+            assert!(app.last_lens_sync.is_none());
+
+            // First display update syncs immediately; a rapid burst coalesces to a single
+            // short timer that disarms cleanly once fired.
+            send(app, WM_APP_DISPLAY_STATE, 0);
+            assert!(app.last_lens_sync.is_some());
+            assert!(!app.lens_sync_timer);
+
+            send(app, WM_APP_DISPLAY_STATE, 0);
+            assert!(app.lens_sync_timer);
+            app.on_timer(TIMER_LENS_SYNC);
+            assert!(!app.lens_sync_timer);
+
+            // Switching away from LiquidGlass clears any pending sync timer.
+            send(app, WM_APP_DISPLAY_STATE, 0);
+            assert!(app.lens_sync_timer);
+            app.config.appearance.background_style = BackgroundStyle::Frosted;
+            app.refresh_glass_state();
+            assert!(!app.lens_sync_timer);
+        });
+    }
 
     #[test]
     fn desired_placement_respects_layers_fullscreen_yield_menus_and_auto_hide_modes() {

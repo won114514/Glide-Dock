@@ -32,6 +32,8 @@ pub(crate) struct DockWindowState {
     running_pending: Cell<bool>,
     wallpaper_pending: Cell<bool>,
     diagnostics_pending: Cell<bool>,
+    icon_manage_pending: Cell<bool>,
+    icon_picked_pending: Cell<bool>,
     setting_changed: Cell<bool>,
     power_resumed: Cell<bool>,
 }
@@ -54,6 +56,8 @@ impl DockWindowState {
             running_pending: Cell::new(false),
             wallpaper_pending: Cell::new(false),
             diagnostics_pending: Cell::new(false),
+            icon_manage_pending: Cell::new(false),
+            icon_picked_pending: Cell::new(false),
             setting_changed: Cell::new(false),
             power_resumed: Cell::new(false),
         }
@@ -83,6 +87,8 @@ impl DockWindowState {
         let running = self.running_pending.take();
         let wallpaper = self.wallpaper_pending.take();
         let diagnostics = self.diagnostics_pending.take();
+        let icon_manage = self.icon_manage_pending.take();
+        let icon_picked = self.icon_picked_pending.take();
         if !(display
             || dwm
             || taskbar
@@ -93,13 +99,21 @@ impl DockWindowState {
             || icons
             || running
             || wallpaper
-            || diagnostics)
+            || diagnostics
+            || icon_manage
+            || icon_picked)
         {
             return;
         }
         let mut app = self.app.borrow_mut();
         if icons {
             app.on_icons_ready();
+        }
+        if icon_picked {
+            app.on_icon_picked();
+        }
+        if icon_manage {
+            app.on_icon_manage_updated();
         }
         if running {
             app.on_running_ready();
@@ -185,6 +199,8 @@ pub unsafe extern "system" fn dock_wndproc(
                 // Nested modal loops can consume the only wake for a batch.
                 WM_ICON_READY => window.queue_flag(&window.icons_pending),
                 crate::app::WM_APP_DIAGNOSTICS => window.queue_flag(&window.diagnostics_pending),
+                crate::app::WM_APP_ICON_MANAGE => window.queue_flag(&window.icon_manage_pending),
+                crate::app::WM_APP_ICON_PICKED => window.queue_flag(&window.icon_picked_pending),
                 WM_APP_WALLPAPER_READY => window.queue_flag(&window.wallpaper_pending),
                 WM_WINDOWPOSCHANGED | WM_APP_GLASS_Z_DRIFT => {
                     window.queue_flag(&window.z_drift_pending);

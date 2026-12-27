@@ -1,6 +1,7 @@
 import { Palette, ScrollView } from "std-widgets.slint";
-import { FontCatalogItem, PageTitle, SidebarNavItem, Toast } from "components.slint";
+import { AnnouncementItemRow, ConfirmDialog, FontCatalogItem, PageTitle, SidebarNavItem, Toast } from "components.slint";
 import { AboutPage } from "pages/about.slint";
+import { AnnouncementsPage } from "pages/announcements.slint";
 import { AppearancePage } from "pages/appearance.slint";
 import { BehaviorPage } from "pages/behavior.slint";
 import { DiagnosticsPage } from "pages/diagnostics.slint";
@@ -10,8 +11,10 @@ import { OpenSourceNoticesPage } from "pages/open-source.slint";
 import { SupportPage } from "pages/support.slint";
 import { SettingsStyle } from "styles.slint";
 import { WindowControls } from "window-controls.slint";
-export { FontCatalogItem } from "components.slint";
+export { AnnouncementItemRow, DockItemIconRow, FontCatalogItem, IconPackCardItem, PackPickerEntry, PackPickerRow } from "components.slint";
+export { AnnouncementWindow } from "announcement-window.slint";
 export { FontManagerWindow } from "font-manager.slint";
+export { IconManagerWindow } from "icon-manager.slint";
 export { NoticeDialog } from "notice-dialog.slint";
 export { UpdateWindow } from "update-window.slint";
 
@@ -29,6 +32,7 @@ export component SettingsWindow inherits Window {
     default-font-size: 13px;
     in property <bool> system-dark: false;
     in property <bool> system-animations: true;
+    in property <bool> dwm-rounded: false;
     in property <string> app-version;
     in property <bool> update-managed: false;
     in property <bool> update-store: false;
@@ -47,6 +51,17 @@ export component SettingsWindow inherits Window {
     in-out property <int> update-check-interval-hours: 6;
     in-out property <bool> update-notify-popup: true;
     in-out property <string> update-route-mode: "smart";
+    in property <bool> announcements-checking: false;
+    in-out property <bool> announcements-enabled: true;
+    in-out property <bool> announcements-popup-enabled: true;
+    in property <string> announcements-status: "";
+    in property <string> announcements-source: "";
+    in property <string> announcements-last-check: "尚未检查";
+    in property <int> announcements-unread: 0;
+    in property <string> announcements-summary: "查看最新通知与版本提醒";
+    in property <string> announcements-error: "";
+    in-out property <int> announcement-filter: 0;
+    in property <[AnnouncementItemRow]> announcement-items: [];
     property <bool> dark-mode: root.theme == "dark" || (root.theme == "system" && root.system-dark);
     property <bool> effective-animations: root.motion-enabled && (!root.respect-reduced-motion || root.system-animations);
     property <bool> short-window: root.height < 600px;
@@ -62,7 +77,7 @@ export component SettingsWindow inherits Window {
     property <int> nav-dir-x: 0;
     property <int> nav-dir-y: 1;
     property <string> page-title: ["常规", "外观", "行为", "动画", "诊断与维护", "关于"][root.page];
-    property <string> subpage-title: root.subpage == "open-source" ? "开源鸣谢" : root.subpage == "support" ? "支持 Glide-Dock" : "";
+    property <string> subpage-title: root.subpage == "announcements" ? "官方公告" : root.subpage == "open-source" ? "开源鸣谢" : root.subpage == "support" ? "支持 Glide-Dock" : "";
     property <string> parent-crumb: root.subpage != "" ? "关于" : "";
 
     in-out property <int> page: 0;
@@ -77,6 +92,10 @@ export component SettingsWindow inherits Window {
     in-out property <int> font-zh-index: 0;
     in-out property <[string]> font-en-labels: ["系统默认（Segoe UI）"];
     in-out property <int> font-en-index: 0;
+    in-out property <[string]> icon-pack-labels: ["程序默认图标"];
+    in-out property <int> icon-pack-index: 0;
+    in-out property <string> icon-pack-summary: "";
+    in-out property <int> icon-unmatched-count: 0;
     in-out property <string> font-family: "Segoe UI";
     in-out property <float> icon-size: 48;
     in-out property <float> spacing: 18;
@@ -84,6 +103,7 @@ export component SettingsWindow inherits Window {
     in-out property <float> corner-radius: 20;
     in-out property <float> dock-opacity: 78;
     in-out property <string> background-style: "frosted";
+    in-out property <bool> liquid-window-refraction: true;
     in-out property <bool> gpu-acceleration: false;
     in-out property <float> edge-margin: 10;
     in-out property <float> monitor-offset: 0;
@@ -117,6 +137,7 @@ export component SettingsWindow inherits Window {
     in property <bool> store-build: false;
     in-out property <string> error-toast: "";
     in-out property <string> toast-tone: "error";
+    in-out property <bool> confirm-reset-open: false;
     in-out property <string> diag-version: "";
     in-out property <string> diag-pid: "";
     in-out property <string> diag-memory: "";
@@ -144,8 +165,14 @@ export component SettingsWindow inherits Window {
     callback font-zh-selected(int);
     callback font-en-selected(int);
     callback open-font-manager();
+    callback icon-pack-selected(int);
+    callback open-icon-manager();
     callback open-update-window();
     callback update-config-changed();
+    callback announcement-config-changed();
+    callback announcement-mark-read(string);
+    callback announcement-trigger-action(string);
+    callback announcement-filter-changed(int);
     callback page-changed(int);
     callback hotkey-recording-changed(bool);
     callback hotkey-preset-applied(string);
@@ -197,11 +224,16 @@ export component SettingsWindow inherits Window {
         }
     }
     changed subpage => {
+        root.confirm-reset-open = false;
         settings-scroll.content-y = 0px;
         root.trigger-page-transition(root.subpage != "" ? 1 : -1, 0);
+        if (root.subpage == "announcements") {
+            root.action("auto-check-announcements");
+        }
         root.page-changed(root.page);
     }
     changed page => {
+        root.confirm-reset-open = false;
         let dir = root.page >= root.prev-page ? 1 : -1;
         root.prev-page = root.page;
         settings-scroll.content-y = 0px;
@@ -211,6 +243,7 @@ export component SettingsWindow inherits Window {
         }
         if (root.page == 5) {
             root.action("auto-check-updates");
+            root.action("auto-check-announcements");
         }
         root.page-changed(root.page);
     }
@@ -227,11 +260,9 @@ export component SettingsWindow inherits Window {
         width: root.width;
         height: root.height;
         background: SettingsStyle.canvas;
-        border-radius: root.maximized ? 0px : 8px;
-        border-width: root.maximized ? 0px : 1px;
-        border-color: SettingsStyle.line;
+        border-radius: (root.maximized || root.dwm-rounded) ? 0px : 8px;
         clip: true;
-        animate background, border-color { duration: SettingsStyle.color-duration; easing: ease-out; }
+        animate background { duration: SettingsStyle.color-duration; easing: ease-out; }
 
         VerticalLayout {
             spacing: 0px;
@@ -458,7 +489,13 @@ export component SettingsWindow inherits Window {
                             Rectangle { horizontal-stretch: 1; min-width: root.outer-pad; background: transparent; }
                         }
 
-                        Rectangle { height: 14px; background: transparent; }
+                        Rectangle { height: 10px; background: transparent; }
+                        Rectangle {
+                            height: 1px;
+                            background: SettingsStyle.line;
+                            opacity: settings-scroll.content-y < -4px ? 1.0 : 0.0;
+                            animate opacity { duration: SettingsStyle.fast-duration; easing: ease-out; }
+                        }
 
                         Rectangle {
                             vertical-stretch: 1;
@@ -471,6 +508,7 @@ export component SettingsWindow inherits Window {
                                 horizontal-scrollbar-policy: always-off;
                                 content-width: self.width;
                                 VerticalLayout {
+                                    padding-top: 6px;
                                     padding-bottom: 24px;
 
                                     HorizontalLayout {
@@ -513,10 +551,12 @@ export component SettingsWindow inherits Window {
                                                     font-zh-selected(idx) => { root.font-zh-selected(idx); }
                                                     font-en-selected(idx) => { root.font-en-selected(idx); }
                                                     open-font-manager => { root.open-font-manager(); }
+                                                    reset-requested => { root.confirm-reset-open = true; }
                                                 }
                                                 if root.page == 1: AppearancePage {
                                                     accent <=> root.accent;
                                                     background-style <=> root.background-style;
+                                                    liquid-window-refraction <=> root.liquid-window-refraction;
                                                     dock-opacity <=> root.dock-opacity;
                                                     gpu-acceleration <=> root.gpu-acceleration;
                                                     icon-size <=> root.icon-size;
@@ -525,7 +565,13 @@ export component SettingsWindow inherits Window {
                                                     corner-radius <=> root.corner-radius;
                                                     edge-margin <=> root.edge-margin;
                                                     monitor-offset <=> root.monitor-offset;
+                                                    icon-pack-labels <=> root.icon-pack-labels;
+                                                    icon-pack-index: root.icon-pack-index;
+                                                    icon-pack-summary: root.icon-pack-summary;
+                                                    icon-unmatched-count: root.icon-unmatched-count;
                                                     settings-changed => { root.settings-changed(); }
+                                                    icon-pack-selected(idx) => { root.icon-pack-selected(idx); }
+                                                    open-icon-manager => { root.open-icon-manager(); }
                                                 }
                                                 if root.page == 2: BehaviorPage {
                                                     layer <=> root.layer;
@@ -609,10 +655,30 @@ export component SettingsWindow inherits Window {
                                                     update-check-interval-hours <=> root.update-check-interval-hours;
                                                     update-notify-popup <=> root.update-notify-popup;
                                                     update-route-mode <=> root.update-route-mode;
+                                                    announcements-unread: root.announcements-unread;
+                                                    announcements-summary: root.announcements-summary;
                                                     action(cmd) => { root.action(cmd); }
                                                     update-config-changed => { root.update-config-changed(); }
                                                     open-subpage(name) => { root.subpage = name; }
                                                     open-update-window => { root.open-update-window(); }
+                                                }
+                                                if root.page == 5 && root.subpage == "announcements": AnnouncementsPage {
+                                                    checking: root.announcements-checking;
+                                                    enabled <=> root.announcements-enabled;
+                                                    popup-enabled <=> root.announcements-popup-enabled;
+                                                    status: root.announcements-status;
+                                                    source: root.announcements-source;
+                                                    last-check: root.announcements-last-check;
+                                                    unread-count: root.announcements-unread;
+                                                    error: root.announcements-error;
+                                                    filter-mode <=> root.announcement-filter;
+                                                    items: root.announcement-items;
+                                                    refresh => { root.action("refresh-announcements"); }
+                                                    mark-all-read => { root.action("mark-all-announcements-read"); }
+                                                    mark-read(id) => { root.announcement-mark-read(id); }
+                                                    trigger-action(id) => { root.announcement-trigger-action(id); }
+                                                    config-changed => { root.announcement-config-changed(); }
+                                                    filter-changed(idx) => { root.announcement-filter-changed(idx); }
                                                 }
                                                 if root.page == 5 && root.subpage == "open-source": OpenSourceNoticesPage { }
                                                 if root.page == 5 && root.subpage == "support": SupportPage {
@@ -638,6 +704,31 @@ export component SettingsWindow inherits Window {
                     }
                 }
             }
+        }
+        if root.confirm-reset-open : ConfirmDialog {
+            x: 0px;
+            y: 45px;
+            width: parent.width;
+            height: max(0px, parent.height - 45px);
+            title: "恢复默认配置";
+            message: "将把外观、行为、动画与显示器设置恢复为默认值（保留当前 Dock 应用列表）。确认继续吗？";
+            confirm-label: "确认恢复默认";
+            cancelled => { root.confirm-reset-open = false; }
+            confirmed => {
+                root.confirm-reset-open = false;
+                root.action("reset");
+            }
+        }
+        if !root.dwm-rounded && !root.maximized : Rectangle {
+            x: 0px;
+            y: 0px;
+            width: parent.width;
+            height: parent.height;
+            border-radius: 8px;
+            border-width: 1px;
+            border-color: SettingsStyle.line;
+            background: transparent;
+            animate border-color { duration: SettingsStyle.color-duration; easing: ease-out; }
         }
     }
 }

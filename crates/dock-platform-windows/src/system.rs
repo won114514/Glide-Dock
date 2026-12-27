@@ -913,7 +913,7 @@ fn normal_app_window_bounds(hwnd: HWND, excluded: &[HWND]) -> Option<WorkArea> {
     (bounds.width() > 0 && bounds.height() > 0).then_some(bounds)
 }
 
-fn is_window_cloaked(hwnd: HWND) -> bool {
+pub(crate) fn is_window_cloaked(hwnd: HWND) -> bool {
     let mut cloaked = 0u32;
     let ok = unsafe {
         DwmGetWindowAttribute(
@@ -926,7 +926,7 @@ fn is_window_cloaked(hwnd: HWND) -> bool {
     ok.is_ok() && cloaked != 0
 }
 
-fn extended_frame_bounds(hwnd: HWND) -> Option<WorkArea> {
+pub(crate) fn extended_frame_bounds(hwnd: HWND) -> Option<WorkArea> {
     let mut rect = RECT::default();
     unsafe {
         DwmGetWindowAttribute(
@@ -945,7 +945,7 @@ fn extended_frame_bounds(hwnd: HWND) -> Option<WorkArea> {
     })
 }
 
-fn window_rect(hwnd: HWND) -> Option<WorkArea> {
+pub(crate) fn window_rect(hwnd: HWND) -> Option<WorkArea> {
     let mut rect = RECT::default();
     unsafe { GetWindowRect(hwnd, &mut rect) }.ok()?;
     Some(WorkArea {

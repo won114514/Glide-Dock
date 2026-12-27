@@ -6,22 +6,23 @@
 
 - 五层动效引擎：`crates/dock-core/src/motion/{mod,tuning,hover,press,launch,status,compose}.rs`
 - 连续放大场：`crates/dock-core/src/magnification/{mod,anchors,controller,influence,settings,smoothing}.rs`
-- 布局与分隔线分组重排：`crates/dock-core/src/layout.rs`、`crates/dock-core/src/animation.rs`
-- 配置模型与 Schema v5：`crates/dock-core/src/models.rs`、`crates/dock-storage/src/lib.rs`
-- 共享绘制命令与命中几何：`crates/dock-render/src/{frame,scene,painter,shadow,cache}.rs`
+- 横向拉伸布局与分组重排：`crates/dock-core/src/layout.rs`、`crates/dock-core/src/animation.rs`
+- 配置模型与 Schema v6：`crates/dock-core/src/models.rs`、`crates/dock-storage/src/lib.rs`
+- 共享绘制命令、液态玻璃分片与缓存：`crates/dock-render/src/{frame,scene,painter,liquid_glass,material,shadow,cache,lib}.rs`
+- 原生玻璃几何与窗口缓存：`crates/dock-platform-windows/src/glass.rs`、`crates/dock-platform-windows/src/glass/desktop_lens.rs`
 - GPU/CPU 呈现、输入掩码与回退：`app/src/presenter/{mod,gpu,d2d,mask}.rs`
-- 帧调度与刷新率查询：`app/src/render_loop.rs`、`crates/dock-platform-windows/src/monitor.rs`
-- 帧统计与设置接线：`app/src/app/{render,frame_stats,settings}.rs`、`settings-ui/ui/pages/motion.slint`
+- 帧调度、输入合并与刷新率查询：`app/src/render_loop.rs`、`app/src/app/input/mouse.rs`、`crates/dock-platform-windows/src/monitor.rs`
+- 帧统计、玻璃同步与设置接线：`app/src/app/{render,frame_stats,settings}.rs`、`app/src/app/render/{glass,display,visibility,submission}.rs`、`settings-ui/ui/pages/motion.slint`
 
 ---
 
 ## 1. 配置模型与默认参数
 
-`config.json` 当前 Schema 版本为 `CONFIG_VERSION = 5`，与动效和渲染直接相关的配置项如下（数值经 `DockConfig::normalize()` 做 `is_finite()` + 区间截断）：
+`config.json` 当前 Schema 版本为 `CONFIG_VERSION = 6`，与动效和渲染直接相关的配置项如下（数值经 `DockConfig::normalize()` 做 `is_finite()` + 区间截断）：
 
 ```json
 {
-  "version": 5,
+  "version": 6,
   "appearance": {
     "icon_size": 48.0,
     "spacing": 18.0,
@@ -42,8 +43,8 @@
     "respect_reduced_motion": true,
     "hover_preset": "glide_zoom",
     "launch_preset": "glide_launch",
-    "max_scale": 1.35,
-    "range_slots": 1.7,
+    "max_scale": 1.65,
+    "range_slots": 2.5,
     "hover_ms": 180,
     "elasticity": 0.75
   }
@@ -55,18 +56,20 @@
 | 字段 | 默认值 | 合法范围 | 说明 |
 | --- | --- | --- | --- |
 | `appearance.gpu_acceleration` | `false` | `bool` | **默认关闭（使用 CPU `tiny-skia`）**；开启后启用 D3D11 + Direct2D + DirectComposition |
-| `appearance.background_style` | `"frosted"` | 5 档材质枚举 | `frosted`（毛玻璃）/ `crystal`（晶透玻璃）/ `clear_glass`（清透玻璃）/ `translucent`（极简半透）/ `transparent`（纯透明） |
+| `appearance.background_style` | `"frosted"` | 6 档材质枚举 | `frosted`（毛玻璃）/ `liquid_glass`（液态玻璃）/ `crystal`（晶透玻璃）/ `clear_glass`（清透玻璃）/ `translucent`（极简半透）/ `transparent`（纯透明） |
 | `appearance.opacity` | `0.78` | `[0.0, 1.0]` | 背景着色浓度（`transparent` 模式忽略此值并保持隐形热区） |
 | `appearance.icon_size` | `48.0` DIP | `[24.0, 128.0]` | 基础图标边长 |
 | `appearance.spacing` | `18.0` DIP | `[0.0, 48.0]` | 图标间距（默认中心间距 `48 + 18 = 66` DIP） |
 | `motion.hover_preset` | `"glide_zoom"` | 6 套枚举 | `glide_zoom` / `bounce` / `wave` / `fluid_press` / `glow` / `perspective`；未知值回退默认 |
 | `motion.launch_preset` | `"glide_launch"` | 4 套枚举 | `glide_launch` / `triple_bounce` / `ripple_launch` / `pulse_launch`；未知值回退默认 |
-| `motion.max_scale` | `1.35` | `[1.05, 3.50]` | 最大放大倍率 |
-| `motion.range_slots` | `1.7` | `[0.5, 8.0]` | 影响半径槽位数（默认 `1.7 × 66 = 112.2` DIP） |
-| `motion.hover_ms` | `180` ms | `[80, 400]` | 仅作用于非 `Glide Zoom` 悬停预设（`0` 归一化为 `180`）；`Glide Zoom` 使用固定 `35/50 ms` |
+| `motion.max_scale` | `1.65` | `[1.05, 3.50]` | 最大放大倍率（新默认用于新配置及恢复默认，保留既有用户配置） |
+| `motion.range_slots` | `2.5` | `[0.5, 8.0]` | 影响半径槽位数（默认 `2.5 × 66 = 165.0` DIP） |
+| `motion.hover_ms` | `180` ms | `[80, 400]` | 以 `180 ms` 为基准等比例缩放全部悬停预设时间常数（含 `Glide Zoom` 的 `30/45/12 ms`） |
 | `motion.elasticity` | `0.75` | `[0.0, 1.0]` | 决定弹簧阻尼比 `zeta = (1.0 - 0.4 * elasticity).clamp(0.35, 1.0)` |
 | `motion.enabled` | `true` | `bool` | 设为 `false` 时全局禁用视觉动效 |
 | `motion.respect_reduced_motion` | `true` | `bool` | 跟随 Windows「动画效果」辅助功能设置 |
+
+- 沿用 `CONFIG_VERSION = 6`，无需新增配置迁移；已保存用户的 `max_scale`、`range_slots` 和 `hover_ms` 原样保留。
 
 - `behavior.magnification = false` 仅关闭悬停层；`behavior.launch_animation = false` 仅关闭启动时间轴。
 - **v1 → v2 → v3 → v4 迁移**：`dock-storage` 在 `serde_json::Value` 层将旧版 `behavior.{magnification_factor, magnification_range, stiffness, damping}` 转换为 `motion.{max_scale, range_slots, hover_ms, elasticity}`（保留未知字段），v3 为 `items[]` 推断持久化 `launch_type`，v4 将旧版 `appearance.frosted_glass` 迁移为 `appearance.background_style`。
@@ -96,7 +99,7 @@ flowchart TD
         Status --> Compose
     end
 
-    Compose -->|"MotionSnapshot"| Layout["FrameLayout (分隔线分组防挤压重排)"]
+    Compose -->|"MotionSnapshot (含 LayoutMode)"| Layout["FrameLayout (Stretch 横向拉伸 / FixedCapsule 静态底板)"]
     Layout --> Frame["DockScene → DockFrame (DrawCommand + HitShape)"]
     Frame --> Backend["DockPresenter (tiny-skia CPU 或 D3D11/D2D/DComp GPU)"]
 ```
@@ -111,22 +114,27 @@ flowchart TD
 
 ---
 
-## 3. `Glide Zoom` 连续放大场与分组重排
+## 3. `Glide Zoom` 连续放大场与横向拉伸布局
 
-`crates/dock-core/src/magnification/` 实现苹果式连续指针场：所有图标共享单一鼠标横坐标与各自**固定静态锚点**，绝不使用放大后的视觉中心作为输入，彻底消除重排反馈抖动。
+`crates/dock-core/src/magnification/` 实现 Apple 风格的连续指针放大场，并通过 `MotionSnapshot.layout_mode` 区分两种布局模式：
+
+- `LayoutMode::Stretch`（`Glide Zoom`）：保留静态槽位锚点与独立稳态坐标映射，计算整排图标新增总宽度，保持间距、内边距、高度、圆角和底边位置不变，将新增宽度均分至 Dock 两侧实时横向拉伸。
+- `LayoutMode::FixedCapsule`（其余 5 套悬停预设）：保留原有静态底板宽度与按分隔线划分的 `reflow_group()` 分组防挤压逻辑。
 
 ```mermaid
 flowchart LR
-    Cursor["最新鼠标 X\n(单帧统一采样)"] --> Weight["Smoothstep 影响权重\nu = clamp(1 - |x - a_i| / R, 0, 1)\nw = u²(3 - 2u)"]
-    Anchors["固定锚点 a_i\nDockGeometry::slot_centers()"] --> Weight
-    Weight --> Target["目标倍率\ntarget = 1 + (Smax - 1) · w"]
-    Target --> Smooth["指数平滑 (无过冲)\nalpha = 1 - exp(-dt / τ)\n放大 τ = 35ms · 缩小 τ = 50ms"]
-    Smooth --> Reflow["FrameLayout::compute()\n按固定分隔线划分槽位组\n双向保序 reflow_group()"]
+    Cursor["最新鼠标 X\n(单帧统一采样)"] --> Map["稳态边缘补偿映射\nCoordinateMapCache\nO(log n) partition_point"]
+    Map --> Focus["共享焦点 & 整体进度\nfocus τ = 12ms · 进入 τ = 30ms · 退出 τ = 45ms\n(按 hover_ms / 180ms 等比缩放)"]
+    Focus --> Weight["Smoothstep 权重\nu = clamp(1 - |fx - a_i| / R, 0, 1)\nw = u²(3 - 2u)"]
+    Weight --> Target["目标倍率\ntarget = 1 + (Smax - 1) · progress · w"]
+    Target --> Stretch["FrameLayout::compute_reusing_with_mode\nO(n) 两遍前缀累加\n底板居中向两端拉伸 · 分隔线随队列移动"]
 ```
 
-- **分隔线隔离与防溢出**：分隔线固定宽度 `12 DIP` 且保持 `layout_scale = 1.0`；其两侧图标按组独立执行左右双向平均 `reflow_group`，空间不足时对组内 `(width - base)` 同比例收缩，保持底部基准线与窗口尺寸稳定。
-- **离开与续接**：指针离开感应带或移至分隔线时目标置为 `1.0`，按 `τ = 50 ms` 平滑衰减；恢复途中重新进入直接从当前值无缝续接。
-- **减少动态效果**：当 `motion.enabled = false` 或系统关闭动画且 `respect_reduced_motion = true` 时，放大控制器立即归 `1.0`。
+- **默认参数与理论值**（7 图标、`48 DIP` 图标、`18 DIP` 间距、`14 DIP` 内边距、`1.65×`、`2.5` 槽）：静止底板 `472 × 76 DIP`；悬停中央图标时中心 `79.2`、第一邻位 `68.2`、第二邻位 `51.2`、底板宽约 `550.12 DIP`（两侧各延伸约 `39.06 DIP`），高度 `76 DIP`、间距 `18 DIP`、内边距 `14 DIP` 保持恒定。
+- **分隔线连续性**：分隔线保持自身尺寸，参与 `O(n)` 前缀累加随队列横向移动；鼠标经过分隔线时不再抑制 `Glide Zoom`，保持相邻图标的连续放大。
+- **稳态边缘坐标补偿**：`CoordinateMapCache` 按静态几何构造视觉中心→锚点中心映射（含首尾外扩补偿节点），绝不使用上一帧移动后的图标中心反复求解。窗口空间不足时（例如 `3.5×` 极限放大）按统一 `stretch_fraction` 等比例限制新增宽度，保证不重叠、不裁切、不越界。
+- **离开、续接与拖拽退让**：指针离开横向/纵向感应带后保留 `focus_x`，整体 `progress` 按 `exit_tau = 45 ms × time_scale` 平滑归零并在收敛后清空 `focus_x`；拖拽启动后设置 `drag_active`，放大场平滑退让交由拖拽重排弹簧控制。
+- **减少动态效果**：当 `motion.enabled = false` 或系统关闭动画且 `respect_reduced_motion = true` 时，放大控制器立即归 `1.0` 且 `layout_mode` 回到静止 `dock_base`。
 
 ---
 
@@ -134,11 +142,11 @@ flowchart LR
 
 ### 4.1 6 套悬停预设
 
-非 `Glide Zoom` 预设的时长按 `time_scale = (hover_ms / 180.0).clamp(0.5, 2.5)` 等比缩放；弹簧刚度按 `omega = 3.912 / (zeta * duration)` 动态推导并限制在 `[80.0, 6000.0]`。
+全部悬停预设的时长按 `time_scale = hover_s / 0.180`（不再被 `0.5..=2.5` 截断，覆盖 `80..=400 ms`）等比缩放；弹簧刚度按 `omega = 3.912 / (zeta * duration)` 动态推导并限制在 `[80.0, 6000.0]`。
 
 | 预设 | 枚举值 | 核心表现与数学公式 | 默认时间 |
 | --- | --- | --- | --- |
-| **Glide Zoom**（默认） | `glide_zoom` | 全 Dock 连续鼠标场：固定锚点 + smoothstep 权重 + 指数平滑，半径 `range_slots × (icon + spacing)`，无过冲 | 进入 `35 ms` / 退出 `50 ms`（固定） |
+| **Glide Zoom**（默认） | `glide_zoom` | 全 Dock 连续横向拉伸：共享焦点 + 稳态边缘补偿 + smoothstep 权重 + `O(n)` 前缀累加 | 进入 `30 ms` / 退出 `45 ms` / 焦点 `12 ms`（按 `hover_ms / 180` 缩放） |
 | **Bounce** | `bounce` | 悬停图标向上跃起 `10 × (max_scale - 1)` DIP（弹簧回弹）；点击附带 520 ms `BounceDouble` 双跳彩蛋 | 跃起 `300 ms` 弹簧 / 退出 `hover_s × 0.78` |
 | **Wave** | `wave` | 从悬停槽位向两侧阶梯传播；延迟 `min(40ms, 260ms / (n - 1))`；权重按 `smoothstep` 衰减 | 传播 `260 ms` / 上升 `120 ms` / 衰减 `220 ms` |
 | **Fluid Press** | `fluid_press` | 悬停轻鼓 `1 + 0.04 × (max_scale - 1)`（1.35× 下约 `1.014×`）；重点在按压：`75 ms` 压至 `0.94×`，释放 `220 ms` 经 `1.02×` 回落 `1.00×` | 按下 `75 ms` / 释放 `220 ms` |
@@ -216,7 +224,13 @@ flowchart TD
 - **默认 CPU，按需切换 GPU**：`appearance.gpu_acceleration` 默认 `false`；在设置中心“外观”页切换时实时生效，无需重启。由 GPU 切回 CPU 时先完成一帧 CPU `UpdateLayeredWindow` 提交后再释放 `GpuSurface`，避免闪白/闪烁。
 - **D2D 懒初始化与缓存**（`app/src/presenter/d2d.rs`）：阴影离屏上下文与高斯模糊效果（`shadow_context`、`shadow`）均为延迟按需创建；探测并优先使用 `DXGI_FORMAT_R8G8B8A8_UNORM` 直传以省略像素重排（不支持时自动回退 BGRA 字交换）；位图纹理缓存使用 `Arc` 指针 + `Weak<Pixmap>` 双重校验并每 64 帧巡检清理；临时上传缓冲保留上限为 `256 KiB`；缩放/倾斜图标采用 `HIGH_QUALITY_CUBIC` 插值。
 - **输入掩码透明穿透**（`app/src/presenter/mask.rs`）：GPU 模式下 `InputMask` 按行合并 `hit_shapes` 扫描区间并与上一帧差分，仅对变更边界矩形调用 `UpdateLayeredWindowIndirect`，命中区写 `alpha = 1`、阴影/透明区写 `alpha = 0` 实现跨进程点击穿透；几何未变化帧完全跳过扫描。
-- **五档背景材质**：`frosted` 与 `crystal` 通过 `GlassBackdrop`（独立 `WS_EX_NOREDIRECTIONBITMAP | WS_EX_TRANSPARENT` 窗口）将 `HostBackdropBrush` 接入 Direct2D `GaussianBlur`（`18×DPI` / `6×DPI`）+ `Saturation` 效果链位于主 Dock 下方，无原生毛玻璃时 `frosted` / `crystal` 分别降级为 `translucent` / `clear_glass`；`clear_glass` 与 `translucent` 直接绘制无边框无投影半透明着色；`transparent` 不绘制任何底框，并通过 `interactive_dock_backdrop`（CPU `alpha = 1`）与 `InputMask` 保留图标间隙的隐形交互热区。
+- **统一几何与提交后同步**：`FrameLayout.dock` 输出当前帧真实动画底板矩形，`DockGeometry.dock_base` 保留静态参考（供自动隐藏/边缘唤醒区域使用）。CPU、GPU、原生玻璃、液态玻璃、纯透明模式与 Snap 边框共享 `snapped_dock_bounds(layout.dock)`；仅在 `Submission::Presented` 成功后更新 `hit_shapes`、`presented_dock_bounds`、`GlassBackdrop`（纯横向拉伸走 `sync_native_glass_bounds_for` 而不移动主 Dock 窗口）与 `self.layout`，`Busy` / `Failed` 帧保持上一帧状态不变。
+- **输入合并与无效帧跳过**：帧循环活跃时，高频 `WM_MOUSEMOVE` 合并至 `pending_mouse_move`，每帧开头及点击/滚轮前仅消费最新坐标；分离 `snapshot.active` 与 `snapshot.changed`（叠加 `layout.dock`/`layout.icons` 差异），静止或无视觉变化帧记为 `FrameOutcome::Skipped` 并跳过重复提交。
+- **CPU 常态图标栅格缓存**：`Renderer::render_frame_into` 维护有界 `IconRasterCache`（最多 128 项 / 6 MiB，`Weak<Pixmap>` + `Arc::ptr_eq`，随 `RenderCaches::trim()` 释放），仅缓存非倾斜常态/缩小图标并通过零分配预乘 `blit_pixmap_region` 直接贴图；放大与倾斜图标保持 `FilterQuality::Bilinear`，GPU `D2dPainter` 继续保留单份全分辨率纹理与 `HIGH_QUALITY_CUBIC`。
+- **原生玻璃与液态玻璃拉伸优化**：
+  - `GlassBackdrop` 缓存 `last_corner` 与 `lens_scan_bounds`（覆盖 `dock_max_stretch_screen_rect()`），`sync_live_lens` 按最大拉伸范围枚举一次背景窗口，`update_animated_bounds` 与仅变更边界的更新直接复用 `cached_lens_sources`，避免拉伸期间逐帧 `EnumWindows`。
+  - 液态玻璃壁纸预取覆盖 `max_stretched_dock` 范围（宽度变化期间不重新采集壁纸）；`LiquidOverlaySlices` 与 `GlintCache` 键去除宽度并采用 3 分片（左端帽 / 跳过透明行的可拉伸中段 / 右端帽）；`LiquidRefractedBand` 预模糊并预折射直边中段，配合 `DrawCommand::Bitmap.src_rect` / `bitmap_region` 与单条目 `LiquidCapsCache` 仅按需重算两端小圆角（实测 DPI `1.0..=2.0` 与整张 `refract_backdrop` 逐像素最大通道差 `<= 1`）。
+- **六档背景材质**：`frosted`、`crystal` 与 `liquid_glass`（回退或实时窗口折射时）使用 `GlassBackdrop` 位于主 Dock 下方；无原生毛玻璃时分别降级为 `translucent` / `clear_glass`；`clear_glass` 与 `translucent` 绘制无边框无投影着色；`transparent` 通过 `interactive_dock_backdrop` 与 `InputMask` 保留隐形热区。
 - **静止期设备丢失恢复**：收到 `WM_PAINT` 时 `recover_on_paint()` 检查 D3D 设备与 DirectComposition 状态，失效则触发单向回退并安排 CPU 重绘。
 
 ---
@@ -326,3 +340,25 @@ Debug 软件渲染约 12 帧/秒。另用 Release 在 180 Hz 下交替测 v0.6.6
 cargo build --locked --release -p glide-dock
 pwsh -File scripts/measure-dock-idle.ps1 -DurationSeconds 86400
 ```
+
+#### 2026-12-27 Apple 风格横向拉伸重构实测（Release）
+
+测试环境：Windows 11 x64（build 26300）、180 Hz 显示器；`perf_continuous_sweep_microbench` 在 DPI `1.25`、`48 DIP` 图标、`18 DIP` 间距、`1.65× / 2.5` 槽参数下执行 500 帧正弦连续往返扫动（`180 Hz` 步长），每组运行 3 轮取单帧总耗时中位数（ms）。
+
+| 材质 | 图标数 | P0 基线中位数 | P1 后（P3 前）中位数 | P3 优化后三轮 | P3 后中位数 | 较 P3 前降幅 | 较 P0 降幅 |
+| --- | ---: | ---: | ---: | --- | ---: | ---: | ---: |
+| `translucent` | 10 | 0.776 | 0.794 | 0.528 / 0.571 / 0.548 | 0.548 | -31.0% | -29.4% |
+| `translucent` | 30 | 2.023 | 2.049 | 0.979 / 1.066 / 1.023 | 1.023 | -50.1% | -49.4% |
+| `translucent` | 60 | 3.902 | 3.955 | 1.670 / 1.858 / 1.679 | 1.679 | -57.5% | -57.0% |
+| `translucent` | 100 | 6.560 | 6.626 | 2.696 / 2.720 / 2.641 | 2.696 | -59.3% | -58.9% |
+| `liquid_glass` | 10 | 1.432 | 7.407 | 0.895 / 0.835 / 0.837 | 0.837 | -88.7% | -41.5% |
+| `liquid_glass` | 30 | 3.973 | 13.004 | 1.537 / 1.496 / 1.507 | 1.507 | -88.4% | -62.1% |
+| `liquid_glass` | 60 | 7.874 | 17.761 | 2.534 / 2.574 / 2.572 | 2.572 | -85.5% | -67.3% |
+| `liquid_glass` | 100 | 13.089 | 18.291 | 3.989 / 4.029 / 4.067 | 4.029 | -78.0% | -69.2% |
+
+- 30 与 60 图标档均明显超过 15% 的 CPU 离屏降幅目标；`perf_baseline_microbench`（1 轮 Release，DPI `1.25`）亦从 `0.678 / 1.928 / 3.758 / 6.460 ms` 降至 `0.577 / 0.999 / 1.687 / 2.621 ms`（10 / 30 / 60 / 100 图标）。
+- 隐藏窗口提交基准 `perf_hidden_dock_submissions`（Release、20 图标、2× 放大、液态玻璃、各 30 秒、`hz=180`、`dpi=1`）：
+  - CPU（`gpu=false`）：`submitted=5401`、`busy=0`、`failed=0`、`submit_rate=1.0000`、`p95_ms=6.654`、`p99_ms=7.242`。
+  - GPU（`gpu=true`）：`submitted=4443`、`busy=958`、`failed=0`、`submit_rate=0.8226`、`p95_ms=16.599`、`p99_ms=17.306`、`texture_hits=16348/17774`、`upload_bytes=68134928`。
+- 上述隐藏窗口测试不含可见窗口 DWM 实际扫描输出；实机桌面可见窗口下 60 / 120 / 144 / 180 Hz 及 100%～250% DPI 的交互手感与 GPU `busy` 占比仍需在目标显示设备上另行复测（本次已通过单元/几何测试覆盖 100%～250% DPI 与 3.5× 极限放大）。
+- 另注：当前工作区中未触及的 `crates/dock-platform-windows/src/snap_backdrop.rs:165` 存在一条 `clippy::chunks_exact_to_as_chunks`（Rust 1.99）诊断，已保持原样未改动该未跟踪文件。

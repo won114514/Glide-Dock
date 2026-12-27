@@ -19,9 +19,10 @@ use std::time::Duration;
 use dock_core::LockRecover;
 use dock_core::fonts::FontCatalogEntry;
 use dock_core::settings_ipc::{
-    DockToUiEvent, HotkeyStatusView, NoticeUpdate, SettingsCommand, SettingsDiagnosticsView,
-    SettingsFontManageView, SettingsUpdateView, SettingsValues, StartupChoice, UiBootstrap,
-    UiLaunchMode,
+    AnnouncementViewItem, DockItemIconView, DockToUiEvent, HotkeyStatusView, IconPackView,
+    NoticeUpdate, SettingsAnnouncementsView, SettingsCommand, SettingsDiagnosticsView,
+    SettingsFontManageView, SettingsIconManageView, SettingsUpdateView, SettingsValues,
+    StartupChoice, UiBootstrap, UiLaunchMode,
 };
 use dock_core::theme::ThemeMode;
 use dock_platform_windows::fonts::load_font_catalog;
@@ -31,13 +32,19 @@ use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
 
+mod announcement_window;
 mod appearance;
+use announcement_window::{
+    AnnouncementWindowInit, apply_announcement_window_item, create_announcement_window,
+    show_announcement_window,
+};
 use appearance::{
-    WindowAppearance, sync_font_manager_appearance, sync_notice_appearance,
-    sync_update_window_appearance,
+    WindowAppearance, sync_announcement_window_appearance, sync_font_manager_appearance,
+    sync_icon_manager_appearance, sync_notice_appearance, sync_update_window_appearance,
 };
 mod font_manager_window;
 mod fonts;
+mod icon_manager_window;
 mod ipc;
 mod notice;
 #[cfg(any(debug_assertions, feature = "preview"))]
@@ -52,6 +59,13 @@ use fonts::{
     FontCatalogLists, FontManager, ResolvedFontPair, apply_font_catalog_to_font_manager,
     apply_font_manage_view_to_font_manager, apply_font_pickers_to_settings_window,
     apply_notice_font_family, apply_settings_font_family,
+};
+use icon_manager_window::{
+    DecodedThumb, IconManagerWindowInit, IconPackLists, IconThumbCache, IconThumbLoader,
+    PackPickerState, apply_decoded_thumbnail, apply_dock_items_list, apply_icon_manage_status,
+    apply_icon_manager_data, apply_icon_packs_list, apply_icon_picker_to_settings_window,
+    create_icon_manager_window, open_picker_for_item, refresh_filtered_dock_items,
+    refresh_picker_rows, show_icon_manager_window, show_icon_toast,
 };
 use notice::{apply_notice_update, create_notice_dialog};
 use settings_window::{
@@ -75,11 +89,15 @@ struct UiAppState {
     latest_values: Arc<Mutex<SettingsValues>>,
     settings: Option<SettingsWindow>,
     font_manager_window: Option<FontManagerWindow>,
+    icon_manager_window: Option<IconManagerWindow>,
     update_window: Option<UpdateWindow>,
+    announcement_window: Option<AnnouncementWindow>,
     notice: Option<NoticeDialog>,
     settings_open: bool,
     font_manager_open: bool,
+    icon_manager_open: bool,
     update_window_open: bool,
+    announcement_window_open: bool,
     notice_open: bool,
     font_id: String,
     font_en_id: String,
@@ -88,12 +106,23 @@ struct UiAppState {
     font_lists: Arc<FontCatalogLists>,
     font_manager: Arc<FontManager>,
     font_manage: SettingsFontManageView,
+    icon_packs: Vec<IconPackView>,
+    dock_item_icons: Vec<DockItemIconView>,
+    icon_manage: SettingsIconManageView,
+    icon_pack_lists: IconPackLists,
+    icon_thumb_cache: IconThumbCache,
+    icon_thumb_loader: IconThumbLoader,
+    icon_picker_state: Arc<Mutex<PackPickerState>>,
+    icon_manager_scale_milli: u32,
     local_catalog_pending: bool,
     font_loader: fonts::FontLoader,
     font_request: (String, String),
     font_rows: HashMap<String, usize>,
     selected_font_ids: HashSet<String>,
     update_view: SettingsUpdateView,
+    announcements_view: SettingsAnnouncementsView,
+    announcement_filter: i32,
+    active_announcement: Option<AnnouncementViewItem>,
     diagnostics_view: SettingsDiagnosticsView,
     toggle_hotkey_status: HotkeyStatusView,
     app_version: String,
@@ -181,7 +210,9 @@ impl UiAppState {
     fn maybe_quit_if_all_closed(&self) {
         if !self.settings_open
             && !self.font_manager_open
+            && !self.icon_manager_open
             && !self.update_window_open
+            && !self.announcement_window_open
             && !self.notice_open
         {
             let _ = slint::quit_event_loop();
@@ -209,6 +240,8 @@ impl UiAppState {
             font_lists: &self.font_lists,
             system_dark,
             update_view,
+            announcements_view: &self.announcements_view,
+            announcement_filter: self.announcement_filter,
             diagnostics_view: &self.diagnostics_view,
             toggle_hotkey_status: &self.toggle_hotkey_status,
         })
@@ -260,6 +293,36 @@ impl UiAppState {
                 nudge,
             );
         }
+        if let Some(im) = self.icon_manager_window.as_ref() {
+            let (theme_str, accent_str, sys_dark, motion_enabled, reduced) = {
+                let g = self.latest_values.lock_recover();
+                (
+                    self.settings
+                        .as_ref()
+                        .map(|w| w.get_theme().to_string())
+                        .unwrap_or_else(|| theme_id(g.appearance.theme).into()),
+                    g.appearance.accent.id().to_string(),
+                    self.settings
+                        .as_ref()
+                        .map(SettingsWindow::get_system_dark)
+                        .unwrap_or_else(|| !prefers_light_theme()),
+                    g.motion.enabled,
+                    g.motion.respect_reduced_motion,
+                )
+            };
+            sync_icon_manager_appearance(
+                im,
+                &WindowAppearance {
+                    theme_id: &theme_str,
+                    accent_id: &accent_str,
+                    system_dark: sys_dark,
+                    motion_enabled,
+                    respect_reduced_motion: reduced,
+                    font_family: &self.font_family,
+                },
+                nudge,
+            );
+        }
         if let Some(uw) = self.update_window.as_ref() {
             let (theme_str, accent_str, sys_dark, motion_enabled, reduced) = self
                 .settings
@@ -296,6 +359,42 @@ impl UiAppState {
                 nudge,
             );
         }
+        if let Some(aw) = self.announcement_window.as_ref() {
+            let (theme_str, accent_str, sys_dark, motion_enabled, reduced) = self
+                .settings
+                .as_ref()
+                .map(|w| {
+                    (
+                        w.get_theme().to_string(),
+                        w.get_accent().to_string(),
+                        w.get_system_dark(),
+                        w.get_motion_enabled(),
+                        w.get_respect_reduced_motion(),
+                    )
+                })
+                .unwrap_or_else(|| {
+                    let g = self.latest_values.lock_recover();
+                    (
+                        theme_id(g.appearance.theme).into(),
+                        g.appearance.accent.id().into(),
+                        !prefers_light_theme(),
+                        g.motion.enabled,
+                        g.motion.respect_reduced_motion,
+                    )
+                });
+            sync_announcement_window_appearance(
+                aw,
+                &WindowAppearance {
+                    theme_id: &theme_str,
+                    accent_id: &accent_str,
+                    system_dark: sys_dark,
+                    motion_enabled,
+                    respect_reduced_motion: reduced,
+                    font_family: &self.font_family,
+                },
+                nudge,
+            );
+        }
     }
 }
 
@@ -311,17 +410,29 @@ pub(crate) fn on_settings_closed() {
                 settings_window::invalidate_slint_window_chrome(fm.window());
                 let _ = fm.hide();
             }
+            if let Some(im) = state.icon_manager_window.as_ref() {
+                settings_window::invalidate_slint_window_chrome(im.window());
+                let _ = im.hide();
+            }
             state.font_manager_open = false;
+            state.icon_manager_open = false;
+            state.icon_thumb_loader.cancel_all();
+            state.icon_thumb_cache.clear();
+            state.icon_manager_scale_milli = 0;
+            *state.icon_picker_state.lock_recover() = PackPickerState::default();
             state.sync_live_timer();
             state.maybe_quit_if_all_closed();
         }
     });
     let _ = slint::invoke_from_event_loop(|| {
         UI_STATE.with_borrow_mut(|slot| {
-            if let Some(state) = slot.as_mut()
-                && !state.font_manager_open
-            {
-                state.font_manager_window = None;
+            if let Some(state) = slot.as_mut() {
+                if !state.font_manager_open {
+                    state.font_manager_window = None;
+                }
+                if !state.icon_manager_open {
+                    state.icon_manager_window = None;
+                }
             }
         });
     });
@@ -462,6 +573,354 @@ pub(crate) fn sync_open_font_manager_appearance(values: &SettingsValues, dark: b
     });
 }
 
+pub(crate) fn open_icon_manager() {
+    UI_STATE.with_borrow_mut(|slot| {
+        let Some(state) = slot.as_mut() else {
+            return;
+        };
+        let (theme_id_str, accent_id_str, system_dark, motion_enabled, respect_reduced) = state
+            .settings
+            .as_ref()
+            .map(|w| {
+                (
+                    w.get_theme().to_string(),
+                    w.get_accent().to_string(),
+                    w.get_system_dark(),
+                    w.get_motion_enabled(),
+                    w.get_respect_reduced_motion(),
+                )
+            })
+            .unwrap_or_else(|| {
+                let guard = state.latest_values.lock_recover();
+                (
+                    theme_id(guard.appearance.theme).to_string(),
+                    guard.appearance.accent.id().to_string(),
+                    !prefers_light_theme(),
+                    guard.motion.enabled,
+                    guard.motion.respect_reduced_motion,
+                )
+            });
+
+        if state.icon_manager_window.is_none() {
+            match create_icon_manager_window(&IconManagerWindowInit {
+                dock_hwnd: state.dock_hwnd,
+                commands: &state.commands,
+                font_family: &state.font_family,
+                theme_id: &theme_id_str,
+                accent_id: &accent_id_str,
+                system_dark,
+                motion_enabled,
+                respect_reduced_motion: respect_reduced,
+                picker: &state.icon_picker_state,
+            }) {
+                Ok(window) => state.icon_manager_window = Some(window),
+                Err(error) => {
+                    if let Some(settings) = state.settings.as_ref() {
+                        crate::settings_window::show_toast(
+                            settings,
+                            format!("无法打开图标与图标包管理器：{error}"),
+                            false,
+                        );
+                    }
+                    return;
+                }
+            }
+        }
+
+        if let Some(window) = state.icon_manager_window.as_ref() {
+            sync_icon_manager_appearance(
+                window,
+                &WindowAppearance {
+                    theme_id: &theme_id_str,
+                    accent_id: &accent_id_str,
+                    system_dark,
+                    motion_enabled,
+                    respect_reduced_motion: respect_reduced,
+                    font_family: &state.font_family,
+                },
+                false,
+            );
+            if show_icon_manager_window(window, state.dock_hwnd, &theme_id_str, system_dark) {
+                state.icon_manager_open = true;
+            }
+            // Show first so winit dispatches the real monitor scale factor
+            // before requesting exact physical-pixel thumbnails.
+            state.icon_manager_scale_milli =
+                (window.window().scale_factor() * 1000.0).round() as u32;
+            apply_icon_manager_data(
+                window,
+                &state.icon_packs,
+                &state.dock_item_icons,
+                &state.icon_manage,
+                &state.icon_thumb_cache,
+                &state.icon_thumb_loader,
+            );
+        }
+    });
+}
+
+pub(crate) fn on_icon_manager_closed() {
+    UI_STATE.with_borrow_mut(|slot| {
+        if let Some(state) = slot.as_mut() {
+            state.icon_manager_open = false;
+            state.icon_manager_scale_milli = 0;
+            state.icon_thumb_loader.cancel_all();
+            if let Some(im) = state.icon_manager_window.as_ref() {
+                settings_window::invalidate_slint_window_chrome(im.window());
+            }
+            state.maybe_quit_if_all_closed();
+        }
+    });
+    let _ = slint::invoke_from_event_loop(|| {
+        UI_STATE.with_borrow_mut(|slot| {
+            if let Some(state) = slot.as_mut()
+                && !state.icon_manager_open
+            {
+                state.icon_manager_window = None;
+                state.icon_thumb_cache.clear();
+                *state.icon_picker_state.lock_recover() = PackPickerState::default();
+            }
+        });
+    });
+}
+
+pub(crate) fn on_icon_manager_scale_factor_changed() {
+    UI_STATE.with_borrow_mut(|slot| {
+        let Some(state) = slot.as_mut() else {
+            return;
+        };
+        if !state.icon_manager_open {
+            return;
+        }
+        let Some(im) = state.icon_manager_window.as_ref() else {
+            return;
+        };
+        let milli = (im.window().scale_factor() * 1000.0).round() as u32;
+        if milli == 0 || milli == state.icon_manager_scale_milli {
+            return;
+        }
+        state.icon_manager_scale_milli = milli;
+        apply_icon_packs_list(
+            im,
+            &state.icon_packs,
+            &state.icon_thumb_cache,
+            &state.icon_thumb_loader,
+        );
+        apply_dock_items_list(
+            im,
+            &state.dock_item_icons,
+            &state.icon_thumb_cache,
+            &state.icon_thumb_loader,
+        );
+        if im.get_picker_open() {
+            refresh_picker_rows(
+                im,
+                &state.icon_picker_state,
+                &state.icon_thumb_cache,
+                &state.icon_thumb_loader,
+            );
+        }
+    });
+}
+
+pub(crate) fn sync_open_icon_manager_appearance(values: &SettingsValues, dark: bool) {
+    UI_STATE.with_borrow(|slot| {
+        let Some(state) = slot.as_ref() else {
+            return;
+        };
+        let Some(window) = state.icon_manager_window.as_ref() else {
+            return;
+        };
+        let sys_dark = state
+            .settings
+            .as_ref()
+            .map(SettingsWindow::get_system_dark)
+            .unwrap_or_else(|| !prefers_light_theme());
+        sync_icon_manager_appearance(
+            window,
+            &WindowAppearance {
+                theme_id: theme_id(values.appearance.theme),
+                accent_id: values.appearance.accent.id(),
+                system_dark: sys_dark,
+                motion_enabled: values.motion.enabled,
+                respect_reduced_motion: values.motion.respect_reduced_motion,
+                font_family: &state.font_family,
+            },
+            false,
+        );
+        if state.icon_manager_open {
+            settings_window::sync_slint_window_chrome(window.window(), dark);
+        }
+    });
+}
+
+pub(crate) fn on_icon_pack_selected(index: i32) {
+    UI_STATE.with_borrow(|slot| {
+        let Some(state) = slot.as_ref() else {
+            return;
+        };
+        let pack_id = state.icon_pack_lists.id_at(index).to_string();
+        state.latest_values.lock_recover().appearance.icon_pack = pack_id.clone();
+        if let Some(window) = state.settings.as_ref() {
+            window.set_icon_pack_index(index);
+        }
+        let _ = state.commands.send(SettingsCommand::ApplyIconPack(pack_id));
+    });
+}
+
+pub(crate) fn on_icon_pack_apply(pack_id: &str) {
+    UI_STATE.with_borrow(|slot| {
+        let Some(state) = slot.as_ref() else {
+            return;
+        };
+        state.latest_values.lock_recover().appearance.icon_pack = pack_id.to_string();
+        let _ = state
+            .commands
+            .send(SettingsCommand::ApplyIconPack(pack_id.to_string()));
+    });
+}
+
+pub(crate) fn on_icon_item_filter_changed(filter: i32) {
+    UI_STATE.with_borrow(|slot| {
+        let Some(state) = slot.as_ref() else {
+            return;
+        };
+        let Some(window) = state.icon_manager_window.as_ref() else {
+            return;
+        };
+        refresh_filtered_dock_items(
+            window,
+            &state.dock_item_icons,
+            filter,
+            window.get_item_query().as_str(),
+            &state.icon_thumb_cache,
+            &state.icon_thumb_loader,
+        );
+    });
+}
+
+pub(crate) fn on_icon_item_query_changed(query: &str) {
+    UI_STATE.with_borrow(|slot| {
+        let Some(state) = slot.as_ref() else {
+            return;
+        };
+        let Some(window) = state.icon_manager_window.as_ref() else {
+            return;
+        };
+        refresh_filtered_dock_items(
+            window,
+            &state.dock_item_icons,
+            window.get_item_filter(),
+            query,
+            &state.icon_thumb_cache,
+            &state.icon_thumb_loader,
+        );
+    });
+}
+
+pub(crate) fn on_icon_open_pack_picker(item_id: u32) {
+    UI_STATE.with_borrow(|slot| {
+        let Some(state) = slot.as_ref() else {
+            return;
+        };
+        let Some(window) = state.icon_manager_window.as_ref() else {
+            return;
+        };
+        let pack_id = state.icon_manage.active_pack_id.clone();
+        if pack_id.is_empty() || state.icon_manage.icons_dir.is_empty() {
+            return;
+        }
+        let item_name = state
+            .dock_item_icons
+            .iter()
+            .find(|i| i.id == item_id)
+            .map(|i| i.display_name.clone())
+            .unwrap_or_else(|| "应用".to_string());
+        open_picker_for_item(
+            window,
+            &state.icon_picker_state,
+            &state.icon_thumb_cache,
+            &state.icon_thumb_loader,
+            &state.icon_manage.icons_dir,
+            &pack_id,
+            item_id,
+            item_name,
+        );
+    });
+}
+
+pub(crate) fn on_icon_picker_query_changed(query: &str) {
+    UI_STATE.with_borrow(|slot| {
+        let Some(state) = slot.as_ref() else {
+            return;
+        };
+        let Some(window) = state.icon_manager_window.as_ref() else {
+            return;
+        };
+        {
+            let mut guard = state.icon_picker_state.lock_recover();
+            guard.query = query.to_string();
+            guard.limit = 80;
+        }
+        refresh_picker_rows(
+            window,
+            &state.icon_picker_state,
+            &state.icon_thumb_cache,
+            &state.icon_thumb_loader,
+        );
+    });
+}
+
+pub(crate) fn on_icon_picker_load_more() {
+    UI_STATE.with_borrow(|slot| {
+        let Some(state) = slot.as_ref() else {
+            return;
+        };
+        let Some(window) = state.icon_manager_window.as_ref() else {
+            return;
+        };
+        {
+            let mut guard = state.icon_picker_state.lock_recover();
+            guard.limit = guard.limit.saturating_add(80);
+        }
+        refresh_picker_rows(
+            window,
+            &state.icon_picker_state,
+            &state.icon_thumb_cache,
+            &state.icon_thumb_loader,
+        );
+    });
+}
+
+pub(crate) fn apply_icon_thumbnail(
+    target: icon_manager_window::ThumbTarget,
+    generation: u64,
+    width: u32,
+    height: u32,
+    premultiplied_rgba: Vec<u8>,
+) {
+    UI_STATE.with_borrow_mut(|slot| {
+        let Some(state) = slot.as_mut() else {
+            return;
+        };
+        let Some(window) = state.icon_manager_window.as_ref() else {
+            return;
+        };
+        apply_decoded_thumbnail(
+            window,
+            &mut state.icon_thumb_cache,
+            &state.icon_thumb_loader,
+            DecodedThumb {
+                target,
+                generation,
+                width,
+                height,
+                premultiplied_rgba,
+            },
+        );
+    });
+}
+
 pub(crate) fn open_update_window() {
     UI_STATE.with_borrow_mut(|slot| {
         let Some(state) = slot.as_mut() else {
@@ -561,6 +1020,70 @@ pub(crate) fn on_update_window_closed() {
                 state.update_window = None;
             }
         });
+    });
+}
+
+pub(crate) fn on_announcement_window_closed() {
+    UI_STATE.with_borrow_mut(|slot| {
+        if let Some(state) = slot.as_mut() {
+            state.announcement_window_open = false;
+            if let Some(aw) = state.announcement_window.as_ref() {
+                settings_window::invalidate_slint_window_chrome(aw.window());
+            }
+            state.maybe_quit_if_all_closed();
+        }
+    });
+    let _ = slint::invoke_from_event_loop(|| {
+        UI_STATE.with_borrow_mut(|slot| {
+            if let Some(state) = slot.as_mut()
+                && !state.announcement_window_open
+            {
+                state.announcement_window = None;
+            }
+        });
+    });
+}
+
+pub(crate) fn on_announcement_filter_changed(filter: i32) {
+    UI_STATE.with_borrow_mut(|slot| {
+        let Some(state) = slot.as_mut() else {
+            return;
+        };
+        state.announcement_filter = filter;
+        if let Some(window) = state.settings.as_ref() {
+            settings_window::apply_announcements_view(window, &state.announcements_view, filter);
+        }
+    });
+}
+
+pub(crate) fn sync_open_announcement_window_appearance(values: &SettingsValues, dark: bool) {
+    UI_STATE.with_borrow(|slot| {
+        let Some(state) = slot.as_ref() else {
+            return;
+        };
+        let Some(window) = state.announcement_window.as_ref() else {
+            return;
+        };
+        let sys_dark = state
+            .settings
+            .as_ref()
+            .map(SettingsWindow::get_system_dark)
+            .unwrap_or_else(|| !prefers_light_theme());
+        sync_announcement_window_appearance(
+            window,
+            &WindowAppearance {
+                theme_id: theme_id(values.appearance.theme),
+                accent_id: values.appearance.accent.id(),
+                system_dark: sys_dark,
+                motion_enabled: values.motion.enabled,
+                respect_reduced_motion: values.motion.respect_reduced_motion,
+                font_family: &state.font_family,
+            },
+            false,
+        );
+        if state.announcement_window_open {
+            settings_window::sync_slint_window_chrome(window.window(), dark);
+        }
     });
 }
 
@@ -910,7 +1433,10 @@ fn main() -> ExitCode {
     let dock_hwnd_arg = parse_dock_hwnd(&args).unwrap_or(boot.dock_hwnd);
     ipc::init_ipc_globals(dock_hwnd_arg, boot.session_token);
 
-    let lazy_fonts = matches!(boot.mode, UiLaunchMode::Update | UiLaunchMode::Notice(_));
+    let lazy_fonts = matches!(
+        boot.mode,
+        UiLaunchMode::Update | UiLaunchMode::Announcement | UiLaunchMode::Notice(_)
+    );
     let load_local =
         boot.available_fonts.is_empty() && !lazy_fonts && !boot.font_manage.catalog_loading;
     let font_catalog: Arc<[FontCatalogEntry]> = Arc::from(boot.available_fonts);
@@ -927,11 +1453,15 @@ fn main() -> ExitCode {
         latest_values,
         settings: None,
         font_manager_window: None,
+        icon_manager_window: None,
         update_window: None,
+        announcement_window: None,
         notice: None,
         settings_open: false,
         font_manager_open: false,
+        icon_manager_open: false,
         update_window_open: false,
+        announcement_window_open: false,
         notice_open: false,
         font_id: initial_zh.clone(),
         font_en_id: initial_en.clone(),
@@ -944,8 +1474,19 @@ fn main() -> ExitCode {
         font_lists,
         font_manager,
         font_manage: boot.font_manage,
+        icon_pack_lists: IconPackLists::from_packs(&boot.icon_packs),
+        icon_packs: boot.icon_packs,
+        dock_item_icons: boot.dock_item_icons,
+        icon_manage: boot.icon_manage,
+        icon_thumb_cache: IconThumbCache::default(),
+        icon_thumb_loader: IconThumbLoader::default(),
+        icon_picker_state: Arc::new(Mutex::new(PackPickerState::default())),
+        icon_manager_scale_milli: 0,
         selected_font_ids: HashSet::new(),
         update_view: boot.update_view,
+        announcements_view: boot.announcements_view,
+        announcement_filter: 0,
+        active_announcement: boot.popup_announcement,
         diagnostics_view: boot.diagnostics_view,
         toggle_hotkey_status: boot.toggle_hotkey_status,
         app_version: boot.app_version,
@@ -969,6 +1510,13 @@ fn main() -> ExitCode {
             if show_settings_window(&window) {
                 state.settings_open = true;
             }
+            apply_icon_picker_to_settings_window(
+                &window,
+                &state.icon_manage.active_pack_id,
+                &state.icon_packs,
+                &state.dock_item_icons,
+                &state.icon_pack_lists,
+            );
             state.settings = Some(window);
             state.sync_live_timer();
             #[cfg(debug_assertions)]
@@ -1003,6 +1551,36 @@ fn main() -> ExitCode {
                 state.update_window_open = true;
             }
             state.update_window = Some(window);
+        }
+        UiLaunchMode::Announcement => {
+            let Some(item) = state.active_announcement.clone() else {
+                return ExitCode::SUCCESS;
+            };
+            let theme_str = theme_id(boot.values.appearance.theme);
+            let accent_str = boot.values.appearance.accent.id();
+            let Ok(window) = create_announcement_window(&AnnouncementWindowInit {
+                dock_hwnd: state.dock_hwnd,
+                commands: &state.commands,
+                font_family: &state.font_family,
+                theme_id: theme_str,
+                accent_id: accent_str,
+                system_dark: boot.system_dark,
+                motion_enabled: boot.values.motion.enabled,
+                respect_reduced_motion: boot.values.motion.respect_reduced_motion,
+                item: &item,
+            }) else {
+                return ExitCode::FAILURE;
+            };
+            if show_announcement_window(
+                &window,
+                state.dock_hwnd,
+                theme_str,
+                accent_str,
+                boot.system_dark,
+            ) {
+                state.announcement_window_open = true;
+            }
+            state.announcement_window = Some(window);
         }
         UiLaunchMode::Notice(kind) => {
             let Ok(dialog) = create_notice_dialog(
@@ -1075,7 +1653,9 @@ fn run_selftest() -> ExitCode {
     }
     if SettingsWindow::new().is_err()
         || FontManagerWindow::new().is_err()
+        || IconManagerWindow::new().is_err()
         || UpdateWindow::new().is_err()
+        || AnnouncementWindow::new().is_err()
         || NoticeDialog::new().is_err()
     {
         return ExitCode::FAILURE;
@@ -1122,8 +1702,11 @@ pub(crate) fn handle_dock_event(event: DockToUiEvent) {
                 state.live_timer_running = false;
                 state.settings_open = false;
                 state.font_manager_open = false;
+                state.icon_manager_open = false;
                 state.update_window_open = false;
+                state.announcement_window_open = false;
                 state.notice_open = false;
+                state.icon_thumb_loader.cancel_all();
                 if let Some(window) = state.settings.take() {
                     settings_window::invalidate_slint_window_chrome(window.window());
                     let _ = window.hide();
@@ -1132,9 +1715,17 @@ pub(crate) fn handle_dock_event(event: DockToUiEvent) {
                     settings_window::invalidate_slint_window_chrome(fm.window());
                     let _ = fm.hide();
                 }
+                if let Some(im) = state.icon_manager_window.take() {
+                    settings_window::invalidate_slint_window_chrome(im.window());
+                    let _ = im.hide();
+                }
                 if let Some(uw) = state.update_window.take() {
                     settings_window::invalidate_slint_window_chrome(uw.window());
                     let _ = uw.hide();
+                }
+                if let Some(aw) = state.announcement_window.take() {
+                    settings_window::invalidate_slint_window_chrome(aw.window());
+                    let _ = aw.hide();
                 }
                 if let Some(dialog) = state.notice.take() {
                     settings_window::invalidate_slint_window_chrome(dialog.window());
@@ -1182,6 +1773,77 @@ pub(crate) fn handle_dock_event(event: DockToUiEvent) {
                         apply_font_catalog_to_font_manager(fm, &catalog, &state.selected_font_ids);
                     }
                 }
+                let prev_active_pack = state.icon_manage.active_pack_id.clone();
+                let packs_updated = update.icon_packs.is_some();
+                let items_updated = update.dock_item_icons.is_some();
+                let manage_updated = update.icon_manage.is_some();
+                if let Some(packs) = update.icon_packs.take() {
+                    let new_lists = IconPackLists::from_packs(&packs);
+                    if !new_lists.same_entries(&state.icon_pack_lists) {
+                        state.icon_pack_lists = new_lists;
+                    }
+                    state.icon_packs = packs;
+                    state.icon_thumb_cache.clear();
+                    *state.icon_picker_state.lock_recover() = PackPickerState::default();
+                }
+                if let Some(items) = update.dock_item_icons.take() {
+                    state.dock_item_icons = items;
+                }
+                if let Some(icon_manage) = update.icon_manage.take() {
+                    state.icon_manage = icon_manage;
+                }
+                let active_pack_changed = state.icon_manage.active_pack_id != prev_active_pack;
+                if active_pack_changed {
+                    *state.icon_picker_state.lock_recover() = PackPickerState::default();
+                }
+                let icons_dirty = packs_updated || items_updated || manage_updated;
+                if icons_dirty {
+                    if let Some(window) = state.settings.as_ref() {
+                        apply_icon_picker_to_settings_window(
+                            window,
+                            &state.icon_manage.active_pack_id,
+                            &state.icon_packs,
+                            &state.dock_item_icons,
+                            &state.icon_pack_lists,
+                        );
+                    }
+                    if let Some(im) = state.icon_manager_window.as_ref() {
+                        if im.get_picker_open() {
+                            let picker_pack =
+                                state.icon_picker_state.lock_recover().pack_id.clone();
+                            if picker_pack != state.icon_manage.active_pack_id {
+                                im.set_picker_open(false);
+                                *state.icon_picker_state.lock_recover() =
+                                    PackPickerState::default();
+                            }
+                        }
+                        if manage_updated || packs_updated || active_pack_changed {
+                            apply_icon_manage_status(im, &state.icon_packs, &state.icon_manage);
+                        }
+                        if packs_updated || active_pack_changed {
+                            apply_icon_packs_list(
+                                im,
+                                &state.icon_packs,
+                                &state.icon_thumb_cache,
+                                &state.icon_thumb_loader,
+                            );
+                        }
+                        if items_updated || active_pack_changed {
+                            apply_dock_items_list(
+                                im,
+                                &state.dock_item_icons,
+                                &state.icon_thumb_cache,
+                                &state.icon_thumb_loader,
+                            );
+                        }
+                        if state.icon_manager_open
+                            && let Some(msg) = update.error.take()
+                            && !msg.is_empty()
+                        {
+                            show_icon_toast(im, msg, update.tone.as_deref() == Some("success"));
+                        }
+                    }
+                }
                 if let Some(diagnostics_view) = update.diagnostics_view.as_ref() {
                     state.diagnostics_view = diagnostics_view.clone();
                 }
@@ -1198,6 +1860,17 @@ pub(crate) fn handle_dock_event(event: DockToUiEvent) {
                         apply_update_window_view(uw, view);
                     }
                 }
+                if let Some(ann_view) = update.announcements_view.as_ref() {
+                    state.announcements_view = ann_view.clone();
+                    if let Some(window) = state.settings.as_ref() {
+                        settings_window::apply_announcements_view(
+                            window,
+                            ann_view,
+                            state.announcement_filter,
+                        );
+                    }
+                }
+                let should_open_font_manager = update.open_font_manager;
                 let mut values_for_sync: Option<SettingsValues> = None;
                 if let Some(values) = update.values.as_ref() {
                     *state.latest_values.lock_recover() = values.clone();
@@ -1233,6 +1906,13 @@ pub(crate) fn handle_dock_event(event: DockToUiEvent) {
                         .unwrap_or_else(|| state.update_view.clone());
                     let sys_dark = update.system_dark.unwrap_or_else(|| !prefers_light_theme());
                     if let Ok(window) = state.create_window(&values, sys_dark, &view) {
+                        apply_icon_picker_to_settings_window(
+                            &window,
+                            &state.icon_manage.active_pack_id,
+                            &state.icon_packs,
+                            &state.dock_item_icons,
+                            &state.icon_pack_lists,
+                        );
                         state.settings = Some(window);
                     }
                 }
@@ -1263,6 +1943,27 @@ pub(crate) fn handle_dock_event(event: DockToUiEvent) {
                             settings_window::sync_slint_window_chrome(fm.window(), dark);
                         }
                     }
+                    if let Some(im) = state.icon_manager_window.as_ref() {
+                        let dark = is_dark_mode(
+                            theme_mode_from_id(window.get_theme().as_str()),
+                            window.get_system_dark(),
+                        );
+                        sync_icon_manager_appearance(
+                            im,
+                            &WindowAppearance {
+                                theme_id: window.get_theme().as_str(),
+                                accent_id: window.get_accent().as_str(),
+                                system_dark: window.get_system_dark(),
+                                motion_enabled: window.get_motion_enabled(),
+                                respect_reduced_motion: window.get_respect_reduced_motion(),
+                                font_family: &state.font_family,
+                            },
+                            false,
+                        );
+                        if state.icon_manager_open {
+                            settings_window::sync_slint_window_chrome(im.window(), dark);
+                        }
+                    }
                     if let Some(uw) = state.update_window.as_ref() {
                         let dark = is_dark_mode(
                             theme_mode_from_id(window.get_theme().as_str()),
@@ -1282,6 +1983,27 @@ pub(crate) fn handle_dock_event(event: DockToUiEvent) {
                         );
                         if state.update_window_open {
                             settings_window::sync_slint_window_chrome(uw.window(), dark);
+                        }
+                    }
+                    if let Some(aw) = state.announcement_window.as_ref() {
+                        let dark = is_dark_mode(
+                            theme_mode_from_id(window.get_theme().as_str()),
+                            window.get_system_dark(),
+                        );
+                        sync_announcement_window_appearance(
+                            aw,
+                            &WindowAppearance {
+                                theme_id: window.get_theme().as_str(),
+                                accent_id: window.get_accent().as_str(),
+                                system_dark: window.get_system_dark(),
+                                motion_enabled: window.get_motion_enabled(),
+                                respect_reduced_motion: window.get_respect_reduced_motion(),
+                                font_family: &state.font_family,
+                            },
+                            false,
+                        );
+                        if state.announcement_window_open {
+                            settings_window::sync_slint_window_chrome(aw.window(), dark);
                         }
                     }
                 } else if let Some(values) = values_for_sync.as_ref() {
@@ -1304,6 +2026,23 @@ pub(crate) fn handle_dock_event(event: DockToUiEvent) {
                             settings_window::sync_slint_window_chrome(fm.window(), dark);
                         }
                     }
+                    if let Some(im) = state.icon_manager_window.as_ref() {
+                        sync_icon_manager_appearance(
+                            im,
+                            &WindowAppearance {
+                                theme_id: theme_id(values.appearance.theme),
+                                accent_id: values.appearance.accent.id(),
+                                system_dark: sys_dark,
+                                motion_enabled: values.motion.enabled,
+                                respect_reduced_motion: values.motion.respect_reduced_motion,
+                                font_family: &state.font_family,
+                            },
+                            false,
+                        );
+                        if state.icon_manager_open {
+                            settings_window::sync_slint_window_chrome(im.window(), dark);
+                        }
+                    }
                     if let Some(uw) = state.update_window.as_ref() {
                         sync_update_window_appearance(
                             uw,
@@ -1321,8 +2060,28 @@ pub(crate) fn handle_dock_event(event: DockToUiEvent) {
                             settings_window::sync_slint_window_chrome(uw.window(), dark);
                         }
                     }
+                    if let Some(aw) = state.announcement_window.as_ref() {
+                        sync_announcement_window_appearance(
+                            aw,
+                            &WindowAppearance {
+                                theme_id: theme_id(values.appearance.theme),
+                                accent_id: values.appearance.accent.id(),
+                                system_dark: sys_dark,
+                                motion_enabled: values.motion.enabled,
+                                respect_reduced_motion: values.motion.respect_reduced_motion,
+                                font_family: &state.font_family,
+                            },
+                            false,
+                        );
+                        if state.announcement_window_open {
+                            settings_window::sync_slint_window_chrome(aw.window(), dark);
+                        }
+                    }
                 }
                 state.sync_live_timer();
+                if should_open_font_manager {
+                    let _ = slint::invoke_from_event_loop(open_font_manager);
+                }
             }
             DockToUiEvent::UpdateWindow(update) => {
                 let update = *update;
@@ -1388,6 +2147,79 @@ pub(crate) fn handle_dock_event(event: DockToUiEvent) {
                     } else if state.update_window_open {
                         let dark = is_dark_mode(theme_mode, sys_dark);
                         settings_window::sync_slint_window_chrome(uw.window(), dark);
+                    }
+                }
+            }
+            DockToUiEvent::UpdateAnnouncementWindow(update) => {
+                let update = *update;
+                if let Some(item) = update.item {
+                    state.active_announcement = Some(item);
+                }
+                let (theme_mode, accent, motion_enabled, reduced) = {
+                    let guard = state.latest_values.lock_recover();
+                    (
+                        update.theme.unwrap_or(guard.appearance.theme),
+                        update.accent.unwrap_or(guard.appearance.accent),
+                        guard.motion.enabled,
+                        guard.motion.respect_reduced_motion,
+                    )
+                };
+                let theme_str = theme_id(theme_mode);
+                let accent_str = accent.id();
+                let sys_dark = update.system_dark.unwrap_or_else(|| {
+                    state
+                        .settings
+                        .as_ref()
+                        .map(SettingsWindow::get_system_dark)
+                        .unwrap_or_else(|| !prefers_light_theme())
+                });
+                if let Some(item) = state.active_announcement.as_ref() {
+                    if state.announcement_window.is_none()
+                        && update.show
+                        && let Ok(window) = create_announcement_window(&AnnouncementWindowInit {
+                            dock_hwnd: state.dock_hwnd,
+                            commands: &state.commands,
+                            font_family: &state.font_family,
+                            theme_id: theme_str,
+                            accent_id: accent_str,
+                            system_dark: sys_dark,
+                            motion_enabled,
+                            respect_reduced_motion: reduced,
+                            item,
+                        })
+                    {
+                        state.announcement_window = Some(window);
+                    }
+                    if let Some(aw) = state.announcement_window.as_ref() {
+                        apply_announcement_window_item(aw, item);
+                    }
+                }
+                if let Some(aw) = state.announcement_window.as_ref() {
+                    sync_announcement_window_appearance(
+                        aw,
+                        &WindowAppearance {
+                            theme_id: theme_str,
+                            accent_id: accent_str,
+                            system_dark: sys_dark,
+                            motion_enabled,
+                            respect_reduced_motion: reduced,
+                            font_family: &state.font_family,
+                        },
+                        false,
+                    );
+                    if update.show {
+                        if show_announcement_window(
+                            aw,
+                            state.dock_hwnd,
+                            theme_str,
+                            accent_str,
+                            sys_dark,
+                        ) {
+                            state.announcement_window_open = true;
+                        }
+                    } else if state.announcement_window_open {
+                        let dark = is_dark_mode(theme_mode, sys_dark);
+                        settings_window::sync_slint_window_chrome(aw.window(), dark);
                     }
                 }
             }
@@ -1894,6 +2726,7 @@ mod update_view_tests {
         let initial = SettingsValues::default();
         let lists = Arc::new(FontCatalogLists::from_catalog(&[]));
         let update_view = SettingsUpdateView::default();
+        let announcements_view = SettingsAnnouncementsView::default();
         let diagnostics = SettingsDiagnosticsView::default();
         let hotkeys = HotkeyStatusView::default();
         let init = SettingsWindowInit {
@@ -1911,6 +2744,8 @@ mod update_view_tests {
             font_lists: &lists,
             system_dark: true,
             update_view: &update_view,
+            announcements_view: &announcements_view,
+            announcement_filter: 0,
             diagnostics_view: &diagnostics,
             toggle_hotkey_status: &hotkeys,
         };
@@ -1961,7 +2796,7 @@ mod update_view_tests {
             "theme click must apply dark, got {sent:?}"
         );
 
-        // 外观: pick 液态玻璃 from the material DockSelect, then enable GPU acceleration.
+        // 外观: select Liquid Glass, turn off live refraction and enable GPU acceleration.
         click(&msw, &mut buffer, 100.0, 189.0, 360);
         drain();
         click(&msw, &mut buffer, 824.0, 294.0, 0);
@@ -1975,7 +2810,16 @@ mod update_view_tests {
             )),
             "material click must apply liquid glass, got {sent:?}"
         );
-        click(&msw, &mut buffer, 910.0, 433.0, 0);
+        click(&msw, &mut buffer, 910.0, 355.0, 0);
+        let sent = drain();
+        assert!(
+            sent.iter().any(|command| matches!(
+                command,
+                SettingsCommand::Apply(values) if !values.appearance.liquid_window_refraction
+            )),
+            "live window refraction switch must apply liquid_window_refraction, got {sent:?}"
+        );
+        click(&msw, &mut buffer, 910.0, 505.0, 0);
         let sent = drain();
         assert!(
             sent.iter().any(|command| matches!(
@@ -2011,20 +2855,60 @@ mod update_view_tests {
             "motion switch must disable animation, got {sent:?}"
         );
 
-        // 常规: 恢复默认 asks the dock to reset the four editable sections.
+        // 常规: 恢复默认 opens the modal confirmation dialog and only resets after confirmation.
         click(&msw, &mut buffer, 100.0, 144.0, 360);
         drain();
-        click(&msw, &mut buffer, 503.0, 673.0, 0);
+        click(&msw, &mut buffer, 478.0, 596.0, 0);
+        let first_click = drain();
+        assert!(
+            window.get_confirm_reset_open(),
+            "first reset click must open modal confirmation dialog"
+        );
+        assert!(
+            !first_click
+                .iter()
+                .any(|command| matches!(command, SettingsCommand::Reset)),
+            "first reset click must show confirmation dialog instead of sending Reset, got {first_click:?}"
+        );
+        // Locate the rendered red primary confirm button inside the centered modal card.
+        let mut min_x = usize::MAX;
+        let mut max_x = 0usize;
+        let mut min_y = usize::MAX;
+        let mut max_y = 0usize;
+        let pixels = buffer.as_slice();
+        for y in 260..540 {
+            for x in 480..720 {
+                let px = pixels[y * 980 + x];
+                if px.r >= 190 && px.g <= 70 && px.b <= 95 {
+                    min_x = min_x.min(x);
+                    max_x = max_x.max(x);
+                    min_y = min_y.min(y);
+                    max_y = max_y.max(y);
+                }
+            }
+        }
+        assert!(
+            min_x < max_x && min_y < max_y,
+            "expected danger confirm button pixels inside modal dialog"
+        );
+        click(
+            &msw,
+            &mut buffer,
+            ((min_x + max_x) / 2) as f32,
+            ((min_y + max_y) / 2) as f32,
+            0,
+        );
+        assert!(!window.get_confirm_reset_open());
         let sent = drain();
         assert!(
             sent.iter()
                 .any(|command| matches!(command, SettingsCommand::Reset)),
-            "reset button must send Reset, got {sent:?}"
+            "confirm reset button must send Reset, got {sent:?}"
         );
 
         // 常规: the startup switch requests a Task Scheduler registration. Kept last
         // because enabling it grows the 启动 card and pushes the 配置 buttons out of view.
-        click(&msw, &mut buffer, 910.0, 561.0, 0);
+        click(&msw, &mut buffer, 910.0, 483.0, 0);
         let sent = drain();
         assert!(
             sent.iter().any(|command| matches!(
@@ -2105,10 +2989,10 @@ mod update_view_tests {
         window.set_font_zh_index(0);
         pump_software_window(&msw, &mut buffer);
 
-        // On GeneralPage (`颜色主题` row ends ~204px, `字体` label + `Dock 字体` CardHeader -> first row `DockSelect` at y ≈ 333).
-        click_logical(&msw, 804.0, 333.0);
+        // On GeneralPage (unified `字体` SettingsGroup without CardHeader -> first row `DockSelect` at y ≈ 283).
+        click_logical(&msw, 804.0, 283.0);
         pump_software_window(&msw, &mut buffer);
-        click_logical(&msw, 804.0, 415.0);
+        click_logical(&msw, 804.0, 365.0);
         pump_software_window(&msw, &mut buffer);
         assert!(
             zh_picked.get() > 0,
@@ -2119,10 +3003,10 @@ mod update_view_tests {
         // Mouse wheel scrolling while hovering/focused on DockSelect must scroll the page instead
         // of altering the selected theme or firing `settings-changed`.
         msw.window().dispatch_event(WindowEvent::PointerMoved {
-            position: LogicalPosition::new(804.0, 333.0),
+            position: LogicalPosition::new(804.0, 283.0),
         });
         msw.window().dispatch_event(WindowEvent::PointerScrolled {
-            position: LogicalPosition::new(804.0, 333.0),
+            position: LogicalPosition::new(804.0, 283.0),
             delta_x: 0.0,
             delta_y: -60.0,
         });
@@ -2157,6 +3041,7 @@ mod update_view_tests {
             status: "当前已是最新版本（Microsoft Store）。".into(),
             ..Default::default()
         };
+        let announcements_view = SettingsAnnouncementsView::default();
         let diagnostics = SettingsDiagnosticsView::default();
         let hotkeys = HotkeyStatusView::default();
         let init = SettingsWindowInit {
@@ -2174,6 +3059,8 @@ mod update_view_tests {
             font_lists: &lists,
             system_dark: false,
             update_view: &update_view,
+            announcements_view: &announcements_view,
+            announcement_filter: 0,
             diagnostics_view: &diagnostics,
             toggle_hotkey_status: &hotkeys,
         };
@@ -2260,5 +3147,299 @@ mod update_view_tests {
             got_open_store,
             "open-microsoft-store action should send SettingsCommand::OpenMicrosoftStore"
         );
+    }
+
+    #[test]
+    fn icon_manager_filtering_search_picker_and_cache_identity() {
+        use dock_core::settings_ipc::{DockItemIconView, IconPackView, SettingsIconManageView};
+        use dock_core::{IconOrigin, IconPackSource, ItemKind};
+        use slint::{Model, Rgba8Pixel, SharedPixelBuffer};
+
+        ensure_test_platform();
+        let settings = SettingsWindow::new().expect("settings window");
+        let im = IconManagerWindow::new().expect("icon manager window");
+
+        let packs = vec![IconPackView {
+            id: "demo-pack".into(),
+            name: "Demo Pack".into(),
+            author: "Tester".into(),
+            description: "Sample icons".into(),
+            license: "MIT".into(),
+            source: IconPackSource::Local,
+            icon_count: 100,
+            matched_count: 1,
+            total_matchable: 3,
+            active: true,
+            preview_paths: vec!["p0".into()],
+        }];
+        let items = vec![
+            DockItemIconView {
+                id: 10,
+                display_name: "Alpha App".into(),
+                target_summary: "alpha.exe".into(),
+                kind: ItemKind::Application,
+                custom_icon: None,
+                origin: IconOrigin::PackAuto,
+                resolved_icon_path: "i10".into(),
+                unmatched: false,
+            },
+            DockItemIconView {
+                id: 20,
+                display_name: "Beta Studio".into(),
+                target_summary: "beta.exe".into(),
+                kind: ItemKind::Application,
+                custom_icon: None,
+                origin: IconOrigin::Default,
+                resolved_icon_path: "i20".into(),
+                unmatched: true,
+            },
+            DockItemIconView {
+                id: 30,
+                display_name: "Gamma Music".into(),
+                target_summary: "gamma.exe".into(),
+                kind: ItemKind::Application,
+                custom_icon: Some("custom/abc.png".into()),
+                origin: IconOrigin::CustomFile,
+                resolved_icon_path: "i30".into(),
+                unmatched: false,
+            },
+        ];
+        let lists = IconPackLists::from_packs(&packs);
+        apply_icon_picker_to_settings_window(&settings, "demo-pack", &packs, &items, &lists);
+        assert_eq!(settings.get_icon_unmatched_count(), 1);
+        assert!(settings.get_icon_pack_summary().contains("Demo Pack"));
+
+        let mut cache = IconThumbCache::default();
+        let loader = IconThumbLoader::default();
+        let view = SettingsIconManageView {
+            active_pack_id: "demo-pack".into(),
+            ..Default::default()
+        };
+        apply_icon_manager_data(&im, &packs, &items, &view, &cache, &loader);
+        assert_eq!(im.get_total_item_count(), 3);
+        assert_eq!(im.get_unmatched_count(), 1);
+        assert_eq!(im.get_custom_count(), 1);
+        assert_eq!(im.get_active_pack_name().as_str(), "Demo Pack");
+        assert_eq!(im.get_active_pack_matched_count(), 1);
+
+        // Filter to unmatched only, then deliver an async thumbnail targeting item_id 20.
+        refresh_filtered_dock_items(&im, &items, 1, "", &cache, &loader);
+        assert_eq!(im.get_dock_items().row_count(), 1);
+        assert_eq!(im.get_dock_items().row_data(0).unwrap().id, 20);
+        let generation = loader.current_item_gen();
+        let item_size = icon_manager_window::thumb_size_for_window(
+            &im,
+            icon_manager_window::DOCK_ITEM_LOGICAL_PX,
+        );
+        let px = vec![255u8; 4 * 4 * 4];
+        icon_manager_window::apply_decoded_thumbnail(
+            &im,
+            &mut cache,
+            &loader,
+            DecodedThumb {
+                target: icon_manager_window::ThumbTarget::DockItem {
+                    item_id: 20,
+                    path: "i20".into(),
+                    size: item_size,
+                },
+                generation,
+                width: 4,
+                height: 4,
+                premultiplied_rgba: px,
+            },
+        );
+        assert!(im.get_dock_items().row_data(0).unwrap().has_icon);
+        assert!(cache.get("i20", item_size).is_some());
+
+        // Stale thumbnail for item 10 must be ignored when not in filtered view.
+        icon_manager_window::apply_decoded_thumbnail(
+            &im,
+            &mut cache,
+            &loader,
+            DecodedThumb {
+                target: icon_manager_window::ThumbTarget::DockItem {
+                    item_id: 10,
+                    path: "i10".into(),
+                    size: item_size,
+                },
+                generation,
+                width: 4,
+                height: 4,
+                premultiplied_rgba: vec![128u8; 4 * 4 * 4],
+            },
+        );
+        assert_eq!(im.get_dock_items().row_data(0).unwrap().id, 20);
+
+        // Keyword search filters by display_name or target_summary.
+        refresh_filtered_dock_items(&im, &items, 0, "gamma.exe", &cache, &loader);
+        assert_eq!(im.get_dock_items().row_count(), 1);
+        assert_eq!(im.get_dock_items().row_data(0).unwrap().id, 30);
+
+        // 5-column picker pagination reports shown vs total accurately.
+        let entries: Vec<(String, std::path::PathBuf)> = (0..83)
+            .map(|i| {
+                (
+                    format!("apps/icon-{i:03}.png"),
+                    std::path::PathBuf::from(format!("icon-{i}.png")),
+                )
+            })
+            .collect();
+        let picker = Arc::new(Mutex::new(PackPickerState {
+            target_item_id: 20,
+            target_name: "Beta Studio".into(),
+            pack_id: "demo-pack".into(),
+            all_entries: entries,
+            query: String::new(),
+            limit: 80,
+        }));
+        refresh_picker_rows(&im, &picker, &cache, &loader);
+        assert_eq!(im.get_picker_total_count(), 83);
+        assert_eq!(im.get_picker_shown_count(), 80);
+        assert!(im.get_picker_has_more());
+        assert_eq!(im.get_picker_rows().row_count(), 16);
+
+        // Re-check synthetic pixel buffer type stays valid for tests.
+        let _ = SharedPixelBuffer::<Rgba8Pixel>::new(1, 1);
+    }
+
+    #[test]
+    fn all_windows_support_dwm_rounded_toggle_and_chrome_hook() {
+        ensure_test_platform();
+        let settings = SettingsWindow::new().expect("settings window");
+        let font_mgr = FontManagerWindow::new().expect("font manager window");
+        let icon_mgr = IconManagerWindow::new().expect("icon manager window");
+        let update_win = UpdateWindow::new().expect("update window");
+        let announcement_win = AnnouncementWindow::new().expect("announcement window");
+        let notice = NoticeDialog::new().expect("notice dialog");
+
+        assert!(!settings.get_dwm_rounded());
+        assert!(!font_mgr.get_dwm_rounded());
+        assert!(!icon_mgr.get_dwm_rounded());
+        assert!(!update_win.get_dwm_rounded());
+        assert!(!announcement_win.get_dwm_rounded());
+        assert!(!notice.get_dwm_rounded());
+
+        settings.set_dwm_rounded(true);
+        font_mgr.set_dwm_rounded(true);
+        icon_mgr.set_dwm_rounded(true);
+        update_win.set_dwm_rounded(true);
+        announcement_win.set_dwm_rounded(true);
+        notice.set_dwm_rounded(true);
+
+        assert!(settings.get_dwm_rounded());
+        assert!(font_mgr.get_dwm_rounded());
+        assert!(icon_mgr.get_dwm_rounded());
+        assert!(update_win.get_dwm_rounded());
+        assert!(announcement_win.get_dwm_rounded());
+        assert!(notice.get_dwm_rounded());
+
+        // Safe no-op on the headless software test platform (no winit adapter).
+        settings_window::install_window_chrome_hook(settings.window(), || false, || false);
+        settings_window::install_window_chrome_hook(font_mgr.window(), || true, || false);
+        settings_window::install_window_chrome_hook(icon_mgr.window(), || true, || false);
+        settings_window::install_window_chrome_hook(update_win.window(), || false, || false);
+        settings_window::install_window_chrome_hook(announcement_win.window(), || false, || false);
+        settings_window::install_window_chrome_hook(notice.window(), || false, || false);
+    }
+
+    #[test]
+    fn icon_thumb_sizes_are_exact_integers_across_standard_windows_dpis() {
+        let cases: &[(f32, u32, u32, u32)] = &[
+            (1.0, 24, 32, 36),
+            (1.25, 30, 40, 45),
+            (1.5, 36, 48, 54),
+            (1.75, 42, 56, 63),
+            (2.0, 48, 64, 72),
+            (2.25, 54, 72, 81),
+            (2.5, 60, 80, 90),
+            (3.0, 72, 96, 108),
+        ];
+        for &(sf, exp_pack, exp_item, exp_picker) in cases {
+            assert_eq!(
+                icon_manager_window::thumb_size_for_scale(
+                    icon_manager_window::PACK_PREVIEW_LOGICAL_PX,
+                    sf
+                ),
+                exp_pack,
+                "pack preview at {sf}x"
+            );
+            assert_eq!(
+                icon_manager_window::thumb_size_for_scale(
+                    icon_manager_window::DOCK_ITEM_LOGICAL_PX,
+                    sf
+                ),
+                exp_item,
+                "dock item at {sf}x"
+            );
+            assert_eq!(
+                icon_manager_window::thumb_size_for_scale(
+                    icon_manager_window::PICKER_CELL_LOGICAL_PX,
+                    sf
+                ),
+                exp_picker,
+                "picker cell at {sf}x"
+            );
+        }
+
+        for invalid in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+            assert_eq!(
+                icon_manager_window::thumb_size_for_scale(
+                    icon_manager_window::DOCK_ITEM_LOGICAL_PX,
+                    invalid
+                ),
+                icon_manager_window::DOCK_ITEM_LOGICAL_PX
+            );
+        }
+    }
+
+    #[test]
+    fn confirm_reset_dialog_opens_closes_and_resets_on_page_change() {
+        ensure_test_platform();
+        let settings = SettingsWindow::new().expect("settings window");
+        let msw = LAST_TEST_WINDOW
+            .with(|slot| slot.borrow().clone())
+            .expect("software window adapter");
+        msw.set_size(slint::PhysicalSize::new(980, 720));
+        settings.set_theme("light".into());
+        settings.set_system_dark(false);
+        settings.show().expect("show settings window");
+
+        assert!(!settings.get_confirm_reset_open());
+
+        let mut closed = slint::SharedPixelBuffer::<slint::Rgb8Pixel>::new(980, 720);
+        pump_software_window(&msw, &mut closed);
+
+        settings.set_confirm_reset_open(true);
+        assert!(settings.get_confirm_reset_open());
+
+        let mut open = slint::SharedPixelBuffer::<slint::Rgb8Pixel>::new(980, 720);
+        pump_software_window(&msw, &mut open);
+
+        let luma = |buf: &slint::SharedPixelBuffer<slint::Rgb8Pixel>, x: usize, y: usize| -> u32 {
+            let px = buf.as_slice()[y * 980 + x];
+            u32::from(px.r) + u32::from(px.g) + u32::from(px.b)
+        };
+        // Backdrop region (outside the centered 420px modal card) must be dimmed.
+        let closed_bg = luma(&closed, 120, 200);
+        let open_bg = luma(&open, 120, 200);
+        assert!(
+            open_bg + 60 < closed_bg,
+            "expected dimmed backdrop when modal is open (closed={closed_bg}, open={open_bg})"
+        );
+        // Centered modal card surface must render brighter than the dimmed backdrop.
+        assert!(
+            luma(&open, 490, 380) > open_bg + 60,
+            "expected elevated modal card over dimmed backdrop"
+        );
+
+        // Closing explicitly works.
+        settings.set_confirm_reset_open(false);
+        assert!(!settings.get_confirm_reset_open());
+
+        // Switching pages dismisses an open confirmation dialog once Slint processes property changes.
+        settings.set_confirm_reset_open(true);
+        settings.set_page(1);
+        pump_software_window(&msw, &mut open);
+        assert!(!settings.get_confirm_reset_open());
     }
 }

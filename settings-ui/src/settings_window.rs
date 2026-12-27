@@ -11,14 +11,14 @@ use dock_core::models::{
     HoverPreset, LaunchPreset,
 };
 use dock_core::settings_ipc::{
-    HotkeyStatusView, ReleaseRouteMode, SettingsCommand, SettingsDiagnosticsView, SettingsUpdate,
-    SettingsUpdateView, SettingsValues, StartupChoice,
+    HotkeyStatusView, ReleaseRouteMode, SettingsAnnouncementsView, SettingsCommand,
+    SettingsDiagnosticsView, SettingsUpdate, SettingsUpdateView, SettingsValues, StartupChoice,
 };
 use dock_core::theme::{AccentColor, ThemeMode};
 use dock_core::{ConfigExportKind, FontCatalogEntry, LockRecover};
 use dock_platform_windows::{
-    HotkeyKeyboardSample, animations_enabled, apply_dwm_window_chrome, pick_open_path,
-    pick_save_path,
+    HotkeyKeyboardSample, animations_enabled, apply_dwm_window_chrome, clear_window_region,
+    pick_open_path, pick_save_path, set_dwm_border_color, set_rounded_window_region, windows_build,
 };
 use slint::ComponentHandle;
 use slint::winit_030::WinitWindowAccessor;
@@ -46,6 +46,8 @@ pub(crate) struct SettingsWindowInit<'a> {
     pub(crate) font_lists: &'a Arc<FontCatalogLists>,
     pub(crate) system_dark: bool,
     pub(crate) update_view: &'a SettingsUpdateView,
+    pub(crate) announcements_view: &'a SettingsAnnouncementsView,
+    pub(crate) announcement_filter: i32,
     pub(crate) diagnostics_view: &'a SettingsDiagnosticsView,
     pub(crate) toggle_hotkey_status: &'a HotkeyStatusView,
 }
@@ -60,6 +62,27 @@ pub(crate) fn create_settings_window(
     window.set_app_version(init.app_version.into());
     window.set_system_dark(init.system_dark);
     window.set_system_animations(animations_enabled());
+    window.set_dwm_rounded(dwm_rounded_supported());
+    {
+        let weak = window.as_weak();
+        let weak_max = window.as_weak();
+        install_window_chrome_hook(
+            window.window(),
+            move || {
+                weak.upgrade().is_some_and(|w| {
+                    is_dark_mode(
+                        theme_mode_from_id(w.get_theme().as_str()),
+                        w.get_system_dark(),
+                    )
+                })
+            },
+            move || {
+                weak_max
+                    .upgrade()
+                    .is_some_and(|w| w.window().is_maximized())
+            },
+        );
+    }
     apply_font_pickers_to_settings_window(&window, init.font_catalog, init.font_lists);
     populate_values(&window, init.initial, init.font_lists);
     window.set_startup_enabled(init.startup_enabled);
@@ -69,6 +92,7 @@ pub(crate) fn create_settings_window(
     window.set_error_toast("".into());
     apply_diagnostics_view(&window, init.diagnostics_view);
     apply_update_view(&window, init.update_view);
+    apply_announcements_view(&window, init.announcements_view, init.announcement_filter);
     apply_hotkey_statuses(&window, Some(init.toggle_hotkey_status));
 
     window.window().on_close_requested(|| {
@@ -82,6 +106,14 @@ pub(crate) fn create_settings_window(
 
     window.on_open_font_manager(|| {
         crate::open_font_manager();
+    });
+
+    window.on_open_icon_manager(|| {
+        crate::open_icon_manager();
+    });
+
+    window.on_icon_pack_selected(|index| {
+        crate::on_icon_pack_selected(index);
     });
 
     window.on_open_update_window(|| {
@@ -104,7 +136,9 @@ pub(crate) fn create_settings_window(
         let dark = is_dark_mode(next.appearance.theme, window.get_system_dark());
         sync_slint_window_chrome(window.window(), dark);
         crate::sync_open_font_manager_appearance(&next, dark);
+        crate::sync_open_icon_manager_appearance(&next, dark);
         crate::sync_open_update_window_appearance(&next, dark);
+        crate::sync_open_announcement_window_appearance(&next, dark);
         crate::sync_open_notice_appearance(&next, dark);
         let _ = changes.send(SettingsCommand::Apply(Box::new(next)));
     });
@@ -230,6 +264,32 @@ pub(crate) fn create_settings_window(
 
     let weak = window.as_weak();
     let actions = init.commands.clone();
+    window.on_announcement_config_changed(move || {
+        let Some(window) = weak.upgrade() else {
+            return;
+        };
+        let _ = actions.send(SettingsCommand::SetAnnouncementConfig {
+            enabled: window.get_announcements_enabled(),
+            popup_enabled: window.get_announcements_popup_enabled(),
+        });
+    });
+
+    let actions = init.commands.clone();
+    window.on_announcement_mark_read(move |id| {
+        let _ = actions.send(SettingsCommand::MarkAnnouncementRead(id.to_string()));
+    });
+
+    let actions = init.commands.clone();
+    window.on_announcement_trigger_action(move |id| {
+        let _ = actions.send(SettingsCommand::TriggerAnnouncementAction(id.to_string()));
+    });
+
+    window.on_announcement_filter_changed(|filter| {
+        crate::on_announcement_filter_changed(filter);
+    });
+
+    let weak = window.as_weak();
+    let actions = init.commands.clone();
     let config_dir = init.config_dir.to_string();
     window.on_action(move |action| {
         if action == "window-minimize" {
@@ -332,6 +392,9 @@ pub(crate) fn create_settings_window(
             "copy-motion" => SettingsCommand::CopyMotionConfig,
             "check-updates" => SettingsCommand::CheckForUpdates,
             "auto-check-updates" => SettingsCommand::CheckForUpdatesIfNeeded,
+            "refresh-announcements" => SettingsCommand::RefreshAnnouncements,
+            "auto-check-announcements" => SettingsCommand::CheckAnnouncementsIfNeeded,
+            "mark-all-announcements-read" => SettingsCommand::MarkAllAnnouncementsRead,
             "install-update" => SettingsCommand::InstallUpdate,
             "open-cnb-releases" => SettingsCommand::OpenCnbReleases,
             "open-github-releases" => SettingsCommand::OpenGithubReleases,
@@ -511,6 +574,70 @@ pub(crate) fn invalidate_slint_window_chrome(window: &slint::Window) {
     }
 }
 
+/// Matching `SettingsStyle.line` `COLORREF` (`0x00BBGGRR`) values for Windows 11 DWM borders.
+const DWM_BORDER_DARK: u32 = 0x0040_332C; // #2c3340
+const DWM_BORDER_LIGHT: u32 = 0x00F0_E8E2; // #e2e8f0
+
+pub(crate) fn dwm_rounded_supported() -> bool {
+    windows_build() >= 22000
+}
+
+fn sync_win10_round_region(window: &slint::Window, maximized: bool) {
+    if dwm_rounded_supported() {
+        return;
+    }
+    let Some(raw) = slint_raw_hwnd(window) else {
+        return;
+    };
+    let hwnd = HWND(raw as *mut _);
+    if maximized {
+        clear_window_region(hwnd);
+        return;
+    }
+    let size = window.size();
+    let dpi = {
+        let value = unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd) };
+        if value == 0 { 96 } else { value }
+    };
+    let radius = (8.0 * dpi as f32 / 96.0).round().max(1.0) as i32;
+    set_rounded_window_region(hwnd, size.width as i32, size.height as i32, radius);
+}
+
+pub(crate) fn install_window_chrome_hook(
+    window: &slint::Window,
+    is_dark: impl Fn() -> bool + 'static,
+    is_maximized: impl Fn() -> bool + 'static,
+) {
+    install_window_chrome_hook_with_scale_callback(window, is_dark, is_maximized, || {});
+}
+
+pub(crate) fn install_window_chrome_hook_with_scale_callback(
+    window: &slint::Window,
+    is_dark: impl Fn() -> bool + 'static,
+    is_maximized: impl Fn() -> bool + 'static,
+    on_scale_factor_changed: impl Fn() + 'static,
+) {
+    use slint::winit_030::EventResult;
+    use slint::winit_030::winit::event::WindowEvent;
+
+    window.on_winit_window_event(move |slint_win, event| {
+        match event {
+            WindowEvent::Destroyed => invalidate_slint_window_chrome(slint_win),
+            WindowEvent::Resized(_) => {
+                sync_slint_window_chrome(slint_win, is_dark());
+                sync_win10_round_region(slint_win, is_maximized());
+            }
+            WindowEvent::ScaleFactorChanged { .. } => {
+                sync_slint_window_chrome(slint_win, is_dark());
+                sync_win10_round_region(slint_win, is_maximized());
+                on_scale_factor_changed();
+            }
+            _ => sync_slint_window_chrome(slint_win, is_dark()),
+        }
+        EventResult::Propagate
+    });
+}
+
 pub(crate) fn sync_slint_window_chrome(window: &slint::Window, dark: bool) {
     // The native window only exists after show(), so the icon is set here rather
     // than at component creation or WM_SETICON silently misses the HWND. Skip
@@ -531,6 +658,16 @@ pub(crate) fn sync_slint_window_chrome(window: &slint::Window, dark: bool) {
     }
     apply_window_icon(window);
     apply_dwm_window_chrome(hwnd, true, dark, false);
+    if dwm_rounded_supported() {
+        let border = if dark {
+            DWM_BORDER_DARK
+        } else {
+            DWM_BORDER_LIGHT
+        };
+        set_dwm_border_color(hwnd, border);
+    } else {
+        sync_win10_round_region(window, window.is_maximized());
+    }
     CHROME_CACHE.with_borrow_mut(|cache| {
         cache.insert(raw, (dark, dpi));
     });
@@ -612,6 +749,75 @@ pub(crate) fn apply_settings_update(
     } else {
         false
     }
+}
+
+pub(crate) fn apply_announcements_view(
+    window: &SettingsWindow,
+    view: &SettingsAnnouncementsView,
+    filter: i32,
+) {
+    if window.get_announcements_checking() != view.checking {
+        window.set_announcements_checking(view.checking);
+    }
+    if window.get_announcements_enabled() != view.enabled {
+        window.set_announcements_enabled(view.enabled);
+    }
+    if window.get_announcements_popup_enabled() != view.popup_enabled {
+        window.set_announcements_popup_enabled(view.popup_enabled);
+    }
+    if window.get_announcements_status().as_str() != view.status {
+        window.set_announcements_status(view.status.as_str().into());
+    }
+    if window.get_announcements_source().as_str() != view.source {
+        window.set_announcements_source(view.source.as_str().into());
+    }
+    if window.get_announcements_last_check().as_str() != view.last_check_text {
+        window.set_announcements_last_check(view.last_check_text.as_str().into());
+    }
+    let unread = view.unread_count as i32;
+    if window.get_announcements_unread() != unread {
+        window.set_announcements_unread(unread);
+    }
+    let summary = if view.items.is_empty() {
+        "暂无生效公告".to_string()
+    } else {
+        format!("共 {} 条生效公告", view.items.len())
+    };
+    if window.get_announcements_summary().as_str() != summary {
+        window.set_announcements_summary(summary.into());
+    }
+    if window.get_announcements_error().as_str() != view.error {
+        window.set_announcements_error(view.error.as_str().into());
+    }
+    if window.get_announcement_filter() != filter {
+        window.set_announcement_filter(filter);
+    }
+    let rows: Vec<crate::AnnouncementItemRow> = view
+        .items
+        .iter()
+        .filter(|item| match filter {
+            1 => item.unread,
+            2 => matches!(item.level.as_str(), "warning" | "critical"),
+            _ => true,
+        })
+        .map(|item| crate::AnnouncementItemRow {
+            id: item.id.as_str().into(),
+            title: item.title.as_str().into(),
+            summary: item.summary.as_str().into(),
+            body: item.body.as_str().into(),
+            level: item.level.as_str().into(),
+            level_label: item.level_label.as_str().into(),
+            category_label: item.category_label.as_str().into(),
+            pinned: item.pinned,
+            published_text: item.published_text.as_str().into(),
+            expires_text: item.expires_text.as_str().into(),
+            version_range_text: item.version_range_text.as_str().into(),
+            unread: item.unread,
+            action_label: item.action_label.as_str().into(),
+            has_action: item.has_action,
+        })
+        .collect();
+    window.set_announcement_items(slint::ModelRc::new(slint::VecModel::from(rows)));
 }
 
 pub(crate) fn apply_update_view(window: &SettingsWindow, update: &SettingsUpdateView) {
@@ -812,6 +1018,9 @@ pub(crate) fn populate_values(
     if window.get_background_style().as_str() != bg_id {
         window.set_background_style(bg_id.into());
     }
+    if window.get_liquid_window_refraction() != appearance.liquid_window_refraction {
+        window.set_liquid_window_refraction(appearance.liquid_window_refraction);
+    }
     if window.get_gpu_acceleration() != appearance.gpu_acceleration {
         window.set_gpu_acceleration(appearance.gpu_acceleration);
     }
@@ -927,6 +1136,7 @@ pub(crate) fn values_from_window(
     values.appearance.opacity = window.get_dock_opacity() / 100.0;
     values.appearance.background_style =
         BackgroundStyle::from_id(window.get_background_style().as_str()).unwrap_or_default();
+    values.appearance.liquid_window_refraction = window.get_liquid_window_refraction();
     values.appearance.gpu_acceleration = window.get_gpu_acceleration();
     values.appearance.edge_margin = window.get_edge_margin();
     values.behavior.magnification = window.get_magnification();

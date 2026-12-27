@@ -47,7 +47,12 @@ macro_rules! appearance_sync {
     };
 }
 appearance_sync!(sync_update_window_appearance, crate::UpdateWindow);
+appearance_sync!(
+    sync_announcement_window_appearance,
+    crate::AnnouncementWindow
+);
 appearance_sync!(sync_font_manager_appearance, crate::FontManagerWindow);
+appearance_sync!(sync_icon_manager_appearance, crate::IconManagerWindow);
 appearance_sync!(sync_notice_appearance, crate::NoticeDialog);
 
 /// Logical size limits and physical centering must use one monitor snapshot.

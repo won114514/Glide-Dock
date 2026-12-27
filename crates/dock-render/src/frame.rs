@@ -21,6 +21,8 @@ pub struct DockFrame {
     pub interactive_dock_backdrop: Option<(Rect, f32)>,
     /// Optional bottom cutoff in window pixels used while sliding into auto-hide.
     pub clip_bottom: Option<f32>,
+    /// Resting icon edge length in device pixels for CPU downscale caching.
+    pub resting_icon_px: Option<u32>,
 }
 
 /// One rounded rectangle in the input mask.
@@ -106,6 +108,7 @@ pub enum DrawCommand {
     },
     Bitmap {
         pixels: Arc<Pixmap>,
+        src_rect: Option<Rect>,
         transform: Transform,
         opacity: f32,
     },
@@ -122,6 +125,7 @@ impl DockFrame {
             hit_shapes: Vec::new(),
             interactive_dock_backdrop: None,
             clip_bottom: None,
+            resting_icon_px: None,
         }
     }
 
@@ -214,6 +218,22 @@ impl DockFrame {
     pub(crate) fn bitmap(&mut self, pixels: Arc<Pixmap>, transform: Transform, opacity: f32) {
         self.commands.push(DrawCommand::Bitmap {
             pixels,
+            src_rect: None,
+            transform,
+            opacity,
+        });
+    }
+
+    pub(crate) fn bitmap_region(
+        &mut self,
+        pixels: Arc<Pixmap>,
+        src_rect: Rect,
+        transform: Transform,
+        opacity: f32,
+    ) {
+        self.commands.push(DrawCommand::Bitmap {
+            pixels,
+            src_rect: Some(src_rect),
             transform,
             opacity,
         });
@@ -304,10 +324,14 @@ impl DockFrame {
                 }
                 DrawCommand::Bitmap {
                     ref pixels,
+                    src_rect,
                     transform,
                     ..
                 } => {
-                    let (width, height) = (pixels.width() as f32, pixels.height() as f32);
+                    let (width, height) = match src_rect {
+                        Some(src) => (src.width, src.height),
+                        None => (pixels.width() as f32, pixels.height() as f32),
+                    };
                     let mut corners = [
                         tiny_skia::Point::from_xy(0.0, 0.0),
                         tiny_skia::Point::from_xy(width, 0.0),

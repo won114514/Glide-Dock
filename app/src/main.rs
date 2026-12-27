@@ -2,9 +2,11 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod announcements;
 mod app;
 mod font_manager;
 mod guard;
+mod icon_manager;
 mod launcher;
 mod logging;
 mod presenter;

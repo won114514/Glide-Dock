@@ -782,6 +782,25 @@ pub fn icon_cache_dir() -> PathBuf {
     local_data_dir().join("icon-cache")
 }
 
+/// Returns `%APPDATA%\Glide-Dock\icons`, the root directory for user-managed
+/// custom icons and locally installed icon packs.
+#[must_use]
+pub fn icons_dir() -> PathBuf {
+    config_dir().join("icons")
+}
+
+/// Returns `%APPDATA%\Glide-Dock\icons\custom` for standalone custom icons.
+#[must_use]
+pub fn custom_icons_dir() -> PathBuf {
+    icons_dir().join("custom")
+}
+
+/// Returns `%APPDATA%\Glide-Dock\icons\packs` for installed icon packs.
+#[must_use]
+pub fn icon_packs_dir() -> PathBuf {
+    icons_dir().join("packs")
+}
+
 /// Parses a configuration whose `version` field is unusable, preserving every
 /// other field. The in-memory version is normalized to the current schema; the
 /// file itself is never written because the load is read-only.
@@ -812,6 +831,7 @@ fn migrate_value(mut value: Value, from: u32) -> Result<Value, StorageError> {
             2 => migrate_v2_to_v3(object),
             3 => migrate_v3_to_v4(object),
             4 => migrate_v4_to_v5(object),
+            5 => migrate_v5_to_v6(object),
             other => return Err(StorageError::UnsupportedVersion(other)),
         }
         version += 1;
@@ -965,6 +985,10 @@ fn migrate_v4_to_v5(object: &mut serde_json::Map<String, Value>) {
         }
     }
 }
+
+/// v5 → v6 introduces `appearance.icon_pack` and `items[].custom_icon`.
+/// Both fields default cleanly on deserialize while preserving unknown fields.
+fn migrate_v5_to_v6(_object: &mut serde_json::Map<String, Value>) {}
 
 #[cfg(test)]
 mod tests {
@@ -1771,6 +1795,129 @@ mod tests {
             .load()
             .expect_err("must reject oversized config");
         assert!(matches!(load_err, StorageError::Io { .. }));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn v5_migrates_to_v6_and_preserves_custom_icon_and_icon_pack() {
+        let (store, dir) = temp_store("v5-v6");
+        fs::create_dir_all(&dir).expect("mkdir");
+        fs::write(
+            store.path(),
+            br#"{
+                "version": 5,
+                "appearance": { "icon_size": 52.0 },
+                "items": [
+                    { "id": 1, "kind": "application", "launch_type": "exe",
+                      "display_name": "Notepad", "target_path": "C:\\Windows\\notepad.exe" }
+                ],
+                "unknown_field": "keep"
+            }"#,
+        )
+        .expect("write");
+        let outcome = store.load().expect("load");
+        assert!(outcome.migrated);
+        assert_eq!(outcome.config.version, CONFIG_VERSION);
+        assert_eq!(outcome.config.appearance.icon_pack, "");
+        assert_eq!(outcome.config.items[0].custom_icon, None);
+
+        let mut updated = outcome.config;
+        updated.appearance.icon_pack = "macos-rounded".into();
+        updated.items[0].custom_icon = Some("custom/0123456789abcdef.png".into());
+        store.save(&updated).expect("save v6");
+
+        let reloaded = store.load().expect("reload v6");
+        assert!(!reloaded.migrated);
+        assert_eq!(reloaded.config.appearance.icon_pack, "macos-rounded");
+        assert_eq!(
+            reloaded.config.items[0].custom_icon.as_deref(),
+            Some("custom/0123456789abcdef.png")
+        );
+
+        let full_export = dir.join("full.json");
+        export_config(&updated, ConfigExportKind::Full, "0.6.9", &full_export).expect("export");
+        let imported = read_import(&full_export).expect("import full");
+        assert_eq!(imported.config.appearance.icon_pack, "macos-rounded");
+        assert_eq!(
+            imported.config.items[0].custom_icon.as_deref(),
+            Some("custom/0123456789abcdef.png")
+        );
+
+        let settings_export = dir.join("settings.json");
+        export_config(
+            &updated,
+            ConfigExportKind::Settings,
+            "0.6.9",
+            &settings_export,
+        )
+        .expect("export settings");
+        let imported_settings = read_import(&settings_export).expect("import settings");
+        assert_eq!(
+            imported_settings
+                .values
+                .expect("values")
+                .appearance
+                .icon_pack,
+            "macos-rounded"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn liquid_window_refraction_defaults_on_and_survives_export_import() {
+        let (store, dir) = temp_store("liquid-window-refraction");
+        fs::create_dir_all(&dir).expect("mkdir");
+        fs::write(
+            store.path(),
+            br#"{
+                "version": 6,
+                "appearance": { "background_style": "liquid_glass" },
+                "items": []
+            }"#,
+        )
+        .expect("write");
+        let outcome = store.load().expect("load");
+        assert!(!outcome.migrated);
+        assert!(outcome.config.appearance.liquid_window_refraction);
+
+        let mut enabled = outcome.config;
+        enabled.appearance.liquid_window_refraction = false;
+        store.save(&enabled).expect("save disabled");
+        assert!(
+            !store
+                .load()
+                .expect("reload disabled")
+                .config
+                .appearance
+                .liquid_window_refraction
+        );
+        enabled.appearance.liquid_window_refraction = true;
+        store.save(&enabled).expect("save");
+        let reloaded = store.load().expect("reload");
+        assert!(reloaded.config.appearance.liquid_window_refraction);
+
+        let full_export = dir.join("full.json");
+        export_config(&enabled, ConfigExportKind::Full, "0.6.9", &full_export)
+            .expect("export full");
+        let imported_full = read_import(&full_export).expect("import full");
+        assert!(imported_full.config.appearance.liquid_window_refraction);
+
+        let settings_export = dir.join("settings.json");
+        export_config(
+            &enabled,
+            ConfigExportKind::Settings,
+            "0.6.9",
+            &settings_export,
+        )
+        .expect("export settings");
+        let imported_settings = read_import(&settings_export).expect("import settings");
+        assert!(
+            imported_settings
+                .values
+                .expect("values")
+                .appearance
+                .liquid_window_refraction
+        );
         let _ = fs::remove_dir_all(dir);
     }
 }

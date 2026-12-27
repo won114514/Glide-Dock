@@ -58,9 +58,33 @@ impl DockApp {
         self.animate();
     }
 
-    pub(super) fn on_mouse_move(&mut self, lparam: LPARAM) {
+    pub(in crate::app) fn on_mouse_move(&mut self, lparam: LPARAM) {
         let point = mouse_point(lparam);
 
+        if self.menu.is_some() {
+            return;
+        }
+
+        // Coalesce high-frequency mouse moves while the frame loop is running so
+        // only the latest pointer sample is consumed on the next tick.
+        if self.state.cursor.is_some() && self.state.drag.is_none() && self.frames.active() {
+            self.pending_mouse_move = Some(point);
+            return;
+        }
+        self.pending_mouse_move = None;
+        self.apply_mouse_move(point);
+    }
+
+    pub(in crate::app) fn flush_pending_mouse_move(&mut self) -> bool {
+        if let Some(point) = self.pending_mouse_move.take() {
+            self.apply_mouse_move(point);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn apply_mouse_move(&mut self, point: Point) {
         if self.menu.is_some() {
             return;
         }
@@ -133,10 +157,11 @@ impl DockApp {
                 self.config.motion.hover_preset,
                 HoverPreset::GlideZoom | HoverPreset::Perspective
             );
-        if entering || hovered_changed || cleared_kbd || continuous_preset {
+        if entering || hovered_changed || cleared_kbd {
             self.animate();
-        } else if liquid_glint_moved {
-            // Quantized samples decide whether this wake requires a submission.
+        } else if continuous_preset || liquid_glint_moved {
+            // Wake without forcing dock_dirty; MotionSnapshot.changed and
+            // layout/glint comparisons decide whether this tick submits.
             self.wake_animation();
         }
     }
@@ -174,6 +199,7 @@ impl DockApp {
         if self.state.drag.is_some() {
             return;
         }
+        self.pending_mouse_move = None;
         self.mouse_tracked = false;
         self.menu_pressed = None;
         self.cancel_pressed_interactions();

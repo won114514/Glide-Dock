@@ -118,6 +118,37 @@ impl ReleaseSource {
         }
     }
 
+    /// Direct raw file URL for `rel_path` under `branch` in `repo`.
+    ///
+    /// Returns an empty string when `branch` or any segment of `rel_path` fails
+    /// safety validation; callers must fail closed on an empty URL.
+    #[must_use]
+    pub fn raw_file_url_for(self, repo: ReleaseRepo, branch: &str, rel_path: &str) -> String {
+        if !is_safe_url_segment(branch) || rel_path.is_empty() || rel_path.contains('\\') {
+            tracing::warn!(branch, rel_path, "rejecting raw file URL with unsafe path");
+            return String::new();
+        }
+        let mut segments = rel_path.split('/');
+        if !segments.all(is_safe_url_segment) {
+            tracing::warn!(
+                branch,
+                rel_path,
+                "rejecting raw file URL with unsafe segment"
+            );
+            return String::new();
+        }
+        match self {
+            Self::Cnb => format!(
+                "https://cnb.cool/{}/-/git/raw/{branch}/{rel_path}",
+                repo.cnb
+            ),
+            Self::Github => format!(
+                "https://raw.githubusercontent.com/{}/{branch}/{rel_path}",
+                repo.github
+            ),
+        }
+    }
+
     /// Direct download URL for Glide-Dock application asset `name` under `tag`.
     #[must_use]
     pub fn asset_url(self, tag: &str, name: &str) -> String {
@@ -478,6 +509,47 @@ mod tests {
         assert!(
             !ReleaseSource::Github
                 .asset_url_for(FONTS_RELEASE_REPO, "v1.0.0", "Glide-Dock-font-x.zip")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn raw_file_url_resolves_safely_and_rejects_traversal() {
+        assert_eq!(
+            ReleaseSource::Cnb.raw_file_url_for(
+                APP_RELEASE_REPO,
+                "main",
+                "announcements/announcements.json"
+            ),
+            "https://cnb.cool/won114514/Glide-Dock/-/git/raw/main/announcements/announcements.json"
+        );
+        assert_eq!(
+            ReleaseSource::Github.raw_file_url_for(
+                APP_RELEASE_REPO,
+                "main",
+                "announcements/announcements.json"
+            ),
+            "https://raw.githubusercontent.com/won114514/Glide-Dock/main/announcements/announcements.json"
+        );
+        for bad_path in [
+            "",
+            "/leading",
+            "a//b",
+            "announcements/../secret",
+            "announcements\\a.json",
+            "a?b=c",
+            "a#frag",
+        ] {
+            assert!(
+                ReleaseSource::Cnb
+                    .raw_file_url_for(APP_RELEASE_REPO, "main", bad_path)
+                    .is_empty(),
+                "path {bad_path:?} must be rejected"
+            );
+        }
+        assert!(
+            ReleaseSource::Github
+                .raw_file_url_for(APP_RELEASE_REPO, "../main", "announcements.json")
                 .is_empty()
         );
     }

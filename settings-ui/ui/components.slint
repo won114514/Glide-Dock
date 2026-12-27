@@ -12,6 +12,75 @@ export struct FontCatalogItem {
     selected: bool,
 }
 
+export struct AnnouncementItemRow {
+    id: string,
+    title: string,
+    summary: string,
+    body: string,
+    level: string,
+    level-label: string,
+    category-label: string,
+    pinned: bool,
+    published-text: string,
+    expires-text: string,
+    version-range-text: string,
+    unread: bool,
+    action-label: string,
+    has-action: bool,
+}
+
+export struct IconPackCardItem {
+    id: string,
+    name: string,
+    meta: string,
+    description: string,
+    count-text: string,
+    match-text: string,
+    matched-ratio: float,
+    active: bool,
+    has-preview-0: bool,
+    preview-0: image,
+    has-preview-1: bool,
+    preview-1: image,
+    has-preview-2: bool,
+    preview-2: image,
+    has-preview-3: bool,
+    preview-3: image,
+}
+
+export struct DockItemIconRow {
+    id: int,
+    name: string,
+    subtitle: string,
+    badge-text: string,
+    badge-tone: string,
+    unmatched: bool,
+    has-custom: bool,
+    is-widget: bool,
+    has-icon: bool,
+    icon: image,
+}
+
+export struct PackPickerEntry {
+    rel-path: string,
+    label: string,
+    has-icon: bool,
+    icon: image,
+}
+
+export struct PackPickerRow {
+    has-0: bool,
+    c0: PackPickerEntry,
+    has-1: bool,
+    c1: PackPickerEntry,
+    has-2: bool,
+    c2: PackPickerEntry,
+    has-3: bool,
+    c3: PackPickerEntry,
+    has-4: bool,
+    c4: PackPickerEntry,
+}
+
 component DockSelectOptionRow inherits Rectangle {
     in property <string> label;
     in property <bool> selected: false;
@@ -210,18 +279,27 @@ export component DockSelect inherits Rectangle {
                     }
                 }
 
-                if root.use-scroll: ScrollView {
+                if root.use-scroll: select-scroll := ScrollView {
                     width: parent.width;
                     height: parent.height;
                     horizontal-scrollbar-policy: always-off;
                     content-width: self.width;
-                    VerticalLayout {
-                        padding: 4px;
-                        spacing: 0px;
-                        for option[idx] in root.model : DockSelectOptionRow {
-                            label: option;
-                            selected: idx == root.current-index;
-                            clicked => { root.select-option(idx); }
+                    Rectangle {
+                        width: select-scroll.visible-width;
+                        height: max(select-scroll.visible-height, opt-list.preferred-height);
+                        background: transparent;
+                        opt-list := VerticalLayout {
+                            x: 0px;
+                            y: 0px;
+                            width: parent.width;
+                            padding: 4px;
+                            spacing: 0px;
+                            alignment: start;
+                            for option[idx] in root.model : DockSelectOptionRow {
+                                label: option;
+                                selected: idx == root.current-index;
+                                clicked => { root.select-option(idx); }
+                            }
                         }
                     }
                 }
@@ -490,6 +568,9 @@ export component AccentProgressBar inherits HorizontalLayout {
 export component DockButton inherits Rectangle {
     in property <string> text;
     in property <bool> primary: false;
+    in property <bool> subtle-accent: false;
+    in property <bool> danger: false;
+    in property <bool> active-danger: false;
     in property <bool> enabled: true;
     in property <length> horizontal-padding: 14px;
     callback clicked();
@@ -499,14 +580,31 @@ export component DockButton inherits Rectangle {
     vertical-stretch: 0;
     min-width: label.preferred-width + root.horizontal-padding * 2;
     border-radius: SettingsStyle.control-radius;
+    clip: true;
     opacity: root.enabled ? 1.0 : 0.45;
-    background: root.primary
-        ? (touch.pressed ? SettingsStyle.accent-pressed : touch.has-hover ? SettingsStyle.accent-hover : SettingsStyle.accent)
-        : (touch.pressed ? SettingsStyle.nav-pressed : touch.has-hover ? SettingsStyle.surface-hover : SettingsStyle.surface-subtle);
-    border-width: root.primary ? (keyboard.has-focus ? 1.5px : 0px) : 1px;
+    background: root.active-danger
+        ? (touch.pressed ? SettingsStyle.danger-solid-pressed : touch.has-hover ? SettingsStyle.danger-solid-hover : SettingsStyle.danger-solid)
+        : root.primary
+            ? (touch.pressed ? SettingsStyle.accent-pressed : touch.has-hover ? SettingsStyle.accent-hover : SettingsStyle.accent)
+            : root.subtle-accent
+                ? (touch.pressed ? SettingsStyle.accent.with-alpha(SettingsStyle.dark ? 0.28 : 0.20)
+                    : touch.has-hover ? SettingsStyle.accent.with-alpha(SettingsStyle.dark ? 0.22 : 0.15)
+                    : SettingsStyle.accent-soft)
+                : root.danger
+                    ? (touch.pressed ? SettingsStyle.error-bg.darker(0.05)
+                        : touch.has-hover ? SettingsStyle.error-bg
+                        : SettingsStyle.surface-subtle)
+                    : (touch.pressed ? SettingsStyle.nav-pressed : touch.has-hover ? SettingsStyle.surface-hover : SettingsStyle.surface-subtle);
+    border-width: (root.active-danger || root.primary)
+        ? (keyboard.has-focus ? 1.5px : 0px)
+        : 1px;
     border-color: keyboard.has-focus
-        ? SettingsStyle.accent
-        : (touch.has-hover ? SettingsStyle.line-hover : SettingsStyle.line);
+        ? (root.active-danger || root.danger ? SettingsStyle.danger-solid : SettingsStyle.accent)
+        : root.subtle-accent
+            ? SettingsStyle.accent.with-alpha(touch.has-hover ? 0.55 : 0.35)
+            : root.danger
+                ? (touch.has-hover || touch.pressed ? SettingsStyle.error-border : SettingsStyle.line)
+                : (touch.has-hover ? SettingsStyle.line-hover : SettingsStyle.line);
     animate background, border-color { duration: SettingsStyle.fast-duration; easing: ease-out; }
 
     forward-focus: keyboard;
@@ -518,11 +616,20 @@ export component DockButton inherits Rectangle {
 
     label := Text {
         text: root.text;
-        color: root.primary ? SettingsStyle.accent-fg : SettingsStyle.text;
+        color: root.active-danger
+            ? SettingsStyle.danger-fg
+            : root.primary
+                ? SettingsStyle.accent-fg
+                : root.subtle-accent
+                    ? SettingsStyle.accent
+                    : root.danger && (touch.has-hover || touch.pressed)
+                        ? SettingsStyle.error-fg
+                        : SettingsStyle.text;
         font-size: 12.5px;
-        font-weight: root.primary ? 600 : 500;
+        font-weight: (root.active-danger || root.primary || root.subtle-accent) ? 600 : 500;
         horizontal-alignment: center;
         vertical-alignment: center;
+        overflow: elide;
         animate color { duration: SettingsStyle.fast-duration; easing: ease-out; }
     }
 
@@ -571,9 +678,9 @@ export component AccentSwatchButton inherits Rectangle {
 
     HorizontalLayout {
         alignment: center;
-        spacing: 7px;
-        padding-left: 8px;
-        padding-right: 8px;
+        spacing: 5px;
+        padding-left: 6px;
+        padding-right: 6px;
         VerticalLayout {
             alignment: center;
             horizontal-stretch: 0;
@@ -830,6 +937,7 @@ export component StatusBadge inherits Rectangle {
 
 export component NavLinkRow inherits VerticalLayout {
     in property <string> title;
+    in property <string> description: "";
     in property <string> value: "";
     in property <string> badge-text: "";
     in property <string> badge-tone: "neutral";
@@ -839,33 +947,47 @@ export component NavLinkRow inherits VerticalLayout {
     min-width: 0px;
     vertical-stretch: 0;
     spacing: 0px;
+    forward-focus: nav-key;
 
     Rectangle {
-        min-height: 48px;
+        min-height: root.description == "" ? 48px : 56px;
+        border-width: nav-key.has-focus ? 1.5px : 0px;
+        border-color: SettingsStyle.accent;
         background: nav-touch.pressed
             ? SettingsStyle.nav-pressed
             : nav-touch.has-hover
                 ? SettingsStyle.surface-hover
                 : transparent;
-        animate background { duration: SettingsStyle.fast-duration; easing: ease-out; }
+        animate background, border-color { duration: SettingsStyle.fast-duration; easing: ease-out; }
 
         HorizontalLayout {
             padding-left: SettingsStyle.card-padding;
             padding-right: SettingsStyle.card-padding;
-            padding-top: 12px;
-            padding-bottom: 12px;
+            padding-top: root.description == "" ? 12px : 11px;
+            padding-bottom: root.description == "" ? 12px : 11px;
             spacing: 12px;
 
-            Text {
+            VerticalLayout {
                 horizontal-stretch: 1;
                 min-width: 0px;
-                text: root.title;
-                color: SettingsStyle.text;
-                font-size: 13.5px;
-                font-weight: 600;
-                vertical-alignment: center;
-                wrap: word-wrap;
-                animate color { duration: SettingsStyle.color-duration; easing: ease-out; }
+                alignment: center;
+                spacing: 3px;
+
+                Text {
+                    text: root.title;
+                    color: SettingsStyle.text;
+                    font-size: 13.5px;
+                    font-weight: 600;
+                    wrap: word-wrap;
+                    animate color { duration: SettingsStyle.color-duration; easing: ease-out; }
+                }
+                if root.description != "": Text {
+                    text: root.description;
+                    color: SettingsStyle.muted;
+                    font-size: 12px;
+                    wrap: word-wrap;
+                    animate color { duration: SettingsStyle.color-duration; easing: ease-out; }
+                }
             }
 
             HorizontalLayout {
@@ -1071,19 +1193,23 @@ export component ActionBar inherits HorizontalLayout {
     @children
 }
 
-component FontPairRow inherits VerticalLayout {
+export component FontPairRow inherits VerticalLayout {
     in property <string> label;
     in property <[string]> model;
     in property <int> current-index;
     in property <bool> stacked: false;
     in property <bool> divider: false;
+    in property <length> horizontal-padding: 0px;
     callback selected(int);
 
     min-width: 0px;
+    vertical-stretch: 0;
     spacing: 0px;
 
     if !root.stacked: HorizontalLayout {
         min-height: 48px;
+        padding-left: root.horizontal-padding;
+        padding-right: root.horizontal-padding;
         padding-top: 7px;
         padding-bottom: 7px;
         spacing: 16px;
@@ -1111,6 +1237,8 @@ component FontPairRow inherits VerticalLayout {
     }
 
     if root.stacked: VerticalLayout {
+        padding-left: root.horizontal-padding;
+        padding-right: root.horizontal-padding;
         padding-top: 8px;
         padding-bottom: 8px;
         spacing: 6px;
@@ -1129,10 +1257,7 @@ component FontPairRow inherits VerticalLayout {
         }
     }
 
-    if root.divider: Rectangle {
-        height: 1px;
-        background: SettingsStyle.line-subtle;
-    }
+    if root.divider: RowDivider { inset: root.horizontal-padding; }
 }
 
 export component FontPairCard inherits Rectangle {
@@ -1346,6 +1471,8 @@ export component HotkeyRow inherits VerticalLayout {
     callback recording-state-changed(bool);
     callback apply-preset(string);
 
+    private property <bool> compact-layout: self.width < 520px;
+
     min-width: 0px;
     vertical-stretch: 0;
     spacing: 0px;
@@ -1397,48 +1524,48 @@ export component HotkeyRow inherits VerticalLayout {
             }
         }
 
-        HorizontalLayout {
+        if !root.compact-layout: HorizontalLayout {
             spacing: 8px;
             alignment: start;
 
-            capture-box := Rectangle {
+            capture-box-wide := Rectangle {
                 height: SettingsStyle.control-height;
-                min-width: max(180px, cap-text.preferred-width + 26px);
+                min-width: max(168px, cap-text-wide.preferred-width + 26px);
                 border-radius: SettingsStyle.control-radius;
                 opacity: root.enabled ? 1.0 : 0.50;
                 background: root.recording
                     ? SettingsStyle.accent-soft
-                    : (cap-touch.has-hover && root.enabled ? SettingsStyle.surface-hover : SettingsStyle.surface-subtle);
-                border-width: root.recording || key-trap.has-focus ? 1.5px : 1px;
+                    : (cap-touch-wide.has-hover && root.enabled ? SettingsStyle.surface-hover : SettingsStyle.surface-subtle);
+                border-width: root.recording || key-trap-wide.has-focus ? 1.5px : 1px;
                 border-color: root.recording
                     ? SettingsStyle.accent
-                    : (key-trap.has-focus ? SettingsStyle.accent : (cap-touch.has-hover ? SettingsStyle.line-hover : SettingsStyle.line));
+                    : (key-trap-wide.has-focus ? SettingsStyle.accent : (cap-touch-wide.has-hover ? SettingsStyle.line-hover : SettingsStyle.line));
                 animate background, border-color { duration: SettingsStyle.fast-duration; easing: ease-out; }
 
-                cap-text := Text {
+                cap-text-wide := Text {
                     text: root.recording
-                        ? (root.recording-preview != "" ? root.recording-preview : "按下组合键…")
+                        ? (root.recording-preview != "" ? root.recording-preview : "录制中 · 按下组合键…")
                         : root.key-label;
                     color: root.recording ? SettingsStyle.accent : SettingsStyle.text;
                     font-size: 12.5px;
-                    font-weight: root.recording ? 600 : 500;
+                    font-weight: 600;
                     horizontal-alignment: center;
                     vertical-alignment: center;
                 }
 
-                cap-touch := TouchArea {
+                cap-touch-wide := TouchArea {
                     enabled: root.enabled;
                     mouse-cursor: root.enabled ? pointer : default;
                     clicked => {
                         root.recording = !root.recording;
                         if (root.recording) {
-                            key-trap.focus();
+                            key-trap-wide.focus();
                         }
                         root.recording-state-changed(root.recording);
                     }
                 }
 
-                key-trap := FocusScope {
+                key-trap-wide := FocusScope {
                     width: 0px;
                     enabled: root.enabled;
                     changed has-focus => {
@@ -1457,9 +1584,28 @@ export component HotkeyRow inherits VerticalLayout {
             }
 
             DockButton {
-                text: "Ctrl+Alt+D";
+                text: "重置";
                 height: SettingsStyle.control-height;
                 horizontal-padding: 10px;
+                clicked => {
+                    root.recording = false;
+                    root.recording-state-changed(false);
+                    root.apply-preset("default");
+                }
+            }
+
+            Rectangle { width: 4px; background: transparent; }
+            Text {
+                text: "常用预设";
+                color: SettingsStyle.muted;
+                font-size: 11.5px;
+                vertical-alignment: center;
+            }
+
+            DockButton {
+                text: "Ctrl+Alt+D";
+                height: 30px;
+                horizontal-padding: 9px;
                 enabled: root.enabled;
                 clicked => {
                     root.recording = false;
@@ -1469,8 +1615,8 @@ export component HotkeyRow inherits VerticalLayout {
             }
             DockButton {
                 text: "Alt+Space";
-                height: SettingsStyle.control-height;
-                horizontal-padding: 10px;
+                height: 30px;
+                horizontal-padding: 9px;
                 enabled: root.enabled;
                 clicked => {
                     root.recording = false;
@@ -1480,8 +1626,8 @@ export component HotkeyRow inherits VerticalLayout {
             }
             DockButton {
                 text: "Alt+`";
-                height: SettingsStyle.control-height;
-                horizontal-padding: 10px;
+                height: 30px;
+                horizontal-padding: 9px;
                 enabled: root.enabled;
                 clicked => {
                     root.recording = false;
@@ -1489,14 +1635,121 @@ export component HotkeyRow inherits VerticalLayout {
                     root.apply-preset("alt-grave");
                 }
             }
-            DockButton {
-                text: "重置";
-                height: SettingsStyle.control-height;
-                horizontal-padding: 10px;
-                clicked => {
-                    root.recording = false;
-                    root.recording-state-changed(false);
-                    root.apply-preset("default");
+        }
+
+        if root.compact-layout: VerticalLayout {
+            spacing: 8px;
+            HorizontalLayout {
+                spacing: 8px;
+                capture-box-compact := Rectangle {
+                    horizontal-stretch: 1;
+                    min-width: 140px;
+                    height: SettingsStyle.control-height;
+                    border-radius: SettingsStyle.control-radius;
+                    opacity: root.enabled ? 1.0 : 0.50;
+                    background: root.recording
+                        ? SettingsStyle.accent-soft
+                        : (cap-touch-compact.has-hover && root.enabled ? SettingsStyle.surface-hover : SettingsStyle.surface-subtle);
+                    border-width: root.recording || key-trap-compact.has-focus ? 1.5px : 1px;
+                    border-color: root.recording
+                        ? SettingsStyle.accent
+                        : (key-trap-compact.has-focus ? SettingsStyle.accent : (cap-touch-compact.has-hover ? SettingsStyle.line-hover : SettingsStyle.line));
+                    animate background, border-color { duration: SettingsStyle.fast-duration; easing: ease-out; }
+
+                    Text {
+                        text: root.recording
+                            ? (root.recording-preview != "" ? root.recording-preview : "录制中 · 按下组合键…")
+                            : root.key-label;
+                        color: root.recording ? SettingsStyle.accent : SettingsStyle.text;
+                        font-size: 12.5px;
+                        font-weight: 600;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+
+                    cap-touch-compact := TouchArea {
+                        enabled: root.enabled;
+                        mouse-cursor: root.enabled ? pointer : default;
+                        clicked => {
+                            root.recording = !root.recording;
+                            if (root.recording) {
+                                key-trap-compact.focus();
+                            }
+                            root.recording-state-changed(root.recording);
+                        }
+                    }
+
+                    key-trap-compact := FocusScope {
+                        width: 0px;
+                        enabled: root.enabled;
+                        changed has-focus => {
+                            if (!self.has-focus && root.recording) {
+                                root.recording = false;
+                                root.recording-state-changed(false);
+                            }
+                        }
+                        key-pressed => {
+                            if (!root.recording) {
+                                return reject;
+                            }
+                            return accept;
+                        }
+                    }
+                }
+
+                DockButton {
+                    text: "重置";
+                    height: SettingsStyle.control-height;
+                    horizontal-padding: 12px;
+                    clicked => {
+                        root.recording = false;
+                        root.recording-state-changed(false);
+                        root.apply-preset("default");
+                    }
+                }
+            }
+
+            HorizontalLayout {
+                spacing: 6px;
+                alignment: start;
+                Text {
+                    text: "常用预设";
+                    color: SettingsStyle.muted;
+                    font-size: 11.5px;
+                    vertical-alignment: center;
+                }
+                DockButton {
+                    text: "Ctrl+Alt+D";
+                    height: 28px;
+                    horizontal-padding: 8px;
+                    enabled: root.enabled;
+                    clicked => {
+                        root.recording = false;
+                        root.recording-state-changed(false);
+                        root.apply-preset("ctrl-alt-d");
+                    }
+                }
+                DockButton {
+                    text: "Alt+Space";
+                    height: 28px;
+                    horizontal-padding: 8px;
+                    enabled: root.enabled;
+                    clicked => {
+                        root.recording = false;
+                        root.recording-state-changed(false);
+                        root.apply-preset("alt-space");
+                    }
+                }
+                DockButton {
+                    text: "Alt+`";
+                    height: 28px;
+                    horizontal-padding: 8px;
+                    enabled: root.enabled;
+                    clicked => {
+                        root.recording = false;
+                        root.recording-state-changed(false);
+                        root.apply-preset("alt-grave");
+                    }
                 }
             }
         }
@@ -1521,4 +1774,640 @@ export component HotkeyRow inherits VerticalLayout {
     }
 
     if root.divider: RowDivider {}
+}
+
+export component SegmentedTrack inherits Rectangle {
+    height: 36px;
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+    border-radius: SettingsStyle.control-radius;
+    background: SettingsStyle.surface-subtle;
+    border-width: 1px;
+    border-color: SettingsStyle.line;
+    animate background, border-color { duration: SettingsStyle.color-duration; easing: ease-out; }
+
+    HorizontalLayout {
+        padding: 3px;
+        spacing: 2px;
+        @children
+    }
+}
+
+export component SegmentedTab inherits Rectangle {
+    in property <string> label;
+    in property <string> count-text: "";
+    in property <string> warn-text: "";
+    in property <bool> active: false;
+    callback clicked();
+
+    height: 28px;
+    min-width: content-row.preferred-width;
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+    border-radius: SettingsStyle.pill-radius;
+    background: root.active
+        ? SettingsStyle.surface
+        : (touch.pressed ? SettingsStyle.nav-pressed : touch.has-hover ? SettingsStyle.nav-hover : transparent);
+    border-width: keyboard.has-focus ? 1.5px : (root.active ? 1px : 0px);
+    border-color: keyboard.has-focus ? SettingsStyle.accent : SettingsStyle.line;
+    animate background, border-color { duration: SettingsStyle.fast-duration; easing: ease-out; }
+
+    forward-focus: keyboard;
+    accessible-role: tab;
+    accessible-label: root.label;
+    accessible-item-selected: root.active;
+    accessible-action-default => { root.clicked(); }
+
+    content-row := HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        spacing: 6px;
+        alignment: center;
+
+        Text {
+            text: root.label;
+            color: root.active ? SettingsStyle.text : SettingsStyle.muted;
+            font-size: 12.5px;
+            font-weight: root.active ? 600 : 500;
+            vertical-alignment: center;
+            animate color { duration: SettingsStyle.fast-duration; easing: ease-out; }
+        }
+        if root.count-text != "": VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 0;
+            Rectangle {
+                height: 18px;
+                width: max(18px, cnt-txt.preferred-width + 8px);
+                border-radius: 9px;
+                background: root.active ? SettingsStyle.accent-soft : SettingsStyle.line.with-alpha(0.65);
+                cnt-txt := Text {
+                    text: root.count-text;
+                    color: root.active ? SettingsStyle.accent : SettingsStyle.muted;
+                    font-size: 11px;
+                    font-weight: 600;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+        }
+        if root.warn-text != "": VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 0;
+            Rectangle {
+                height: 18px;
+                width: warn-txt.preferred-width + 10px;
+                border-radius: 9px;
+                background: SettingsStyle.warn-bg;
+                warn-txt := Text {
+                    text: root.warn-text;
+                    color: SettingsStyle.warn-fg;
+                    font-size: 10.5px;
+                    font-weight: 600;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+        }
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+
+    keyboard := FocusScope {
+        width: 0px;
+        key-pressed(event) => {
+            if (event.text == Key.Space || event.text == Key.Return) {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
+}
+
+export component FilterChip inherits Rectangle {
+    in property <string> label;
+    in property <string> count-text: "";
+    in property <bool> active: false;
+    in property <bool> warn: false;
+    callback clicked();
+
+    height: 28px;
+    min-width: chip-row.preferred-width;
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+    border-radius: SettingsStyle.pill-radius;
+    background: root.active
+        ? (root.warn ? SettingsStyle.warn-bg : SettingsStyle.accent-soft)
+        : (touch.pressed ? SettingsStyle.nav-pressed : touch.has-hover ? SettingsStyle.surface-hover : SettingsStyle.surface-subtle);
+    border-width: keyboard.has-focus ? 1.5px : 1px;
+    border-color: keyboard.has-focus
+        ? SettingsStyle.accent
+        : root.active
+            ? (root.warn ? SettingsStyle.warn-border : SettingsStyle.accent.with-alpha(0.45))
+            : (touch.has-hover ? SettingsStyle.line-hover : SettingsStyle.line);
+    animate background, border-color { duration: SettingsStyle.fast-duration; easing: ease-out; }
+
+    forward-focus: keyboard;
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-action-default => { root.clicked(); }
+
+    chip-row := HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 5px;
+        alignment: center;
+
+        Text {
+            text: root.label;
+            color: root.active
+                ? (root.warn ? SettingsStyle.warn-fg : SettingsStyle.accent)
+                : SettingsStyle.text-secondary;
+            font-size: 12px;
+            font-weight: root.active ? 600 : 500;
+            vertical-alignment: center;
+            animate color { duration: SettingsStyle.fast-duration; easing: ease-out; }
+        }
+        if root.count-text != "": Text {
+            text: root.count-text;
+            color: root.active
+                ? (root.warn ? SettingsStyle.warn-fg : SettingsStyle.accent)
+                : SettingsStyle.muted;
+            font-size: 11px;
+            font-weight: 600;
+            vertical-alignment: center;
+            animate color { duration: SettingsStyle.fast-duration; easing: ease-out; }
+        }
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+
+    keyboard := FocusScope {
+        width: 0px;
+        key-pressed(event) => {
+            if (event.text == Key.Space || event.text == Key.Return) {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
+}
+
+export component SearchInput inherits Rectangle {
+    in-out property <string> text: "";
+    in property <string> placeholder: "搜索…";
+    callback edited(string);
+    callback cleared();
+    callback escape-pressed();
+
+    height: 32px;
+    min-width: 140px;
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+    border-radius: SettingsStyle.control-radius;
+    background: SettingsStyle.surface-subtle;
+    border-width: input.has-focus ? 1.5px : 1px;
+    border-color: input.has-focus ? SettingsStyle.accent : SettingsStyle.line;
+    clip: true;
+    animate background, border-color { duration: SettingsStyle.fast-duration; easing: ease-out; }
+    forward-focus: input;
+
+    key-guard := FocusScope {
+        width: 100%;
+        height: 100%;
+        capture-key-pressed(event) => {
+            if (event.text == Key.Escape) {
+                root.escape-pressed();
+                return accept;
+            }
+            return reject;
+        }
+
+        HorizontalLayout {
+            padding-left: 10px;
+            padding-right: 6px;
+            spacing: 6px;
+
+            VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 0;
+                Path {
+                    width: 13px;
+                    height: 13px;
+                    viewbox-width: 16;
+                    viewbox-height: 16;
+                    fill: transparent;
+                    stroke: input.has-focus ? SettingsStyle.accent : SettingsStyle.muted;
+                    stroke-width: 1.6px;
+                    commands: "M 11.2 11.2 L 14 14 M 7 2.5 C 9.5 2.5 11.5 4.5 11.5 7 C 11.5 9.5 9.5 11.5 7 11.5 C 4.5 11.5 2.5 9.5 2.5 7 C 2.5 4.5 4.5 2.5 7 2.5 Z";
+                }
+            }
+
+            Rectangle {
+                horizontal-stretch: 1;
+                min-width: 0px;
+                background: transparent;
+
+                if root.text == "": Text {
+                    width: parent.width;
+                    height: parent.height;
+                    text: root.placeholder;
+                    color: SettingsStyle.muted;
+                    font-size: 12px;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+
+                input := TextInput {
+                    width: parent.width;
+                    height: parent.height;
+                    color: SettingsStyle.text;
+                    font-size: 12px;
+                    vertical-alignment: center;
+                    single-line: true;
+                    text <=> root.text;
+                    edited => { root.edited(self.text); }
+                }
+            }
+
+            if root.text != "": VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 0;
+                Rectangle {
+                    width: 20px;
+                    height: 20px;
+                    border-radius: 10px;
+                    background: clr-touch.has-hover ? SettingsStyle.nav-hover : transparent;
+                    Path {
+                        x: 5px;
+                        y: 5px;
+                        width: 10px;
+                        height: 10px;
+                        viewbox-width: 10;
+                        viewbox-height: 10;
+                        fill: transparent;
+                        stroke: SettingsStyle.muted;
+                        stroke-width: 1.5px;
+                        commands: "M 2 2 L 8 8 M 8 2 L 2 8";
+                    }
+                    clr-touch := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => {
+                            root.text = "";
+                            root.cleared();
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+component SliderPairCell inherits VerticalLayout {
+    in property <string> title;
+    in property <string> value-label;
+    in property <float> minimum;
+    in property <float> maximum;
+    in property <float> step: 1;
+    in-out property <float> value;
+    in property <bool> enabled: true;
+    callback edited();
+
+    horizontal-stretch: 1;
+    min-width: 0px;
+    padding-left: SettingsStyle.card-padding;
+    padding-right: SettingsStyle.card-padding;
+    padding-top: 13px;
+    padding-bottom: 13px;
+    spacing: 8px;
+
+    HorizontalLayout {
+        spacing: 8px;
+        Text {
+            text: root.title;
+            color: SettingsStyle.text;
+            font-size: 13px;
+            font-weight: 600;
+            horizontal-stretch: 1;
+            min-width: 0px;
+            vertical-alignment: center;
+            overflow: elide;
+            animate color { duration: SettingsStyle.color-duration; easing: ease-out; }
+        }
+        Rectangle {
+            horizontal-stretch: 0;
+            height: 22px;
+            width: max(60px, val-txt.preferred-width + 14px);
+            border-radius: SettingsStyle.pill-radius;
+            background: root.enabled ? SettingsStyle.accent-soft : SettingsStyle.surface-subtle;
+            border-width: 1px;
+            border-color: root.enabled ? SettingsStyle.accent.with-alpha(0.24) : SettingsStyle.line;
+            animate background, border-color { duration: SettingsStyle.color-duration; easing: ease-out; }
+            val-txt := Text {
+                text: root.value-label;
+                color: root.enabled ? SettingsStyle.accent : SettingsStyle.muted;
+                font-size: 11.5px;
+                font-weight: 600;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                animate color { duration: SettingsStyle.color-duration; easing: ease-out; }
+            }
+        }
+    }
+
+    AccentSlider {
+        minimum: root.minimum;
+        maximum: root.maximum;
+        step: root.step;
+        value <=> root.value;
+        enabled: root.enabled;
+        accessible-label: root.title;
+        edited => { root.edited(); }
+    }
+}
+
+export component SliderPairRow inherits VerticalLayout {
+    in property <string> left-title;
+    in property <string> left-value-label;
+    in property <float> left-minimum;
+    in property <float> left-maximum;
+    in property <float> left-step: 1;
+    in-out property <float> left-value;
+    in property <bool> left-enabled: true;
+    callback left-edited();
+
+    in property <string> right-title;
+    in property <string> right-value-label;
+    in property <float> right-minimum;
+    in property <float> right-maximum;
+    in property <float> right-step: 1;
+    in-out property <float> right-value;
+    in property <bool> right-enabled: true;
+    callback right-edited();
+
+    in property <bool> divider: false;
+    private property <bool> stacked: self.width < 520px;
+
+    min-width: 0px;
+    vertical-stretch: 0;
+    spacing: 0px;
+
+    if !root.stacked: HorizontalLayout {
+        spacing: 0px;
+        SliderPairCell {
+            width: max(0px, (root.width - 1px) / 2);
+            title: root.left-title;
+            value-label: root.left-value-label;
+            minimum: root.left-minimum;
+            maximum: root.left-maximum;
+            step: root.left-step;
+            value <=> root.left-value;
+            enabled: root.left-enabled;
+            edited => { root.left-edited(); }
+        }
+        VerticalLayout {
+            horizontal-stretch: 0;
+            padding-top: 12px;
+            padding-bottom: 12px;
+            Rectangle {
+                width: 1px;
+                background: SettingsStyle.line-subtle;
+                animate background { duration: SettingsStyle.color-duration; easing: ease-out; }
+            }
+        }
+        SliderPairCell {
+            width: max(0px, (root.width - 1px) / 2);
+            title: root.right-title;
+            value-label: root.right-value-label;
+            minimum: root.right-minimum;
+            maximum: root.right-maximum;
+            step: root.right-step;
+            value <=> root.right-value;
+            enabled: root.right-enabled;
+            edited => { root.right-edited(); }
+        }
+    }
+
+    if root.stacked: VerticalLayout {
+        spacing: 0px;
+        SliderPairCell {
+            title: root.left-title;
+            value-label: root.left-value-label;
+            minimum: root.left-minimum;
+            maximum: root.left-maximum;
+            step: root.left-step;
+            value <=> root.left-value;
+            enabled: root.left-enabled;
+            edited => { root.left-edited(); }
+        }
+        RowDivider {}
+        SliderPairCell {
+            title: root.right-title;
+            value-label: root.right-value-label;
+            minimum: root.right-minimum;
+            maximum: root.right-maximum;
+            step: root.right-step;
+            value <=> root.right-value;
+            enabled: root.right-enabled;
+            edited => { root.right-edited(); }
+        }
+    }
+
+    if root.divider: RowDivider {}
+}
+
+export component EmptyStateCard inherits Rectangle {
+    in property <string> title;
+    in property <string> description: "";
+    in property <string> tone: "neutral"; // "neutral" | "good"
+
+    min-width: 0px;
+    preferred-height: body.preferred-height;
+    height: self.preferred-height;
+    vertical-stretch: 0;
+    border-radius: SettingsStyle.card-radius;
+    border-width: 1px;
+    border-color: root.tone == "good" ? SettingsStyle.success-border : SettingsStyle.line;
+    background: root.tone == "good" ? SettingsStyle.success-bg.with-alpha(SettingsStyle.dark ? 0.45 : 0.6) : SettingsStyle.surface;
+    animate background, border-color { duration: SettingsStyle.color-duration; easing: ease-out; }
+
+    body := VerticalLayout {
+        padding: 24px;
+        spacing: 8px;
+        alignment: center;
+
+        Text {
+            text: root.title;
+            color: root.tone == "good" ? SettingsStyle.success-fg : SettingsStyle.text;
+            font-size: 14px;
+            font-weight: 600;
+            horizontal-alignment: center;
+            wrap: word-wrap;
+        }
+        if root.description != "": Text {
+            text: root.description;
+            color: SettingsStyle.muted;
+            font-size: 12px;
+            horizontal-alignment: center;
+            wrap: word-wrap;
+        }
+        HorizontalLayout {
+            alignment: center;
+            spacing: 8px;
+            padding-top: 4px;
+            @children
+        }
+    }
+}
+
+export component ConfirmDialog inherits Rectangle {
+    in property <string> title: "确认操作";
+    in property <string> message;
+    in property <string> confirm-label: "确认";
+    in property <string> cancel-label: "取消";
+    in property <bool> enabled: true;
+    callback confirmed();
+    callback cancelled();
+
+    background: #000000.with-alpha(SettingsStyle.dark ? 0.56 : 0.36);
+
+    TouchArea {
+        clicked => {
+            if (root.enabled) {
+                root.cancelled();
+            }
+        }
+    }
+
+    key-scope := FocusScope {
+        width: 100%;
+        height: 100%;
+        init => { key-scope.focus(); }
+        capture-key-pressed(event) => {
+            if (event.text == Key.Escape && root.enabled) {
+                root.cancelled();
+                return accept;
+            }
+            return reject;
+        }
+
+        Rectangle {
+            width: min(420px, max(280px, parent.width - 48px));
+            height: card-layout.preferred-height;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            border-radius: SettingsStyle.card-radius;
+            background: SettingsStyle.surface;
+            border-width: 1px;
+            border-color: SettingsStyle.line-hover;
+            drop-shadow-blur: 24px;
+            drop-shadow-offset-y: 8px;
+            drop-shadow-color: SettingsStyle.shadow;
+            clip: true;
+
+            TouchArea { }
+
+            card-layout := VerticalLayout {
+                x: 0px;
+                y: 0px;
+                width: parent.width;
+                spacing: 0px;
+
+                HorizontalLayout {
+                    padding: 20px;
+                    spacing: 14px;
+                    alignment: start;
+
+                    Rectangle {
+                        width: 38px;
+                        height: 38px;
+                        border-radius: 10px;
+                        background: SettingsStyle.error-bg;
+                        border-width: 1px;
+                        border-color: SettingsStyle.error-border;
+
+                        Path {
+                            x: 10px;
+                            y: 10px;
+                            width: 18px;
+                            height: 18px;
+                            viewbox-width: 16;
+                            viewbox-height: 16;
+                            fill: transparent;
+                            stroke: SettingsStyle.danger-solid;
+                            stroke-width: 1.5px;
+                            accessible-role: none;
+                            commands: "M 8 2.2 L 14.2 13.2 H 1.8 Z M 8 6.2 V 9.8 M 8 11.4 V 12.1";
+                        }
+                    }
+
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        min-width: 0px;
+                        spacing: 6px;
+
+                        Text {
+                            text: root.title;
+                            color: SettingsStyle.text;
+                            font-size: 15px;
+                            font-weight: 700;
+                            wrap: word-wrap;
+                        }
+
+                        Text {
+                            text: root.message;
+                            color: SettingsStyle.muted;
+                            font-size: 12.5px;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+
+                Rectangle {
+                    height: 1px;
+                    background: SettingsStyle.line-subtle;
+                }
+
+                Rectangle {
+                    height: footer-row.preferred-height;
+                    background: SettingsStyle.surface-subtle;
+
+                    footer-row := HorizontalLayout {
+                        padding-left: 20px;
+                        padding-right: 20px;
+                        padding-top: 12px;
+                        padding-bottom: 12px;
+                        spacing: 8px;
+                        alignment: end;
+
+                        DockButton {
+                            text: root.cancel-label;
+                            height: 32px;
+                            min-width: 76px;
+                            horizontal-padding: 14px;
+                            enabled: root.enabled;
+                            clicked => { root.cancelled(); }
+                        }
+
+                        DockButton {
+                            text: root.confirm-label;
+                            height: 32px;
+                            min-width: 96px;
+                            horizontal-padding: 16px;
+                            active-danger: true;
+                            enabled: root.enabled;
+                            clicked => { root.confirmed(); }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

@@ -1,5 +1,6 @@
 //! Display layout, glass backdrop sync, frame loop, timers, and icon loading.
 
+use std::sync::Arc;
 use std::time::Instant;
 
 use dock_core::MotionSnapshot;
@@ -18,12 +19,12 @@ use windows::Win32::Foundation::{HANDLE, RECT};
 use windows::Win32::UI::WindowsAndMessaging::{KillTimer, SetTimer};
 
 use super::{
-    CACHE_TRIM_DELAY_MS, DockApp, EDGE_POLL_MS, EDGE_WAKE_GRACE_SECS, ERROR_LIFETIME_MS,
-    IDLE_TRIM_DELAY_MS, LONG_HIDDEN_TRIM_DELAY_MS, TIMER_AUTO_HIDE, TIMER_CACHE_TRIM,
-    TIMER_DISPLAY_SYNC, TIMER_EDGE_POLL, TIMER_ERROR, TIMER_GLASS_RETRY, TIMER_GPU_RETRY,
-    TIMER_IDLE_TRIM, TIMER_LAUNCH_WAIT, TIMER_LONG_HIDDEN_TRIM, TIMER_MENU, TIMER_RECYCLE_POLL,
-    TIMER_RUNNING, TIMER_SAVE, TIMER_STARTUP, TIMER_TOOLTIP, TIMER_TRAY_RETRY, TOOLTIP_DELAY_MS,
-    icon_to_pixmap, palette_for, resolve_theme,
+    CACHE_TRIM_DELAY_MS, CachedLiquidWallpaper, DockApp, EDGE_POLL_MS, EDGE_WAKE_GRACE_SECS,
+    ERROR_LIFETIME_MS, IDLE_TRIM_DELAY_MS, LONG_HIDDEN_TRIM_DELAY_MS, TIMER_AUTO_HIDE,
+    TIMER_CACHE_TRIM, TIMER_DISPLAY_SYNC, TIMER_EDGE_POLL, TIMER_ERROR, TIMER_GLASS_RETRY,
+    TIMER_GPU_RETRY, TIMER_IDLE_TRIM, TIMER_LAUNCH_WAIT, TIMER_LENS_SYNC, TIMER_LONG_HIDDEN_TRIM,
+    TIMER_MENU, TIMER_RECYCLE_POLL, TIMER_RUNNING, TIMER_SAVE, TIMER_SNAP_WATCH, TIMER_STARTUP,
+    TIMER_TOOLTIP, TIMER_TRAY_RETRY, TOOLTIP_DELAY_MS, icon_to_pixmap, palette_for, resolve_theme,
 };
 
 pub(super) const GLASS_RETRY_DELAYS_MS: [u32; 5] = [1_000, 2_000, 4_000, 8_000, 15_000];
@@ -66,6 +67,7 @@ mod icons;
 mod idle;
 mod submission;
 mod visibility;
+pub(super) use icons::resolve_item_icon_override;
 impl DockApp {
     pub fn frame_wait_handle(&self) -> Option<HANDLE> {
         self.frames.wait_handle()
@@ -111,6 +113,7 @@ impl DockApp {
             self.stop_hidden_frame();
             return;
         }
+        let flushed_mouse = self.flush_pending_mouse_move();
         let prev_tooltip = self.state.tooltip.index;
         let prev_error = self.error_message.is_some();
         let instant = Instant::now();
@@ -147,6 +150,7 @@ impl DockApp {
                 (idle, idle)
             };
         let menu_only_frame = !self.dock_dirty
+            && !flushed_mouse
             && !self.dock_motion_active
             && !tooltip_out.changed
             && !tooltip_out.active
@@ -204,9 +208,10 @@ impl DockApp {
         }
         self.finish_menu_if_closed();
 
+        let layout_changed = layout.dock != self.layout.dock || layout.icons != self.layout.icons;
         let dock_changed = std::mem::take(&mut self.dock_dirty)
             || snapshot.changed
-            || snapshot.active
+            || layout_changed
             || tooltip_out.changed
             || error_out.changed
             || reveal_out.changed
@@ -217,8 +222,12 @@ impl DockApp {
             FrameOutcome::Dock(self.present(&snapshot, layout, false))
         } else {
             self.layout_buffer = layout.icons;
-            self.present_menu();
-            FrameOutcome::MenuOnly
+            if menu_out.changed || menu_out.active || self.menu.is_some() {
+                self.present_menu();
+                FrameOutcome::MenuOnly
+            } else {
+                FrameOutcome::Skipped
+            }
         };
         self.snapshot = snapshot;
         if let Some(stats) = &mut self.frame_stats {
@@ -405,6 +414,8 @@ impl DockApp {
             TIMER_AUTO_HIDE,
             TIMER_EDGE_POLL,
             TIMER_DISPLAY_SYNC,
+            TIMER_LENS_SYNC,
+            TIMER_SNAP_WATCH,
             TIMER_GLASS_RETRY,
             TIMER_STARTUP,
             TIMER_RECYCLE_POLL,
@@ -425,6 +436,9 @@ impl DockApp {
         self.auto_hide_timer = false;
         self.edge_poll_timer = false;
         self.display_sync_timer = false;
+        self.lens_sync_timer = false;
+        self.last_lens_sync = None;
+        self.snap = Default::default();
         self.glass_retry_timer = false;
         self.recycle_poll_timer = false;
         self.launch_wait_timer = false;
@@ -475,6 +489,11 @@ impl DockApp {
                 self.flush_display_events();
             }
             TIMER_DISPLAY_SYNC => self.flush_display_events(),
+            TIMER_SNAP_WATCH => self.on_snap_watch(),
+            TIMER_LENS_SYNC => {
+                self.clear_lens_sync_timer();
+                self.sync_live_lens();
+            }
             TIMER_RECYCLE_POLL => {
                 self.poll_recycle_bin();
             }
@@ -547,11 +566,16 @@ impl DockApp {
                     self.advance_icon_generation();
                     self.icons.clear();
                     self.liquid_wallpaper = None;
-                    self.liquid_wallpaper_rect = None;
                     self.wallpaper_request = None;
                     if !self.settings.has_live_child() && !self.uses_custom_dock_fonts() {
                         self.font_catalog = Vec::new();
                         self.font_catalog_loaded = false;
+                    }
+                    if !self.settings.has_live_child()
+                        && self.config.appearance.icon_pack.is_empty()
+                    {
+                        self.icon_packs = Vec::new();
+                        self.icon_packs_loaded = false;
                     }
                     self.renderer.trim_caches();
                     self.presenter.trim_idle(IdleTrimMode::LongHidden);
@@ -653,6 +677,8 @@ impl DockApp {
             && !self.auto_hide_timer
             && !self.edge_poll_timer
             && !self.display_sync_timer
+            && !self.lens_sync_timer
+            && self.snap.moving.is_none()
             && !self.launch_wait_timer
             && !self.gpu_retry_timer
             && !self.long_hidden_trim_timer
@@ -728,9 +754,19 @@ mod tests {
         let mut icons = IconMap::new();
         icons.set_capacity(items.len());
         let ids = |icons: &IconMap, offset, size| {
-            missing_icons(&items, offset, 40, icons, size, 0)
-                .map(|(_, id, _)| id)
-                .collect::<Vec<_>>()
+            missing_icons(
+                &items,
+                offset,
+                40,
+                icons,
+                size,
+                0,
+                std::path::Path::new(""),
+                None,
+                None,
+            )
+            .map(|(_, id, _)| id)
+            .collect::<Vec<_>>()
         };
         let initial = ids(&icons, 20, 96);
         assert_eq!(initial.len(), 56);
@@ -858,6 +894,10 @@ mod tests {
 
     #[test]
     fn desired_icon_size_uses_fine_grained_buckets() {
+        let motion = MotionConfig {
+            max_scale: 1.35,
+            ..MotionConfig::default()
+        };
         for (icon_size, dpi, expected) in [
             (40.0, 1.0, 64),
             (48.0, 1.25, 96),
@@ -869,17 +909,105 @@ mod tests {
                 icon_size,
                 ..Appearance::default()
             };
-            let metrics = Metrics::new(
-                &appearance,
-                &Behavior::default(),
-                &MotionConfig::default(),
-                dpi,
-            );
+            let metrics = Metrics::new(&appearance, &Behavior::default(), &motion, dpi);
             assert_eq!(
                 DockApp::desired_icon_size(&metrics),
                 expected,
                 "icon={icon_size} dpi={dpi}"
             );
         }
+        // Verify default 1.65x magnification selects the larger icon bucket cleanly.
+        let default_appearance = Appearance::default();
+        let default_metrics_100 = Metrics::new(
+            &default_appearance,
+            &Behavior::default(),
+            &MotionConfig::default(),
+            1.0,
+        );
+        let default_metrics_125 = Metrics::new(
+            &default_appearance,
+            &Behavior::default(),
+            &MotionConfig::default(),
+            1.25,
+        );
+        assert_eq!(DockApp::desired_icon_size(&default_metrics_100), 96);
+        assert_eq!(DockApp::desired_icon_size(&default_metrics_125), 128);
+    }
+
+    #[test]
+    fn mouse_coalescing_frame_skip_and_failed_submission_preserve_layout() {
+        use dock_core::geometry::Point;
+        use windows::Win32::Foundation::LPARAM;
+        let pack = |x: f32, y: f32| {
+            let lx = (x.round() as i16 as u16) as u32;
+            let ly = (y.round() as i16 as u16) as u32;
+            LPARAM((lx | (ly << 16)) as isize)
+        };
+        crate::app::with_test_dock(5, |app| {
+            app.config.appearance.gpu_acceleration = false;
+            app.config.motion.enabled = true;
+            app.config.motion.hover_preset = dock_core::HoverPreset::GlideZoom;
+            app.apply_motion_config();
+            assert!(app.stage_frame());
+            app.window_visible = true;
+            let rest_layout = app.layout.clone();
+            let rest_bounds = app.presented_dock_bounds;
+
+            // Entering starts the frame loop; subsequent moves coalesce to the latest point.
+            let c2 = app.geometry.slot_centers_slice()[2];
+            let cy = app.geometry.content_base.center().y;
+            app.on_mouse_move(pack(c2, cy));
+            assert!(app.frames.active());
+            let c3 = app.geometry.slot_centers_slice()[3];
+            app.on_mouse_move(pack(c3, cy));
+            app.on_mouse_move(pack(c2, cy));
+            assert_eq!(
+                app.pending_mouse_move,
+                Some(Point::new(c2.round(), cy.round()))
+            );
+
+            // Vertical-only move on the same icon does not force dock_dirty.
+            let _ = app.flush_pending_mouse_move();
+            app.dock_dirty = false;
+            app.on_mouse_move(pack(c2, cy - 2.0));
+            let _ = app.flush_pending_mouse_move();
+            assert!(!app.dock_dirty);
+
+            // Failed submission (input mask failure) leaves committed layout and bounds untouched.
+            app.fail_input_region = true;
+            let (snapshot, layout) = app.update_motion_layout(app.now() + 0.05, 0.03);
+            assert!(layout.dock.width > rest_layout.dock.width);
+            let res = app.present(&snapshot, layout, false);
+            assert_eq!(res, crate::presenter::Submission::Failed);
+            assert_eq!(app.layout.dock, rest_layout.dock);
+            assert_eq!(app.presented_dock_bounds, rest_bounds);
+
+            // Once recovered, presenting commits the stretched bounds and settling stops frames.
+            app.fail_input_region = false;
+            let (snapshot, layout) = app.update_motion_layout(app.now() + 0.25, 0.05);
+            assert_eq!(
+                app.present(&snapshot, layout, false),
+                crate::presenter::Submission::Presented
+            );
+            assert!(app.layout.dock.width > rest_layout.dock.width);
+            assert!(app.presented_dock_bounds.is_some());
+
+            // Advance until Glide Zoom settles completely; stationary tick skips and stops frames.
+            for step in 1..=20 {
+                let (snap, lay) =
+                    app.update_motion_layout(app.now() + 0.3 + step as f64 * 0.04, 0.04);
+                let _ = app.present(&snap, lay, false);
+                app.snapshot = snap;
+            }
+            app.dock_dirty = false;
+            app.dock_motion_active = false;
+            app.tooltip_spring.settle();
+            app.error_spring.settle();
+            app.menu_spring.settle();
+            app.reveal_spring.settle();
+            app.reset_glint();
+            app.on_frame_inner();
+            assert!(!app.frames.active());
+        });
     }
 }

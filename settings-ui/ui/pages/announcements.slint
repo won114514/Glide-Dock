@@ -1,0 +1,225 @@
+import {
+    AccentSwitch, ActionBar, AnnouncementItemRow, BodyText, CardHeader, ContentCard, DiagRow,
+    DockButton, EmptyStateCard, FilterChip, SectionLabel, SettingRow, SettingsGroup, StatusBadge,
+} from "../components.slint";
+import { SettingsStyle } from "../styles.slint";
+
+export component AnnouncementsPage inherits VerticalLayout {
+    in property <bool> checking: false;
+    in-out property <bool> enabled: true;
+    in-out property <bool> popup-enabled: true;
+    in property <string> status: "";
+    in property <string> source: "";
+    in property <string> last-check: "尚未检查";
+    in property <int> unread-count: 0;
+    in property <string> error: "";
+    in-out property <int> filter-mode: 0;
+    in property <[AnnouncementItemRow]> items: [];
+
+    callback refresh();
+    callback mark-all-read();
+    callback mark-read(string);
+    callback trigger-action(string);
+    callback config-changed();
+    callback filter-changed(int);
+
+    spacing: 10px;
+    SectionLabel { text: "公告状态"; first: true; }
+    ContentCard {
+        CardHeader {
+            title: root.checking ? "正在同步官方公告" : "官方公告";
+            description: root.status != "" ? root.status : "来自 CNB 与 GitHub 双源静态公告仓库，零遥测、可随时关闭。";
+            badge-text: root.checking
+                ? "同步中"
+                : root.unread-count > 0
+                    ? (root.unread-count + " 条未读")
+                    : "已全部阅读";
+            badge-tone: root.checking
+                ? "neutral"
+                : root.error != ""
+                    ? "warn"
+                    : "good";
+        }
+        Rectangle {
+            background: SettingsStyle.surface-subtle;
+            border-color: SettingsStyle.line-subtle;
+            border-width: 1px;
+            border-radius: SettingsStyle.control-radius;
+            clip: true;
+            VerticalLayout {
+                spacing: 0px;
+                DiagRow {
+                    horizontal-padding: 14px;
+                    label: "数据来源";
+                    value: root.source != "" ? root.source : "尚未获取";
+                }
+                DiagRow {
+                    horizontal-padding: 14px;
+                    label: "上次检查";
+                    value: root.last-check;
+                    divider: false;
+                }
+            }
+        }
+        if root.error != "": Rectangle {
+            background: SettingsStyle.error-bg;
+            border-color: SettingsStyle.error-border;
+            border-width: 1px;
+            border-radius: SettingsStyle.control-radius;
+            VerticalLayout {
+                padding: 10px;
+                Text {
+                    text: root.error;
+                    color: SettingsStyle.error-fg;
+                    font-size: 12px;
+                    wrap: word-wrap;
+                }
+            }
+        }
+        ActionBar {
+            DockButton {
+                text: root.checking ? "正在刷新…" : "刷新公告";
+                primary: true;
+                enabled: !root.checking;
+                clicked => { root.refresh(); }
+            }
+            DockButton {
+                text: "全部标为已读";
+                enabled: root.unread-count > 0;
+                clicked => { root.mark-all-read(); }
+            }
+        }
+    }
+
+    SectionLabel { text: "接收偏好"; }
+    SettingsGroup {
+        SettingRow {
+            title: "自动接收官方公告";
+            divider: true;
+            AccentSwitch {
+                accessible-label: "自动接收官方公告";
+                checked <=> root.enabled;
+                toggled => { root.config-changed(); }
+            }
+        }
+        SettingRow {
+            title: "重要公告弹窗提醒";
+            AccentSwitch {
+                accessible-label: "重要公告弹窗提醒";
+                enabled: root.enabled;
+                checked <=> root.popup-enabled;
+                toggled => { root.config-changed(); }
+            }
+        }
+    }
+
+    SectionLabel { text: "公告列表"; }
+    HorizontalLayout {
+        spacing: 8px;
+        alignment: start;
+        FilterChip {
+            label: "全部";
+            active: root.filter-mode == 0;
+            clicked => {
+                root.filter-mode = 0;
+                root.filter-changed(0);
+            }
+        }
+        FilterChip {
+            label: "未读";
+            count-text: root.unread-count > 0 ? (root.unread-count + "") : "";
+            active: root.filter-mode == 1;
+            clicked => {
+                root.filter-mode = 1;
+                root.filter-changed(1);
+            }
+        }
+        FilterChip {
+            label: "重要";
+            active: root.filter-mode == 2;
+            warn: true;
+            clicked => {
+                root.filter-mode = 2;
+                root.filter-changed(2);
+            }
+        }
+    }
+
+    if root.items.length == 0: EmptyStateCard {
+        title: root.filter-mode == 1 ? "没有未读公告" : root.filter-mode == 2 ? "当前没有重要提醒" : "暂无生效中的官方公告";
+        description: "您可以点击上方「刷新公告」重新检查 CNB 与 GitHub 双源。";
+    }
+
+    for entry in root.items: ContentCard {
+        VerticalLayout {
+            spacing: 8px;
+            HorizontalLayout {
+                spacing: 8px;
+                alignment: start;
+                if entry.unread: VerticalLayout {
+                    alignment: center;
+                    Rectangle {
+                        width: 8px;
+                        height: 8px;
+                        border-radius: 4px;
+                        background: SettingsStyle.accent;
+                    }
+                }
+                StatusBadge {
+                    text: entry.level-label;
+                    tone: (entry.level == "critical" || entry.level == "warning") ? "warn" : "good";
+                }
+                if entry.pinned: StatusBadge {
+                    text: "置顶";
+                    tone: "neutral";
+                }
+                if entry.version-range-text != "": StatusBadge {
+                    text: entry.version-range-text;
+                    tone: "neutral";
+                }
+            }
+            Text {
+                text: entry.title;
+                color: SettingsStyle.text;
+                font-size: 15px;
+                font-weight: 700;
+                wrap: word-wrap;
+            }
+            Text {
+                text: entry.category-label
+                    + (entry.published-text != "" ? (" · 发布于 " + entry.published-text) : "")
+                    + (entry.expires-text != "" ? (" · 有效期至 " + entry.expires-text) : "");
+                color: SettingsStyle.muted;
+                font-size: 11.5px;
+                wrap: word-wrap;
+            }
+            if entry.summary != "": BodyText { text: entry.summary; }
+            if entry.body != "": Rectangle {
+                background: SettingsStyle.surface-subtle;
+                border-color: SettingsStyle.line-subtle;
+                border-width: 1px;
+                border-radius: SettingsStyle.control-radius;
+                VerticalLayout {
+                    padding: 12px;
+                    Text {
+                        text: entry.body;
+                        color: SettingsStyle.text;
+                        font-size: 12.5px;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+            if entry.unread || (entry.has-action && entry.action-label != ""): ActionBar {
+                if entry.has-action && entry.action-label != "": DockButton {
+                    text: entry.action-label;
+                    primary: true;
+                    clicked => { root.trigger-action(entry.id); }
+                }
+                if entry.unread: DockButton {
+                    text: "标为已读";
+                    clicked => { root.mark-read(entry.id); }
+                }
+            }
+        }
+    }
+}

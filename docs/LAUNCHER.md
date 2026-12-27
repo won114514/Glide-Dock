@@ -83,6 +83,7 @@ flowchart TD
 | `display_name` | `String` | 悬停提示与菜单显示名；虚拟项取 `SIGDN_NORMALDISPLAY` 的本地化名 |
 | `target_path` | `String` | 唯一启动依据：EXE 路径、文件、目录、URL、裸 AUMID、`shell:::{GUID}`，或未解析的 `.lnk` |
 | `icon_location` | `Option<String>` | 快捷方式自定义图标，形如 `路径,索引`；索引可为负（资源 ID，如 `shell32.dll,-21764`），`0` 也显式写出。`None` 表示用目标自带图标 |
+| `custom_icon` | `Option<String>` | Schema `v6` 新增：用户手动指定的图标覆盖，形如 `custom/<sha256_16>.<ext>`（托管于 `%APPDATA%\Glide-Dock\icons\custom\`）或 `pack/<pack_id>/<rel_path>`（图标包手动挑图）。优先级高于全局 `appearance.icon_pack` 与目标自带图标 |
 | `arguments` | `Option<String>` | 保留快捷方式原始命令行参数，避免破坏引号语义 |
 | `working_directory` | `Option<String>` | 原样传给 `CreateProcessW` / `ShellExecuteExW`（无有效目录时 `exe` 回退到父目录） |
 | `launch_type` | `LaunchType` | `v3` 起显式落盘，避免每次点击重复解析 `.lnk` |
@@ -202,6 +203,7 @@ flowchart LR
 ### `.gdi` 缓存文件格式与失效策略（`crates/dock-platform-windows/src/icon_cache.rs`）
 
 - **存储目录**：`%LOCALAPPDATA%\Glide-Dock\icon-cache\*.gdi`（`dock_storage::icon_cache_dir()`）。
+- **自定义图标与图标包目录**：`%APPDATA%\Glide-Dock\icons\custom\`（内容哈希去重托管单图）与 `%APPDATA%\Glide-Dock\icons\packs\<pack_id>\`（本地导入的文件夹/ZIP 图标包，支持可选 `pack.json` 与云端扩展元数据）；通过 WIC (`IWICImagingFactory`) 原生解码 `.png` / `.ico`（多帧择优）/ `.webp` / `.jpg` / `.jpeg` / `.bmp`，仍直接复用 `.gdi` 磁盘缓存（冷启动命中零 COM / 零 WIC）。
 - **文件名键**使用 `("GDIC", version=2, requested_size, [len + lowercase(path)]..., count)` 的 SHA-256 摘要，取前 16 字节编码为 32 位小写十六进制文件名。
 - **二进制布局**由 48 字节小端序文件头（`MAGIC="GDIC"`、`version=2`、`requested_size`、`width`、`height`、`flags`、`stamps_hash`、`cached_at_secs`、`rgba_checksum`）和精确长度的预乘 RGBA 像素数据组成，最大边长为 `512 px`。
 - **失效校验**：

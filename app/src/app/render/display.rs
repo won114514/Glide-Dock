@@ -84,6 +84,16 @@ impl DockApp {
             .min(total_items);
         let visible_slice = &self.config.items[start..end];
         self.geometry = DockGeometry::with_items(visible_slice, &self.metrics);
+        self.snapshot.layout_scales.clear();
+        self.snapshot.layout_scales.resize(visible_slice.len(), 1.0);
+        self.layout = FrameLayout::compute_reusing_with_mode(
+            &self.geometry,
+            &self.metrics,
+            &self.snapshot.layout_scales,
+            dock_core::LayoutMode::Stretch,
+            std::mem::take(&mut self.layout_buffer),
+        );
+        self.presented_dock_bounds = None;
         if let Some(drag) = self.state.drag.as_ref().filter(|drag| drag.active)
             && let Some(from_slot) = drag
                 .from
@@ -192,8 +202,15 @@ impl DockApp {
     }
 
     pub(in crate::app) fn apply_window_slide_position(&mut self) -> bool {
+        self.apply_window_slide_position_for(self.layout.dock)
+    }
+
+    pub(in crate::app) fn apply_window_slide_position_for(
+        &mut self,
+        dock: dock_core::Rect,
+    ) -> bool {
         let slide_y = self.current_slide_offset_px();
-        let spec = self.glass_spec();
+        let spec = self.glass_spec_for(dock);
         let keeping_glass =
             self.renderer.liquid_pending() && self.active_liquid_backdrop().is_some();
         let glass_bounds = if self.native_glass && (!self.retire_glass || keeping_glass) {

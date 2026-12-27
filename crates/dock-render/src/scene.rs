@@ -9,7 +9,9 @@ use dock_core::theme::{Color as ThemeColor, Palette};
 use dock_core::{DockGeometry, DockItem, DockState, FrameLayout, IconMotion, Metrics, Point, Rect};
 use tiny_skia::{Pixmap, Transform};
 
-use crate::cache::{LiquidOverlayKey, LiquidRefractedKey, PlaceholderKey, RenderCaches};
+use crate::cache::{
+    LiquidCapsKey, LiquidOverlayKey, LiquidRefractedKey, PlaceholderKey, RenderCaches,
+};
 use crate::frame::DockFrame;
 use crate::icons::{self, IconSource};
 use crate::liquid_glass;
@@ -33,16 +35,18 @@ pub struct DragVisual {
     pub removing: bool,
 }
 
-/// Pre-cropped background wallpaper pixels paired with the capsule's
-/// rectangle inside `pixels`, used for true SDF Snell refraction.
+/// Pre-cropped background wallpaper pixels paired with the capsule's live
+/// rectangle and the full stretched band inside `pixels`, used for SDF refraction.
 #[derive(Debug, Clone)]
 pub struct LiquidBackdropSource {
-    /// Opaque premultiplied RGBA wallpaper patch covering the capsule plus
-    /// refraction/blur padding.
+    /// Opaque premultiplied RGBA wallpaper patch covering the full stretch band
+    /// plus refraction/blur padding.
     pub pixels: Arc<Pixmap>,
-    /// Capsule rectangle in `pixels` local coordinates.
+    /// Live animated capsule rectangle in `pixels` local coordinates.
     pub dock_rect: Rect,
-    /// Monotonic generation tag invalidating the cached refracted capsule.
+    /// Full pre-blurred stretch band rectangle in `pixels` local coordinates.
+    pub band_rect: Rect,
+    /// Monotonic generation tag invalidating the cached refracted band.
     pub generation: u64,
 }
 
@@ -108,22 +112,21 @@ pub(crate) fn prepare_dock_frame(
     frame.height = height;
     frame.interactive_dock_backdrop = None;
     frame.clip_bottom = None;
+    frame.resting_icon_px = Some(scene.metrics.icon.round().max(1.0) as u32);
     let dock = scene.layout.dock;
     let radius = scene.geometry.radius;
     let margin = 6.0 * scene.metrics.scale;
     frame.hit_shape(dock.inset(-margin), radius + margin);
     let configured_style = scene.config.appearance.background_style;
     let opacity = scene.config.appearance.opacity.clamp(0.0, 1.0);
-    let dock_x = dock.x.round();
-    let dock_y = dock.y.round();
-    let dock_w = dock.width.round().max(1.0) as u32;
-    let dock_h = dock.height.round().max(1.0) as u32;
+    let (dock_x_i, dock_y_i, dock_w, dock_h) = dock_core::snapped_dock_bounds(dock);
+    let dock_x = dock_x_i as f32;
+    let dock_y = dock_y_i as f32;
     let scale = scene.metrics.scale;
     let theme = scene.palette.theme;
     let opacity_u8 = (opacity * 255.0).round().clamp(0.0, 255.0) as u8;
     let mut drew_liquid_refraction = false;
     let key = LiquidOverlayKey {
-        width: dock_w,
         height: dock_h,
         radius_bits: radius.to_bits(),
         scale_bits: scale.to_bits(),
@@ -135,8 +138,10 @@ pub(crate) fn prepare_dock_frame(
         let source = scene.liquid_backdrop;
         let refracted_key = source.map(|b| LiquidRefractedKey {
             generation: b.generation,
-            width: dock_w,
-            height: dock_h,
+            band_x_bits: b.band_rect.x.to_bits(),
+            band_y_bits: b.band_rect.y.to_bits(),
+            band_w: b.band_rect.width.round().max(1.0) as u32,
+            band_h: b.band_rect.height.round().max(1.0) as u32,
             radius_bits: key.radius_bits,
             scale_bits: key.scale_bits,
             dark: key.dark,
@@ -167,27 +172,66 @@ pub(crate) fn prepare_dock_frame(
             if asynchronous {
                 ready_overlay
             } else {
-                liquid_glass::render_static_overlay(dock_w, dock_h, radius, scale, theme, opacity)
+                liquid_glass::render_static_overlay_slices(dock_h, radius, scale, theme, opacity)
             }
         });
         if let (Some(backdrop), Some(k)) = (source, refracted_key)
-            && let Some(refracted) = caches.liquid_refracted.get_or_render(k, || {
+            && let Some(band) = caches.liquid_refracted.get_or_render(k, || {
                 if asynchronous {
                     ready_refracted
                 } else {
-                    liquid_glass::refract_backdrop(
+                    liquid_glass::build_refracted_band(
                         &backdrop.pixels,
-                        backdrop.dock_rect,
+                        backdrop.band_rect,
                         radius,
                         scale,
                         theme,
                         opacity,
                     )
+                    .map(Arc::new)
                 }
             })
         {
-            frame.bitmap(refracted, Transform::from_translate(dock_x, dock_y), 1.0);
-            drew_liquid_refraction = true;
+            let rel_x = (backdrop.dock_rect.x - backdrop.band_rect.x)
+                .round()
+                .clamp(0.0, band.band_w.saturating_sub(dock_w) as f32)
+                as u32;
+            let cap_w = band.cap_w;
+            if dock_w > cap_w.saturating_mul(2) && band.band_h == dock_h {
+                let mid_w = dock_w - cap_w * 2;
+                let src_mid = Rect::new((rel_x + cap_w) as f32, 0.0, mid_w as f32, dock_h as f32);
+                frame.bitmap_region(
+                    Arc::clone(&band.straight),
+                    src_mid,
+                    Transform::from_translate(dock_x + cap_w as f32, dock_y),
+                    1.0,
+                );
+                let caps_key = LiquidCapsKey {
+                    generation: backdrop.generation,
+                    band_key: k,
+                    rel_x,
+                    dock_w,
+                };
+                if let Some((left_cap, right_cap)) = caches
+                    .liquid_caps
+                    .get_or_render(caps_key, || band.render_caps(rel_x, dock_w))
+                {
+                    frame.bitmap(left_cap, Transform::from_translate(dock_x, dock_y), 1.0);
+                    frame.bitmap(
+                        right_cap,
+                        Transform::from_translate(dock_x + (dock_w - cap_w) as f32, dock_y),
+                        1.0,
+                    );
+                }
+                drew_liquid_refraction = true;
+            } else if let Some(full) = band.render_full(rel_x, dock_w) {
+                frame.bitmap(
+                    Arc::new(full),
+                    Transform::from_translate(dock_x, dock_y),
+                    1.0,
+                );
+                drew_liquid_refraction = true;
+            }
         }
     }
     if !drew_liquid_refraction {
@@ -207,8 +251,37 @@ pub(crate) fn prepare_dock_frame(
     }
 
     if configured_style == BackgroundStyle::LiquidGlass {
-        if let Some(overlay) = overlay {
-            frame.bitmap(overlay, Transform::from_translate(dock_x, dock_y), 1.0);
+        if let Some(slices) = overlay {
+            let pad = slices.pad as f32;
+            let cap_w = slices.cap_w;
+            if dock_w > cap_w.saturating_mul(2) {
+                let mid_w = (dock_w - cap_w * 2) as f32;
+                let mid_src_w = slices.middle.width() as f32;
+                frame.bitmap(
+                    slices.left,
+                    Transform::from_translate(dock_x - pad, dock_y - pad),
+                    1.0,
+                );
+                frame.bitmap(
+                    slices.middle,
+                    Transform::from_scale(mid_w / mid_src_w.max(1.0), 1.0)
+                        .post_translate(dock_x + cap_w as f32, dock_y - pad),
+                    1.0,
+                );
+                frame.bitmap(
+                    slices.right,
+                    Transform::from_translate(dock_x + (dock_w - cap_w) as f32, dock_y - pad),
+                    1.0,
+                );
+            } else if let Some(exact) =
+                liquid_glass::render_static_overlay(dock_w, dock_h, radius, scale, theme, opacity)
+            {
+                frame.bitmap(
+                    Arc::new(exact),
+                    Transform::from_translate(dock_x - pad, dock_y - pad),
+                    1.0,
+                );
+            }
         }
         if let Some((glint_x, strength)) = scene.liquid_glint
             && strength > 0.005
@@ -220,7 +293,7 @@ pub(crate) fn prepare_dock_frame(
             if let Some((offset_x, glint)) = caches
                 .glint
                 .as_mut()
-                .and_then(|cache| cache.strip(local_x as i32))
+                .and_then(|cache| cache.strip(local_x as i32, dock_w))
             {
                 frame.bitmap(
                     glint,
@@ -309,11 +382,7 @@ fn draw_items(
             draw_separator(frame, rect, scene.palette.dock_separator, scale, opacity);
             continue;
         }
-        if item.kind == dock_core::ItemKind::Widget {
-            draw_start_widget(frame, rect, opacity, start_style);
-            continue;
-        }
-        if animation.glow > 0.001 {
+        if animation.glow > 0.001 && item.kind != dock_core::ItemKind::Widget {
             frame.glow(
                 rect,
                 10.0 * scale,
@@ -321,7 +390,9 @@ fn draw_items(
                 animation.glow,
             );
         }
-        if let Some(ripple) = animation.ripple {
+        if let Some(ripple) = animation.ripple
+            && item.kind != dock_core::ItemKind::Widget
+        {
             let alpha = (ripple.opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
             frame.stroke_circle(
                 (rect.center().x, rect.center().y),
@@ -341,6 +412,9 @@ fn draw_items(
             opacity,
             animation,
         );
+        if item.kind == dock_core::ItemKind::Widget {
+            continue;
+        }
 
         if scene.config.behavior.show_running_indicator {
             if let Some(waiting) = animation.waiting_opacity {
@@ -447,7 +521,18 @@ fn draw_icon(
     animation: IconMotion,
 ) {
     if item.kind == dock_core::ItemKind::Widget {
-        draw_start_widget(frame, rect, opacity, start_style);
+        if let Some(icon) = scene.icons.icon(item) {
+            draw_icon_pixmap(
+                frame,
+                icon,
+                rect,
+                opacity,
+                animation.tilt_x_deg,
+                animation.tilt_y_deg,
+            );
+        } else {
+            draw_start_widget(frame, rect, opacity, start_style);
+        }
         return;
     }
     if item.kind == dock_core::ItemKind::Separator {
@@ -1004,5 +1089,91 @@ mod tests {
             ..DockItem::default()
         };
         assert_eq!(tooltip_label(&other, Some(3)), "Notepad");
+    }
+
+    #[test]
+    fn widget_draws_custom_bitmap_when_present_and_falls_back_to_vector() {
+        use crate::frame::DrawCommand;
+        use crate::icons::IconMap;
+        use crate::text_backend::NoText;
+
+        let widget = DockItem::widget(1, "开始菜单", "start_menu");
+        let config = DockConfig {
+            items: vec![widget.clone()],
+            ..DockConfig::default()
+        };
+        let metrics = Metrics::new(&config.appearance, &config.behavior, &config.motion, 1.0);
+        let geometry = DockGeometry::with_items(&config.items, &metrics);
+        let layout = FrameLayout::compute(&geometry, &metrics, &[1.0]);
+        let state = DockState::default();
+        let animations = [IconMotion::default()];
+        let mut caches = RenderCaches::default();
+
+        // Fallback vector icon (4 blue squares on Win11).
+        let empty = IconMap::new();
+        let frame_vec = prepare_dock_frame(
+            &NoText,
+            &mut caches,
+            StartMenuStyle::Windows11,
+            &DockScene {
+                config: &config,
+                metrics: &metrics,
+                geometry: &geometry,
+                layout: &layout,
+                animations: &animations,
+                state: &state,
+                palette: Palette::dark(),
+                icons: &empty,
+                tooltip_progress: 0.0,
+                item_offset: 0,
+                error: None,
+                error_progress: 0.0,
+                drag: None,
+                native_glass: true,
+                liquid_glint: None,
+                liquid_backdrop: None,
+            },
+            None,
+        );
+        assert!(
+            !frame_vec
+                .commands
+                .iter()
+                .any(|c| matches!(c, DrawCommand::Bitmap { .. }))
+        );
+
+        // Custom bitmap takes precedence.
+        let mut custom = IconMap::new();
+        custom.insert(widget.id, Pixmap::new(32, 32).expect("pixmap"));
+        let frame_img = prepare_dock_frame(
+            &NoText,
+            &mut caches,
+            StartMenuStyle::Windows11,
+            &DockScene {
+                config: &config,
+                metrics: &metrics,
+                geometry: &geometry,
+                layout: &layout,
+                animations: &animations,
+                state: &state,
+                palette: Palette::dark(),
+                icons: &custom,
+                tooltip_progress: 0.0,
+                item_offset: 0,
+                error: None,
+                error_progress: 0.0,
+                drag: None,
+                native_glass: true,
+                liquid_glint: None,
+                liquid_backdrop: None,
+            },
+            None,
+        );
+        assert!(
+            frame_img
+                .commands
+                .iter()
+                .any(|c| matches!(c, DrawCommand::Bitmap { .. }))
+        );
     }
 }

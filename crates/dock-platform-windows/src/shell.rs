@@ -67,6 +67,7 @@ impl ResolvedEntry {
             display_name: self.display_name,
             target_path: self.target_path,
             icon_location: self.icon_location,
+            custom_icon: None,
             arguments: self.arguments,
             working_directory: self.working_directory,
         }
