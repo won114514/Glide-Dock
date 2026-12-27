@@ -324,6 +324,13 @@ fn present_with_busy_retries(
     submit(false)
 }
 
+#[derive(Default)]
+pub(crate) struct TextureStats {
+    pub(crate) requests: u64,
+    pub(crate) hits: u64,
+    pub(crate) upload_bytes: u64,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -368,11 +375,4 @@ mod tests {
         assert_eq!(waits, 2);
         assert_eq!(calls, vec![true, true, true]);
     }
-}
-
-#[derive(Default)]
-pub(crate) struct TextureStats {
-    pub(crate) requests: u64,
-    pub(crate) hits: u64,
-    pub(crate) upload_bytes: u64,
 }
