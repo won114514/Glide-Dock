@@ -1257,6 +1257,7 @@ mod tests {
         });
         let rest_img = renderer.render_frame(&frame).expect("rest render");
         assert!(rest_img.pixels().iter().any(|p| p.alpha() > 200));
+        assert_eq!(renderer.caches.icon_rasters.entry_count(), 5);
 
         let mag_layout = FrameLayout::compute(&geometry, &metrics, &[1.0, 1.0, 1.65, 1.0, 1.0]);
         let mag_frame = renderer.prepare_frame(&DockScene {
@@ -1278,15 +1279,16 @@ mod tests {
         });
         let mag_img = renderer.render_frame(&mag_frame).expect("mag render");
         assert!(mag_img.pixels().iter().any(|p| p.alpha() > 200));
-        // Only the 4 resting icons enter the cache; the 1.65x magnified icon bypasses it.
-        let mut cached_sizes = vec![];
-        for _ in 0..1 {
-            // Re-render and verify trim clears the icon raster cache.
-            let _ = renderer.render_frame(&mag_frame);
-            cached_sizes.push(mag_frame.resting_icon_px);
-        }
-        assert_eq!(cached_sizes[0], Some(60));
+        // The 1.65x magnified icon must not add a new cache entry.
+        assert_eq!(mag_frame.resting_icon_px, Some(60));
+        assert_eq!(renderer.caches.icon_rasters.entry_count(), 5);
         renderer.trim_auxiliary_caches();
+        assert_eq!(renderer.caches.icon_rasters.entry_count(), 0);
+        let fresh = renderer
+            .render_frame(&mag_frame)
+            .expect("render after trim");
+        assert_eq!(fresh.data(), mag_img.data());
+        assert_eq!(renderer.caches.icon_rasters.entry_count(), 4);
     }
 
     #[ignore]

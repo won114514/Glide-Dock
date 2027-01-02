@@ -39,8 +39,7 @@ impl SpanRows {
 pub(super) struct InputMask {
     displayed: SpanRows,
     next: SpanRows,
-    counts: Vec<u32>,
-    write_pos: Vec<u32>,
+    shapes: Vec<HitShape>,
     last_width: u32,
     last_height: u32,
     last_clip_bottom: Option<u32>,
@@ -73,8 +72,7 @@ impl InputMask {
         let effective_height = clip_rows.unwrap_or(frame.height) as i32;
         build_rows(
             &mut self.next,
-            &mut self.counts,
-            &mut self.write_pos,
+            &mut self.shapes,
             width,
             height,
             effective_height,
@@ -101,8 +99,7 @@ impl InputMask {
     /// so incremental diffing keeps working on the next wake.
     pub(super) fn trim(&mut self) {
         self.next = SpanRows::default();
-        self.counts = Vec::new();
-        self.write_pos = Vec::new();
+        self.shapes = Vec::new();
     }
 }
 
@@ -151,114 +148,74 @@ fn diff_span_rows(
 
 fn build_rows(
     out: &mut SpanRows,
-    counts: &mut Vec<u32>,
-    write_pos: &mut Vec<u32>,
+    visible: &mut Vec<HitShape>,
     width: i32,
     height: i32,
     effective_height: i32,
     shapes: &[HitShape],
 ) {
+    out.clear();
+    visible.clear();
     let max_y = effective_height.clamp(0, height);
     let mut min_row = max_y;
     let mut max_row = 0i32;
     for shape in shapes {
         let top = (shape.rect.top().ceil() as i32).clamp(0, max_y);
         let bottom = (shape.rect.bottom().ceil() as i32).clamp(top, max_y);
-        if top < bottom {
-            min_row = min_row.min(top);
-            max_row = max_row.max(bottom);
+        let left = (shape.rect.left().ceil() as i32).max(0);
+        let right = (shape.rect.right().ceil() as i32).min(width);
+        if top >= bottom || left >= right {
+            continue;
         }
-    }
-    if min_row >= max_row || width <= 0 {
-        out.clear();
-        return;
-    }
-
-    let row_count = (max_row - min_row) as usize;
-    counts.clear();
-    counts.resize(row_count, 0);
-    let mut total_spans = 0usize;
-    for shape in shapes {
-        let top = (shape.rect.top().ceil() as i32).clamp(min_row, max_row);
-        let bottom = (shape.rect.bottom().ceil() as i32).clamp(top, max_row);
-        for y in top..bottom {
-            if let Some((left, right)) = shape.span(y) {
-                let left = left.max(0);
-                let right = right.min(width);
-                if left < right {
-                    counts[(y - min_row) as usize] += 1;
-                    total_spans += 1;
-                }
-            }
+        // The dock is emitted first. A rounded rectangle is convex, so if
+        // both end rows cover the icon's full width, so do all rows between.
+        if let Some(background) = visible.first()
+            && [top, bottom - 1].into_iter().all(|y| {
+                background
+                    .span(y)
+                    .is_some_and(|(l, r)| l <= left && right <= r)
+            })
+        {
+            continue;
         }
+        visible.push(*shape);
+        min_row = min_row.min(top);
+        max_row = max_row.max(bottom);
     }
-    if total_spans == 0 {
-        out.clear();
+    if visible.is_empty() {
         return;
     }
 
     out.y_start = min_row as usize;
     out.y_end = max_row as usize;
-    out.offsets.clear();
-    out.offsets.reserve(row_count + 1);
-    write_pos.clear();
-    write_pos.reserve(row_count);
-    let mut acc = 0u32;
-    for &count in counts.iter() {
-        out.offsets.push(acc);
-        write_pos.push(acc);
-        acc += count;
-    }
-    out.offsets.push(acc);
-
-    out.spans.resize(total_spans, Span(0, 0));
-    for shape in shapes {
-        let top = (shape.rect.top().ceil() as i32).clamp(min_row, max_row);
-        let bottom = (shape.rect.bottom().ceil() as i32).clamp(top, max_row);
-        for y in top..bottom {
+    out.offsets.reserve(out.y_end - out.y_start + 1);
+    out.offsets.push(0);
+    for y in min_row..max_row {
+        let start = out.spans.len();
+        for shape in visible.iter() {
             if let Some((left, right)) = shape.span(y) {
-                let left = left.max(0);
-                let right = right.min(width);
-                if left < right {
-                    let slot = (y - min_row) as usize;
-                    let idx = write_pos[slot] as usize;
-                    out.spans[idx] = Span(left, right);
-                    write_pos[slot] += 1;
+                let span = Span(left.max(0), right.min(width));
+                if span.0 < span.1 {
+                    out.spans.push(span);
                 }
             }
         }
-    }
-
-    // Merge overlapping/adjacent spans in-place; skip sorting single-span rows.
-    let mut read_start = 0usize;
-    let mut write_end = 0usize;
-    out.offsets[0] = 0;
-    for r in 0..row_count {
-        let read_end = out.offsets[r + 1] as usize;
-        let len = read_end - read_start;
-        if len == 1 {
-            out.spans[write_end] = out.spans[read_start];
-            write_end += 1;
-        } else if len > 1 {
-            out.spans[read_start..read_end].sort_unstable();
-            let mut prev = out.spans[read_start];
-            for i in (read_start + 1)..read_end {
-                let cur = out.spans[i];
-                if cur.0 <= prev.1 {
-                    prev.1 = prev.1.max(cur.1);
+        let row = &mut out.spans[start..];
+        if row.len() > 1 {
+            row.sort_unstable();
+            let mut last = 0;
+            for i in 1..row.len() {
+                if row[i].0 <= row[last].1 {
+                    row[last].1 = row[last].1.max(row[i].1);
                 } else {
-                    out.spans[write_end] = prev;
-                    write_end += 1;
-                    prev = cur;
+                    last += 1;
+                    row[last] = row[i];
                 }
             }
-            out.spans[write_end] = prev;
-            write_end += 1;
+            out.spans.truncate(start + last + 1);
         }
-        read_start = read_end;
-        out.offsets[r + 1] = write_end as u32;
+        out.offsets.push(out.spans.len() as u32);
     }
-    out.spans.truncate(write_end);
 }
 
 // Visit just the pixels in `source` that are absent from `subtract`.
@@ -341,12 +298,50 @@ mod tests {
             },
         ];
         let mut rows = SpanRows::default();
-        let (mut counts, mut write_pos) = (Vec::new(), Vec::new());
-        build_rows(&mut rows, &mut counts, &mut write_pos, 12, 16, 16, &shapes);
+        build_rows(&mut rows, &mut Vec::new(), 12, 16, 16, &shapes);
         assert_eq!(rows.row(0), [Span(6, 10)]);
         assert_eq!(rows.row(5), [Span(3, 12)]);
         assert_eq!(rows.row(8), [Span(2, 12)]);
         assert!(rows.row(15).is_empty());
+    }
+
+    #[test]
+    fn covered_icons_and_protruding_corners_match_the_full_pixel_mask() {
+        let mut mask = InputMask::default();
+        let mut pixels = vec![0; 48 * 32];
+        let shape = |x, y, w, h, radius| HitShape {
+            rect: Rect::new(x, y, w, h),
+            radius,
+        };
+        let dock = shape(2.25, 6.5, 43.5, 23.75, 11.0);
+        let inside = shape(12.25, 11.5, 20.0, 14.25, 0.0);
+        build_rows(
+            &mut mask.next,
+            &mut mask.shapes,
+            48,
+            32,
+            32,
+            &[dock, inside],
+        );
+        assert_eq!(mask.shapes, [dock]);
+
+        // Move a magnified icon across both rounded ends and vary the clip
+        // while keeping the previous mask for incremental updates.
+        for step in 0..100 {
+            let x = step as f32 * 0.625 - 9.75;
+            let shapes = [
+                dock,
+                inside,
+                shape(x, 2.25, 11.5, 16.5, 0.0),
+                shape(38.5, 16.25, 7.0, 13.75, 0.0),
+                shape(-3.25, 6.75, 10.5, 13.0, 4.5),
+            ];
+            let clip = 32 - (step % 4) * 9;
+            build_rows(&mut mask.next, &mut mask.shapes, 48, 32, clip, &shapes);
+            diff_span_rows(&mut pixels, 48, &mask.displayed, &mask.next, step == 0);
+            assert_eq!(pixels, reference_mask(48, 32, clip, &shapes), "step {step}");
+            std::mem::swap(&mut mask.displayed, &mut mask.next);
+        }
     }
 
     #[test]
@@ -424,8 +419,7 @@ mod tests {
             let rebuild = step == 0;
             build_rows(
                 &mut mask.next,
-                &mut mask.counts,
-                &mut mask.write_pos,
+                &mut mask.shapes,
                 width as i32,
                 height as i32,
                 eff_h,

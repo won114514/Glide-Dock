@@ -46,7 +46,7 @@
 
 ## 历史版本说明
 
-- **0.8**　[v0.8.0](releases/v0.8.0.md)
+- **0.8**　[v0.8.1](releases/v0.8.1.md) · [v0.8.0](releases/v0.8.0.md)
 - **0.7**　[v0.7.0](releases/v0.7.0.md)
 - **0.6**　[v0.6.9](releases/v0.6.9.md) · [v0.6.8](releases/v0.6.8.md) · [v0.6.7](releases/v0.6.7.md) · [v0.6.6](releases/v0.6.6.md) · [v0.6.5](releases/v0.6.5.md) · [v0.6.4](releases/v0.6.4.md) · [v0.6.3](releases/v0.6.3.md) · [v0.6.2](releases/v0.6.2.md) · [v0.6.1](releases/v0.6.1.md) · [v0.6.0](releases/v0.6.0.md)
 - **0.5**　[v0.5.3](releases/v0.5.3.md) · [v0.5.2](releases/v0.5.2.md) · [v0.5.1](releases/v0.5.1.md) · [v0.5.0](releases/v0.5.0.md)

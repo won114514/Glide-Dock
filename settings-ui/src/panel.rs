@@ -146,8 +146,49 @@ pub struct IconPicker {
     pub id: u32,
     pub name: String,
     pub pack: String,
-    pub entries: Vec<(String, PathBuf)>,
     pub pending: bool,
+    entries: Vec<(String, PathBuf)>,
+    filtered: Option<Vec<usize>>,
+}
+impl IconPicker {
+    pub fn new(id: u32, name: String, pack: String) -> Self {
+        Self {
+            id,
+            name,
+            pack,
+            pending: true,
+            entries: Vec::new(),
+            filtered: None,
+        }
+    }
+
+    pub fn loaded(&mut self, entries: Vec<(String, PathBuf)>, query: &str) {
+        self.entries = entries;
+        self.pending = false;
+        self.filter(query);
+    }
+
+    // Thumbnail batches and hover animations redraw the same page many times.
+    // Only rescan the pack when the query or the list of files changes.
+    fn filter(&mut self, query: &str) {
+        let query = query.trim();
+        self.filtered = (!query.is_empty()).then(|| {
+            let query = query.to_lowercase();
+            self.entries
+                .iter()
+                .enumerate()
+                .filter_map(|(i, (name, _))| name.to_lowercase().contains(&query).then_some(i))
+                .collect()
+        });
+    }
+
+    pub fn matches(&self) -> impl ExactSizeIterator<Item = &(String, PathBuf)> {
+        let len = self.filtered.as_ref().map_or(self.entries.len(), Vec::len);
+        (0..len).map(|i| {
+            let index = self.filtered.as_ref().map_or(i, |indices| indices[i]);
+            &self.entries[index]
+        })
+    }
 }
 type Thumbnails = HashMap<(String, u32), Option<Arc<RenderImage>>>;
 
@@ -233,6 +274,7 @@ pub struct Panel {
     pub motion: Motion,
     pub nav_search: bool,
     pub search_index: usize,
+    pub search_results: Vec<(Page, &'static str)>,
     pub scrollbar_hover: bool,
     pub button_down: Option<ControlId>,
     pub hover: Option<ControlId>,
@@ -278,15 +320,21 @@ impl Panel {
         cx.observe(&input, |p, i, cx| {
             let text = &i.read(cx).text;
             if *text != p.last_query {
-                p.last_query = text.clone();
+                p.last_query.clone_from(text);
                 p.search_index = 0;
+                if p.kind == Kind::Settings {
+                    p.search_results = crate::pages::results(text);
+                }
                 if p.kind == Kind::Settings && text.is_empty() {
                     p.restore_search_origin();
                 } else {
                     p.start_search();
                 }
                 p.grid_page = 0;
-                if p.picker.as_ref().is_some_and(|picker| !picker.pending) {
+                if let Some(picker) = &mut p.picker
+                    && !picker.pending
+                {
+                    picker.filter(text);
                     p.reset_images()
                 }
             }
@@ -384,6 +432,7 @@ impl Panel {
             motion: Motion::default(),
             nav_search: false,
             search_index: 0,
+            search_results: Vec::new(),
             scrollbar_hover: false,
             button_down: None,
             hover: None,
@@ -409,11 +458,11 @@ impl Panel {
         if self.pending.borrow().is_empty() {
             return;
         }
-        let tasks = std::mem::take(&mut *self.pending.borrow_mut());
+        let mut tasks = std::mem::take(&mut *self.pending.borrow_mut()).into_iter();
         let generation = self.image_generation;
         cx.spawn(async move |weak, cx| {
-            for batch in tasks.chunks(12) {
-                let todo = batch.to_vec();
+            while !tasks.as_slice().is_empty() {
+                let todo = tasks.by_ref().take(12).collect::<Vec<_>>();
                 let decoded = cx
                     .background_spawn(async move {
                         let _com = dock_platform_windows::ComGuard::sta();
@@ -610,13 +659,7 @@ impl Panel {
             return;
         }
         let dir = PathBuf::from(&data.icons_dir).join("packs");
-        self.picker = Some(IconPicker {
-            id,
-            name,
-            pack: pack.clone(),
-            entries: vec![],
-            pending: true,
-        });
+        self.picker = Some(IconPicker::new(id, name, pack.clone()));
         self.grid_page = 0;
         self.scroll = ScrollHandle::new();
         let generation = self.image_generation;
@@ -630,8 +673,7 @@ impl Panel {
                 if p.image_generation == generation
                     && let Some(pick) = &mut p.picker
                 {
-                    pick.entries = entries;
-                    pick.pending = false;
+                    pick.loaded(entries, &p.input.read(cx).text);
                     cx.notify();
                 }
             });
@@ -961,17 +1003,16 @@ impl Panel {
             && self.kind == Kind::Settings
             && self.input.read(cx).focus.is_focused(w)
         {
-            let results = crate::pages::results(&self.input.read(cx).text);
             if key == "enter" {
-                if let Some(&(page, title)) = results.get(self.search_index) {
+                if let Some(&(page, title)) = self.search_results.get(self.search_index) {
                     self.act(Action::Locate(page, title), w, cx)
                 }
-            } else if !results.is_empty() {
+            } else if !self.search_results.is_empty() {
                 self.stop_wheel();
                 self.search_index = if key == "up" {
                     self.search_index.saturating_sub(1)
                 } else {
-                    (self.search_index + 1).min(results.len() - 1)
+                    (self.search_index + 1).min(self.search_results.len() - 1)
                 };
                 let top = px(86. + 52. * self.search_index as f32);
                 let visible = self.scroll.bounds().size.height;

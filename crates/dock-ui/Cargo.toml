@@ -7,11 +7,13 @@ rust-version.workspace = true
 license.workspace = true
 publish = false
 
+[features]
+test-support = ["gpui_platform_windows/test-support"]
+
 [dependencies]
 dock-core.workspace = true
 dock-platform-windows.workspace = true
 gpui.workspace = true
-gpui_platform = "=0.3.0"
 gpui_platform_windows = "=0.3.0"
 raw-window-handle = "0.6"
 unicode-segmentation = "1.13"

@@ -79,6 +79,7 @@ fn chinese_search_and_keyboard_controls(cx: &mut TestAppContext) {
         assert_eq!(p.page, Page::Appearance);
         assert_eq!(p.target, Some("图标大小"));
         assert!(p.input.read(app).text.is_empty());
+        assert!(p.search_results.is_empty());
         assert!(!p.target_pending);
     });
     // Select the first page from the rail and change theme through the actual select menu.
@@ -934,6 +935,45 @@ fn narrow_search_and_confirmation_are_keyboard_accessible(cx: &mut TestAppContex
 }
 
 #[gpui::test]
+fn picker_filters_when_icons_arrive_and_when_search_changes(cx: &mut TestAppContext) {
+    use crate::panel::IconPicker;
+
+    let session = cx.new(|_| Session::new(fixture(), mpsc::channel().0, true));
+    let (panel, cx) = cx.add_window_view(|w, cx| Panel::new(session, Kind::Icons, w, cx));
+    let input = cx.update(|_, app| {
+        panel.update(app, |p, _| {
+            p.picker = Some(IconPicker::new(1, "App".into(), "minimal-rounded".into()));
+            p.input.clone()
+        })
+    });
+    cx.update(|w, app| input.update(app, |q, cx| q.set_text("  cAt ".into(), w, cx)));
+    cx.update(|_, app| {
+        panel.update(app, |p, cx| {
+            let entries = ["CAT.png", "猫.png", "Cat2.png"]
+                .map(|name| (name.to_owned(), name.into()))
+                .into();
+            let picker = p.picker.as_mut().unwrap();
+            picker.loaded(entries, &input.read(cx).text);
+            assert!(
+                picker
+                    .matches()
+                    .map(|(s, _)| s.as_str())
+                    .eq(["CAT.png", "Cat2.png"])
+            );
+        });
+    });
+    for (text, count) in [("猫", 1), ("dog", 0), ("   ", 3), ("", 3)] {
+        cx.update(|w, app| input.update(app, |q, cx| q.set_text(text.into(), w, cx)));
+        cx.update(|_, app| {
+            assert_eq!(
+                panel.read(app).picker.as_ref().unwrap().matches().len(),
+                count
+            );
+        });
+    }
+}
+
+#[gpui::test]
 fn pack_switch_followed_by_slider_and_manual_icon_use_latest_ids(cx: &mut TestAppContext) {
     use crate::panel::IconPicker;
     let (tx, rx) = mpsc::channel();
@@ -950,15 +990,14 @@ fn pack_switch_followed_by_slider_and_manual_icon_use_latest_ids(cx: &mut TestAp
                 cx,
             );
             p.act(Action::Edit(Edit::Number(Slider::Size, 60.)), w, cx);
-            p.picker = Some(IconPicker {
-                id,
-                name: "App".into(),
-                pack: "minimal-rounded".into(),
-                pending: false,
-                entries: (0..1200)
+            let mut picker = IconPicker::new(id, "App".into(), "minimal-rounded".into());
+            picker.loaded(
+                (0..1200)
                     .map(|i| (format!("{i}.png"), Default::default()))
                     .collect(),
-            });
+                "",
+            );
+            p.picker = Some(picker);
             p.act(Action::GridPage(12), w, cx);
         })
     });

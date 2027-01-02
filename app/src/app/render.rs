@@ -207,10 +207,10 @@ impl DockApp {
             self.error_message = None;
         }
 
-        let layout_changed = layout.dock != self.layout.dock || layout.icons != self.layout.icons;
         let dock_changed = std::mem::take(&mut self.dock_dirty)
             || snapshot.changed
-            || layout_changed
+            || layout.dock != self.layout.dock
+            || layout.icons != self.layout.icons
             || tooltip_out.changed
             || error_out.changed
             || reveal_out.changed
@@ -273,16 +273,11 @@ impl DockApp {
                     self.stop_frames();
                 }
             }
-            FrameOutcome::Dock(Submission::Presented) => {
-                self.failed_frames = 0;
-                self.clear_gpu_busy_backoff();
-                if animating || self.dock_dirty || self.menu_failures > 0 {
-                    self.frames.continue_frames();
-                } else {
-                    self.stop_frames();
-                }
-            }
             _ => {
+                if matches!(outcome, FrameOutcome::Dock(Submission::Presented)) {
+                    self.failed_frames = 0;
+                    self.clear_gpu_busy_backoff();
+                }
                 if animating || self.dock_dirty || self.menu_failures > 0 {
                     self.frames.continue_frames();
                 } else {

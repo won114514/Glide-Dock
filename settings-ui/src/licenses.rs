@@ -1,7 +1,7 @@
 //! Attribution shown in the settings center, including optional font packages.
 pub const NOTICES: &[(&str, &str, &str, &str, &str)] = &[
     (
-        "GPUI / gpui_platform",
+        "GPUI / gpui_platform_windows",
         "v0.3.0",
         "Apache-2.0",
         "设置中心、安装程序和卸载程序的界面渲染、文字排版与无障碍支持。",
@@ -37,7 +37,7 @@ pub const NOTICES: &[(&str, &str, &str, &str, &str)] = &[
     ),
     (
         "Serde / serde_json",
-        "v1.0.229 / v1.0.154",
+        "v1.0.230 / v1.0.157",
         "MIT OR Apache-2.0",
         "config.json 配置持久化、Schema 迁移与主程序/设置窗口 IPC 消息序列化。",
         "github.com/serde-rs/serde · github.com/serde-rs/json",
@@ -51,9 +51,9 @@ pub const NOTICES: &[(&str, &str, &str, &str, &str)] = &[
     ),
     (
         "zip / flate2 / miniz_oxide",
-        "v2.4.2 / v1.1.11 / v0.9.1",
+        "v9.0.5 / v1.1.11 / v0.9.1",
         "MIT / Apache-2.0",
-        "安装载荷与云端字体包 ZIP 解压、Deflate 压缩流处理（含 brotli v9.1.3 BSD-3-Clause AND MIT）。",
+        "安装载荷、云端字体包与图标包的 ZIP 解压和 Deflate 压缩流处理（含 zlib-rs v0.6.8，Zlib 许可）。",
         "github.com/zip-rs/zip2 · github.com/rust-lang/flate2-rs",
     ),
     (

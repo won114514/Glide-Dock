@@ -5,10 +5,14 @@ use crate::frame::DockFrame;
 use dock_core::Rect;
 use dock_core::liquid_glass::rounded_rect_sdf;
 use dock_engine::surfaces::Surface;
-use std::sync::Arc;
-use tiny_skia::{ColorU8, Pixmap, Transform};
+use std::sync::{Arc, LazyLock};
+use tiny_skia::{ColorU8, Pixmap, PremultipliedColorU8, Transform};
 
 const GLINT_HALF_SPAN_DIP: f32 = 91.0;
+
+static GLINT_COLORS: LazyLock<[PremultipliedColorU8; 256]> = LazyLock::new(|| {
+    std::array::from_fn(|a| ColorU8::from_rgba(248, 252, 255, a as u8).premultiply())
+});
 
 #[derive(Clone, Copy, PartialEq)]
 struct GlintKey {
@@ -47,11 +51,6 @@ pub(crate) fn draw(
             strength.min(1.),
         );
     }
-}
-
-#[inline]
-fn byte(value: f32) -> u8 {
-    value.round().clamp(0.0, 255.0) as u8
 }
 
 #[inline]
@@ -141,17 +140,30 @@ impl GlintCache {
         let mut pixmap = Pixmap::new((right - left) as u32, self.key.height)?;
         let width = (right - left) as usize;
         let weights = &self.gaussian[(left - x + self.span) as usize..];
+        // Only the end caps vary horizontally. The straight section can skip
+        // entire spans when even the peak Gaussian weight rounds to zero.
+        let cap = (self.columns as i32 - 1).min(w / 2);
+        let start = (cap.clamp(left, right) - left) as usize;
+        let end = ((w - cap).clamp(left, right) - left) as usize;
+        let colors = &*GLINT_COLORS;
+        let paint = |pixel: &mut PremultipliedColorU8, alpha: f32| {
+            if alpha >= 0.5 {
+                *pixel = colors[usize::from(alpha.round() as u8)];
+            }
+        };
         for (row, mask) in pixmap
             .pixels_mut()
             .chunks_exact_mut(width)
             .zip(self.mask.chunks_exact(self.columns))
         {
-            for (i, pixel) in row.iter_mut().enumerate() {
+            for i in (0..start).chain(end..width) {
                 let px = left + i as i32;
-                let lip = mask[(px.min(w - 1 - px) as usize).min(self.columns - 1)];
-                let alpha = byte(lip * weights[i]);
-                if alpha != 0 {
-                    *pixel = ColorU8::from_rgba(248, 252, 255, alpha).premultiply();
+                paint(&mut row[i], mask[px.min(w - 1 - px) as usize] * weights[i]);
+            }
+            let lip = mask[cap as usize];
+            if lip >= 0.5 {
+                for (pixel, &weight) in row[start..end].iter_mut().zip(&weights[start..end]) {
+                    paint(pixel, lip * weight);
                 }
             }
         }
@@ -168,6 +180,43 @@ impl GlintCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn glint_spans_match_per_pixel_mask_at_caps_and_center() {
+        for scale in [1.0, 1.25, 2.0] {
+            let mut cache = GlintCache::new(GlintKey {
+                height: (68.0 * scale) as u32,
+                radius: 22.0 * scale,
+                scale,
+                opacity_u8: 230,
+            });
+            for width in [63, 64, 461] {
+                for x in [
+                    -cache.span + 1,
+                    0,
+                    27,
+                    width / 2,
+                    width - 1,
+                    width + cache.span - 1,
+                ] {
+                    let (left, strip) = cache.strip(x, width as u32).unwrap();
+                    for (i, pixel) in strip.pixels().iter().enumerate() {
+                        let px = left as i32 + (i % strip.width() as usize) as i32;
+                        let py = i / strip.width() as usize;
+                        let column = (px.min(width - 1 - px) as usize).min(cache.columns - 1);
+                        let lip = cache.mask[py * cache.columns + column];
+                        let weight = cache.gaussian[(px - x + cache.span) as usize];
+                        let alpha = (lip * weight).round() as u8;
+                        let expected = ColorU8::from_rgba(248, 252, 255, alpha).premultiply();
+                        assert_eq!(
+                            *pixel, expected,
+                            "scale={scale}, width={width}, x={x}, i={i}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     #[ignore = "manual Release timing"]

@@ -690,12 +690,8 @@ impl MotionEngine {
     ) -> MotionSnapshot {
         snapshot.hover.clear();
         snapshot.layout_scales.clear();
-        snapshot.layout_scales.resize(items.len(), 1.0);
         snapshot.icons.clear();
-        snapshot.icons.resize(items.len(), IconMotion::default());
-        snapshot.changed = false;
-        snapshot.next_deadline_s = None;
-        snapshot.active = false;
+        snapshot.icons.reserve(items.len());
         self.sync_items(items);
         if self.hovered.is_some_and(|index| index >= items.len()) {
             self.hovered = None;
@@ -706,11 +702,9 @@ impl MotionEngine {
         }
         let dt = dt.clamp(0.0, MAX_FRAME_DT);
         let count = items.len();
-        let hovered = if self.drag_active {
-            None
-        } else {
-            self.hovered.filter(|index| *index < count)
-        };
+        snapshot.hover.reserve(count);
+        snapshot.layout_scales.reserve(count);
+        let hovered = if self.drag_active { None } else { self.hovered };
         let held = self.hover_track.held();
         let wave_preset = !held && self.tuning.hover_preset == HoverPreset::Wave;
         if !held {
@@ -793,11 +787,7 @@ impl MotionEngine {
             } else if state.launch.is_active() {
                 active = true;
                 changed = true;
-                any_launching = true;
-            }
-            if state.press.is_active(now) {
-                active = true;
-                changed = true;
+                any_launching |= state.launch.phase() == LaunchPhase::Running;
             }
         }
         let wave_active = self.tuning.hover_enabled && wave_preset;
@@ -881,13 +871,6 @@ impl MotionEngine {
             .advance(now, self.tuning.hover_s, self.tuning.exit_s);
         active |= blend.is_some_and(|t| t < 1.0);
         changed |= blend.is_some();
-        if self.had_active_channel && !active {
-            changed = true;
-        }
-        self.had_active_channel = active;
-        snapshot.active = active;
-        snapshot.changed = changed;
-        snapshot.next_deadline_s = next_deadline_s;
         let classic_scales = if classic {
             Some(self.magnification.scales())
         } else {
@@ -915,8 +898,10 @@ impl MotionEngine {
                 }
             };
             let press_frame = state.press.frame(now, metrics);
+            active |= press_frame.active;
+            changed |= press_frame.active;
             let launch_frame = state.launch.frame(now, metrics);
-            let press_active = state.press.holds_status(now);
+            let press_active = state.press.holds_status(&press_frame);
             let status = status_frame(&state.launch, press_active, self.tuning.reduced, now);
             let breathing = if self.tuning.hover_preset == HoverPreset::Glow
                 && hovered == Some(index)
@@ -939,8 +924,8 @@ impl MotionEngine {
                 blend,
             );
             snapshot.hover.push(pose);
-            snapshot.layout_scales[index] = pose.scale;
-            snapshot.icons[index] = compose(ComposeInput {
+            snapshot.layout_scales.push(pose.scale);
+            snapshot.icons.push(compose(ComposeInput {
                 hover_lift: pose.lift,
                 tilt_x: pose.tilt_x,
                 tilt_y: pose.tilt_y,
@@ -955,8 +940,12 @@ impl MotionEngine {
                 launch: launch_frame,
                 status,
                 max_offset_px,
-            });
+            }));
         }
+        snapshot.active = active;
+        snapshot.changed = changed || (self.had_active_channel && !active);
+        snapshot.next_deadline_s = next_deadline_s;
+        self.had_active_channel = active;
         snapshot
     }
 
@@ -991,6 +980,7 @@ impl MotionEngine {
         self.magnification.reset();
         let mut changed = self.magnification.last_changed() || self.had_active_channel;
         self.had_active_channel = false;
+        snapshot.layout_scales.resize(items.len(), 1.0);
         let mut next_deadline_s: Option<f32> = None;
         for (item, state) in items.iter().zip(&mut self.item_states) {
             changed |= state.launch.advance(now, running.contains(&item.id));
@@ -999,8 +989,6 @@ impl MotionEngine {
             if state.launch.phase() != prev_phase {
                 changed = true;
             }
-        }
-        for (index, state) in self.item_states.iter().enumerate().take(items.len()) {
             if state.launch.phase() == LaunchPhase::Waiting {
                 // Report the remaining wait timeout as a one-shot deadline so
                 // reduced-motion mode renders at 0 FPS instead of running a 12 s loop.
@@ -1010,7 +998,7 @@ impl MotionEngine {
             }
             let launch_frame = state.launch.frame(now, metrics);
             let status = status_frame(&state.launch, false, true, now);
-            snapshot.icons[index] = compose(ComposeInput {
+            snapshot.icons.push(compose(ComposeInput {
                 hover_lift: 0.0,
                 tilt_x: 0.0,
                 tilt_y: 0.0,
@@ -1021,9 +1009,10 @@ impl MotionEngine {
                 launch: launch_frame,
                 status,
                 max_offset_px: MAX_OFFSET_DIP * metrics.scale,
-            });
+            }));
         }
         snapshot.layout_mode = LayoutMode::Stretch;
+        snapshot.active = false;
         snapshot.changed = changed;
         snapshot.next_deadline_s = next_deadline_s;
         snapshot
@@ -1080,17 +1069,13 @@ impl MotionEngine {
             }
             return;
         }
-        let cursor = self.cursor;
-        let in_band = cursor.is_some_and(|point| pointer_in_band(point, geometry, metrics));
-        let perspective_cursor = if self.tuning.hover_preset == HoverPreset::Perspective
-            && self.tuning.hover_enabled
-            && hovered.is_some()
-            && in_band
-        {
-            cursor
-        } else {
-            None
-        };
+        let perspective_cursor =
+            if self.tuning.hover_preset == HoverPreset::Perspective && hovered.is_some() {
+                self.cursor
+                    .filter(|&point| pointer_in_band(point, geometry, metrics))
+            } else {
+                None
+            };
         let centers = geometry.slot_centers_slice();
         let perspective_range = metrics.range_slots.max(0.5) * (metrics.icon + metrics.gap);
         let perspective_center_y = geometry.content_base.center().y;
@@ -1106,8 +1091,8 @@ impl MotionEngine {
             state.tilt_y.set_target(0.0);
             state.glow.set_target(0.0);
             match self.tuning.hover_preset {
-                HoverPreset::GlideZoom => {
-                    // Glide Zoom uses MagnificationController directly for layout_scales.
+                HoverPreset::GlideZoom | HoverPreset::Wave => {
+                    // Both presets compute layout scales outside the hover springs.
                     state.hover_scale.set_target(1.0);
                 }
                 HoverPreset::FluidPress => {
@@ -1151,9 +1136,6 @@ impl MotionEngine {
                         state.tilt_y.set_target(tilt_y);
                     }
                 }
-                HoverPreset::Wave => {
-                    state.hover_scale.set_target(1.0);
-                }
             }
         }
     }
@@ -1196,9 +1178,36 @@ mod tests {
         MotionTuning::new(&behavior, &motion, true)
     }
 
-    fn engine(hover: HoverPreset, launch: LaunchPreset, count: usize) -> MotionEngine {
-        let _ = count;
+    fn engine(hover: HoverPreset, launch: LaunchPreset) -> MotionEngine {
         MotionEngine::new(tuning(hover, launch))
+    }
+
+    #[test]
+    fn reused_snapshot_matches_fresh_output_across_resizes_and_motion_changes() {
+        let items = items(8);
+        let metrics = metrics();
+        let enabled = tuning(HoverPreset::Bounce, LaunchPreset::GlideLaunch);
+        let mut engine = MotionEngine::new(enabled);
+        let mut snapshot = MotionSnapshot::default();
+        let running = BTreeSet::new();
+        engine.pointer_down(0.0, items[0].id);
+        for (step, count) in [8, 3, 5, 0, 7].into_iter().enumerate() {
+            let now = step as f64 * 0.04;
+            let geometry = DockGeometry::new(count, &metrics);
+            if step == 1 {
+                engine.apply_config(MotionTuning::disabled(), now);
+                engine.begin_launch(now, items[1].id, false);
+            } else if step == 2 {
+                engine.apply_config(enabled, now);
+            }
+            let visible = &items[..count];
+            let expected = engine
+                .clone()
+                .update(now, 0.02, visible, &geometry, &metrics, &running);
+            snapshot =
+                engine.update_reusing(now, 0.02, visible, &geometry, &metrics, &running, snapshot);
+            assert_eq!(snapshot, expected, "step {step}");
+        }
     }
 
     #[test]
@@ -1212,7 +1221,7 @@ mod tests {
         );
         let running = BTreeSet::new();
         for preset in HoverPreset::ALL {
-            let mut engine = engine(preset, LaunchPreset::GlideLaunch, items.len());
+            let mut engine = engine(preset, LaunchPreset::GlideLaunch);
             let tick = |engine: &mut MotionEngine, now| {
                 engine.update(now, 1.0 / 60.0, &items, &geometry, &metrics, &running)
             };
@@ -1272,7 +1281,7 @@ mod tests {
             engine.update(now, 0.016, &items, &geometry, &metrics, &running)
         };
         for preset in HoverPreset::ALL {
-            let mut engine = engine(preset, LaunchPreset::GlideLaunch, items.len());
+            let mut engine = engine(preset, LaunchPreset::GlideLaunch);
             engine.set_pointer(0.0, Some(points(0)), Some(0));
             let initial = tick(&mut engine, 0.080);
             engine.mark_presented(&initial);
@@ -1311,7 +1320,7 @@ mod tests {
         let geometry = DockGeometry::new(items.len(), &metrics);
         let cursor = Point::new(geometry.slot_centers()[1], geometry.content_base.center().y);
         let running = BTreeSet::new();
-        let mut engine = engine(HoverPreset::GlideZoom, LaunchPreset::GlideLaunch, 4);
+        let mut engine = engine(HoverPreset::GlideZoom, LaunchPreset::GlideLaunch);
         engine.set_pointer(0.0, Some(cursor), Some(1));
         let shown = engine.update(0.1, 0.03, &items, &geometry, &metrics, &running);
         engine.mark_presented(&shown);
@@ -1339,7 +1348,7 @@ mod tests {
         let items = items(5);
         let metrics = metrics();
         let geometry = DockGeometry::new(items.len(), &metrics);
-        let mut engine = engine(HoverPreset::GlideZoom, LaunchPreset::GlideLaunch, 5);
+        let mut engine = engine(HoverPreset::GlideZoom, LaunchPreset::GlideLaunch);
         let now = 0.0;
         let cursor = Point::new(geometry.slot_centers()[2], geometry.content_base.center().y);
         engine.set_pointer(now, Some(cursor), Some(2));
@@ -1391,7 +1400,7 @@ mod tests {
                 &metrics,
                 &running,
             );
-            assert!(before_end.active);
+            assert!(before_end.active && before_end.changed);
             match hover {
                 HoverPreset::Bounce => assert!(before_end.icons[0].offset_y < -0.5),
                 HoverPreset::Glow => assert!(before_end.icons[0].ripple.is_some()),
@@ -1405,9 +1414,11 @@ mod tests {
                 &metrics,
                 &running,
             );
-            assert!(!final_frame.active);
+            assert!(!final_frame.active && final_frame.changed);
             assert_eq!(final_frame.icons[0].offset_y, 0.0);
             assert!(final_frame.icons[0].ripple.is_none());
+            let idle = engine.update(1.0, 0.0, &items, &geometry, &metrics, &running);
+            assert!(!idle.active && !idle.changed);
         }
     }
 
@@ -1416,7 +1427,7 @@ mod tests {
         let items = items(5);
         let metrics = metrics();
         let geometry = DockGeometry::new(items.len(), &metrics);
-        let mut engine = engine(HoverPreset::GlideZoom, LaunchPreset::GlideLaunch, 5);
+        let mut engine = engine(HoverPreset::GlideZoom, LaunchPreset::GlideLaunch);
         let cursor = Point::new(geometry.slot_centers()[2], geometry.content_base.center().y);
         let mut now = 0.0;
         engine.set_pointer(now, Some(cursor), Some(2));
@@ -1456,7 +1467,7 @@ mod tests {
         let items = items(3);
         let metrics = metrics();
         let geometry = DockGeometry::new(items.len(), &metrics);
-        let mut engine = engine(HoverPreset::GlideZoom, LaunchPreset::GlideLaunch, 3);
+        let mut engine = engine(HoverPreset::GlideZoom, LaunchPreset::GlideLaunch);
         let mut now = 0.0;
         engine.begin_launch(now, items[0].id, false);
         for _ in 0..24 {
@@ -1520,7 +1531,7 @@ mod tests {
         let items = items(3);
         let metrics = metrics();
         let geometry = DockGeometry::new(items.len(), &metrics);
-        let mut engine = engine(HoverPreset::GlideZoom, LaunchPreset::GlideLaunch, 3);
+        let mut engine = engine(HoverPreset::GlideZoom, LaunchPreset::GlideLaunch);
         engine.update(0.0, 0.0, &items, &geometry, &metrics, &BTreeSet::new());
         engine.pointer_down(0.0, items[0].id);
         engine.update(
@@ -1557,7 +1568,7 @@ mod tests {
         let items = items(5);
         let metrics = metrics();
         let geometry = DockGeometry::new(items.len(), &metrics);
-        let mut engine = engine(HoverPreset::GlideZoom, LaunchPreset::GlideLaunch, 5);
+        let mut engine = engine(HoverPreset::GlideZoom, LaunchPreset::GlideLaunch);
         let mut now = 0.0;
         let cursor = Point::new(geometry.slot_centers()[2], geometry.content_base.center().y);
         engine.set_pointer(now, Some(cursor), Some(2));
@@ -1601,7 +1612,7 @@ mod tests {
         let geometry = DockGeometry::with_items(&items, &metrics);
         let cursor = Point::new(geometry.slot_centers()[1], geometry.content_base.center().y);
         for preset in [HoverPreset::Bounce, HoverPreset::GlideZoom] {
-            let mut engine = engine(preset, LaunchPreset::GlideLaunch, 3);
+            let mut engine = engine(preset, LaunchPreset::GlideLaunch);
             engine.set_pointer(0.0, Some(cursor), Some(1));
             let snapshot = engine.update(
                 0.2,
@@ -1621,7 +1632,7 @@ mod tests {
         let items = items(5);
         let metrics = metrics();
         let geometry = DockGeometry::new(items.len(), &metrics);
-        let mut engine = engine(HoverPreset::Wave, LaunchPreset::GlideLaunch, 5);
+        let mut engine = engine(HoverPreset::Wave, LaunchPreset::GlideLaunch);
         let cursor = Point::new(geometry.slot_centers()[2], geometry.content_base.center().y);
         engine.set_pointer(0.0, Some(cursor), Some(2));
         let early = engine.update(0.060, 0.0, &items, &geometry, &metrics, &BTreeSet::new());
@@ -1641,7 +1652,7 @@ mod tests {
         let empty = BTreeSet::new();
 
         for hover in [HoverPreset::Wave, HoverPreset::Bounce] {
-            let mut engine = engine(hover, LaunchPreset::GlideLaunch, items.len());
+            let mut engine = engine(hover, LaunchPreset::GlideLaunch);
             engine.set_pointer(0.0, Some(cursor), Some(1));
             engine.update(0.05, 0.05, &items, &geometry, &metrics, &empty);
             engine.set_pointer(0.10, None, None);
@@ -1662,7 +1673,7 @@ mod tests {
         let items = items(3);
         let metrics = metrics();
         let geometry = DockGeometry::new(items.len(), &metrics);
-        let mut engine = engine(HoverPreset::Bounce, LaunchPreset::GlideLaunch, 3);
+        let mut engine = engine(HoverPreset::Bounce, LaunchPreset::GlideLaunch);
         let cursor = Point::new(geometry.slot_centers()[1], geometry.content_base.center().y);
         engine.set_pointer(0.0, Some(cursor), Some(1));
         let mut snapshot = engine.update(0.0, 0.0, &items, &geometry, &metrics, &BTreeSet::new());
@@ -1687,7 +1698,7 @@ mod tests {
         let geometry = DockGeometry::new(items.len(), &metrics);
         let cursor = Point::new(geometry.slot_centers()[2], geometry.content_base.center().y);
 
-        let mut glow = engine(HoverPreset::Glow, LaunchPreset::GlideLaunch, 5);
+        let mut glow = engine(HoverPreset::Glow, LaunchPreset::GlideLaunch);
         glow.set_pointer(0.0, Some(cursor), Some(2));
         let mut snapshot = glow.update(0.0, 0.0, &items, &geometry, &metrics, &BTreeSet::new());
         for frame in 0..20 {
@@ -1702,7 +1713,7 @@ mod tests {
         }
         assert!(snapshot.icons[2].glow > 0.8);
 
-        let mut perspective = engine(HoverPreset::Perspective, LaunchPreset::GlideLaunch, 5);
+        let mut perspective = engine(HoverPreset::Perspective, LaunchPreset::GlideLaunch);
         perspective.set_pointer(0.0, Some(cursor), Some(2));
         let mut snapshot =
             perspective.update(0.0, 0.0, &items, &geometry, &metrics, &BTreeSet::new());
@@ -1730,8 +1741,8 @@ mod tests {
         let items = items(3);
         let metrics = metrics();
         let geometry = DockGeometry::new(items.len(), &metrics);
-        let mut sixty = engine(HoverPreset::GlideZoom, LaunchPreset::GlideLaunch, 3);
-        let mut high = engine(HoverPreset::GlideZoom, LaunchPreset::GlideLaunch, 3);
+        let mut sixty = engine(HoverPreset::GlideZoom, LaunchPreset::GlideLaunch);
+        let mut high = engine(HoverPreset::GlideZoom, LaunchPreset::GlideLaunch);
         let cursor = Point::new(geometry.slot_centers()[1], geometry.content_base.center().y);
         sixty.set_pointer(0.0, Some(cursor), Some(1));
         high.set_pointer(0.0, Some(cursor), Some(1));
@@ -1773,7 +1784,7 @@ mod tests {
         let items = items(3);
         let metrics = metrics();
         let geometry = DockGeometry::new(items.len(), &metrics);
-        let mut engine = engine(HoverPreset::GlideZoom, LaunchPreset::GlideLaunch, 3);
+        let mut engine = engine(HoverPreset::GlideZoom, LaunchPreset::GlideLaunch);
         let cursor = Point::new(geometry.slot_centers()[1], geometry.content_base.center().y);
         engine.set_pointer(0.0, Some(cursor), Some(1));
         engine.update(0.0, 0.0, &items, &geometry, &metrics, &BTreeSet::new());
@@ -1841,7 +1852,7 @@ mod tests {
         let items = items(3);
         let metrics = metrics();
         let geometry = DockGeometry::new(items.len(), &metrics);
-        let mut engine = engine(HoverPreset::GlideZoom, LaunchPreset::GlideLaunch, 3);
+        let mut engine = engine(HoverPreset::GlideZoom, LaunchPreset::GlideLaunch);
         engine.update(0.0, 0.0, &items, &geometry, &metrics, &BTreeSet::new());
         engine.begin_launch(0.0, items[0].id, true);
         engine.set_pointer(0.0, None, None);
@@ -1863,7 +1874,7 @@ mod tests {
         let items = items(5);
         let metrics = metrics();
         let geometry = DockGeometry::new(items.len(), &metrics);
-        let mut engine = engine(HoverPreset::Perspective, LaunchPreset::GlideLaunch, 5);
+        let mut engine = engine(HoverPreset::Perspective, LaunchPreset::GlideLaunch);
         let cursor = Point::new(
             geometry.slot_centers()[2] - metrics.icon,
             geometry.content_base.center().y,
@@ -1904,7 +1915,7 @@ mod tests {
         let items = items(2);
         let metrics = metrics();
         let geometry = DockGeometry::new(items.len(), &metrics);
-        let mut engine = engine(HoverPreset::GlideZoom, LaunchPreset::GlideLaunch, 2);
+        let mut engine = engine(HoverPreset::GlideZoom, LaunchPreset::GlideLaunch);
         engine.update(0.0, 0.0, &items, &geometry, &metrics, &BTreeSet::new());
         engine.begin_launch(0.0, items[0].id, true);
         let first = engine
@@ -1925,7 +1936,7 @@ mod tests {
         let items = items(4);
         let metrics = metrics();
         let geometry = DockGeometry::with_items(&items, &metrics);
-        let mut engine = engine(HoverPreset::GlideZoom, LaunchPreset::GlideLaunch, 4);
+        let mut engine = engine(HoverPreset::GlideZoom, LaunchPreset::GlideLaunch);
         engine.set_drag(&items, &geometry, &metrics, Some((0, 2, false)));
         let mut snapshot = engine.update(0.04, 0.04, &items, &geometry, &metrics, &BTreeSet::new());
         assert_ne!(snapshot.icons[1].offset_x, 0.0);
@@ -1949,7 +1960,7 @@ mod tests {
         let items = items(4);
         let metrics = metrics();
         let geometry = DockGeometry::with_items(&items, &metrics);
-        let mut engine = engine(HoverPreset::GlideZoom, LaunchPreset::GlideLaunch, 4);
+        let mut engine = engine(HoverPreset::GlideZoom, LaunchPreset::GlideLaunch);
 
         engine.set_drag(&items, &geometry, &metrics, Some((0, 2, false)));
         let mut snapshot = engine.update(0.0, 0.0, &items, &geometry, &metrics, &BTreeSet::new());
@@ -2056,7 +2067,7 @@ mod tests {
         ];
         let metrics = metrics();
         let geometry = DockGeometry::with_items(&items, &metrics);
-        let mut engine = engine(HoverPreset::Glow, LaunchPreset::GlideLaunch, 3);
+        let mut engine = engine(HoverPreset::Glow, LaunchPreset::GlideLaunch);
         let empty = BTreeSet::new();
 
         for (index, expect_active) in [(0, false), (1, false), (2, true)] {
@@ -2095,7 +2106,7 @@ mod tests {
         items[2] = DockItem::separator(3);
         let metrics = metrics();
         let geometry = DockGeometry::with_items(&items, &metrics);
-        let mut engine = engine(HoverPreset::GlideZoom, LaunchPreset::GlideLaunch, 5);
+        let mut engine = engine(HoverPreset::GlideZoom, LaunchPreset::GlideLaunch);
         let cursor = Point::new(geometry.slot_centers()[2], geometry.content_base.center().y);
         engine.set_pointer(0.0, Some(cursor), Some(2));
         let mut snapshot = MotionSnapshot::default();
@@ -2119,7 +2130,7 @@ mod tests {
         let items = items(5);
         let metrics = metrics();
         let geometry = DockGeometry::with_items(&items, &metrics);
-        let mut engine = engine(HoverPreset::GlideZoom, LaunchPreset::GlideLaunch, 5);
+        let mut engine = engine(HoverPreset::GlideZoom, LaunchPreset::GlideLaunch);
         let cursor = Point::new(geometry.slot_centers()[2], geometry.content_base.center().y);
         engine.set_pointer(0.0, Some(cursor), Some(2));
         for frame in 0..45 {
@@ -2162,7 +2173,7 @@ mod tests {
         let metrics = metrics();
         let geometry = DockGeometry::with_items(&items, &metrics);
         for preset in HoverPreset::ALL {
-            let mut engine = engine(preset, LaunchPreset::GlideLaunch, 4);
+            let mut engine = engine(preset, LaunchPreset::GlideLaunch);
             let snapshot = engine.update(0.0, 0.0, &items, &geometry, &metrics, &BTreeSet::new());
             let expected = if preset == HoverPreset::GlideZoom {
                 LayoutMode::Stretch
@@ -2205,7 +2216,7 @@ mod tests {
         let items = items(5);
         let metrics = metrics();
         let geometry = DockGeometry::with_items(&items, &metrics);
-        let mut engine = engine(HoverPreset::GlideZoom, LaunchPreset::GlideLaunch, 5);
+        let mut engine = engine(HoverPreset::GlideZoom, LaunchPreset::GlideLaunch);
         let cursor = Point::new(geometry.slot_centers()[2], geometry.content_base.center().y);
         engine.set_pointer(0.0, Some(cursor), Some(2));
         for frame in 0..90 {

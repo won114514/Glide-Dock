@@ -146,13 +146,10 @@ async fn check(cx: &mut AsyncApp, dev: Dev) -> anyhow::Result<()> {
                         .into_iter()
                         .map(|s| (format!("{s}.png"), PathBuf::from(format!("{s}.png"))))
                         .collect();
-                        panel.picker = Some(IconPicker {
-                            id: 1,
-                            name: "文件资源管理器".into(),
-                            pack: "minimal-rounded".into(),
-                            pending: false,
-                            entries,
-                        });
+                        let mut picker =
+                            IconPicker::new(1, "文件资源管理器".into(), "minimal-rounded".into());
+                        picker.loaded(entries, "");
+                        panel.picker = Some(picker);
                     }
                     panel
                 })

@@ -14,7 +14,6 @@ path = "src/main.rs"
 preview = ["dock-render/preview", "dock-platform-windows/preview"]
 store = [
     "dock-platform-windows/store",
-    "windows/Foundation_Collections",
     "windows/Services_Store",
 ]
 
@@ -30,7 +29,7 @@ windows = { workspace = true, features = [
     "Win32_Graphics_DirectComposition",
 ] }
 windows-numerics.workspace = true
-tiny-skia.workspace = true
+tiny-skia = { workspace = true, features = ["png-format"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
 thiserror.workspace = true

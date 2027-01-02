@@ -50,47 +50,38 @@ impl DockApp {
         let Some(service) = self.icon_service.get() else {
             return;
         };
-        let results = service.drain();
+        let results = service.drain_with_sources();
         if results.is_empty() {
             return;
         }
-        let by_id = (results.len() > 4).then(|| {
+        let ids = (results.len() > 4).then(|| {
             self.config
                 .items
                 .iter()
-                .map(|item| (item.id, item))
-                .collect::<std::collections::HashMap<_, _>>()
+                .map(|item| item.id)
+                .collect::<std::collections::HashSet<_>>()
         });
-        let icons_dir = dock_storage::icons_dir();
-        let active_id = self.config.appearance.icon_pack.trim();
-        let active_pack = (!active_id.is_empty())
-            .then(|| {
-                self.icon_packs
-                    .iter()
-                    .find(|pack| pack.index.manifest().id.eq_ignore_ascii_case(active_id))
-            })
-            .flatten();
-        let bin_full = self.state.recycle_bin_count.map(|count| count > 0);
         let mut changed = false;
-        for result in results {
+        for (result, source_key) in results {
             if result.generation != self.icon_generation {
                 continue;
             }
-            let item = match &by_id {
-                Some(items) => items.get(&result.item_id).copied(),
+            let exists = match &ids {
+                Some(ids) => ids.contains(&result.item_id),
                 None => self
                     .config
                     .items
                     .iter()
-                    .find(|item| item.id == result.item_id),
+                    .any(|item| item.id == result.item_id),
             };
-            let Some(item) = item else { continue };
+            if !exists {
+                continue;
+            }
             if let Some(image) = result.image {
                 if let Some(pixmap) = icon_to_pixmap(image) {
-                    let source_key = item_icon_source_key(item, &icons_dir, active_pack, bin_full);
                     self.icons.insert_requested(
                         result.item_id,
-                        source_key.as_deref(),
+                        source_key.as_deref().map(str::trim),
                         self.requested_icon_size,
                         pixmap,
                     );
@@ -166,15 +157,6 @@ impl DockApp {
             return;
         }
         let icons_dir = dock_storage::icons_dir();
-        let active_id = self.config.appearance.icon_pack.trim();
-        let active_pack = (!active_id.is_empty())
-            .then(|| {
-                self.icon_packs
-                    .iter()
-                    .find(|pack| pack.index.manifest().id.eq_ignore_ascii_case(active_id))
-            })
-            .flatten();
-        let bin_full = self.state.recycle_bin_count.map(|count| count > 0);
         let mut requests = missing_icons(
             &self.config.items,
             self.viewport_offset,
@@ -183,8 +165,8 @@ impl DockApp {
             self.requested_icon_size,
             resume.unwrap_or(0),
             &icons_dir,
-            active_pack,
-            bin_full,
+            self.active_icon_pack(),
+            self.recycle_bin_full(),
         )
         .peekable();
         // Avoid starting a worker for a Dock with only built-in widgets.
@@ -299,36 +281,6 @@ pub(in crate::app) fn resolve_item_icon_override(
         return (IconOrigin::PackAuto, Some(path));
     }
     (IconOrigin::Default, None)
-}
-
-fn item_icon_source_key(
-    item: &DockItem,
-    icons_dir: &Path,
-    active_pack: Option<&InstalledIconPack>,
-    recycle_bin_full: Option<bool>,
-) -> Option<String> {
-    if item.kind == ItemKind::Separator {
-        return None;
-    }
-    if let (_, Some(override_path)) =
-        resolve_item_icon_override(item, icons_dir, active_pack, recycle_bin_full)
-    {
-        return Some(override_path.to_string_lossy().into_owned());
-    }
-    if item.kind == ItemKind::Widget {
-        return None;
-    }
-    if item.launch_type == LaunchType::PackagedApp {
-        let aumid = item.target_path.trim();
-        (!aumid.is_empty()).then(|| format!("shell:AppsFolder\\{aumid}"))
-    } else if let Some(location) = &item.icon_location
-        && !location.trim().is_empty()
-    {
-        Some(location.clone())
-    } else {
-        let target = item.target_path.trim();
-        (!target.is_empty()).then(|| target.to_string())
-    }
 }
 
 fn item_icon_paths(

@@ -180,7 +180,7 @@ impl Ui<'_, '_> {
     pub fn settings(&self) -> Div {
         let p = self.p;
         if !self.query.trim().is_empty() {
-            let entries = results(self.query);
+            let entries = &p.search_results;
             let heading = self.section().child(self.title("搜索结果")).child(
                 self.note(format!("找到 {} 个相关设置", entries.len()))
                     .mb(px(space::SM)),
@@ -199,7 +199,7 @@ impl Ui<'_, '_> {
             }
             // Panel::keys scrolls by one 52 DIP result at a time. Use both
             // lines inside that height when the page name won't fit beside it.
-            for (index, (page, title)) in entries.into_iter().enumerate() {
+            for (index, &(page, title)) in entries.iter().enumerate() {
                 let selected = index == p.search_index;
                 list = list.child(
                     self.interactive(

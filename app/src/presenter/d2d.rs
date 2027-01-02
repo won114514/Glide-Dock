@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Weak};
 
 use dock_core::{Color, Rect};
+use dock_engine::frame::bitmap_bounds;
 use dock_render::{DockFrame, DrawCommand};
 use tiny_skia::{Pixmap, Transform};
 use windows::Win32::Foundation::E_UNEXPECTED;
@@ -1171,25 +1172,8 @@ fn command_visible(command: &DrawCommand, width: f32, max_y: f32) -> bool {
             transform,
             opacity,
         } => {
-            if opacity <= 0.001 {
-                return false;
-            }
-            let (pw, ph) = match src_rect {
-                Some(src) => (src.width, src.height),
-                None => (pixels.width() as f32, pixels.height() as f32),
-            };
-            let corners = [(0.0f32, 0.0f32), (pw, 0.0), (0.0, ph), (pw, ph)];
-            let (mut min_x, mut min_y) = (f32::INFINITY, f32::INFINITY);
-            let (mut max_x, mut max_y_p) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
-            for (cx, cy) in corners {
-                let tx = transform.sx * cx + transform.kx * cy + transform.tx;
-                let ty = transform.ky * cx + transform.sy * cy + transform.ty;
-                min_x = min_x.min(tx);
-                min_y = min_y.min(ty);
-                max_x = max_x.max(tx);
-                max_y_p = max_y_p.max(ty);
-            }
-            rect_intersects(Rect::from_ltrb(min_x, min_y, max_x, max_y_p), width, max_y)
+            opacity > 0.001
+                && rect_intersects(bitmap_bounds(pixels, src_rect, transform), width, max_y)
         }
     }
 }

@@ -13,7 +13,7 @@ path = "src/main.rs"
 [features]
 # Keep the existing debug CLI without including GPU readback in distribution builds.
 default = ["capture"]
-capture = ["gpui_platform/test-support"]
+capture = ["dock-ui/test-support"]
 preview = ["capture"]
 
 [dependencies]
@@ -22,14 +22,13 @@ gpui.workspace = true
 dock-core.workspace = true
 dock-platform-windows.workspace = true
 serde_json.workspace = true
-gpui_platform = "=0.3.0"
 async-channel = "2.5"
 anyhow = "1"
 image = { version = "0.25", default-features = false, features = ["png"] }
 windows.workspace = true
 
 [dev-dependencies]
-gpui_platform = { version = "=0.3.0", features = ["test-support"] }
+dock-ui = { workspace = true, features = ["test-support"] }
 
 [build-dependencies]
 winres = "0.1"

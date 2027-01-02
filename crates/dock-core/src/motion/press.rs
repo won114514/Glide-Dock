@@ -148,8 +148,8 @@ impl PressState {
     }
 
     /// The held pose still suppresses the status dot after it stops animating.
-    pub fn holds_status(&self, now: f64) -> bool {
-        self.phase == Phase::Down || self.is_active(now)
+    pub fn holds_status(&self, frame: &PressFrame) -> bool {
+        self.phase == Phase::Down || frame.active
     }
 
     /// Current press scale without the accent.
@@ -248,7 +248,7 @@ mod tests {
         assert!(close(press.frame(1.0, &metrics).scale, 1.0));
         assert!(close(press.frame(1.075, &metrics).scale, PRESSED_SCALE));
         assert!(!press.is_active(1.080));
-        assert!(press.holds_status(1.080));
+        assert!(press.holds_status(&press.frame(1.080, &metrics)));
         press.pointer_up(1.075, None);
         let peak = press.frame(1.075 + 0.090, &metrics).scale;
         assert!((peak - RELEASE_PEAK).abs() < 0.01);
@@ -261,8 +261,8 @@ mod tests {
         let metrics = metrics();
         let mut press = PressState::default();
         press.pointer_down(0.0, 1.0);
-        press.cancel(0.040);
         let before = press.frame(0.040, &metrics).scale;
+        press.cancel(0.040);
         let at_cancel = press.frame(0.040, &metrics).scale;
         assert!(close(before, at_cancel));
         assert!(close(

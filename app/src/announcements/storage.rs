@@ -16,10 +16,6 @@ pub(super) const MAX_TRACKED_IDS: usize = 200;
 const INSTALL_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Glide-Dock";
 const LEGACY_INSTALL_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{9C6F1D7A-4B23-4D8E-9C1A-6E2F0A7B3C51}_is1";
 
-fn default_true() -> bool {
-    true
-}
-
 /// Persisted local state for official announcements (zero telemetry, local only).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -202,12 +198,6 @@ pub(super) fn unix_now() -> u64 {
         .as_secs()
 }
 
-// Keep serde default helper referenced only if legacy JSON omits fields.
-#[allow(dead_code)]
-fn _keep_default_true() -> bool {
-    default_true()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -222,6 +212,12 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::create_dir_all(&dir);
         dir
+    }
+
+    #[test]
+    fn missing_announcement_preferences_use_state_defaults() {
+        let state: AnnouncementState = serde_json::from_str("{}").unwrap();
+        assert!(state.enabled && state.popup_enabled);
     }
 
     #[test]

@@ -973,11 +973,7 @@ impl<'a, 'b> Ui<'a, 'b> {
             };
         let header = top + if subpage { SUBPAGE_HEIGHT } else { 0. };
         let page_opacity = p.motion.page_opacity();
-        let content = if settings {
-            self.settings()
-        } else {
-            self.auxiliary()
-        };
+        let content = self.content();
         let scroll = self
             .scrolling_column(ScrollArea::Content)
             .h_full()

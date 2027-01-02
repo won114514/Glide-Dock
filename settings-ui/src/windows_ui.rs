@@ -15,6 +15,13 @@ use dock_core::{
 };
 use gpui::{prelude::*, *};
 
+fn matches_query(query: &str, fields: &[&str]) -> bool {
+    query.is_empty()
+        || fields
+            .iter()
+            .any(|field| field.to_lowercase().contains(query))
+}
+
 fn update_metadata(u: &SettingsUpdateView) -> String {
     let version = format!("v{} → v{}", u.current_version, u.latest_version);
     let size = format_byte_size(u.installer_size);
@@ -39,7 +46,7 @@ fn update_description(u: &SettingsUpdateView) -> &str {
 }
 
 impl Ui<'_, '_> {
-    pub fn auxiliary(&self) -> Div {
+    pub fn content(&self) -> Div {
         match self.p.kind {
             Kind::Fonts => self.fonts(),
             Kind::Icons => self.icons(),
@@ -126,10 +133,7 @@ impl Ui<'_, '_> {
             if self.p.filter == 1 && !font.installed || self.p.filter == 2 && font.installed {
                 continue;
             }
-            if ![&font.name, &font.family, &font.id]
-                .iter()
-                .any(|x| x.to_lowercase().contains(&query))
-            {
+            if !matches_query(&query, &[&font.name, &font.family, &font.id]) {
                 continue;
             }
             count += 1;
@@ -295,25 +299,24 @@ impl Ui<'_, '_> {
         )
     }
     fn thumb(&self, path: &str, logical: f32) -> Div {
-        let t = self.t;
         let size = (logical * self.w.scale_factor()).round().max(1.) as u32;
         let key = (path.to_owned(), size);
         let mut map = self.p.images.borrow_mut();
-        if !path.is_empty() && !map.contains_key(&key) && map.len() < 512 && !self.state.dev {
-            map.insert(key.clone(), None);
-            self.p.pending.borrow_mut().push(key.clone());
-        }
-        let mut box_ = row().justify_center().flex_shrink_0().size(px(logical));
-        if let Some(Some(texture)) = map.get(&key) {
-            box_ = box_.child(
+        let thumb = row().justify_center().flex_shrink_0().size(px(logical));
+        match map.get(&key) {
+            Some(Some(texture)) => thumb.child(
                 img(texture.clone())
                     .size_full()
                     .object_fit(ObjectFit::Contain),
-            )
-        } else {
-            box_ = box_.child(glyph("icons", logical * 0.72, t.muted))
+            ),
+            cached => {
+                if cached.is_none() && !path.is_empty() && map.len() < 512 && !self.state.dev {
+                    map.insert(key.clone(), None);
+                    self.p.pending.borrow_mut().push(key);
+                }
+                thumb.child(glyph("icons", logical * 0.72, self.t.muted))
+            }
         }
-        box_
     }
     fn pack_action(&self, id: &str, active: bool, ready: bool) -> AnyElement {
         if active {
@@ -342,16 +345,12 @@ impl Ui<'_, '_> {
     fn icons(&self) -> Div {
         let d = self.d;
         let m = &d.icon_manage;
-        let query = self.query.trim().to_lowercase();
         let ready = !m.busy;
         if let Some(pick) = &self.p.picker {
             const PAGE_SIZE: usize = 80;
-            let matched = pick
-                .entries
-                .iter()
-                .filter(|(name, _)| name.to_lowercase().contains(&query))
-                .collect::<Vec<_>>();
-            let pages = matched.len().div_ceil(PAGE_SIZE);
+            let matched = pick.matches();
+            let count = matched.len();
+            let pages = count.div_ceil(PAGE_SIZE);
             let page = self.p.grid_page.min(pages.saturating_sub(1));
             let mut c = self
                 .section()
@@ -373,23 +372,18 @@ impl Ui<'_, '_> {
                 } else if pages == 0 {
                     "没有符合条件的图标".to_owned()
                 } else {
-                    format!(
-                        "共 {} 项   ·   第 {} / {} 页",
-                        matched.len(),
-                        page + 1,
-                        pages
-                    )
+                    format!("共 {count} 项   ·   第 {} / {pages} 页", page + 1)
                 }));
             let columns = ((self.width.min(CONTENT) - 60.) / 94.)
                 .floor()
                 .clamp(3., 8.) as u16;
             let mut grid = div().grid().grid_cols(columns).w_full().gap(px(space::XS));
-            for (name, path) in matched.iter().skip(page * PAGE_SIZE).take(PAGE_SIZE) {
+            for (name, path) in matched.skip(page * PAGE_SIZE).take(PAGE_SIZE) {
                 let text = path
                     .file_stem()
                     .unwrap_or_default()
                     .to_string_lossy()
-                    .to_string();
+                    .into_owned();
                 grid = grid.child(
                     self.interactive(
                         name.clone(),
@@ -410,7 +404,7 @@ impl Ui<'_, '_> {
                     .child(self.note(text).truncate().max_w_full()),
                 )
             }
-            if !matched.is_empty() {
+            if count > 0 {
                 c = c.child(
                     self.glass_surface()
                         .mt(px(space::MD))
@@ -439,6 +433,7 @@ impl Ui<'_, '_> {
             }
             return c;
         }
+        let query = self.query.trim().to_lowercase();
         let mut c = self
             .section()
             .child(self.tools(self.tabs(&["图标包", "应用图标"], false)));
@@ -462,10 +457,7 @@ impl Ui<'_, '_> {
             ));
             let mut count = 0;
             for pack in &d.icon_packs {
-                if ![&pack.name, &pack.id, &pack.author]
-                    .iter()
-                    .any(|s| s.to_lowercase().contains(&query))
-                {
+                if !matches_query(&query, &[&pack.name, &pack.id, &pack.author]) {
                     continue;
                 }
                 count += 1;
@@ -541,10 +533,7 @@ impl Ui<'_, '_> {
                 if (self.p.filter == 1 && !item.unmatched) || (self.p.filter == 2 && !custom) {
                     continue;
                 }
-                if ![&item.display_name, &item.target_summary]
-                    .iter()
-                    .any(|s| s.to_lowercase().contains(&query))
-                {
+                if !matches_query(&query, &[&item.display_name, &item.target_summary]) {
                     continue;
                 }
                 count += 1;

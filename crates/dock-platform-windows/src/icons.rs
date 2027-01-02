@@ -112,7 +112,7 @@ const MAX_EXTRACTED_ICON_EDGE: u32 = 512;
 struct IconQueueState {
     pending: VecDeque<IconRequest>,
     in_flight: Option<u32>,
-    ready: Vec<IconResult>,
+    ready: Vec<(IconResult, Option<String>)>,
     notified: bool,
     current_generation: u64,
     closed: bool,
@@ -142,7 +142,7 @@ impl IconQueueState {
 
     fn cancel(&mut self, item_id: u32) {
         self.pending.retain(|req| req.item_id != item_id);
-        self.ready.retain(|result| result.item_id != item_id);
+        self.ready.retain(|(result, _)| result.item_id != item_id);
         if self.ready.is_empty() {
             self.notified = false;
         }
@@ -160,10 +160,10 @@ impl IconQueueState {
         Some(request)
     }
 
-    fn complete(&mut self, result: IconResult) {
+    fn complete(&mut self, result: IconResult, paths: Vec<String>) {
         // A generation change, removal or forced refresh may race extraction.
         if self.in_flight.take() == Some(result.item_id) && !self.closed {
-            self.ready.push(result);
+            self.ready.push((result, paths.into_iter().next()));
         }
     }
 
@@ -175,7 +175,7 @@ impl IconQueueState {
         true
     }
 
-    fn drain(&mut self) -> Vec<IconResult> {
+    fn drain(&mut self) -> Vec<(IconResult, Option<String>)> {
         self.notified = false;
         std::mem::take(&mut self.ready)
     }
@@ -240,7 +240,10 @@ impl IconQueueState {
                 break;
             };
             if self.in_flight == Some(item_id)
-                || self.ready.iter().any(|result| result.item_id == item_id)
+                || self
+                    .ready
+                    .iter()
+                    .any(|(result, _)| result.item_id == item_id)
                 || forced.contains(&item_id)
             {
                 continue;
@@ -316,7 +319,7 @@ impl IconService {
                         if used_com || com_idle_since.is_some() {
                             com_idle_since = Some(Instant::now());
                         }
-                        lock.lock_recover().complete(result);
+                        lock.lock_recover().complete(result, request.paths);
                         continue;
                     }
 
@@ -400,6 +403,16 @@ impl IconService {
     /// Drains the current batch and wakes a worker waiting for result space.
     #[must_use]
     pub fn drain(&self) -> Vec<IconResult> {
+        self.drain_with_sources()
+            .into_iter()
+            .map(|(result, _)| result)
+            .collect()
+    }
+
+    /// Drains each result with its first requested path for bitmap sharing.
+    /// This key is the same for disk hits and fallback extractions.
+    #[must_use]
+    pub fn drain_with_sources(&self) -> Vec<(IconResult, Option<String>)> {
         let (lock, cvar) = &*self.queue;
         let results = lock.lock_recover().drain();
         cvar.notify_one();
@@ -1618,12 +1631,12 @@ mod tests {
     fn viewport_resumes_after_backpressure_and_retries_a_failed_wake() {
         let mut queue = IconQueueState::new();
         let count = MAX_ICON_QUEUE as u32 + 50;
-        let mut requests = (0..count).map(|id| (id, vec![id.to_string()]));
+        let mut requests = (0..count).map(|id| (id, vec![id.to_string(), "fallback".into()]));
         queue.fill_viewport(&mut requests, 64, true);
         let mut received = Vec::new();
         while !queue.pending.is_empty() {
             while let Some(request) = queue.begin_next() {
-                queue.complete(empty_result(request));
+                finish_empty(&mut queue, request);
             }
             assert!(queue.ready.len() <= MAX_READY_ICONS);
             if !queue.pending.is_empty() {
@@ -1632,20 +1645,24 @@ mod tests {
             assert!(!queue.notify_if_needed(|| false));
             assert!(queue.notify_if_needed(|| true));
             assert!(queue.notify_if_needed(|| panic!("duplicate wake")));
-            received.extend(queue.drain().into_iter().map(|result| result.item_id));
+            for (result, source) in queue.drain() {
+                assert_eq!(source, Some(result.item_id.to_string()));
+                received.push(result.item_id);
+            }
             queue.fill_viewport(&mut requests, 64, false);
             assert!(queue.pending.len() <= MAX_ICON_QUEUE);
         }
         assert_eq!(received, (0..count).collect::<Vec<_>>());
     }
 
-    fn empty_result(request: IconRequest) -> IconResult {
-        IconResult {
+    fn finish_empty(queue: &mut IconQueueState, request: IconRequest) {
+        let result = IconResult {
             item_id: request.item_id,
             generation: request.generation,
             image: None,
             error: None,
-        }
+        };
+        queue.complete(result, request.paths);
     }
 
     #[test]
@@ -1654,7 +1671,7 @@ mod tests {
         let jobs = |id| (id, vec![format!("p{id}")]);
         queue.fill_viewport(&mut (1..=4).map(jobs), 96, true);
         let first = queue.begin_next().unwrap();
-        queue.complete(empty_result(first));
+        finish_empty(&mut queue, first);
         let busy = queue.begin_next().unwrap();
         queue.push(IconRequest {
             item_id: 3,
@@ -1669,11 +1686,11 @@ mod tests {
         assert_eq!(queue.pending[0].item_id, 3);
         assert_eq!(queue.pending[1].item_id, 5);
         queue.cancel(2);
-        queue.complete(empty_result(busy));
+        finish_empty(&mut queue, busy);
         assert_eq!(queue.ready.len(), 1);
         let late = queue.begin_next().unwrap();
         queue.set_generation(1);
-        queue.complete(empty_result(late));
+        finish_empty(&mut queue, late);
         assert!(queue.drain().is_empty());
         assert!(queue.pending.is_empty());
     }

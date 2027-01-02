@@ -44,22 +44,49 @@ impl HitShape {
 
     /// Pixel interval within the shape at integer window coordinate `y`.
     #[must_use]
+    #[inline]
     pub fn span(self, y: i32) -> Option<(i32, i32)> {
         let y = y as f32;
-        let r = self
-            .radius
-            .clamp(0.0, self.rect.width.min(self.rect.height) / 2.0);
         if y < self.rect.top() || y >= self.rect.bottom() {
             return None;
         }
-        let dy = (self.rect.top() + r - y)
-            .max(y - self.rect.bottom() + r)
-            .max(0.0);
-        let inset = r - (r * r - dy * dy).max(0.0).sqrt();
+        // Icon rectangles cover the same horizontal interval on every row.
+        let inset = if self.radius == 0.0 {
+            0.0
+        } else {
+            let r = self
+                .radius
+                .clamp(0.0, self.rect.width.min(self.rect.height) / 2.0);
+            let dy = (self.rect.top() + r - y)
+                .max(y - self.rect.bottom() + r)
+                .max(0.0);
+            r - (r * r - dy * dy).max(0.0).sqrt()
+        };
         let left = (self.rect.left() + inset).ceil() as i32;
         let right = (self.rect.right() - inset).ceil() as i32;
         (left < right).then_some((left, right))
     }
+}
+
+/// Window bounds of a transformed bitmap. Source regions are drawn at the
+/// local origin, so only their dimensions participate in the transform.
+#[must_use]
+#[inline]
+pub fn bitmap_bounds(pixels: &Pixmap, src_rect: Option<Rect>, transform: Transform) -> Rect {
+    let (width, height) = match src_rect {
+        Some(src) => (src.width, src.height),
+        None => (pixels.width() as f32, pixels.height() as f32),
+    };
+    // Each source axis contributes independently to the extrema of an affine
+    // transform, including tilted and mirrored icons.
+    let (xx, xy) = (transform.sx * width, transform.ky * width);
+    let (yx, yy) = (transform.kx * height, transform.sy * height);
+    Rect::from_ltrb(
+        xx.min(0.0) + yx.min(0.0) + transform.tx,
+        xy.min(0.0) + yy.min(0.0) + transform.ty,
+        xx.max(0.0) + yx.max(0.0) + transform.tx,
+        xy.max(0.0) + yy.max(0.0) + transform.ty,
+    )
 }
 
 /// A draw operation with straight-alpha colors and premultiplied bitmap assets.
@@ -266,11 +293,9 @@ impl DockFrame {
 
         for command in &self.commands {
             match *command {
-                DrawCommand::Gradient { rect, width, .. } => extend(rect.inset(-width * 0.5)),
-                DrawCommand::Fill { rect, .. } => {
-                    extend(rect);
-                }
-                DrawCommand::Stroke { rect, width, .. } => {
+                DrawCommand::Fill { rect, .. } => extend(rect),
+                DrawCommand::Gradient { rect, width, .. }
+                | DrawCommand::Stroke { rect, width, .. } => {
                     // D2D strokes straddle the path, so half the width lands outside.
                     extend(rect.inset(-width / 2.0));
                 }
@@ -300,9 +325,9 @@ impl DockFrame {
                 }
                 DrawCommand::Polygon { points, len, .. } => {
                     let used = &points[..usize::from(len).min(points.len())];
-                    if let Some(&(x, y)) = used.first() {
+                    if let Some((&(x, y), rest)) = used.split_first() {
                         let mut rect = Rect::new(x, y, 0.0, 0.0);
-                        for &(x, y) in used {
+                        for &(x, y) in rest {
                             rect = Rect::from_ltrb(
                                 rect.left().min(x),
                                 rect.top().min(y),
@@ -329,31 +354,7 @@ impl DockFrame {
                     src_rect,
                     transform,
                     ..
-                } => {
-                    let (width, height) = match src_rect {
-                        Some(src) => (src.width, src.height),
-                        None => (pixels.width() as f32, pixels.height() as f32),
-                    };
-                    let mut corners = [
-                        tiny_skia::Point::from_xy(0.0, 0.0),
-                        tiny_skia::Point::from_xy(width, 0.0),
-                        tiny_skia::Point::from_xy(0.0, height),
-                        tiny_skia::Point::from_xy(width, height),
-                    ];
-                    transform.map_points(&mut corners);
-                    if let Some(first) = corners.first() {
-                        let mut rect = Rect::new(first.x, first.y, 0.0, 0.0);
-                        for corner in &corners[1..] {
-                            rect = Rect::from_ltrb(
-                                rect.left().min(corner.x),
-                                rect.top().min(corner.y),
-                                rect.right().max(corner.x),
-                                rect.bottom().max(corner.y),
-                            );
-                        }
-                        extend(rect);
-                    }
-                }
+                } => extend(bitmap_bounds(pixels, src_rect, transform)),
             }
         }
 
@@ -393,6 +394,23 @@ mod tests {
     }
 
     #[test]
+    fn rectangular_spans_use_half_open_pixel_edges() {
+        let icon = HitShape {
+            rect: Rect::new(-2.25, 1.25, 5.25, 2.75),
+            radius: 0.0,
+        };
+        assert_eq!(icon.span(1), None);
+        assert_eq!(icon.span(2), Some((-2, 3)));
+        assert_eq!(icon.span(3), Some((-2, 3)));
+        assert_eq!(icon.span(4), None);
+        let narrow = HitShape {
+            rect: Rect::new(1.25, 0.0, 0.75, 1.0),
+            radius: 0.0,
+        };
+        assert_eq!(narrow.span(0), None);
+    }
+
+    #[test]
     fn shadow_blur_and_offset_grow_the_bounds() {
         let mut frame = DockFrame::new(400, 200);
         frame.shadow(
@@ -428,6 +446,36 @@ mod tests {
             1.0,
         );
         assert_bounds(&frame, 30.0, 40.0, 62.0, 72.0);
+    }
+
+    #[test]
+    fn bitmap_region_bounds_match_all_transformed_corners() {
+        let pixels = Pixmap::new(64, 32).expect("pixmap");
+        let region = Rect::new(7.0, 3.0, 19.0, 11.0);
+        for transform in [
+            Transform::identity(),
+            Transform::from_scale(-1.25, 0.75).post_translate(-5.5, 7.0),
+            Transform::from_row(1.5, -0.3, 0.2, 0.75, 30.0, 80.0),
+            Transform::from_rotate(123.0),
+        ] {
+            let mut corners = [
+                tiny_skia::Point::from_xy(0.0, 0.0),
+                tiny_skia::Point::from_xy(region.width, 0.0),
+                tiny_skia::Point::from_xy(0.0, region.height),
+                tiny_skia::Point::from_xy(region.width, region.height),
+            ];
+            transform.map_points(&mut corners);
+            let expected = tiny_skia::Rect::from_points(&corners).expect("bounds");
+            assert_eq!(
+                bitmap_bounds(&pixels, Some(region), transform),
+                Rect::from_ltrb(
+                    expected.left(),
+                    expected.top(),
+                    expected.right(),
+                    expected.bottom()
+                )
+            );
+        }
     }
 
     #[test]

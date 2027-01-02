@@ -435,6 +435,11 @@ pub(crate) struct IconRasterCache {
 }
 
 impl IconRasterCache {
+    #[cfg(test)]
+    pub(super) fn entry_count(&self) -> usize {
+        self.entries.len()
+    }
+
     pub(crate) fn get_or_render(
         &mut self,
         source: &Arc<Pixmap>,
@@ -444,19 +449,11 @@ impl IconRasterCache {
     ) -> Option<Arc<Pixmap>> {
         self.tick = self.tick.wrapping_add(1);
         let key = (Arc::as_ptr(source) as usize, dst_w, dst_h);
+        // Each entry holds a Weak, keeping its source allocation reserved
+        // until eviction. A live Arc at that address is the same source.
         if let Some(entry) = self.entries.get_mut(&key) {
-            if entry
-                .source
-                .upgrade()
-                .is_some_and(|alive| Arc::ptr_eq(&alive, source))
-            {
-                entry.last_used = self.tick;
-                return Some(Arc::clone(&entry.raster));
-            }
-            let dead = self.entries.remove(&key);
-            if let Some(removed) = dead {
-                self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
-            }
+            entry.last_used = self.tick;
+            return Some(Arc::clone(&entry.raster));
         }
         let raster = Arc::new(render()?);
         let bytes = pixmap_bytes(&raster);
@@ -539,6 +536,28 @@ impl RenderCaches {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn icon_raster_hits_only_for_the_same_live_source() {
+        let mut cache = IconRasterCache::default();
+        let mut source = Arc::new(Pixmap::new(4, 4).unwrap());
+        let first = cache
+            .get_or_render(&source, 2, 2, || Pixmap::new(2, 2))
+            .unwrap();
+        let hit = cache
+            .get_or_render(&source, 2, 2, || panic!("unexpected miss"))
+            .unwrap();
+        assert!(Arc::ptr_eq(&first, &hit));
+
+        // Changing the only strong reference detaches it from the cached Weak.
+        Arc::make_mut(&mut source).fill(tiny_skia::Color::WHITE);
+        let new = cache
+            .get_or_render(&source, 2, 2, || Pixmap::new(2, 2))
+            .unwrap();
+        assert!(!Arc::ptr_eq(&new, &first));
+        assert_eq!(cache.entry_count(), 1);
+        assert_eq!(cache.total_bytes, 2 * 2 * 4);
+    }
 
     #[test]
     fn shadow_cache_reuses_mask_across_positions_and_alphas() {

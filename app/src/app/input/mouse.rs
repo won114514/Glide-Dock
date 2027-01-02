@@ -107,9 +107,10 @@ impl DockApp {
         self.state.cursor = Some(point);
         let revealing =
             self.reveal_spring.spring.target >= 0.999 && self.reveal_spring.value() < 0.999;
-        let in_edge_zone =
-            cursor_position().is_some_and(|cursor| self.cursor_in_edge_hold_zone(cursor));
-        if !revealing && !in_edge_zone {
+        if !revealing
+            && self.edge_wake_grace_until.is_some()
+            && !cursor_position().is_some_and(|cursor| self.cursor_in_edge_hold_zone(cursor))
+        {
             self.edge_wake_grace_until = None;
         }
         if entering {
@@ -132,7 +133,8 @@ impl DockApp {
         let local_hovered = hovered.and_then(|index| self.to_visible_slot(index));
         self.motion
             .set_pointer(self.now(), Some(point), local_hovered);
-        let liquid_glint_moved = if self.motion_tuning().enabled
+        let tuning = self.motion_tuning();
+        let liquid_glint_moved = if tuning.enabled
             && self.config.appearance.background_style == BackgroundStyle::LiquidGlass
         {
             let u =
@@ -151,10 +153,9 @@ impl DockApp {
         } else {
             false
         };
-        let continuous_preset = self.motion_tuning().enabled
-            && self.motion_tuning().hover_enabled
+        let continuous_preset = tuning.hover_enabled
             && matches!(
-                self.config.motion.hover_preset,
+                tuning.hover_preset,
                 HoverPreset::GlideZoom | HoverPreset::Perspective
             );
         if entering || hovered_changed || cleared_kbd {
