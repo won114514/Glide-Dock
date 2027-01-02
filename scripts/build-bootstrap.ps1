@@ -1,5 +1,5 @@
 param([string]$OutputDirectory, [switch]$Versioned, [switch]$SkipBuild)
-# Builds the lightweight pure-Win32 Glide-Dock online bootstrapper.
+# Builds the GPUI Glide-Dock online bootstrapper.
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
 Set-Location $root

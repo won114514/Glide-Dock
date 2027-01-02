@@ -8,8 +8,10 @@ license.workspace = true
 publish = false
 
 [dependencies]
-slint.workspace = true
 dock-core.workspace = true
+dock-ui.workspace = true
+gpui.workspace = true
+async-channel = "2.5"
 dock-platform-windows.workspace = true
 dock-storage.workspace = true
 serde.workspace = true
@@ -20,4 +22,7 @@ zip.workspace = true
 
 [build-dependencies]
 winres = "0.1"
-slint-build.workspace = true
+
+[dev-dependencies]
+gpui_platform = { version = "=0.3.0", features = ["test-support"] }
+anyhow = "1"

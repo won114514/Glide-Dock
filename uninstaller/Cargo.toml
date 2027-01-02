@@ -13,7 +13,9 @@ name = "glide-uninstall"
 path = "../installer/src/main.rs"
 
 [dependencies]
-slint.workspace = true
+dock-ui.workspace = true
+gpui.workspace = true
+async-channel = "2.5"
 dock-platform-windows.workspace = true
 dock-storage.workspace = true
 serde.workspace = true
@@ -22,4 +24,3 @@ windows.workspace = true
 
 [build-dependencies]
 winres = "0.1"
-slint-build.workspace = true

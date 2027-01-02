@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 
 use crate::geometry::Point;
-use crate::models::BackgroundStyle;
+use crate::models::{BackgroundStyle, RenderMode};
 
 /// The context menu target.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -96,6 +96,12 @@ pub enum MenuAction {
     ThemeDark,
     /// Select the dock background material style.
     Background(BackgroundStyle),
+    /// Select automatic scheduling or force a renderer.
+    Render(RenderMode),
+    /// Select an absolute index in the current asynchronous add-item result.
+    Pick(usize),
+    /// Scroll a page in the current add-item menu.
+    PickerPage(i8),
     /// Keep the dock above the desktop.
     LayerDesktop,
     /// Raise the dock while interacting.
@@ -129,6 +135,38 @@ pub enum MenuEntry {
 }
 
 impl MenuEntry {
+    /// One validation path for keyboard, pointer and tray commands.
+    #[must_use]
+    pub fn command(&self) -> Option<MenuAction> {
+        match self {
+            Self::Action {
+                action,
+                disabled: false,
+                ..
+            } => Some(*action),
+            _ => None,
+        }
+    }
+
+    /// Moves between selectable rows with wraparound, skipping separators and disabled actions.
+    #[must_use]
+    pub fn next_row(entries: &[Self], from: Option<usize>, forward: bool) -> Option<usize> {
+        let len = entries.len();
+        let mut index =
+            from.filter(|&i| i < len)
+                .unwrap_or(if forward { len.saturating_sub(1) } else { 0 });
+        for _ in 0..len {
+            index = if forward {
+                (index + 1) % len
+            } else {
+                (index + len - 1) % len
+            };
+            if entries[index].command().is_some() {
+                return Some(index);
+            }
+        }
+        None
+    }
     /// Creates a regular entry.
     #[must_use]
     pub fn action(label: impl Into<String>, action: MenuAction, icon: MenuIcon) -> Self {
@@ -286,6 +324,21 @@ impl DockState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn menu_navigation_wraps_and_skips_inactive_rows() {
+        let entries = [
+            MenuEntry::Separator,
+            MenuEntry::submenu("渲染模式", MenuIcon::Settings),
+            MenuEntry::disabled("锁定", MenuIcon::Lock),
+            MenuEntry::option("自动", MenuAction::Render(RenderMode::Auto), true),
+        ];
+        assert_eq!(MenuEntry::next_row(&entries, None, true), Some(1));
+        assert_eq!(MenuEntry::next_row(&entries, Some(1), false), Some(3));
+        assert_eq!(MenuEntry::next_row(&entries, Some(3), true), Some(1));
+        assert_eq!(MenuEntry::next_row(&entries[2..3], None, false), None);
+        assert_eq!(MenuEntry::next_row(&[], None, true), None);
+    }
 
     #[test]
     fn running_and_unresolved_are_independent() {

@@ -438,7 +438,9 @@ fn load_custom_font(paths: &[PathBuf], preferred_family: &str) -> Option<CustomF
     Some(CustomFont { collection, family })
 }
 
-fn is_cjk_char(ch: char) -> bool {
+/// Classify Han characters and full-width punctuation for the Dock and settings UI.
+#[must_use]
+pub fn is_cjk_char(ch: char) -> bool {
     matches!(
         ch,
         '\u{2E80}'..='\u{303F}'

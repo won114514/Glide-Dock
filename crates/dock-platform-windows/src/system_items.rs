@@ -4,26 +4,18 @@
 //! (`shell:::{GUID}`), a machine-independent constant, so a persisted entry stays
 //! launchable on any Windows installation and survives a config export.
 
-use std::sync::mpsc::{self, Receiver, Sender};
-use std::thread;
-
 use dock_core::models::canonical_shell_target;
-use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
+use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::UI::Shell::{
     FOLDERID_ComputerFolder, FOLDERID_ControlPanelFolder, FOLDERID_NetworkFolder,
     FOLDERID_RecycleBinFolder, IShellItem, KF_FLAG_DEFAULT, SHGetKnownFolderItem, SIGDN,
     SIGDN_DESKTOPABSOLUTEPARSING, SIGDN_NORMALDISPLAY,
 };
-use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, DestroyMenu, MF_DISABLED, MF_GRAYED, MF_SEPARATOR, MF_STRING,
-    PostMessageW, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN, TPM_WORKAREA, TrackPopupMenuEx,
-    WM_APP,
-};
-use windows::core::{GUID, PCWSTR};
+use windows::Win32::UI::WindowsAndMessaging::WM_APP;
+use windows::core::GUID;
 
-use crate::com::ComGuard;
-use crate::window::wide;
+use crate::store::PickerScanner;
 
 /// Posted to the dock window with a completed system item scan.
 pub const WM_APP_SYSTEM_ITEMS: u32 = WM_APP + 13;
@@ -39,54 +31,18 @@ pub struct SystemItem {
 }
 
 /// Background system item scanner.
-pub struct SystemItemService {
-    sender: Sender<()>,
-    receiver: Receiver<Vec<SystemItem>>,
-}
+pub type SystemItemService = PickerScanner<SystemItem>;
 
 impl SystemItemService {
     /// Spawns the scanner worker. `hwnd` is only used to wake the UI thread.
     #[must_use]
     pub fn spawn(hwnd: HWND) -> Self {
-        let (request_sender, request_receiver) = mpsc::channel::<()>();
-        let (result_sender, result_receiver) = mpsc::channel::<Vec<SystemItem>>();
-        let hwnd_value = hwnd.0 as isize;
-        let spawn_result = thread::Builder::new()
-            .name("glide-dock-system-items".to_string())
-            .spawn(move || {
-                let mut com: Option<ComGuard> = None;
-                while request_receiver.recv().is_ok() {
-                    let _ = com.get_or_insert_with(ComGuard::sta);
-                    let items = known_system_items();
-                    let _ = result_sender.send(items);
-                    unsafe {
-                        let _ = PostMessageW(
-                            Some(HWND(hwnd_value as *mut _)),
-                            WM_APP_SYSTEM_ITEMS,
-                            WPARAM(0),
-                            LPARAM(0),
-                        );
-                    }
-                }
-            });
-        if let Err(error) = spawn_result {
-            tracing::error!(%error, "failed to spawn system item scanner");
-        }
-        Self {
-            sender: request_sender,
-            receiver: result_receiver,
-        }
-    }
-
-    /// Queues a scan. Results arrive through [`WM_APP_SYSTEM_ITEMS`].
-    pub fn request(&self) {
-        let _ = self.sender.send(());
-    }
-
-    /// Drains completed scans.
-    #[must_use]
-    pub fn drain(&self) -> Vec<Vec<SystemItem>> {
-        self.receiver.try_iter().collect()
+        Self::new(
+            hwnd,
+            WM_APP_SYSTEM_ITEMS,
+            "glide-dock-system-items",
+            known_system_items,
+        )
     }
 }
 
@@ -128,50 +84,6 @@ pub fn known_system_items() -> Vec<SystemItem> {
     items
 }
 
-/// Shows a native popup menu listing the system items. Returns the selected
-/// index, or `None` when the menu was dismissed.
-#[must_use]
-pub fn pick_system_item(hwnd: HWND, items: &[SystemItem], at: POINT) -> Option<usize> {
-    if items.is_empty() {
-        return None;
-    }
-    let menu = unsafe { CreatePopupMenu() }.ok()?;
-    let header = wide("选择要添加的系统项");
-    unsafe {
-        let _ = AppendMenuW(
-            menu,
-            MF_STRING | MF_GRAYED | MF_DISABLED,
-            0,
-            PCWSTR::from_raw(header.as_ptr()),
-        );
-        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        for (index, item) in items.iter().enumerate() {
-            let label = item.display_name.replace('&', "&&");
-            let label = wide(&label);
-            let _ = AppendMenuW(menu, MF_STRING, index + 1, PCWSTR::from_raw(label.as_ptr()));
-        }
-    }
-    let selected = unsafe {
-        TrackPopupMenuEx(
-            menu,
-            (TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN | TPM_WORKAREA).0,
-            at.x,
-            at.y,
-            hwnd,
-            None,
-        )
-    };
-    unsafe {
-        let _ = DestroyMenu(menu);
-    }
-    let command = selected.0 as usize;
-    if command == 0 {
-        None
-    } else {
-        command.checked_sub(1).filter(|index| *index < items.len())
-    }
-}
-
 fn display_name(item: &IShellItem, kind: SIGDN) -> Option<String> {
     let text = unsafe { item.GetDisplayName(kind) }.ok()?;
     let result = unsafe { text.to_string() }.ok();
@@ -184,6 +96,7 @@ fn display_name(item: &IShellItem, kind: SIGDN) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::com::ComGuard;
 
     #[test]
     fn known_system_items_resolve_to_launchable_targets() {

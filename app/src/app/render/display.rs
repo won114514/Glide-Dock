@@ -151,7 +151,6 @@ impl DockApp {
             show && !self.dock_hidden,
         );
         self.apply_dock_layer();
-        self.sync_liquid_wallpaper(false);
         self.update_native_glass();
         if self.window_visible
             && !self.native_glass
@@ -159,11 +158,6 @@ impl DockApp {
             && self.wants_native_glass()
         {
             self.ensure_native_glass();
-        } else if self.config.appearance.background_style == BackgroundStyle::LiquidGlass
-            && self.native_glass
-            && self.active_liquid_backdrop().is_some()
-        {
-            self.refresh_glass_state();
         }
         if self.window_visible && self.native_glass {
             self.apply_dock_layer();
@@ -210,16 +204,11 @@ impl DockApp {
         dock: dock_core::Rect,
     ) -> bool {
         let slide_y = self.current_slide_offset_px();
-        let spec = self.glass_spec_for(dock);
-        let keeping_glass =
-            self.renderer.liquid_pending() && self.active_liquid_backdrop().is_some();
-        let glass_bounds = if self.native_glass && (!self.retire_glass || keeping_glass) {
-            self.glass
-                .as_ref()
-                .map(|glass| (glass.hwnd(), spec.x, spec.y, spec.width, spec.height))
-        } else {
-            None
-        };
+        let spec = self.active_glass_spec_for(dock);
+        let glass_bounds = spec.and_then(|spec| {
+            let hwnd = self.glass.as_ref()?.popup_hwnd()?;
+            Some((hwnd, spec.x, spec.y, spec.width, spec.height))
+        });
         if !move_dock_and_glass(
             self.hwnd,
             (self.window_origin.0, self.window_origin.1 + slide_y),
@@ -227,7 +216,7 @@ impl DockApp {
         ) {
             return false;
         }
-        if glass_bounds.is_some()
+        if let Some(spec) = spec
             && let Some(glass) = &mut self.glass
             && !glass.update_visuals_only(spec)
         {

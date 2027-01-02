@@ -34,187 +34,11 @@ impl DockApp {
         }
     }
 
-    pub(in crate::app) fn dock_max_stretch_screen_rect(&self) -> (i32, i32, u32, u32) {
-        let (local_x, local_y, width, height) =
-            dock_core::snapped_dock_bounds(self.geometry.max_stretched_dock(&self.metrics));
-        (
-            self.window_origin.0 + local_x,
-            self.window_origin.1 + local_y,
-            width,
-            height,
-        )
-    }
-
-    pub(in crate::app) fn wants_liquid_wallpaper_refraction(&self) -> bool {
-        self.persist
-            && self.config.appearance.background_style == BackgroundStyle::LiquidGlass
-            && self.desired_placement() == DockZPlacement::Desktop
-            && !self.snap.covered
-            && !self.liquid_wallpaper_blocked
-    }
-
-    pub(in crate::app) fn active_liquid_backdrop(&self) -> Option<&CachedLiquidWallpaper> {
-        if !self.wants_liquid_wallpaper_refraction()
-            || self.wallpaper_screen != Some(self.monitor.screen)
-        {
-            return None;
-        }
-        let cached = self.liquid_wallpaper.as_ref()?;
-        if cached.band_rect_screen != self.dock_max_stretch_screen_rect() {
-            return None;
-        }
-        Some(cached)
-    }
-
-    pub(in crate::app) fn build_liquid_backdrop_for(
-        &self,
-        dock: dock_core::Rect,
-    ) -> Option<dock_render::LiquidBackdropSource> {
-        let cached = self.active_liquid_backdrop()?;
-        let (local_x, local_y, dock_w, dock_h) = dock_core::snapped_dock_bounds(dock);
-        let sx = self.window_origin.0 + local_x;
-        let sy = self.window_origin.1 + local_y;
-        let band = cached.band_rect_screen;
-        let band_rect = dock_core::Rect::new(
-            (band.0 - cached.crop_origin.0) as f32,
-            (band.1 - cached.crop_origin.1) as f32,
-            band.2 as f32,
-            band.3 as f32,
-        );
-        let dock_rect = dock_core::Rect::new(
-            (sx - cached.crop_origin.0) as f32,
-            (sy - cached.crop_origin.1) as f32,
-            dock_w as f32,
-            dock_h as f32,
-        );
-        Some(dock_render::LiquidBackdropSource {
-            pixels: Arc::clone(&cached.pixels),
-            dock_rect,
-            band_rect,
-            generation: cached.generation,
-        })
-    }
-
     pub(in crate::app) fn wants_native_glass(&self) -> bool {
         self.config
             .appearance
             .background_style
             .uses_native_backdrop()
-            && self.active_liquid_backdrop().is_none()
-    }
-
-    pub(in crate::app) fn sync_liquid_wallpaper(&mut self, force: bool) {
-        if self.config.appearance.background_style != BackgroundStyle::LiquidGlass || !self.persist
-        {
-            self.liquid_wallpaper = None;
-            self.liquid_wallpaper_blocked = false;
-            self.wallpaper_request = None;
-            return;
-        }
-        if force {
-            self.liquid_wallpaper_blocked = false;
-        }
-        if !self.wants_liquid_wallpaper_refraction() {
-            return;
-        }
-        let rect = self.dock_max_stretch_screen_rect();
-        let has_current_strip = self.wallpaper_screen == Some(self.monitor.screen)
-            && self
-                .liquid_wallpaper
-                .as_ref()
-                .is_some_and(|w| w.band_rect_screen == rect);
-        let key = (self.monitor.screen, rect);
-        if !force && (self.wallpaper_request == Some(key) || has_current_strip) {
-            return;
-        }
-        self.wallpaper_request = Some(key);
-        let pad_px = (28.0 * self.monitor.dpi_scale.clamp(0.5, 4.0)).ceil() as u32;
-        self.liquid_wallpaper_gen = self.liquid_wallpaper_gen.wrapping_add(1);
-        self.wallpaper_service().request(WallpaperRequest {
-            generation: self.liquid_wallpaper_gen,
-            monitor_screen: self.monitor.screen,
-            dock_rect: rect,
-            pad_px,
-            force_refresh: force,
-            has_current_strip,
-        });
-    }
-
-    pub(in crate::app) fn sync_liquid_glass_mode(&mut self, force: bool) {
-        if self.config.appearance.background_style != BackgroundStyle::LiquidGlass {
-            return;
-        }
-        self.sync_liquid_wallpaper(force);
-        self.refresh_glass_state();
-    }
-
-    pub(crate) fn on_wallpaper_ready(&mut self) {
-        if self.renderer.liquid_pending() {
-            self.animate_background();
-        }
-        let Some(service) = self.wallpaper_service.get() else {
-            return;
-        };
-        let Some(latest) = service.take_latest() else {
-            return;
-        };
-        let expected = self.dock_max_stretch_screen_rect();
-        if self.wallpaper_request != Some((self.monitor.screen, expected)) {
-            return;
-        }
-        match latest {
-            WallpaperResult::Ready {
-                generation,
-                dock_rect,
-                crop_origin,
-                width,
-                height,
-                rgba,
-            } if generation == self.liquid_wallpaper_gen && dock_rect == expected => {
-                self.wallpaper_request = None;
-                if let Some(size) = tiny_skia::IntSize::from_wh(width, height)
-                    && let Some(pixmap) = tiny_skia::Pixmap::from_vec(rgba, size)
-                {
-                    self.liquid_wallpaper = Some(CachedLiquidWallpaper {
-                        pixels: std::sync::Arc::new(pixmap),
-                        crop_origin,
-                        band_rect_screen: dock_rect,
-                        generation,
-                    });
-                    self.wallpaper_screen = Some(self.monitor.screen);
-                    self.liquid_wallpaper_blocked = false;
-                } else {
-                    self.liquid_wallpaper = None;
-                    self.wallpaper_request = None;
-                }
-                if self.config.appearance.background_style == BackgroundStyle::LiquidGlass {
-                    self.refresh_glass_state();
-                    self.animate();
-                }
-            }
-            WallpaperResult::DynamicWallpaper { generation }
-                if generation == self.liquid_wallpaper_gen =>
-            {
-                self.liquid_wallpaper_blocked = true;
-                self.liquid_wallpaper = None;
-                self.wallpaper_request = None;
-                if self.config.appearance.background_style == BackgroundStyle::LiquidGlass {
-                    self.refresh_glass_state();
-                    self.animate();
-                }
-            }
-            WallpaperResult::Unavailable { generation }
-                if generation == self.liquid_wallpaper_gen =>
-            {
-                self.liquid_wallpaper = None;
-                self.wallpaper_request = None;
-                if self.config.appearance.background_style == BackgroundStyle::LiquidGlass {
-                    self.refresh_glass_state();
-                    self.animate();
-                }
-            }
-            _ => {}
-        }
     }
 
     // Build offscreen. An existing backdrop stays attached until the new
@@ -233,7 +57,10 @@ impl DockApp {
     /// Immediately hides and discards a misbehaving glass backdrop, repainting
     /// the translucent fallback and scheduling a bounded recovery attempt.
     pub(in crate::app) fn degrade_glass_to_fallback(&mut self, reason: &'static str) {
-        let snapshot = inspect_dock_stack(self.hwnd, self.glass.as_ref().map(GlassBackdrop::hwnd));
+        let snapshot = inspect_dock_stack(
+            self.hwnd,
+            self.glass.as_ref().and_then(GlassBackdrop::popup_hwnd),
+        );
         tracing::warn!(
             reason,
             ?snapshot,
@@ -254,18 +81,101 @@ impl DockApp {
     }
 
     pub(in crate::app) fn rebuild_glass(&mut self, invalidate: bool) {
+        self.rebuild_glass_for_backend(invalidate, self.prefers_gpu());
+        if self.window_visible {
+            self.animate_background();
+        }
+    }
+
+    // Stage the next host before crossing between CPU and GPU. Called again
+    // if the presenter unexpectedly switches to software during submission.
+    // False means we lost a native background and need a painted replacement.
+    pub(super) fn sync_backdrop_backend(&mut self, gpu: bool) -> bool {
+        if self.retire_glass || (!self.native_glass && self.pending_glass.is_none()) {
+            return true;
+        }
+        let style = self.config.appearance.background_style;
+        let compatible = |g: &GlassBackdrop| g.style() == style && g.supports(style, gpu);
+        if self.pending_glass.as_ref().is_some_and(compatible) {
+            return true;
+        }
+        if self.native_glass && self.glass.as_ref().is_some_and(compatible) {
+            // A pending GPU promotion failed. Keep the current compatibility
+            // popup instead of destroying it and immediately creating another.
+            self.pending_glass = None;
+            return true;
+        }
+        if !self.wants_native_glass() {
+            return true;
+        }
+        self.rebuild_glass_for_backend(true, gpu);
+        self.pending_glass.is_some() || (self.native_glass && !self.retire_glass)
+    }
+
+    fn refraction(&self) -> (bool, bool) {
+        let appearance = &self.config.appearance;
+        let enabled = appearance.background_style == BackgroundStyle::LiquidGlass
+            && appearance.liquid_window_refraction;
+        (enabled, enabled && appearance.precise_liquid_refraction)
+    }
+
+    // Only explicit preferences change the material. Window drags and Snap
+    // overlays remain ordinary changes in the compositor's background.
+    pub(in crate::app) fn sync_live_refraction(&mut self) {
+        let (enabled, precise) = self.refraction();
+        for glass in self.glass.iter_mut().chain(self.pending_glass.iter_mut()) {
+            if glass.style() == BackgroundStyle::LiquidGlass
+                && !glass.set_refraction(enabled, precise)
+            {
+                tracing::warn!("failed to change live diffusion, retaining the existing filter");
+            }
+        }
+    }
+
+    fn rebuild_glass_for_backend(&mut self, invalidate: bool, gpu: bool) {
+        let (enabled, precise) = self.refraction();
         let spec = self.glass_spec();
         let started = Instant::now();
+        // Only one lower composition target can be bound to the Dock.
+        self.pending_glass = None;
+        if self
+            .glass
+            .as_ref()
+            .is_some_and(|g| g.popup_hwnd().is_none() && g.supports(spec.style, gpu))
+        {
+            if let Some(glass) = &mut self.glass
+                && glass.is_valid()
+                && glass.update(spec)
+                && glass.set_refraction(enabled, precise)
+            {
+                glass.set_visible(!self.window_visible || self.presenter.gpu_active());
+                self.native_glass = true;
+                self.retire_glass = false;
+                self.reset_glass_retry();
+                return;
+            }
+            self.glass = None;
+            self.native_glass = false;
+        }
         let parked = if !invalidate && !self.window_visible {
             self.glass
                 .take()
-                .filter(GlassBackdrop::is_valid)
-                .and_then(|mut g| g.update(spec).then_some(g))
+                .filter(|g| g.supports(spec.style, gpu) && g.is_valid())
+                .and_then(|mut g| {
+                    (g.update(spec) && g.set_refraction(enabled, precise)).then_some(g)
+                })
         } else {
             None
         };
         let next = parked.or_else(|| {
-            GlassBackdrop::create_hidden_for_dock(self.hwnd, spec).filter(GlassBackdrop::is_valid)
+            let glass =
+                GlassBackdrop::for_frame_with_refraction(self.hwnd, spec, gpu, enabled, precise)
+                    .filter(GlassBackdrop::is_valid)?;
+            if glass.popup_hwnd().is_some() {
+                glass.set_z_observer(self.hwnd);
+                glass.place_below(self.hwnd);
+            }
+            Some(glass)
         });
         if let Some(stats) = &mut self.frame_stats {
             stats.glass_rebuilt(started.elapsed().as_micros());
@@ -273,14 +183,20 @@ impl DockApp {
         tracing::debug!(
             elapsed_us = started.elapsed().as_micros(),
             success = next.is_some(),
+            single_window = next.as_ref().is_some_and(|g| g.popup_hwnd().is_none()),
             "glass rebuild"
         );
         if self.window_visible {
             self.retire_glass = next.is_none();
             self.pending_glass = next;
-            self.animate_background();
         } else {
             self.glass = next;
+            self.retire_glass = false;
+            if let Some(glass) = &self.glass
+                && glass.popup_hwnd().is_none()
+            {
+                glass.set_visible(true);
+            }
             self.native_glass = self.glass.is_some();
             if self.native_glass {
                 self.reset_glass_retry();
@@ -301,14 +217,18 @@ impl DockApp {
         }
     }
 
-    // Only retire the previous HWND after pixels and the input mask have both landed.
-    pub(super) fn commit_glass_for(&mut self, dock: dock_core::Rect) {
-        if self.retire_glass
-            && self.renderer.liquid_pending()
-            && self.active_liquid_backdrop().is_some()
+    pub(super) fn sync_underlay_visibility(&self) {
+        // Only the GPU surface can display a foreground over this visual.
+        // Track actual submissions even when retrying a failed input mask.
+        if let Some(glass) = &self.glass
+            && glass.popup_hwnd().is_none()
         {
-            return;
+            glass.set_visible(self.native_glass && self.presenter.gpu_active());
         }
+    }
+
+    // Only retire the previous host after pixels and the input mask have both landed.
+    pub(super) fn commit_glass_for(&mut self, dock: dock_core::Rect) {
         if let Some(mut next) = self.pending_glass.take() {
             if !next.update(self.glass_spec_for(dock)) {
                 self.invalidate_native_glass();
@@ -317,15 +237,18 @@ impl DockApp {
             let old = self.glass.replace(next);
             self.native_glass = true;
             self.retire_glass = false;
-            let placed =
-                self.apply_dock_stack_excluding(true, true, old.as_ref().map(GlassBackdrop::hwnd));
+            let placed = self.apply_dock_stack_excluding(
+                true,
+                true,
+                old.as_ref().and_then(GlassBackdrop::popup_hwnd),
+            );
             if placed != StackPlacementResult::Verified {
                 self.glass = old;
                 self.native_glass = self.glass.is_some();
                 self.invalidate_native_glass();
             } else {
+                self.sync_underlay_visibility();
                 self.reset_glass_retry();
-                self.sync_live_lens();
             }
         } else if std::mem::take(&mut self.retire_glass) {
             self.glass = None;
@@ -382,15 +305,17 @@ impl DockApp {
         self.ensure_native_glass();
     }
 
+    pub(super) fn active_glass_spec_for(&self, dock: dock_core::Rect) -> Option<GlassSpec> {
+        // A pending visual receives its bounds on commit. A retiring one must
+        // stay exactly where the last successfully presented frame placed it.
+        (self.native_glass && !self.retire_glass && self.pending_glass.is_none())
+            .then(|| self.glass_spec_for(dock))
+    }
+
     pub(in crate::app) fn sync_native_glass_bounds_for(&mut self, dock: dock_core::Rect) -> bool {
-        let keeping_glass =
-            self.renderer.liquid_pending() && self.active_liquid_backdrop().is_some();
-        if !(self.native_glass && (!self.retire_glass || keeping_glass)) {
-            return true;
-        }
-        let spec = self.glass_spec_for(dock);
-        if let Some(glass) = &mut self.glass
-            && !glass.update_animated_bounds(spec)
+        if let Some(spec) = self.active_glass_spec_for(dock)
+            && let Some(glass) = &mut self.glass
+            && !glass.update(spec)
         {
             self.invalidate_native_glass();
             return false;
@@ -402,11 +327,10 @@ impl DockApp {
         if !self.native_glass || self.retire_glass || self.pending_glass.is_some() {
             return;
         }
-        if self.window_visible
-            && self
-                .glass
-                .as_ref()
-                .is_some_and(|glass| glass.style() != self.config.appearance.background_style)
+        if self
+            .glass
+            .as_ref()
+            .is_some_and(|glass| glass.style() != self.config.appearance.background_style)
         {
             self.rebuild_glass(true);
             return;
@@ -421,16 +345,13 @@ impl DockApp {
 
     pub(in crate::app) fn refresh_glass_state(&mut self) {
         self.reset_glass_retry();
-        if self.config.appearance.background_style != BackgroundStyle::LiquidGlass {
-            self.reset_snap_watch();
-            self.clear_lens_sync_timer();
-            if let Some(glass) = &mut self.glass {
-                glass.clear_live_lens();
-            }
-            self.liquid_wallpaper = None;
-            self.liquid_wallpaper_blocked = false;
-            self.wallpaper_request = None;
-            self.renderer.clear_liquid();
+        // A second style request may arrive before the first one is shown.
+        if self
+            .pending_glass
+            .as_ref()
+            .is_some_and(|g| g.style() != self.config.appearance.background_style)
+        {
+            self.pending_glass = None;
         }
         self.glass_failed = false;
         if !self.wants_native_glass() {
@@ -450,3 +371,6 @@ impl DockApp {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -6,7 +6,8 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Graphics::Dwm::{
     DWMWA_TRANSITIONS_FORCEDISABLED, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
-    DWMWCP_DONOTROUND, DWMWCP_ROUND, DWMWINDOWATTRIBUTE, DwmSetWindowAttribute,
+    DWMWCP_DONOTROUND, DWMWCP_ROUND, DWMWINDOWATTRIBUTE, DwmIsCompositionEnabled,
+    DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
     CreateRectRgn, CreateRoundRectRgn, DeleteObject, HBRUSH, HGDIOBJ, ScreenToClient, SetWindowRgn,
@@ -19,6 +20,7 @@ use windows::Win32::System::Memory::{
     VirtualQuery,
 };
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN,
     RegisterHotKey, ReleaseCapture, SetCapture, UnregisterHotKey, VK_CONTROL, VK_ESCAPE, VK_LWIN,
@@ -28,12 +30,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     BeginDeferWindowPos, BringWindowToTop, CreateWindowExW, DeferWindowPos, EndDeferWindowPos,
     EnumWindows, FindWindowExW, FindWindowW, GUI_INMOVESIZE, GUITHREADINFO, GW_HWNDNEXT,
     GW_HWNDPREV, GWL_EXSTYLE, GetClassNameW, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo,
-    GetWindow, GetWindowLongPtrW, GetWindowThreadProcessId, HDWP, HICON, HWND_MESSAGE,
-    HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, IsIconic, IsWindow, IsWindowVisible, LoadCursorW,
-    RegisterClassW, SMTO_ABORTIFHUNG, SMTO_BLOCK, SW_HIDE, SW_SHOWNOACTIVATE, SWP_HIDEWINDOW,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageTimeoutW,
-    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, WINDOW_EX_STYLE,
-    WINDOW_STYLE, WM_COPYDATA, WNDCLASS_STYLES, WNDCLASSW, WNDPROC, WS_EX_LAYERED,
+    GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, HICON, HWND_MESSAGE,
+    HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, IsIconic, IsWindow, IsWindowVisible, IsZoomed,
+    LoadCursorW, RegisterClassW, SMTO_ABORTIFHUNG, SMTO_BLOCK, SW_HIDE, SW_SHOWNOACTIVATE,
+    SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+    SendMessageTimeoutW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_COPYDATA, WNDCLASS_STYLES, WNDCLASSW, WNDPROC, WS_EX_LAYERED,
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{BOOL, PCWSTR};
@@ -322,26 +324,20 @@ pub fn hide_dock_and_glass(dock: HWND, glass: Option<HWND>) {
     let _guard = GlassZSuppressGuard::enter();
     let valid_glass = glass.filter(|&g| g != dock && is_window(g));
     let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER | SWP_HIDEWINDOW;
-    let count = if valid_glass.is_some() { 2 } else { 1 };
-    if let Ok(mut hdwp) = unsafe { BeginDeferWindowPos(count) } {
-        let mut ok = true;
-        if let Some(g) = valid_glass {
-            match unsafe { DeferWindowPos(hdwp, g, None, 0, 0, 0, 0, flags) } {
-                Ok(updated) => hdwp = updated,
-                Err(_) => ok = false,
-            }
-        }
-        if ok
-            && let Ok(updated) = unsafe { DeferWindowPos(hdwp, dock, None, 0, 0, 0, 0, flags) }
-            && unsafe { EndDeferWindowPos(updated) }.is_ok()
+    if let Some(glass) = valid_glass {
+        if let Ok(batch) = unsafe { BeginDeferWindowPos(2) }
+            && let Ok(batch) = unsafe { DeferWindowPos(batch, glass, None, 0, 0, 0, 0, flags) }
+            && let Ok(batch) = unsafe { DeferWindowPos(batch, dock, None, 0, 0, 0, 0, flags) }
+            && unsafe { EndDeferWindowPos(batch) }.is_ok()
         {
             return;
         }
-    }
-    if let Some(g) = valid_glass {
         unsafe {
-            let _ = ShowWindow(g, SW_HIDE);
+            let _ = ShowWindow(glass, SW_HIDE);
         }
+    }
+    if unsafe { SetWindowPos(dock, None, 0, 0, 0, 0, flags) }.is_ok() {
+        return;
     }
     if is_window(dock) {
         unsafe {
@@ -507,88 +503,32 @@ pub fn place_dock_stack(
     finish_stack_visibility(dock, glass, menu, placement, show)
 }
 
-/// Atomically repositions the dock window and (when active) its frosted glass
-/// backdrop in a single Win32 `DeferWindowPos` commit.
+/// Single-window slides need only one move. Only the compatibility
+/// backdrop needs a paired Win32 commit.
 pub fn move_dock_and_glass(
     dock: HWND,
     dock_pos: (i32, i32),
     glass: Option<(HWND, i32, i32, u32, u32)>,
 ) -> bool {
-    let valid_glass = glass.filter(|(g, ..)| *g != dock && is_window(*g));
-    let count = if valid_glass.is_some() { 2 } else { 1 };
-    if let Ok(hdwp) = unsafe { BeginDeferWindowPos(count) } {
-        let mut hdwp: HDWP = hdwp;
-        let next = unsafe {
-            DeferWindowPos(
-                hdwp,
-                dock,
-                None,
-                dock_pos.0,
-                dock_pos.1,
-                0,
-                0,
-                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-            )
-        };
-        match next {
-            Ok(updated) => {
-                hdwp = updated;
-                let ok = if let Some((g, gx, gy, gw, gh)) = valid_glass {
-                    unsafe {
-                        DeferWindowPos(
-                            hdwp,
-                            g,
-                            None,
-                            gx,
-                            gy,
-                            gw.max(1) as i32,
-                            gh.max(1) as i32,
-                            SWP_NOZORDER | SWP_NOACTIVATE,
-                        )
-                    }
-                    .map(|updated| {
-                        hdwp = updated;
-                    })
-                    .is_ok()
-                } else {
-                    true
-                };
-                if ok && unsafe { EndDeferWindowPos(hdwp) }.is_ok() {
-                    return true;
-                }
-            }
-            Err(_) => {
-                // A failed DeferWindowPos already releases `hdwp`.
-            }
-        }
+    let (x, y) = dock_pos;
+    let flags = SWP_NOZORDER | SWP_NOACTIVATE;
+    let move_dock = || unsafe { SetWindowPos(dock, None, x, y, 0, 0, flags | SWP_NOSIZE).is_ok() };
+    let Some((popup, gx, gy, width, height)) = glass.filter(|(g, ..)| *g != dock && is_window(*g))
+    else {
+        return move_dock();
+    };
+    let (w, h) = (width.max(1) as i32, height.max(1) as i32);
+    if let Ok(batch) = unsafe { BeginDeferWindowPos(2) }
+        && let Ok(batch) =
+            unsafe { DeferWindowPos(batch, dock, None, x, y, 0, 0, flags | SWP_NOSIZE) }
+        && let Ok(batch) = unsafe { DeferWindowPos(batch, popup, None, gx, gy, w, h, flags) }
+        && unsafe { EndDeferWindowPos(batch) }.is_ok()
+    {
+        return true;
     }
-
-    unsafe {
-        let dock_ok = SetWindowPos(
-            dock,
-            None,
-            dock_pos.0,
-            dock_pos.1,
-            0,
-            0,
-            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-        )
-        .is_ok();
-        if let Some((g, gx, gy, gw, gh)) = valid_glass {
-            return SetWindowPos(
-                g,
-                None,
-                gx,
-                gy,
-                gw.max(1) as i32,
-                gh.max(1) as i32,
-                SWP_NOZORDER | SWP_NOACTIVATE,
-            )
-            .is_ok()
-                && dock_ok;
-        }
-        dock_ok
-    }
+    // A failed DeferWindowPos already releases the batch.
+    let dock_ok = move_dock();
+    unsafe { SetWindowPos(popup, None, gx, gy, w, h, flags) }.is_ok() && dock_ok
 }
 
 /// Returns `true` when `hwnd` currently has `WS_EX_TOPMOST` set.
@@ -651,6 +591,9 @@ fn apply_z_batch(
     entries: &[(HWND, HWND)],
     flags: windows::Win32::UI::WindowsAndMessaging::SET_WINDOW_POS_FLAGS,
 ) -> bool {
+    if let &[(hwnd, after)] = entries {
+        return set_z_with_flags(hwnd, after, flags);
+    }
     let Ok(mut hdwp) = (unsafe { BeginDeferWindowPos(entries.len() as i32) }) else {
         return false;
     };
@@ -1482,12 +1425,60 @@ pub fn sample_hotkey_keyboard() -> HotkeyKeyboardSample {
 const DWMWA_BORDER_COLOR: DWMWINDOWATTRIBUTE = DWMWINDOWATTRIBUTE(34);
 const DWMWA_COLOR_NONE: u32 = 0xFFFF_FFFE;
 
-/// Applies Windows 11 DWM corner rounding, immersive dark mode, and optional
-/// border suppression to a top-level window. Unsupported attributes on older
-/// Windows versions are safely ignored.
-pub fn apply_dwm_window_chrome(hwnd: HWND, rounded: bool, dark: bool, suppress_dwm_border: bool) {
+/// Returns whether native Windows 11 DWM rounded corners are available (build
+/// 22000+ with DWM composition enabled).
+pub fn dwm_rounded_corners_available() -> bool {
+    crate::system::windows_build() >= 22000
+        && unsafe { DwmIsCompositionEnabled() }.is_ok_and(|enabled| enabled.as_bool())
+}
+
+/// Returns whether a window is currently maximized.
+pub fn is_window_maximized(hwnd: HWND) -> bool {
     if hwnd.0.is_null() {
-        return;
+        return false;
+    }
+    unsafe { IsZoomed(hwnd) }.as_bool()
+}
+
+/// Returns a window's outer dimensions `(width, height)` in physical pixels from
+/// `GetWindowRect`, or `None` for null/invalid/empty rects.
+pub fn window_outer_size(hwnd: HWND) -> Option<(i32, i32)> {
+    if hwnd.0.is_null() {
+        return None;
+    }
+    let mut rect = RECT::default();
+    unsafe { GetWindowRect(hwnd, &mut rect) }.ok()?;
+    let width = rect.right - rect.left;
+    let height = rect.bottom - rect.top;
+    if width > 0 && height > 0 {
+        Some((width, height))
+    } else {
+        None
+    }
+}
+
+/// Returns a window's DPI, falling back to `96` when the handle is null or
+/// `GetDpiForWindow` returns `0`.
+pub fn window_dpi(hwnd: HWND) -> u32 {
+    if hwnd.0.is_null() {
+        return 96;
+    }
+    let dpi = unsafe { GetDpiForWindow(hwnd) };
+    if dpi == 0 { 96 } else { dpi }
+}
+
+/// Applies Windows 11 DWM corner rounding, immersive dark mode, and optional
+/// border suppression to a top-level window. Returns whether setting
+/// `DWMWA_WINDOW_CORNER_PREFERENCE` succeeded (`false` for null HWNDs or older
+/// Windows versions where the attribute is unsupported).
+pub fn apply_dwm_window_chrome(
+    hwnd: HWND,
+    rounded: bool,
+    dark: bool,
+    suppress_dwm_border: bool,
+) -> bool {
+    if hwnd.0.is_null() {
+        return false;
     }
     let corner = if rounded {
         DWMWCP_ROUND
@@ -1496,12 +1487,13 @@ pub fn apply_dwm_window_chrome(hwnd: HWND, rounded: bool, dark: bool, suppress_d
     };
     let dark_flag: i32 = i32::from(dark);
     unsafe {
-        let _ = DwmSetWindowAttribute(
+        let corner_ok = DwmSetWindowAttribute(
             hwnd,
             DWMWA_WINDOW_CORNER_PREFERENCE,
             std::ptr::from_ref(&corner).cast(),
             std::mem::size_of_val(&corner) as u32,
-        );
+        )
+        .is_ok();
         let _ = DwmSetWindowAttribute(
             hwnd,
             DWMWA_USE_IMMERSIVE_DARK_MODE,
@@ -1516,6 +1508,7 @@ pub fn apply_dwm_window_chrome(hwnd: HWND, rounded: bool, dark: bool, suppress_d
                 std::mem::size_of_val(&DWMWA_COLOR_NONE) as u32,
             );
         }
+        corner_ok
     }
 }
 
@@ -2058,6 +2051,53 @@ mod tests {
 
         set_window_visible(hwnd, false);
         assert!(!is_window_visible(hwnd));
+
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+    }
+
+    #[test]
+    fn rounded_window_region_and_chrome_helpers_work_on_real_hwnd() {
+        use windows::Win32::Graphics::Gdi::{GDI_REGION_TYPE, GetWindowRgn};
+
+        let _desktop = crate::window::desktop_test_guard();
+        assert!(!is_window_maximized(HWND::default()));
+        assert_eq!(window_outer_size(HWND::default()), None);
+        assert_eq!(window_dpi(HWND::default()), 96);
+        assert!(!apply_dwm_window_chrome(
+            HWND::default(),
+            true,
+            false,
+            false
+        ));
+
+        let class_name = format!("GlideDock.RoundedRegionTest.{}", std::process::id());
+        let instance = register_class(&class_name, Some(test_wndproc)).expect("register class");
+        let hwnd =
+            create_layered_popup(instance, &class_name, "RoundTest", 120, 80).expect("window");
+
+        assert_eq!(window_outer_size(hwnd), Some((120, 80)));
+        assert!(!is_window_maximized(hwnd));
+        assert!(window_dpi(hwnd) >= 96);
+
+        let probe = unsafe { CreateRectRgn(0, 0, 1, 1) };
+        assert!(!probe.is_invalid());
+        set_rounded_window_region(hwnd, 120, 80, 8);
+        let rgn_kind = unsafe { GetWindowRgn(hwnd, probe) };
+        assert_ne!(rgn_kind, GDI_REGION_TYPE(0));
+
+        clear_window_region(hwnd);
+        let cleared_kind = unsafe { GetWindowRgn(hwnd, probe) };
+        assert_eq!(cleared_kind, GDI_REGION_TYPE(0));
+
+        unsafe {
+            let _ = DeleteObject(HGDIOBJ(probe.0));
+        }
+        assert_eq!(
+            apply_dwm_window_chrome(hwnd, true, false, false),
+            dwm_rounded_corners_available()
+        );
 
         unsafe {
             let _ = DestroyWindow(hwnd);

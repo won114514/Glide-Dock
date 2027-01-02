@@ -1,10 +1,7 @@
-//! Offline preview helpers: modern wallpaper, acrylic glass, showcase icons, and compositing.
-//!
-//! The dock foreground is rendered by the same `dock-render` scene pipeline used
-//! at runtime, while this module synthesizes the backdrop wallpaper and
-//! offscreen HostBackdrop acrylic glass so visual review works without a live
-//! desktop session.
+//! Background fixtures, showcase artwork and offline layout previews.
+//! The offline path uses a simple blur. Live material tests use the Windows compositor.
 
+mod blur;
 pub mod glass;
 pub mod icons;
 pub mod wallpaper;
@@ -57,8 +54,8 @@ pub fn desktop_with_dock(
     Some(desktop)
 }
 
-/// Composes a live-matched dock foreground (`native_glass: true`) over a
-/// caller-supplied desktop wallpaper and offscreen HostBackdrop capsule.
+/// Composes a native-style dock foreground (`native_glass: true`) over a
+/// caller-supplied desktop wallpaper and rounded blur approximation.
 #[must_use]
 #[allow(clippy::too_many_arguments)]
 pub fn compose_frosted_dock_over(
@@ -94,8 +91,8 @@ pub fn compose_frosted_dock_over(
     (desktop, placement)
 }
 
-/// Composes a live-matched dock foreground (`native_glass: true`) over a modern
-/// wallpaper and offscreen HostBackdrop frosted-glass capsule anchored to `dock_base`.
+/// Composes a native-style dock foreground (`native_glass: true`) over a modern
+/// wallpaper and rounded blur approximation anchored to `dock_base`.
 #[cfg(test)]
 #[must_use]
 #[allow(clippy::too_many_arguments)]

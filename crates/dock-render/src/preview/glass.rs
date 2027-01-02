@@ -1,4 +1,4 @@
-//! Offscreen Windows.UI.Composition HostBackdrop acrylic glass synthesis.
+//! Preview-only blur for machines without a live compositor.
 
 use dock_core::Rect;
 use dock_core::models::BackgroundStyle;
@@ -9,12 +9,12 @@ use tiny_skia::{
 
 use crate::painter;
 
-/// Parameters controlling the offscreen HostBackdrop acrylic synthesis.
+/// Parameters controlling the preview blur and tint.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FrostedGlassSpec {
     /// Active light/dark theme.
     pub theme: ResolvedTheme,
-    /// Native backdrop material style (`Frosted` or `Crystal`).
+    /// Material style controlling the amount of blur.
     pub style: BackgroundStyle,
     /// Configured dock background opacity in `0.0..=1.0`.
     pub opacity: f32,
@@ -22,8 +22,7 @@ pub struct FrostedGlassSpec {
     pub scale: f32,
 }
 
-/// Renders a borderless, shadowless HostBackdrop frosted glass dock capsule over
-/// `canvas` inside `rect`, matching `crates/dock-platform-windows/src/glass.rs`.
+/// Blurs and tints a rounded region of the supplied preview image.
 pub fn draw_frosted_backdrop(canvas: &mut Pixmap, rect: Rect, radius: f32, spec: FrostedGlassSpec) {
     let scale = spec.scale.clamp(0.5, 4.0);
     let opacity = spec.opacity.clamp(0.0, 1.0);
@@ -36,29 +35,6 @@ pub fn draw_frosted_backdrop(canvas: &mut Pixmap, rect: Rect, radius: f32, spec:
     } else {
         BackgroundStyle::Frosted
     };
-    if effective_style == BackgroundStyle::LiquidGlass {
-        let Some(glass_patch) =
-            crate::liquid_glass::refract_backdrop(canvas, rect, radius, scale, spec.theme, opacity)
-        else {
-            return;
-        };
-        let x0 = rect.x.floor() as i32;
-        let y0 = rect.y.floor() as i32;
-        let paint = PixmapPaint {
-            opacity: 1.0,
-            blend_mode: BlendMode::SourceOver,
-            quality: FilterQuality::Nearest,
-        };
-        canvas.draw_pixmap(
-            x0,
-            y0,
-            glass_patch.as_ref(),
-            &paint,
-            Transform::identity(),
-            None,
-        );
-        return;
-    }
     let (min_r, max_r) = match effective_style {
         BackgroundStyle::Crystal => (2.0, 24.0),
         _ => (4.0, 48.0),
@@ -66,7 +42,7 @@ pub fn draw_frosted_backdrop(canvas: &mut Pixmap, rect: Rect, radius: f32, spec:
     let blur_radius = (effective_style.blur_radius_dip() * scale)
         .round()
         .clamp(min_r, max_r) as usize;
-    let Some(mut glass_patch) = crate::blur::blur_canvas_region(canvas, rect, blur_radius) else {
+    let Some(mut glass_patch) = super::blur::blur_canvas_region(canvas, rect, blur_radius) else {
         return;
     };
 
@@ -203,75 +179,46 @@ mod tests {
     use super::*;
 
     #[test]
-    fn frosted_backdrop_blurs_high_contrast_seam() {
-        let mut canvas = Pixmap::new(240, 120).expect("canvas");
-        for y in 0..120 {
-            for x in 0..240 {
-                let color = if x < 120 {
-                    PremultipliedColorU8::from_rgba(16, 180, 220, 255).expect("c")
-                } else {
-                    PremultipliedColorU8::from_rgba(20, 24, 48, 255).expect("c")
-                };
-                canvas.pixels_mut()[y * 240 + x] = color;
+    fn preview_blurs_the_seam_only_inside_the_requested_shape() {
+        for style in [
+            BackgroundStyle::Frosted,
+            BackgroundStyle::Crystal,
+            BackgroundStyle::LiquidGlass,
+        ] {
+            let mut canvas = Pixmap::new(240, 120).expect("canvas");
+            for y in 0..120 {
+                for x in 0..240 {
+                    let color = if x < 120 {
+                        PremultipliedColorU8::from_rgba(16, 180, 220, 255).expect("c")
+                    } else {
+                        PremultipliedColorU8::from_rgba(20, 24, 48, 255).expect("c")
+                    };
+                    canvas.pixels_mut()[y * 240 + x] = color;
+                }
             }
+            draw_frosted_backdrop(
+                &mut canvas,
+                Rect::new(40.0, 20.0, 160.0, 80.0),
+                24.0,
+                FrostedGlassSpec {
+                    theme: ResolvedTheme::Dark,
+                    style,
+                    opacity: 0.78,
+                    scale: 1.0,
+                },
+            );
+            let left_inside = canvas.pixel(80, 60).expect("left");
+            let seam_inside = canvas.pixel(120, 60).expect("seam");
+            let right_inside = canvas.pixel(160, 60).expect("right");
+            assert!(left_inside.blue() > right_inside.blue());
+            assert!(
+                seam_inside.blue() < left_inside.blue() && seam_inside.blue() > right_inside.blue()
+            );
+            // Outside the rounded corner (`r = 24`), background remains crisp and borderless/shadowless.
+            let corner = canvas.pixel(41, 21).expect("corner");
+            assert!(corner.green() > 170);
+            let far = canvas.pixel(5, 5).expect("far");
+            assert_eq!(far.green(), 180);
         }
-        draw_frosted_backdrop(
-            &mut canvas,
-            Rect::new(40.0, 20.0, 160.0, 80.0),
-            24.0,
-            FrostedGlassSpec {
-                theme: ResolvedTheme::Dark,
-                style: BackgroundStyle::Frosted,
-                opacity: 0.78,
-                scale: 1.0,
-            },
-        );
-        let left_inside = canvas.pixel(80, 60).expect("left");
-        let seam_inside = canvas.pixel(120, 60).expect("seam");
-        let right_inside = canvas.pixel(160, 60).expect("right");
-        assert!(left_inside.blue() > right_inside.blue());
-        assert!(
-            seam_inside.blue() < left_inside.blue() && seam_inside.blue() > right_inside.blue()
-        );
-        // Outside the rounded corner (`r = 24`), background remains crisp and borderless/shadowless.
-        let corner = canvas.pixel(41, 21).expect("corner");
-        assert!(corner.green() > 170);
-        let far = canvas.pixel(5, 5).expect("far");
-        assert_eq!(far.green(), 180);
-    }
-
-    #[test]
-    fn liquid_glass_backdrop_refracts_high_contrast_seam() {
-        let mut canvas = Pixmap::new(240, 120).expect("canvas");
-        for y in 0..120 {
-            for x in 0..240 {
-                let color = if x < 120 {
-                    PremultipliedColorU8::from_rgba(16, 190, 235, 255).expect("c")
-                } else {
-                    PremultipliedColorU8::from_rgba(24, 28, 56, 255).expect("c")
-                };
-                canvas.pixels_mut()[y * 240 + x] = color;
-            }
-        }
-        draw_frosted_backdrop(
-            &mut canvas,
-            Rect::new(40.0, 20.0, 160.0, 80.0),
-            24.0,
-            FrostedGlassSpec {
-                theme: ResolvedTheme::Dark,
-                style: BackgroundStyle::LiquidGlass,
-                opacity: 0.78,
-                scale: 1.0,
-            },
-        );
-        let left_inside = canvas.pixel(80, 60).expect("left");
-        let seam_inside = canvas.pixel(120, 60).expect("seam");
-        let right_inside = canvas.pixel(160, 60).expect("right");
-        assert!(left_inside.blue() > right_inside.blue());
-        assert!(
-            seam_inside.blue() < left_inside.blue() && seam_inside.blue() > right_inside.blue()
-        );
-        let corner = canvas.pixel(41, 21).expect("corner");
-        assert_eq!(corner.green(), 190);
     }
 }

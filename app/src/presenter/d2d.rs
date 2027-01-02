@@ -66,6 +66,7 @@ pub(super) struct D2dPainter {
     solid: ID2D1SolidColorBrush,
     round_cap: ID2D1StrokeStyle,
     glow: Option<([u8; 3], ID2D1RadialGradientBrush)>,
+    ramps: Vec<([Color; 5], ID2D1LinearGradientBrush)>,
     shadow: Option<ID2D1Effect>,
     shadow_source: Option<(D2D_SIZE_U, ID2D1Bitmap1)>,
     shadow_pending: bool,
@@ -125,6 +126,7 @@ impl D2dPainter {
                 solid,
                 round_cap,
                 glow: None,
+                ramps: Vec::new(),
                 shadow: None,
                 shadow_source: None,
                 shadow_pending: false,
@@ -287,6 +289,7 @@ impl D2dPainter {
         self.shadow_cache_bytes = 0;
         self.shadow = None;
         self.glow = None;
+        self.ramps.clear();
     }
 
     /// Releases expired texture entries whose source `Arc<Pixmap>` has been dropped.
@@ -356,6 +359,51 @@ impl D2dPainter {
     fn draw_command(&mut self, command: &DrawCommand) -> Result<()> {
         unsafe {
             match *command {
+                DrawCommand::Gradient {
+                    rect,
+                    radius,
+                    width,
+                    ramp,
+                } => {
+                    let [a, b] = ramp.axis(rect).map(point);
+                    let idx = if let Some(i) =
+                        self.ramps.iter().position(|(key, _)| *key == ramp.colors)
+                    {
+                        i
+                    } else {
+                        let stops = std::array::from_fn::<_, 5, _>(|i| {
+                            gradient_stop(i as f32 * 0.25, ramp.colors[i])
+                        });
+                        let stops = gradient_stops(&self.context, &stops)?;
+                        let brush = self.context.CreateLinearGradientBrush(
+                            &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                                startPoint: a,
+                                endPoint: b,
+                            },
+                            None,
+                            &stops,
+                        )?;
+                        if self.ramps.len() >= 12 {
+                            self.ramps.remove(0);
+                        }
+                        self.ramps.push((ramp.colors, brush));
+                        self.ramps.len() - 1
+                    };
+                    let brush = &self.ramps[idx].1;
+                    brush.SetStartPoint(a);
+                    brush.SetEndPoint(b);
+                    let shape = round_rect(rect, radius);
+                    if width > 0. {
+                        self.context.DrawRoundedRectangle(
+                            &shape,
+                            brush,
+                            width,
+                            None::<&ID2D1StrokeStyle>,
+                        );
+                    } else {
+                        self.context.FillRoundedRectangle(&shape, brush);
+                    }
+                }
                 DrawCommand::Fill {
                     rect,
                     radius,
@@ -1032,6 +1080,11 @@ fn command_visible(command: &DrawCommand, width: f32, max_y: f32) -> bool {
         return false;
     }
     match *command {
+        DrawCommand::Gradient {
+            rect,
+            width: stroke,
+            ..
+        } => rect_intersects(rect.inset(-stroke * 0.5), width, max_y),
         DrawCommand::Fill { rect, color, .. } => {
             color.a > 0
                 && rect.width > 0.0
@@ -1305,6 +1358,73 @@ mod tests {
         let surface: IDXGISurface = rt.cast().expect("surface");
         painter.bind(&surface).expect("bind");
         (device, immediate, rt, painter)
+    }
+
+    #[test]
+    fn shared_gradient_matches_cpu_after_stretch_and_style_switch() {
+        use dock_core::{BackgroundStyle, theme::ResolvedTheme};
+        use dock_engine::surfaces::Surface;
+        let (width, height) = (420, 100);
+        let (device, immediate, rt, mut painter) = warp_painter(width, height);
+        let mut software =
+            dock_render::Renderer::with_text_backend(std::sync::Arc::new(dock_render::NoText));
+        // The native host already paints the body. The recovery path
+        // must supply its own pigment when no backdrop is available.
+        for (style, native_body) in [
+            (BackgroundStyle::LiquidLite, false),
+            (BackgroundStyle::ModernGlass, false),
+            (BackgroundStyle::Aurora, false),
+            (BackgroundStyle::LiquidGlass, true),
+            (BackgroundStyle::LiquidGlass, false),
+        ] {
+            for w in [210., 370., 252.] {
+                let mut frame = DockFrame::new(width, height);
+                let surface = Surface {
+                    rect: Rect::new(20., 14., w, 72.),
+                    radius: 26.,
+                    scale: 1.25,
+                    theme: ResolvedTheme::Dark,
+                    opacity: 0.75,
+                    accent: Color::rgb(56, 147, 237),
+                };
+                if !native_body {
+                    surface.paint(&mut frame, style);
+                }
+                surface.finish(&mut frame, style, true);
+                let cpu = software.render_frame(&frame).unwrap();
+                painter.draw(&frame).unwrap();
+                let gpu = read_rt_pixels(&device, &immediate, &rt, width, height);
+                for x in [65, (w / 2.) as u32 + 20, w as u32 - 23] {
+                    for y in [8, 24, 48, 79] {
+                        let i = 4 * (y * width + x) as usize;
+                        let p = cpu.pixel(x, y).unwrap();
+                        for (a, b) in
+                            gpu[i..i + 4]
+                                .iter()
+                                .zip([p.blue(), p.green(), p.red(), p.alpha()])
+                        {
+                            assert!(
+                                a.abs_diff(b) <= 3,
+                                "material {style:?}, native={native_body} ({x},{y}) {a} vs {b}"
+                            );
+                        }
+                    }
+                }
+                if style == BackgroundStyle::LiquidGlass {
+                    let alpha = |x: u32, y: u32| gpu[4 * (y * width + x) as usize + 3];
+                    assert!(alpha(65, 14) > alpha(w as u32 - 23, 14));
+                    assert!(alpha(65, 85) < alpha(w as u32 - 23, 85));
+                    if native_body {
+                        for y in 18..82 {
+                            assert_eq!(alpha(103, y), 0, "full-width band at row {y}");
+                        }
+                    } else {
+                        assert!((228..=235).contains(&alpha(103, 48)));
+                    }
+                }
+                assert!(painter.ramps.len() <= 12);
+            }
+        }
     }
 
     #[test]

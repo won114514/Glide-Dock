@@ -1,6 +1,6 @@
 [package]
 name = "glide-settings"
-description = "On-demand Slint settings and notice UI for Glide-Dock"
+description = "On-demand GPUI settings and notice UI for Glide-Dock"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -11,15 +11,25 @@ name = "glide-settings"
 path = "src/main.rs"
 
 [features]
-preview = []
+# Keep the existing debug CLI without including GPU readback in distribution builds.
+default = ["capture"]
+capture = ["gpui_platform/test-support"]
+preview = ["capture"]
 
 [dependencies]
+dock-ui.workspace = true
+gpui.workspace = true
 dock-core.workspace = true
 dock-platform-windows.workspace = true
 serde_json.workspace = true
-slint.workspace = true
+gpui_platform = "=0.3.0"
+async-channel = "2.5"
+anyhow = "1"
+image = { version = "0.25", default-features = false, features = ["png"] }
 windows.workspace = true
 
+[dev-dependencies]
+gpui_platform = { version = "=0.3.0", features = ["test-support"] }
+
 [build-dependencies]
-slint-build.workspace = true
 winres = "0.1"

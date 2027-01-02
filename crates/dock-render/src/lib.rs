@@ -2,27 +2,26 @@
 
 #![warn(missing_docs)]
 
-mod blur;
 mod cache;
-mod frame;
+mod resample;
+use dock_engine::frame;
+mod glint;
 pub mod glyphs;
 pub mod icons;
-mod liquid_glass;
-mod material;
 mod menu;
 pub mod painter;
 #[cfg(any(debug_assertions, feature = "preview"))]
 pub mod preview;
 mod scene;
 pub mod shadow;
+mod surface;
 mod text_backend;
 
 use std::sync::Arc;
 
 pub use frame::{DockFrame, DrawCommand, HitShape};
-pub use liquid_glass::refract_snap_rim;
 pub use menu::{MenuCanvas, MenuFrame, MenuLayout, MenuRow, MenuScene, menu_layout};
-pub use scene::{DockScene, DragVisual, LiquidBackdropSource, StartMenuStyle};
+pub use scene::{DockScene, DragVisual, StartMenuStyle};
 pub use text_backend::{NoText, TextBackend, Weight};
 
 use dock_core::state::MenuEntry;
@@ -57,27 +56,6 @@ impl Renderer {
         }
     }
 
-    /// Enables nonblocking material generation and requests a repaint on completion.
-    pub fn enable_async_liquid(&mut self, notify: impl Fn() + Send + Sync + 'static) {
-        self.caches.worker.notify = Some(Arc::new(notify));
-    }
-
-    /// A native backdrop can remain in place until its replacement is ready.
-    pub fn liquid_pending(&self) -> bool {
-        self.caches.worker.pending()
-    }
-
-    /// Releases wallpaper-derived layers and cancels queued material work.
-    pub fn clear_liquid(&mut self) {
-        self.caches.liquid_overlay.clear();
-        self.caches.liquid_refracted.clear();
-        self.caches.liquid_caps.clear();
-        self.caches.glint = None;
-        let notify = self.caches.worker.notify.take();
-        self.caches.worker = Default::default();
-        self.caches.worker.notify = notify;
-    }
-
     /// Selects the Windows 10/11 Start artwork style.
     pub fn set_start_style(&mut self, style: StartMenuStyle) {
         self.start_style = style;
@@ -88,8 +66,7 @@ impl Renderer {
         self.caches.trim();
     }
 
-    /// Releases auxiliary caches and the pooled CPU frame buffer while keeping
-    /// visible Liquid Glass static layers warm.
+    /// Releases the pooled frame buffers while retaining the small pointer reflection.
     pub fn trim_visible_idle(&mut self) {
         self.caches.trim();
         self.canvas = None;
@@ -97,13 +74,10 @@ impl Renderer {
         self.scratch = None;
     }
 
-    /// Releases cached shadow and glyph rasters when settling into idle.
+    /// Releases all CPU caches when the Dock is hidden.
     pub fn trim_caches(&mut self) {
-        self.caches.trim();
-        self.clear_liquid();
-        self.canvas = None;
-        self.last_painted = None;
-        self.scratch = None;
+        self.trim_visible_idle();
+        self.caches.glint = None;
     }
 
     /// Replaces the active text backend and clears cached glyph rasters.
@@ -198,8 +172,14 @@ impl Renderer {
             // Keep the CPU layered surface interactive over native glass or transparent backgrounds.
             painter::fill_rounded(pixmap, dock, radius, Color::from_rgba8(0, 0, 0, 1));
         }
-        for command in &frame.commands {
+        for (index, command) in frame.commands.iter().enumerate() {
             match *command {
+                DrawCommand::Gradient {
+                    rect,
+                    radius,
+                    width,
+                    ramp,
+                } => painter::gradient(pixmap, rect, radius, width, ramp),
                 DrawCommand::Fill {
                     rect,
                     radius,
@@ -318,6 +298,31 @@ impl Renderer {
                         let integer = (transform.tx - transform.tx.round()).abs() < 1e-3
                             && (transform.ty - transform.ty.round()).abs() < 1e-3;
                         if integer {
+                            // The first full-strength bitmap lands on a cleared canvas.
+                            // Copy premultiplied rows directly, including antialiased edges.
+                            let x = transform.tx.round() as i32;
+                            let y = transform.ty.round() as i32;
+                            if index == 0
+                                && frame.interactive_dock_backdrop.is_none()
+                                && op_u32 == 255
+                                && x >= 0
+                                && y >= 0
+                                && (x as u32).saturating_add(pixels.width()) <= pixmap.width()
+                                && (y as u32).saturating_add(pixels.height()) <= pixmap.height()
+                            {
+                                let stride = pixmap.width() as usize;
+                                let w = pixels.width() as usize;
+                                let start = x as usize;
+                                for (out, src) in pixmap
+                                    .pixels_mut()
+                                    .chunks_exact_mut(stride)
+                                    .skip(y as usize)
+                                    .zip(pixels.pixels().chunks_exact(w))
+                                {
+                                    out[start..start + w].copy_from_slice(src);
+                                }
+                                continue;
+                            }
                             blit_pixmap_region(
                                 pixmap,
                                 pixels,
@@ -383,18 +388,10 @@ impl Renderer {
                                 );
                                 continue;
                             }
-                        } else if (transform.sy - 1.0).abs() < 1e-4
-                            && (transform.ty - transform.ty.round()).abs() < 1e-3
+                        } else if frame.resting_icon_px.is_some()
+                            && opacity == 1.
+                            && resample::icon(pixmap, pixels, transform)
                         {
-                            // Liquid Glass 3-slice middle strip: skip transparent interior rows.
-                            blit_pixmap_stretch_x(
-                                pixmap,
-                                pixels,
-                                transform.tx.round() as i32,
-                                transform.ty.round() as i32,
-                                dst_w,
-                                op_u32,
-                            );
                             continue;
                         }
                     }
@@ -550,51 +547,6 @@ fn blit_pixmap_region(
     }
 }
 
-fn blit_pixmap_stretch_x(
-    dst: &mut Pixmap,
-    src: &Pixmap,
-    dst_x: i32,
-    dst_y: i32,
-    dst_w: u32,
-    opacity_u32: u32,
-) {
-    if opacity_u32 == 0 || dst_w == 0 {
-        return;
-    }
-    let sw = src.width() as usize;
-    let sh = src.height() as i32;
-    let dw = dst.width() as i32;
-    let dh = dst.height() as i32;
-    if sw == 0 || sh <= 0 || dw <= 0 || dh <= 0 {
-        return;
-    }
-    let x0 = dst_x.max(0);
-    let y0 = dst_y.max(0);
-    let x1 = (dst_x + dst_w as i32).min(dw);
-    let y1 = (dst_y + sh).min(dh);
-    if x0 >= x1 || y0 >= y1 {
-        return;
-    }
-    let dw_u = dw as usize;
-    let dst_w_u64 = u64::from(dst_w);
-    let sw_u64 = sw as u64;
-    let sp = src.pixels();
-    let dp = dst.pixels_mut();
-    for y in y0..y1 {
-        let sy = (y - dst_y) as usize;
-        let s_row = &sp[sy * sw..(sy + 1) * sw];
-        if s_row.iter().all(|p| p.alpha() == 0) {
-            continue;
-        }
-        let d_row = &mut dp[y as usize * dw_u + x0 as usize..y as usize * dw_u + x1 as usize];
-        for (i, d_px) in d_row.iter_mut().enumerate() {
-            let rel = (x0 - dst_x) as u64 + i as u64;
-            let sx = ((rel * sw_u64) / dst_w_u64).min(sw_u64 - 1) as usize;
-            blend_premul_pixel(s_row[sx], d_px, opacity_u32);
-        }
-    }
-}
-
 fn clear_canvas_region(
     pixmap: &mut Pixmap,
     previous: Option<dock_core::Rect>,
@@ -684,7 +636,6 @@ mod tests {
             icons: &NoIcons,
             native_glass: false,
             liquid_glint: None,
-            liquid_backdrop: None,
             tooltip_progress: 0.0,
             item_offset: 0,
             error: None,
@@ -753,7 +704,6 @@ mod tests {
             icons: &NoIcons,
             native_glass: false,
             liquid_glint: None,
-            liquid_backdrop: None,
             tooltip_progress: 0.0,
             item_offset: 0,
             error: None,
@@ -832,7 +782,6 @@ mod tests {
             icons: &NoIcons,
             native_glass: false,
             liquid_glint: None,
-            liquid_backdrop: None,
             tooltip_progress: 0.0,
             item_offset: 0,
             error: None,
@@ -950,7 +899,6 @@ mod tests {
             icons: &NoIcons,
             native_glass: false,
             liquid_glint: None,
-            liquid_backdrop: None,
             tooltip_progress: 1.0,
             item_offset: 0,
             error: None,
@@ -989,7 +937,6 @@ mod tests {
             icons: &NoIcons,
             native_glass: false,
             liquid_glint: None,
-            liquid_backdrop: None,
             tooltip_progress: 0.0,
             item_offset: 0,
             error: None,
@@ -1024,7 +971,6 @@ mod tests {
             icons: &NoIcons,
             native_glass: false,
             liquid_glint: None,
-            liquid_backdrop: None,
             tooltip_progress: 0.0,
             item_offset: 0,
             error: None,
@@ -1058,7 +1004,6 @@ mod tests {
             icons: &NoIcons,
             native_glass: false,
             liquid_glint: None,
-            liquid_backdrop: None,
             tooltip_progress: 0.0,
             item_offset: 0,
             error: None,
@@ -1091,7 +1036,6 @@ mod tests {
             icons: &NoIcons,
             native_glass: false,
             liquid_glint: None,
-            liquid_backdrop: None,
             tooltip_progress: 0.0,
             item_offset: 0,
             error: None,
@@ -1131,7 +1075,6 @@ mod tests {
             icons: &NoIcons,
             native_glass: false,
             liquid_glint: None,
-            liquid_backdrop: None,
             tooltip_progress: 0.0,
             item_offset: 0,
             error: None,
@@ -1139,6 +1082,57 @@ mod tests {
             drag: None,
         });
         assert!(zero_opacity_frame.interactive_dock_backdrop.is_some());
+    }
+
+    #[test]
+    fn every_material_keeps_its_input_area_and_clears_after_switching() {
+        use dock_core::BackgroundStyle;
+        let mut config = scene_config();
+        let state = DockState::default();
+        let mut renderer = test_renderer();
+        for scale in [1., 1.25, 2.] {
+            let metrics = Metrics::new(&config.appearance, &config.behavior, &config.motion, scale);
+            let geometry = DockGeometry::new(config.items.len(), &metrics);
+            let layout = FrameLayout::compute(&geometry, &metrics, &[1.; 5]);
+            for (i, style) in BackgroundStyle::ALL.into_iter().enumerate() {
+                config.appearance.background_style = style;
+                let palette = if i % 2 == 0 {
+                    Palette::dark()
+                } else {
+                    Palette::light()
+                }
+                .with_material(style);
+                let scene = DockScene {
+                    config: &config,
+                    metrics: &metrics,
+                    geometry: &geometry,
+                    layout: &layout,
+                    animations: &[],
+                    state: &state,
+                    palette,
+                    icons: &NoIcons,
+                    native_glass: style.uses_native_backdrop(),
+                    liquid_glint: None,
+                    tooltip_progress: 0.,
+                    item_offset: 0,
+                    error: None,
+                    error_progress: 0.,
+                    drag: None,
+                };
+                let frame = renderer.prepare_frame(&scene);
+                assert_eq!(frame.hit_shapes.len(), 6);
+                let fresh = renderer.render_frame(&frame).unwrap();
+                let reused = renderer.render_frame_reusing(&frame).unwrap();
+                assert_eq!(fresh.data(), reused.data());
+                if matches!(style, BackgroundStyle::Frosted | BackgroundStyle::Crystal) {
+                    assert!(frame.interactive_dock_backdrop.is_some());
+                    assert!(
+                        matches!(frame.commands.first(),Some(DrawCommand::Gradient{width,..}) if *width>0.)
+                    );
+                }
+                renderer.recycle_frame(frame);
+            }
+        }
     }
 
     #[test]
@@ -1162,7 +1156,6 @@ mod tests {
             icons: &NoIcons,
             native_glass: true,
             liquid_glint: None,
-            liquid_backdrop: None,
             tooltip_progress: 0.0,
             item_offset: 0,
             error: None,
@@ -1170,142 +1163,21 @@ mod tests {
             drag: None,
         });
         assert!(frame.interactive_dock_backdrop.is_some());
-        let bitmaps: Vec<_> = frame
-            .commands
-            .iter()
-            .filter_map(|cmd| match cmd {
-                DrawCommand::Bitmap { pixels, .. } => Some(pixels),
-                _ => None,
-            })
-            .take(3)
-            .collect();
-        assert_eq!(bitmaps.len(), 3, "expected 3-slice specular overlay");
-        let middle = bitmaps[1];
-        let top_rim = middle
-            .pixel(middle.width() / 2, liquid_glass::overlay_pad(metrics.scale))
-            .expect("top rim");
-        assert!(top_rim.alpha() > 40, "expected lit rim, got {top_rim:?}");
+        let rendered = renderer.render_frame(&frame).unwrap();
+        let (x, y, w, h) = dock_core::snapped_dock_bounds(layout.dock);
+        let alpha = |dx: u32, dy: u32| {
+            rendered
+                .pixel(x as u32 + dx, y as u32 + dy)
+                .unwrap()
+                .alpha()
+        };
+        assert!(alpha(w / 2, 0) > 40);
+        assert!(alpha(w / 4, 0) > alpha(w * 3 / 4, 0));
+        assert!(alpha(w / 4, h - 1) < alpha(w * 3 / 4, h - 1));
     }
 
     #[test]
-    fn liquid_glass_with_backdrop_source_refracts_and_caches() {
-        let mut config = scene_config();
-        config.appearance.background_style = dock_core::BackgroundStyle::LiquidGlass;
-        config.appearance.opacity = 0.0;
-        let metrics = Metrics::new(&config.appearance, &config.behavior, &config.motion, 1.0);
-        let geometry = DockGeometry::new(config.items.len(), &metrics);
-        let layout = FrameLayout::compute(&geometry, &metrics, &[1.0; 5]);
-        let state = DockState::default();
-        let dock_w = layout.dock.width.round().max(1.0) as u32;
-        let dock_h = layout.dock.height.round().max(1.0) as u32;
-        let pad = 20u32;
-        let mut wallpaper = Pixmap::new(dock_w + pad * 2, dock_h + pad * 2).expect("wallpaper");
-        let wp_w = wallpaper.width();
-        let wp_h = wallpaper.height();
-        for y in 0..wp_h {
-            for x in 0..wp_w {
-                let c = if x < wp_w / 2 {
-                    tiny_skia::ColorU8::from_rgba(12, 180, 230, 255).premultiply()
-                } else {
-                    tiny_skia::ColorU8::from_rgba(24, 30, 64, 255).premultiply()
-                };
-                wallpaper.pixels_mut()[(y * wp_w + x) as usize] = c;
-            }
-        }
-        let rect = Rect::new(pad as f32, pad as f32, dock_w as f32, dock_h as f32);
-        let source = LiquidBackdropSource {
-            pixels: Arc::new(wallpaper),
-            dock_rect: rect,
-            band_rect: rect,
-            generation: 7,
-        };
-        let mut renderer = test_renderer();
-        let scene = DockScene {
-            config: &config,
-            metrics: &metrics,
-            geometry: &geometry,
-            layout: &layout,
-            animations: &[],
-            state: &state,
-            palette: Palette::dark(),
-            icons: &NoIcons,
-            native_glass: false,
-            liquid_glint: None,
-            liquid_backdrop: Some(&source),
-            tooltip_progress: 0.0,
-            item_offset: 0,
-            error: None,
-            error_progress: 0.0,
-            drag: None,
-        };
-        let frame1 = renderer.prepare_frame(&scene);
-        assert!(frame1.interactive_dock_backdrop.is_none());
-        let first_refracted = match frame1.commands.first() {
-            Some(DrawCommand::Bitmap { pixels, .. }) => Arc::clone(pixels),
-            _ => panic!("expected refracted backdrop bitmap first"),
-        };
-        assert_eq!(first_refracted.height(), dock_h);
-        // Subsequent bitmaps include the rounded caps and 3-slice specular overlay.
-        assert!(matches!(
-            frame1.commands.get(1),
-            Some(DrawCommand::Bitmap { .. })
-        ));
-        // Second prepare hits the single-entry refracted band cache.
-        let frame2 = renderer.prepare_frame(&scene);
-        let second_refracted = match frame2.commands.first() {
-            Some(DrawCommand::Bitmap { pixels, .. }) => Arc::clone(pixels),
-            _ => panic!("expected cached refracted backdrop bitmap"),
-        };
-        assert!(Arc::ptr_eq(&first_refracted, &second_refracted));
-        // Populate pooled CPU canvas and scratch frame, then verify visible idle
-        // releases them while keeping Liquid Glass static layers warm.
-        assert!(renderer.render_frame_reusing(&frame2).is_some());
-        renderer.recycle_frame(frame2);
-        assert!(renderer.canvas.is_some() && renderer.scratch.is_some());
-        renderer.trim_visible_idle();
-        assert!(renderer.canvas.is_none() && renderer.scratch.is_none());
-        let visible = renderer.prepare_frame(&scene);
-        assert!(
-            matches!(visible.commands.first(), Some(DrawCommand::Bitmap { pixels, .. }) if Arc::ptr_eq(&first_refracted, pixels))
-        );
-        assert!(renderer.caches.liquid_overlay.entry.is_some());
-
-        // Async refraction transitioning from live native glass must stay transparent
-        // (no fallback fill / double-tint) while pending, then swap cleanly once ready.
-        renderer.trim_caches();
-        let (tx, rx) = std::sync::mpsc::channel();
-        renderer.enable_async_liquid(move || {
-            let _ = tx.send(());
-        });
-        let async_scene = DockScene {
-            native_glass: true,
-            ..scene
-        };
-        let pending = renderer.prepare_frame(&async_scene);
-        assert!(renderer.liquid_pending());
-        assert!(pending.interactive_dock_backdrop.is_some());
-        assert!(
-            !pending
-                .commands
-                .iter()
-                .any(|cmd| matches!(cmd, DrawCommand::Fill { .. }))
-        );
-        rx.recv_timeout(std::time::Duration::from_secs(5))
-            .expect("worker did not wake UI");
-        let ready = renderer.prepare_frame(&async_scene);
-        assert!(!renderer.liquid_pending());
-        assert!(ready.interactive_dock_backdrop.is_none());
-        assert!(
-            matches!(ready.commands.first(), Some(DrawCommand::Bitmap { pixels, .. }) if pixels.height() == dock_h)
-        );
-        renderer.clear_liquid();
-        assert!(!renderer.liquid_pending());
-        assert!(renderer.caches.liquid_refracted.entry.is_none());
-        assert!(renderer.caches.liquid_caps.entry.is_none());
-    }
-
-    #[test]
-    fn liquid_glass_overlay_3slice_reuses_textures_across_widths() {
+    fn glass_contours_cover_the_whole_dock_at_each_width() {
         let mut config = scene_config();
         config.appearance.background_style = dock_core::BackgroundStyle::LiquidGlass;
         let metrics = Metrics::new(&config.appearance, &config.behavior, &config.motion, 1.0);
@@ -1314,7 +1186,7 @@ mod tests {
         let mut renderer = test_renderer();
         let rest_layout = FrameLayout::compute(&geometry, &metrics, &[1.0; 5]);
         let wide_layout = FrameLayout::compute(&geometry, &metrics, &[1.0, 1.2, 1.65, 1.2, 1.0]);
-        let collect = |renderer: &mut Renderer, layout: &FrameLayout| -> Vec<Arc<Pixmap>> {
+        let collect = |renderer: &mut Renderer, layout: &FrameLayout| -> Vec<f32> {
             let frame = renderer.prepare_frame(&DockScene {
                 config: &config,
                 metrics: &metrics,
@@ -1326,7 +1198,6 @@ mod tests {
                 icons: &NoIcons,
                 native_glass: true,
                 liquid_glint: None,
-                liquid_backdrop: None,
                 tooltip_progress: 0.0,
                 item_offset: 0,
                 error: None,
@@ -1337,34 +1208,19 @@ mod tests {
                 .commands
                 .into_iter()
                 .filter_map(|cmd| match cmd {
-                    DrawCommand::Bitmap { pixels, .. } => Some(pixels),
+                    // Rect follows the stroke center. Its outer footprint
+                    // includes half of the stroke width at each end.
+                    DrawCommand::Gradient { rect, width, .. } => Some(rect.width + width),
                     _ => None,
                 })
-                .take(3)
                 .collect()
         };
-        let rest_slices = collect(&mut renderer, &rest_layout);
-        let wide_slices = collect(&mut renderer, &wide_layout);
-        assert_eq!(rest_slices.len(), 3);
-        assert_eq!(wide_slices.len(), 3);
-        for (a, b) in rest_slices.iter().zip(&wide_slices) {
-            assert!(Arc::ptr_eq(a, b));
+        for layout in [&rest_layout, &wide_layout] {
+            let widths = collect(&mut renderer, layout);
+            assert_eq!(widths.len(), 3);
+            let (_, _, dock_width, _) = dock_core::snapped_dock_bounds(layout.dock);
+            assert!(widths.iter().all(|w| (w - dock_width as f32).abs() < 0.6));
         }
-    }
-
-    #[test]
-    fn glint_cache_reuses_mask_across_widths() {
-        let key = crate::cache::LiquidOverlayKey {
-            height: 76,
-            radius_bits: 20.0_f32.to_bits(),
-            scale_bits: 1.0_f32.to_bits(),
-            dark: true,
-            opacity_u8: 200,
-        };
-        let mut cache = liquid_glass::GlintCache::new(key);
-        let (_, a) = cache.strip(250, 500).expect("a");
-        let (_, b) = cache.strip(310, 620).expect("b");
-        assert!(Arc::ptr_eq(&a, &b));
     }
 
     #[test]
@@ -1393,7 +1249,6 @@ mod tests {
             icons: &icons,
             native_glass: false,
             liquid_glint: None,
-            liquid_backdrop: None,
             tooltip_progress: 0.0,
             item_offset: 0,
             error: None,
@@ -1415,7 +1270,6 @@ mod tests {
             icons: &icons,
             native_glass: false,
             liquid_glint: None,
-            liquid_backdrop: None,
             tooltip_progress: 0.0,
             item_offset: 0,
             error: None,
@@ -1468,6 +1322,7 @@ mod tests {
             config.appearance.icon_size = 48.0;
             config.appearance.spacing = 18.0;
             config.appearance.background_style = style;
+            config.appearance.liquid_window_refraction = is_liquid;
             config.motion.max_scale = 1.65;
             config.motion.range_slots = 2.5;
             config.motion.hover_ms = 180;
@@ -1505,24 +1360,6 @@ mod tests {
             let center_y = geometry.dock_base.center().y;
             let start_x = geometry.dock_base.left();
             let width = geometry.dock_base.width.max(1.0);
-            let liquid_pixels = if is_liquid {
-                let pad = (metrics.shadow + metrics.slack).ceil().max(48.0) as u32;
-                let wp_w = (geometry.dock_base.width.ceil() as u32).saturating_add(pad * 2);
-                let wp_h = (geometry.dock_base.height.ceil() as u32).saturating_add(pad * 2);
-                let mut wp = Pixmap::new(wp_w, wp_h).expect("wallpaper");
-                for y in 0..wp_h {
-                    for x in 0..wp_w {
-                        let r = ((x * 255) / wp_w.max(1)) as u8;
-                        let g = ((y * 255) / wp_h.max(1)) as u8;
-                        let b = 180u8.wrapping_sub(((x + y) % 120) as u8);
-                        wp.pixels_mut()[(y * wp_w + x) as usize] =
-                            tiny_skia::ColorU8::from_rgba(r, g, b, 255).premultiply();
-                    }
-                }
-                Some((Arc::new(wp), pad as f32))
-            } else {
-                None
-            };
             for i in 0..ITERATIONS {
                 let t = i as f64 / 180.0;
                 let u = 0.5 - 0.48 * (std::f32::consts::TAU * i as f32 / 250.0).cos();
@@ -1547,29 +1384,6 @@ mod tests {
                     layout_buf,
                 );
                 let t1 = Instant::now();
-                let liquid_source = liquid_pixels.as_ref().map(|(pixels, pad)| {
-                    let max_dock = geometry.max_stretched_dock(&metrics);
-                    let max_dx = max_dock.x - geometry.dock_base.x;
-                    let max_dy = max_dock.y - geometry.dock_base.y;
-                    let dx = layout.dock.x - geometry.dock_base.x;
-                    let dy = layout.dock.y - geometry.dock_base.y;
-                    LiquidBackdropSource {
-                        pixels: Arc::clone(pixels),
-                        dock_rect: Rect::new(
-                            pad + dx,
-                            pad + dy,
-                            layout.dock.width,
-                            layout.dock.height,
-                        ),
-                        band_rect: Rect::new(
-                            pad + max_dx,
-                            pad + max_dy,
-                            max_dock.width,
-                            max_dock.height,
-                        ),
-                        generation: 1,
-                    }
-                });
                 let frame = renderer.prepare_frame(&DockScene {
                     config: &config,
                     metrics: &metrics,
@@ -1579,9 +1393,8 @@ mod tests {
                     state: &state,
                     palette,
                     icons: &icons,
-                    native_glass: false,
-                    liquid_glint: None,
-                    liquid_backdrop: liquid_source.as_ref(),
+                    native_glass: style.uses_native_backdrop(),
+                    liquid_glint: is_liquid.then_some((x, 1.0)),
                     tooltip_progress: 0.0,
                     item_offset: 0,
                     error: None,
@@ -1709,7 +1522,6 @@ mod tests {
                     icons: &icons,
                     native_glass: false,
                     liquid_glint: None,
-                    liquid_backdrop: None,
                     tooltip_progress: 0.0,
                     item_offset: offset,
                     error: None,

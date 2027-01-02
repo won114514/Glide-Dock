@@ -1,0 +1,20 @@
+[package]
+name = "dock-ui"
+description = "Shared GPUI design tokens and Windows window integration for Glide-Dock"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+dock-core.workspace = true
+dock-platform-windows.workspace = true
+gpui.workspace = true
+gpui_platform = "=0.3.0"
+gpui_platform_windows = "=0.3.0"
+raw-window-handle = "0.6"
+unicode-segmentation = "1.13"
+anyhow = "1"
+image = { version = "0.25", default-features = false, features = ["png"] }
+windows.workspace = true

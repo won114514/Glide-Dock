@@ -11,4 +11,5 @@ preview = []
 
 [dependencies]
 dock-core.workspace = true
+dock-engine.workspace = true
 tiny-skia.workspace = true

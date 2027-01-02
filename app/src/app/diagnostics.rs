@@ -550,12 +550,17 @@ impl DockApp {
         };
         let renderer_mode = if self.presenter.gpu_active() {
             "Direct2D GPU 硬件加速".to_string()
-        } else if self.config.appearance.gpu_acceleration && self.presenter.gpu_fallback_occurred()
+        } else if self.config.appearance.render_mode != dock_core::models::RenderMode::Cpu
+            && self.presenter.gpu_fallback_occurred()
         {
             "tiny-skia CPU（GPU 已自动降级）".to_string()
         } else {
             "tiny-skia CPU".to_string()
         };
+        let renderer_mode = format!(
+            "{} · {renderer_mode}",
+            self.config.appearance.render_mode.label()
+        );
         let report = if include_report {
             format!(
                 "版本：{}\n设备型号：{}\n操作系统：{}\nCPU / 内存：{}\n显卡：{}\n显示器：{}\n当前渲染引擎：{}\n进程 ID：{}\n内存占用：{}\n中文字体：{}\n英文字体：{}\n运行权限：{}\nExplorer 进程 ID：{}\n守护进程：{}\nUAC：{}\n开机启动：{}\n呼出快捷键：{}\n开始菜单快捷方式：{}\n兼容性标记：{}\n程序路径：{}\n配置文件：{}\n日志目录：{}\n",

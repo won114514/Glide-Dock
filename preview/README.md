@@ -1,91 +1,29 @@
-# Glide-Dock 预览图
+# 界面预览
 
-除 `13`/`14`/`25`/`26`/`27` 实机/浏览器截图外：
+## 同一个背景，两种边缘
 
-- `glide-dock --render-preview` 使用与主程序相同的布局、动效和渲染器，以 **2.0× HiDPI** 生成 Dock 预览。液态玻璃直接采样 Windows 11 Bloom 壁纸，展示桌面层的折射效果。其他材质优先捕获 DWM 窗口栈，捕获不可用时改为离屏合成。
-- 设置中心预览图（`11`/`12`/`30`–`37`）由 `glide-settings --render-preview` 通过 Slint 内置 `MinimalSoftwareWindow` 以 **1.5× HiDPI** 实时渲染当前全部 6 个设置页面、开源许可子页、字体资源管理器及独立更新窗口。
+<table>
+<tr><th>实时折射</th><th>实时折射和精确折射</th></tr>
+<tr><td><img src="49-dock-liquid-diffusion.png" alt="单层遮罩的实时效果"></td><td><img src="50-dock-liquid-live.png" alt="双层遮罩的实时效果"></td></tr>
+</table>
 
-- **桌面主展示图尺寸**：`1600×720`（2.0× HiDPI，启用毛玻璃时锁定固定尺寸 `dock_base`，仅放大图标自然探出顶边，无外扩方形 hover 框）
-- **动效画廊尺寸**：`1600×460`（2.0× HiDPI，左上角附带极简毛玻璃预设徽章）
-- **特写图**：按实际毛玻璃底座与气泡/菜单坐标精准裁切
+两张图由相同的前景布局和测试背景生成，使用 Windows 合成器。看图时可以沿着底板上边缘观察，特别留意红色与蓝色交界处。不同显示器缩放下，轮廓宽度和可见细节会有差异。
 
-重新生成 Dock 预览（默认 `--preview-icons auto`：优先读取本机任务栏/开始菜单快捷方式与商店应用图标，缺失或陈旧方块图标按槽位回退为现代自由轮廓矢量图标）：
+## 深浅主题
 
-```powershell
-cargo run --locked -p glide-dock -- --render-preview preview
-```
+![深色背景上放大的图标](41-dock-liquid-glass-dark.png)
 
-也可按需显式指定纯内置矢量展示图标或系统示例应用集合：
+![浅色背景上的同一组图标](42-dock-liquid-glass-light.png)
 
-```powershell
-cargo run --locked -p glide-dock -- --render-preview preview --preview-icons showcase
-cargo run --locked -p glide-dock -- --render-preview preview --preview-icons system
-```
+## 操作与设置
 
-重新生成设置中心、字体资源管理器与更新窗口预览图：
-
-```powershell
-cargo run --locked -p glide-settings -- --render-preview preview
-```
-
-或按需启动交互窗口手动排查：
-
-```powershell
-cargo run --release -p glide-dock -- --settings
-```
-
-| 文件 | 说明 |
+| 交互 | 查看 |
 | --- | --- |
-| `01-dock-dark.png` | 深色主题 · Win11 Dark Bloom 壁纸 + 无边框/无阴影实机同款毛玻璃 + 固定底座悬停放大 |
-| `02-dock-light.png` | 浅色主题 · Win11 Light Bloom 壁纸 + 瓷白亚克力毛玻璃 + 固定底座悬停放大 |
-| `03-dock-empty.png` | 首次启动的空 Dock 引导提示（深色毛玻璃） |
-| `04-dock-tooltip.png` | 悬停名称气泡（2.0× DirectWrite），完整桌面构图 |
-| `05-dock-menu.png` | 图标右键菜单打开，精确锚定在放大图标与玻璃顶边上方 |
-| `06-menu-closeup.png` | 图标右键菜单 + 毛玻璃 Dock 2.0× 高清特写（主要评审图） |
-| `07-dock-drag.png` | 拖动排序：浮动图标 + 强调色插入指示条 + 原槽淡出 |
-| `08-tooltip-closeup.png` | 悬停放大 + 提示气泡 2.0× 高清特写 |
-| `09-error-dark.png` | 启动失败：失效条目占位角标 + 错误气泡，完整桌面构图 |
-| `10-error-closeup.png` | 失效条目 + 错误气泡 2.0× 高清特写 |
-| `11-settings-light.png` | Slint 设置中心 · 浅色 · 常规页（主题、Dock 与设置双语字体、字体库与开机自启） |
-| `12-settings-dark.png` | Slint 设置中心 · 深色 · 外观页（强调色、六档背景效果、0%–100% 透明度、GPU 加速与尺寸位置） |
-| `13-native-dark.png` | 实机截图：Windows.UI.Composition 实时毛玻璃（深色） |
-| `14-native-light.png` | 实机截图：Windows.UI.Composition 实时毛玻璃（浅色） |
-| `15-motion-glide-zoom.png` | 悬停预设 Glide Zoom 峰值（2.0× 聚焦画幅） |
-| `16-motion-bounce.png` | 悬停预设 Bounce 跳跃（2.0× 聚焦画幅） |
-| `17-motion-wave.png` | 悬停预设 Wave 波浪联动（2.0× 聚焦画幅） |
-| `18-motion-fluid-press.png` | 悬停预设 Fluid Press 按压峰值（2.0× 聚焦画幅） |
-| `19-motion-glow.png` | 悬停预设 Glow 光晕（2.0× 聚焦画幅） |
-| `20-motion-perspective.png` | 悬停预设 Perspective 3D 倾斜（2.0× 聚焦画幅） |
-| `21-launch-glide.png` | 启动预设 Glide Launch 100ms 帧（2.0× 聚焦画幅） |
-| `22-launch-triple-bounce.png` | 启动预设 Triple Bounce 100ms 帧（2.0× 聚焦画幅） |
-| `23-launch-ripple.png` | 启动预设 Ripple Launch 105ms 帧（2.0× 聚焦画幅） |
-| `24-launch-pulse.png` | 启动预设 Pulse Launch 130ms 帧（2.0× 聚焦画幅） |
-| `25-installer-fluent-light.png` | Fluent UI 安装器 · 浅色 · 个性化设置 |
-| `26-installer-fluent-dark.png` | Fluent UI 安装器 · 深色 · 个性化设置 |
-| `27-installer-native-management.png` | 最终安装包实机管理页 · 普通权限 · Windows 缩放 125% |
-| `28-dock-bg-menu.png` | Dock 空白区右键菜单（设置、添加开始菜单、添加分隔线、添加商店应用、退出） |
-| `29-dock-fallback-dark.png` | 极简半透（`background_style = translucent`）时的无边框半透明玻璃对比图（同步 `13-native-dark`） |
-| `30-settings-behavior-light.png` | Slint 设置中心 · 浅色 · 行为页（悬停放大、启动动画、提示气泡与运行指示点） |
-| `31-settings-motion-dark.png` | Slint 设置中心 · 深色 · 动画页（6 套悬停预设、4 套启动预设与弹性/范围参数） |
-| `32-settings-diagnostics-dark.png` | Slint 设置中心 · 深色 · 诊断与维护页（实时进程内存、完整性、UAC/字体与路径状态） |
-| `33-settings-about-light.png` | Slint 设置中心 · 浅色 · 关于页（CNB/GitHub 双源更新智能路由与检查偏好） |
-| `34-font-manager-light.png` | Slint 字体资源管理器 · 浅色（云端目录筛选、批量管理与本地字体导入） |
-| `35-settings-open-source-light.png` | Slint 设置中心 · 浅色 · 开源许可与声明子页（Rust / 前端 / SIL OFL 1.1 字体分类清单） |
-| `36-update-available-light.png` | Slint 独立更新窗口 · 浅色 · 发现新版本（更新说明展示与按需下载确认） |
-| `37-update-ready-dark.png` | Slint 独立更新窗口 · 深色 · 新版本已就绪（SHA-256 校验完成并可一键安装） |
-| `38-dock-crystal-dark.png` | 晶透玻璃（`background_style = crystal`）轻模糊高通透材质展示图 |
-| `39-dock-clear-glass-dark.png` | 清透玻璃（`background_style = clear_glass`）无模糊低浓度透明玻璃展示图 |
-| `40-dock-transparent-dark.png` | 纯透明（`background_style = transparent`）无背景桌面悬浮展示图 |
-| `41-dock-liquid-glass-dark.png` | 液态玻璃 · 深色壁纸折射，36 DIP 圆角 |
-| `42-dock-liquid-glass-light.png` | 液态玻璃 · 浅色壁纸折射，36 DIP 圆角 |
-| `41-settings-support-light.png` | Slint 设置中心 · 浅色 · 支持 Glide-Dock 子页（Microsoft Store 与微信 / 支付宝收款二维码，深色下仍保持白底可扫） |
-| `42-settings-support-dark.png` | Slint 设置中心 · 深色 · 支持 Glide-Dock 子页（二维码白底与深色卡片对比） |
+| 右键与拖动 | [项目菜单](05-dock-menu.png) · [空白区域菜单](28-dock-bg-menu.png) · [拖动排序](07-dock-drag.png) |
+| 背景风格 | [轻量液态玻璃](43-dock-liquid-lite-dark.png) · [极简现代玻璃](44-dock-modern-light.png) · [极光](45-dock-aurora-dark.png) |
+| 设置中心 | [浅色外观](51-settings-liquid-light.png) · [深色外观](55-settings-liquid-dark.png) · [搜索](54-settings-liquid-search-light.png) |
+| 按住控件 | [开关](52-settings-liquid-switch-light.png) · [滑块](53-settings-liquid-slider-light.png) · [分段选择](60-settings-tabs-held-light.png) |
 
-评审重点：
+## 重新生成
 
-- 悬停放大时毛玻璃底座是否严格保持定高定宽、仅图标自然探出顶边，且无突兀的方形 hover 底框；
-- 亚克力毛玻璃胶囊是否与真机 `GlassBackdrop` 一致（无外描边、无外投影、无顶部高光）；
-- 本机真实常用应用图标与现代自由轮廓矢量回退图标的融合一致性；
-- 2.0× DirectWrite 中英文混排、右键菜单、运行圆点、失效角标、错误提示与动效预设的可读性。
-
-> 默认 `--preview-icons auto` 优先提取本机现代应用与快捷方式图标，仅在缺失或检测到纯直角旧式方块图标时回退内置现代矢量图标；`--preview-icons showcase` 仅使用内置矢量图标，`--preview-icons system` 则读取旧版 `demo_config()` 示例集合。
+在源码根目录执行 `pwsh -File scripts/render.ps1`，查看 `target/render-gallery`。确认内容正确后，指定 `-Output preview` 可以更新仓库内的同名图片。安装器图片和 GIF 独立维护。详见[预览与测试](../docs/TESTING.md)。

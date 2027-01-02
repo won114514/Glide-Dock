@@ -31,6 +31,15 @@ static DOCK_CLOSING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBo
 static IPC_OWNER_HWND: OnceLock<isize> = OnceLock::new();
 static IPC_CLOSE_PENDING: OnceLock<Arc<Mutex<Option<isize>>>> = OnceLock::new();
 static IPC_SESSION_TOKEN: OnceLock<String> = OnceLock::new();
+static EVENTS: OnceLock<async_channel::Sender<dock_core::settings_ipc::DockToUiEvent>> =
+    OnceLock::new();
+
+/// The listener lives on its own Win32 thread. Never enter a GPUI entity from WndProc.
+pub(crate) fn event_stream() -> async_channel::Receiver<dock_core::settings_ipc::DockToUiEvent> {
+    let (tx, rx) = async_channel::unbounded();
+    let _ = EVENTS.set(tx);
+    rx
+}
 
 pub(crate) fn init_ipc_globals(dock_hwnd: isize, session_token: String) {
     let _ = IPC_OWNER_HWND.set(dock_hwnd);
@@ -234,8 +243,9 @@ unsafe extern "system" fn ipc_wndproc(
                 if matches!(frame.event, dock_core::settings_ipc::DockToUiEvent::CloseUi) {
                     DOCK_CLOSING.store(true, std::sync::atomic::Ordering::Release);
                 }
-                let _ =
-                    slint::invoke_from_event_loop(move || crate::handle_dock_event(frame.event));
+                if let Some(events) = EVENTS.get() {
+                    let _ = events.try_send(frame.event);
+                }
                 return LRESULT(1);
             }
             LRESULT(0)
@@ -246,9 +256,10 @@ unsafe extern "system" fn ipc_wndproc(
                 && dock_raw != 0
                 && !is_window(HWND(dock_raw as *mut _))
             {
-                let _ = slint::invoke_from_event_loop(|| {
-                    let _ = slint::quit_event_loop();
-                });
+                DOCK_CLOSING.store(true, std::sync::atomic::Ordering::Release);
+                if let Some(events) = EVENTS.get() {
+                    let _ = events.try_send(dock_core::settings_ipc::DockToUiEvent::CloseUi);
+                }
                 unsafe {
                     let _ = KillTimer(Some(hwnd), TIMER_WATCH_DOCK);
                     PostQuitMessage(0);

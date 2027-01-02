@@ -50,7 +50,7 @@ pub(super) fn validate_install_directory(directory: &Path, update: bool) -> io::
     Ok(full)
 }
 
-pub(super) fn local_path(directory: &Path) -> io::Result<PathBuf> {
+pub(crate) fn local_path(directory: &Path) -> io::Result<PathBuf> {
     let mut parts = directory.components();
     if let (Some(Component::Prefix(prefix)), Some(Component::RootDir)) =
         (parts.next(), parts.next())
@@ -180,9 +180,9 @@ pub fn validate_capacity(directory: &Path) -> io::Result<String> {
         )));
     }
     Ok(format!(
-        "可用 {:.1} GiB，安装需要至少 {} MiB。",
-        available as f64 / 1_073_741_824.0,
-        required.div_ceil(1_048_576)
+        "至少需要 {} MiB  ·  可用 {:.1} GiB",
+        required.div_ceil(1_048_576),
+        available as f64 / 1_073_741_824.0
     ))
 }
 

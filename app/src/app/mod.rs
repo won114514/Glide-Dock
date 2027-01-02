@@ -16,9 +16,9 @@ use dock_core::{DockState, FontCatalogEntry, MotionEngine, MotionTuning};
 use dock_platform_windows::{
     DockZPlacement, GlassBackdrop, HotkeyRegistration, IconCache, IconImage, IconService,
     InstalledIconPack, MonitorMetrics, PlatformError, RecycleService, ResolveService,
-    StoreAppService, SystemItemService, TrayIcon, WallpaperService, WindowTracker, WorkArea,
-    accept_files, animations_enabled, is_foreground_fullscreen_on, is_low_integrity,
-    is_remote_path, load_font_catalog, metrics_for_window, prefers_light_theme, release_mouse,
+    StoreAppService, SystemItemService, TrayIcon, WindowTracker, WorkArea, accept_files,
+    animations_enabled, is_foreground_fullscreen_on, is_low_integrity, is_remote_path,
+    load_font_catalog, metrics_for_window, prefers_light_theme, release_mouse,
     scan_installed_icon_packs, set_window_activatable, set_window_visible, windows_build,
 };
 use dock_render::icons::IconMap;
@@ -74,8 +74,6 @@ const TIMER_STARTUP: usize = 16;
 const TIMER_LAUNCH_WAIT: usize = 17;
 const TIMER_GPU_RETRY: usize = 18;
 const TIMER_LONG_HIDDEN_TRIM: usize = 19;
-const TIMER_LENS_SYNC: usize = 20;
-const TIMER_SNAP_WATCH: usize = 21;
 /// Interval for re-reading Recycle Bin contents while a bin entry is pinned.
 const RECYCLE_POLL_MS: u32 = 5_000;
 const CACHE_TRIM_DELAY_MS: u32 = 5_000;
@@ -101,14 +99,6 @@ const ERROR_LIFETIME_MS: u32 = 2_600;
 const DRAG_THRESHOLD_DIP: f32 = 8.0;
 const DRAG_REMOVE_GAP_DIP: f32 = 24.0;
 
-/// Cached wallpaper strip covering the dock's full horizontal stretch range.
-pub(in crate::app) struct CachedLiquidWallpaper {
-    pub(in crate::app) pixels: Arc<Pixmap>,
-    pub(in crate::app) crop_origin: (i32, i32),
-    pub(in crate::app) band_rect_screen: (i32, i32, u32, u32),
-    pub(in crate::app) generation: u64,
-}
-
 /// Errors raised while assembling the app.
 #[derive(Debug, thiserror::Error)]
 pub enum AppError {
@@ -124,6 +114,7 @@ pub enum AppError {
 pub struct DockApp {
     hwnd: HWND,
     presenter: crate::presenter::DockPresenter,
+    scheduler: dock_engine::scheduler::Scheduler,
     hit_shapes: Vec<HitShape>,
     presented_ids: Vec<u32>,
     presented_offset: usize,
@@ -202,9 +193,6 @@ pub struct DockApp {
     auto_hide_timer: bool,
     edge_poll_timer: bool,
     display_sync_timer: bool,
-    lens_sync_timer: bool,
-    last_lens_sync: Option<Instant>,
-    snap: input::snap::SnapState,
     launch_wait_timer: bool,
     gpu_retry_timer: bool,
     gpu_busy_streak: u8,
@@ -221,7 +209,6 @@ pub struct DockApp {
     menu_pressed: Option<usize>,
     menu_right_down: bool,
     menu_opened_at: Option<f64>,
-    menu_foreground: Option<HWND>,
     window_visible: bool,
     layer_placement: DockZPlacement,
     dock_hidden: bool,
@@ -249,12 +236,6 @@ pub struct DockApp {
     glass_z_sync_queued: bool,
     glass_z_repair_streak: u8,
     last_glass_z_repair: Option<Instant>,
-    wallpaper_service: OnceCell<WallpaperService>,
-    liquid_wallpaper: Option<CachedLiquidWallpaper>,
-    liquid_wallpaper_gen: u64,
-    wallpaper_screen: Option<WorkArea>,
-    wallpaper_request: Option<(WorkArea, (i32, i32, u32, u32))>,
-    liquid_wallpaper_blocked: bool,
     settings: SettingsHost,
     updater: crate::update::UpdateService,
     announcements: crate::announcements::AnnouncementService,
@@ -342,17 +323,6 @@ impl DockApp {
             crate::text::NativeText::for_dock_fonts(&dock_font, &dock_font_en, &font_catalog),
         ));
         let build = windows_build();
-        if persist {
-            let target = hwnd.0 as isize;
-            renderer.enable_async_liquid(move || unsafe {
-                let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
-                    Some(HWND(target as *mut _)),
-                    dock_platform_windows::WM_APP_WALLPAPER_READY,
-                    windows::Win32::Foundation::WPARAM(0),
-                    LPARAM(0),
-                );
-            });
-        }
         renderer.set_start_style(if build == 0 || build >= 22000 {
             StartMenuStyle::Windows11
         } else {
@@ -363,6 +333,7 @@ impl DockApp {
         let mut app = Self {
             hwnd,
             presenter,
+            scheduler: Default::default(),
             hit_shapes: Vec::new(),
             presented_ids: Vec::new(),
             presented_offset: 0,
@@ -440,9 +411,6 @@ impl DockApp {
             auto_hide_timer: false,
             edge_poll_timer: false,
             display_sync_timer: false,
-            lens_sync_timer: false,
-            last_lens_sync: None,
-            snap: Default::default(),
             launch_wait_timer: false,
             gpu_retry_timer: false,
             gpu_busy_streak: 0,
@@ -459,7 +427,6 @@ impl DockApp {
             menu_pressed: None,
             menu_right_down: false,
             menu_opened_at: None,
-            menu_foreground: None,
             window_visible: false,
             layer_placement: DockZPlacement::Desktop,
             dock_hidden: false,
@@ -487,12 +454,6 @@ impl DockApp {
             glass_z_sync_queued: false,
             glass_z_repair_streak: 0,
             last_glass_z_repair: None,
-            wallpaper_service: OnceCell::new(),
-            liquid_wallpaper: None,
-            liquid_wallpaper_gen: 0,
-            wallpaper_request: None,
-            wallpaper_screen: None,
-            liquid_wallpaper_blocked: false,
             settings: SettingsHost::default(),
             updater,
             announcements,
@@ -557,7 +518,7 @@ impl DockApp {
             liquid_window_refraction = self.config.appearance.liquid_window_refraction,
             auto_hide = self.config.behavior.auto_hide,
             auto_hide_mode = ?self.config.behavior.auto_hide_mode,
-            gpu_acceleration = self.config.appearance.gpu_acceleration,
+            render_mode = ?self.config.appearance.render_mode,
             low_integrity = is_low_integrity(),
             elevated = dock_platform_windows::is_elevated(),
             items = self.config.items.len(),
@@ -597,11 +558,6 @@ impl DockApp {
             service.set_generation(self.icon_generation);
             service
         })
-    }
-
-    pub(super) fn wallpaper_service(&self) -> &WallpaperService {
-        self.wallpaper_service
-            .get_or_init(|| WallpaperService::spawn(self.hwnd))
     }
 
     pub(super) fn font_service(&self) -> &crate::font_manager::FontManageService {
@@ -693,9 +649,9 @@ impl DockApp {
             return;
         }
         self.config.appearance.background_style = style;
+        self.palette = palette_for(&self.config, self.theme);
         self.reset_glint();
         self.refresh_glass_state();
-        self.sync_liquid_wallpaper(false);
         self.update_native_glass();
         self.mark_dirty();
         self.save_now();
@@ -728,8 +684,8 @@ impl DockApp {
     pub(super) fn own_hwnds(&self) -> Vec<HWND> {
         let mut list = Vec::with_capacity(5);
         list.push(self.hwnd);
-        if let Some(glass) = &self.glass {
-            list.push(glass.hwnd());
+        if let Some(hwnd) = self.glass.as_ref().and_then(GlassBackdrop::popup_hwnd) {
+            list.push(hwnd);
         }
         if let Some(menu) = &self.menu {
             list.push(menu.hwnd());
@@ -832,7 +788,6 @@ impl DockApp {
         }
         self.shutdown_done = true;
         self.running_scan = None;
-        self.liquid_wallpaper = None;
         self.pending_mouse_move = None;
         self.presented_dock_bounds = None;
         self.kill_all_timers();
@@ -847,6 +802,7 @@ impl DockApp {
         self.menu = None;
         self.menu_pool = None;
         self.tray_menu = None;
+        self.pending_glass = None;
         self.glass = None;
         self.native_glass = false;
         self.glass_z_sync_queued = false;
@@ -860,7 +816,9 @@ pub(super) fn resolve_theme(mode: ThemeMode) -> ResolvedTheme {
 }
 
 pub(super) fn palette_for(config: &DockConfig, theme: ResolvedTheme) -> Palette {
-    Palette::for_theme(theme).with_accent(config.appearance.accent)
+    Palette::for_theme(theme)
+        .with_accent(config.appearance.accent)
+        .with_material(config.appearance.background_style)
 }
 
 pub(super) struct ConfigWriter {

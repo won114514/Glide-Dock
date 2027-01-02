@@ -1,6 +1,20 @@
 use super::*;
 
 impl DockApp {
+    fn workload(&self) -> dock_engine::scheduler::Workload {
+        let rect = self.geometry.dock_base;
+        dock_engine::scheduler::Workload {
+            mode: self.config.appearance.render_mode,
+            material: self.config.appearance.background_style,
+            pixels: (rect.width.ceil() as u64).saturating_mul(rect.height.ceil() as u64),
+            hz: self.monitor.refresh_hz,
+        }
+    }
+
+    pub(in crate::app) fn prefers_gpu(&self) -> bool {
+        self.presenter.hardware_available() && self.scheduler.wants_gpu(self.workload())
+    }
+
     pub(super) fn update_motion_layout(
         &mut self,
         now: f64,
@@ -63,8 +77,6 @@ impl DockApp {
         let liquid_glint = self
             .glint_sample(layout)
             .map(|(x, a)| (layout.dock.x.round() + x as f32, f32::from(a) / 255.0));
-        let liquid_backdrop = self.build_liquid_backdrop_for(layout.dock);
-        let (dock_x, dock_y, dock_w, dock_h) = dock_core::snapped_dock_bounds(layout.dock);
         let scene = DockScene {
             config: &self.config,
             metrics: &self.metrics,
@@ -74,10 +86,8 @@ impl DockApp {
             state: &self.state,
             palette: self.palette,
             icons: &self.icons,
-            native_glass: self.pending_glass.is_some()
-                || (self.native_glass && (!self.retire_glass || liquid_backdrop.is_some())),
+            native_glass: self.pending_glass.is_some() || (self.native_glass && !self.retire_glass),
             liquid_glint,
-            liquid_backdrop: liquid_backdrop.as_ref(),
             tooltip_progress: self.tooltip_spring.value(),
             item_offset: self.viewport_offset.min(self.config.items.len()),
             error: self.error_message.as_deref(),
@@ -85,20 +95,6 @@ impl DockApp {
             drag,
         };
         let mut frame = self.renderer.prepare_frame(&scene);
-        if let Some(rim) = self.snap_rim_for(layout.dock)
-            && rim.width() == dock_w
-            && rim.height() == dock_h
-        {
-            frame.commands.insert(
-                0,
-                dock_render::DrawCommand::Bitmap {
-                    pixels: rim,
-                    src_rect: None,
-                    transform: tiny_skia::Transform::from_translate(dock_x as f32, dock_y as f32),
-                    opacity: 1.0,
-                },
-            );
-        }
         frame.clip_bottom = self.current_clip_bottom();
         frame
     }
@@ -142,12 +138,16 @@ impl DockApp {
         layout: FrameLayout,
         staging: bool,
     ) -> Submission {
-        let gpu = self.config.appearance.gpu_acceleration;
+        self.scheduler.begin(self.workload());
+        let gpu = self.prefers_gpu();
+        let started = Instant::now();
         if !staging && !self.presenter.try_prepare_gpu_slot(gpu) {
+            self.scheduler.observe(gpu, true, 0);
             self.layout_buffer = layout.icons;
             self.present_menu();
             return Submission::Busy;
         }
+        self.sync_backdrop_backend(gpu);
         let mut frame = self.prepare_frame(snapshot, &layout);
         let mut result = if staging {
             self.presenter.present_before_show(
@@ -161,6 +161,18 @@ impl DockApp {
             self.presenter
                 .present(&mut self.renderer, &frame, &self.hit_shapes, gpu)
         };
+        if result == Submission::Presented {
+            self.sync_underlay_visibility();
+            if gpu && !self.presenter.gpu_active() && !self.sync_backdrop_backend(false) {
+                // Both hardware and the compatibility backdrop failed in
+                // this submission. Paint once before revealing the window.
+                self.renderer.recycle_frame(frame);
+                frame = self.prepare_frame(snapshot, &layout);
+                result =
+                    self.presenter
+                        .present(&mut self.renderer, &frame, &self.hit_shapes, false);
+            }
+        }
         if result == Submission::Presented {
             let slide = self.current_slide_offset_px();
             let dock_bounds = dock_core::snapped_dock_bounds(layout.dock);
@@ -176,6 +188,7 @@ impl DockApp {
             };
             if input_ok && bounds_ok {
                 self.commit_glass_for(layout.dock);
+                self.motion.mark_presented(snapshot);
                 self.presented_slide = slide;
                 self.presented_dock_bounds = Some(dock_bounds);
                 self.presented_glint = self.glint_sample(&layout);
@@ -207,6 +220,13 @@ impl DockApp {
         } else {
             layout.icons
         };
+        if !staging {
+            self.scheduler.observe(
+                self.presenter.gpu_active(),
+                result == Submission::Busy,
+                started.elapsed().as_micros() as u64,
+            );
+        }
         self.renderer.recycle_frame(frame);
         self.present_menu();
         result
@@ -274,7 +294,11 @@ fn perf_hidden_dock_submissions() {
     use windows::Win32::System::Threading::WaitForSingleObject;
     for gpu in [false, true] {
         crate::app::with_test_dock(20, |app| {
-            app.config.appearance.gpu_acceleration = gpu;
+            app.config.appearance.render_mode = if gpu {
+                dock_core::models::RenderMode::Gpu
+            } else {
+                dock_core::models::RenderMode::Cpu
+            };
             app.config.appearance.background_style = BackgroundStyle::LiquidGlass;
             app.config.motion.max_scale = 2.0;
             app.apply_motion_config();
@@ -284,6 +308,7 @@ fn perf_hidden_dock_submissions() {
             let mut intervals = Vec::with_capacity(8000);
             let (mut submitted, mut busy, mut failed) = (0u32, 0u32, 0u32);
             let mut last: Option<Instant> = None;
+            let cpu_start = crate::app::frame_stats::process_cpu_time().unwrap();
             let start = Instant::now();
             app.frames.start();
             while start.elapsed().as_secs_f64() < 30.0 {
@@ -321,6 +346,9 @@ fn perf_hidden_dock_submissions() {
                 app.frames.continue_frames();
             }
             app.frames.stop();
+            let cpu_end = crate::app::frame_stats::process_cpu_time().unwrap();
+            let cpu_ms_per_frame =
+                (cpu_end - cpu_start) as f64 / 10_000. / f64::from(submitted.max(1));
             assert_eq!(app.presenter.gpu_active(), gpu);
             assert!(!intervals.is_empty());
             intervals.sort_unstable();
@@ -330,7 +358,7 @@ fn perf_hidden_dock_submissions() {
             let rate = f64::from(submitted) / f64::from(submitted + busy + failed);
             let textures = app.presenter.take_texture_stats();
             println!(
-                "hidden gpu={gpu} hz={} dpi={} submitted={submitted} busy={busy} failed={failed} submit_rate={rate:.4} p95_ms={:.3} p99_ms={:.3} texture_hits={}/{} upload_bytes={}",
+                "hidden gpu={gpu} hz={} dpi={} submitted={submitted} busy={busy} failed={failed} submit_rate={rate:.4} cpu_ms_per_frame={cpu_ms_per_frame:.4} p95_ms={:.3} p99_ms={:.3} texture_hits={}/{} upload_bytes={}",
                 app.monitor.refresh_hz,
                 app.monitor.dpi_scale,
                 p(95),

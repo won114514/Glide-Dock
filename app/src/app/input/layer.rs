@@ -54,23 +54,25 @@ impl DockApp {
             .glass
             .as_ref()
             .filter(|_| self.native_glass)
-            .map(GlassBackdrop::hwnd);
+            .and_then(GlassBackdrop::popup_hwnd);
         let menu = self.menu.as_ref().map(MenuView::hwnd);
         let mut excluded = self.own_hwnds();
         if let Some(hwnd) = extra_excluded {
             excluded.push(hwnd);
         }
         let result = place_dock_stack(self.hwnd, glass, menu, placement, force_z, show, &excluded);
-        let changed = self.layer_placement != placement;
         self.layer_placement = placement;
-        if changed {
-            self.sync_liquid_glass_mode(false);
-        }
         result
     }
 
     pub(super) fn queue_glass_z_sync(&mut self) {
-        if !self.glass_z_sync_queued {
+        if !self.glass_z_sync_queued
+            && self
+                .glass
+                .as_ref()
+                .and_then(GlassBackdrop::popup_hwnd)
+                .is_some()
+        {
             self.glass_z_sync_queued = true;
             let _ = unsafe {
                 PostMessageW(Some(self.hwnd), WM_APP_GLASS_Z_DRIFT, WPARAM(0), LPARAM(0))
@@ -82,7 +84,7 @@ impl DockApp {
         if !self.window_visible || !self.native_glass {
             return;
         }
-        let Some(glass_hwnd) = self.glass.as_ref().map(GlassBackdrop::hwnd) else {
+        let Some(glass_hwnd) = self.glass.as_ref().and_then(GlassBackdrop::popup_hwnd) else {
             return;
         };
         if is_glass_immediately_below(self.hwnd, glass_hwnd) {
@@ -121,7 +123,6 @@ impl DockApp {
         self.system_animations = animations_enabled();
         self.apply_motion_config();
         self.on_theme_changed();
-        self.sync_liquid_wallpaper(true);
         self.settings.sync_system_theme();
         self.animate();
     }
@@ -140,14 +141,12 @@ impl DockApp {
             self.shell_changed = true;
         }
         self.shell_z_pending = true;
-        self.sync_liquid_wallpaper(true);
         self.begin_post_shell_monitor();
         self.on_display_state_event();
     }
 
     pub(crate) fn on_taskbar_created(&mut self) {
         self.restore_tray_after_taskbar();
-        self.sync_liquid_wallpaper(true);
         self.begin_post_shell_monitor();
         self.on_display_state_event();
     }
@@ -157,7 +156,6 @@ impl DockApp {
         self.shell_changed = true;
         self.monitor_changed = true;
         self.shell_z_pending = true;
-        self.sync_liquid_wallpaper(true);
         self.begin_post_shell_monitor();
         self.flush_display_events();
     }
@@ -268,71 +266,6 @@ impl DockApp {
         self.sync_edge_poll_timer();
     }
 
-    pub(in crate::app) fn clear_lens_sync_timer(&mut self) {
-        if self.lens_sync_timer {
-            self.kill_timer(TIMER_LENS_SYNC);
-            self.lens_sync_timer = false;
-        }
-    }
-
-    pub(in crate::app) fn is_live_liquid_lens_active(&self) -> bool {
-        self.persist
-            && !self.snap.covered
-            && self.window_visible
-            && self.native_glass
-            && self.config.appearance.background_style == BackgroundStyle::LiquidGlass
-    }
-
-    pub(in crate::app) fn sync_live_lens(&mut self) {
-        if !self.is_live_liquid_lens_active() {
-            return;
-        }
-        self.last_lens_sync = Some(Instant::now());
-        let own = self.own_hwnds();
-        let allow_windows = self.config.appearance.liquid_window_refraction;
-        let rect = self.dock_max_stretch_screen_rect();
-        let scan_bounds = windows::Win32::Foundation::RECT {
-            left: rect.0,
-            top: rect.1,
-            right: rect.0 + rect.2 as i32,
-            bottom: rect.1 + rect.3 as i32,
-        };
-        if let Some(glass) = &mut self.glass {
-            glass.sync_live_lens(allow_windows, &own, Some(scan_bounds));
-        }
-    }
-
-    pub(super) fn schedule_or_sync_live_lens(&mut self, immediate: bool) {
-        if !self.is_live_liquid_lens_active() {
-            self.clear_lens_sync_timer();
-            return;
-        }
-        let min_interval =
-            Duration::from_millis((1000 / self.monitor.refresh_hz.max(60)).clamp(5, 16) as u64);
-        if immediate
-            || self
-                .last_lens_sync
-                .is_none_or(|t| t.elapsed() >= min_interval)
-        {
-            self.clear_lens_sync_timer();
-            self.sync_live_lens();
-        } else if !self.lens_sync_timer {
-            let created = unsafe {
-                SetTimer(
-                    Some(self.hwnd),
-                    TIMER_LENS_SYNC,
-                    min_interval.as_millis() as u32,
-                    None,
-                )
-            };
-            if created == 0 {
-                self.sync_live_lens();
-            } else {
-                self.lens_sync_timer = true;
-            }
-        }
-    }
-
     pub(in crate::app) fn on_display_state_event(&mut self) {
         if self.display_sync_timer || self.running_timer {
             return;
@@ -357,7 +290,6 @@ impl DockApp {
         if !foreground.0.is_null() && own.contains(&foreground) {
             return;
         }
-        self.schedule_or_sync_live_lens(true);
         self.shell_z_pending |= !foreground.0.is_null() && is_desktop_or_taskbar_window(foreground);
         self.on_display_state_event();
     }

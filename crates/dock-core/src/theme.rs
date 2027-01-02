@@ -80,8 +80,8 @@ impl ResolvedTheme {
         match style {
             BackgroundStyle::Frosted | BackgroundStyle::Translucent => self.glass_tint_base(),
             BackgroundStyle::LiquidGlass => match self {
-                Self::Dark => Color::rgba(13, 18, 28, 32),
-                Self::Light => Color::rgba(255, 255, 255, 48),
+                Self::Dark => Color::rgba(24, 22, 33, 119),
+                Self::Light => Color::rgba(240, 239, 246, 117),
             },
             BackgroundStyle::Crystal => match self {
                 Self::Dark => Color::rgba(26, 32, 54, 48),
@@ -90,6 +90,18 @@ impl ResolvedTheme {
             BackgroundStyle::ClearGlass => match self {
                 Self::Dark => Color::rgba(22, 28, 48, 44),
                 Self::Light => Color::rgba(250, 252, 255, 50),
+            },
+            BackgroundStyle::LiquidLite => match self {
+                Self::Dark => Color::rgba(22, 34, 55, 136),
+                Self::Light => Color::rgba(239, 249, 255, 158),
+            },
+            BackgroundStyle::ModernGlass => match self {
+                Self::Dark => Color::rgba(24, 28, 36, 201),
+                Self::Light => Color::rgba(245, 246, 249, 215),
+            },
+            BackgroundStyle::Aurora => match self {
+                Self::Dark => Color::rgba(36, 35, 81, 218),
+                Self::Light => Color::rgba(221, 214, 251, 230),
             },
             BackgroundStyle::Transparent => Color::TRANSPARENT,
         }
@@ -107,6 +119,13 @@ impl ResolvedTheme {
         let base = self.background_tint_base(style);
         if base.a == 0 {
             return Color::TRANSPARENT;
+        }
+        // Let the lens carry background colors at low opacity while keeping
+        // the upper end of the slider available for stronger contrast.
+        if style == BackgroundStyle::LiquidGlass {
+            let t = opacity.clamp(0., 1.);
+            let alpha = f32::from(base.a) * t * (0.35 + 0.65 * t);
+            return base.with_alpha(alpha.round() as u8);
         }
         let alpha = (f32::from(base.a) * opacity.clamp(0.0, 1.0))
             .round()
@@ -405,6 +424,46 @@ impl Palette {
         self.theme.background_tint(style, opacity)
     }
 
+    /// Derive the menu from the Dock material. Text surfaces keep a minimum
+    /// opacity even for the transparent Dock. Tooltips deliberately stay unchanged.
+    #[must_use]
+    pub fn with_material(mut self, style: BackgroundStyle) -> Self {
+        use BackgroundStyle::*;
+        let dark = self.theme == ResolvedTheme::Dark;
+        let (tint, opacity, edge) = match style {
+            Frosted => (0.035, 246, 44),
+            Crystal => (0.075, 229, 76),
+            LiquidGlass => (0.115, 223, 114),
+            LiquidLite => (0.085, 231, 96),
+            ModernGlass => (0.018, 248, 38),
+            Aurora => (0.205, 241, 82),
+            ClearGlass => (0.050, 226, 64),
+            Translucent => (0.025, 239, 34),
+            Transparent => (0.0, 250, 28),
+        };
+        let accent = self.accent;
+        let secondary = if style == Aurora {
+            Color::rgb(149, 100, 251)
+        } else {
+            accent
+        };
+        self.menu_bg = self.menu_bg.mix(accent, tint).with_alpha(opacity);
+        self.menu_bg_bottom = self
+            .menu_bg_bottom
+            .mix(secondary, tint * 0.62)
+            .with_alpha(opacity + 5);
+        self.menu_highlight =
+            self.menu_highlight
+                .with_alpha(if dark { edge / 2 } else { edge + 105 });
+        self.menu_border = self
+            .menu_border
+            .with_alpha(if dark { edge } else { edge / 3 + 14 });
+        self.menu_hover = accent.with_alpha(if dark { 36 } else { 24 });
+        self.menu_pressed = accent.with_alpha(if dark { 60 } else { 43 });
+        self.menu_hover_border = accent.with_alpha(if dark { 40 } else { 28 });
+        self
+    }
+
     /// Returns the palette with a user selected accent color.
     #[must_use]
     pub fn with_accent(mut self, accent: AccentColor) -> Self {
@@ -427,6 +486,24 @@ mod tests {
         assert_eq!(ThemeMode::System.resolve(false), ResolvedTheme::Dark);
         assert_eq!(ThemeMode::Dark.resolve(true), ResolvedTheme::Dark);
         assert_eq!(ThemeMode::Light.resolve(false), ResolvedTheme::Light);
+    }
+
+    #[test]
+    fn material_selection_is_local_to_the_dock_and_menus() {
+        for original in [Palette::dark(), Palette::light()] {
+            let mut popups = Vec::new();
+            for style in BackgroundStyle::ALL {
+                let p = original.with_material(style);
+                assert_eq!(p.tooltip_bg, original.tooltip_bg);
+                assert_eq!(p.tooltip_border, original.tooltip_border);
+                assert_eq!(p.tooltip_text, original.tooltip_text);
+                assert_eq!(p.error_bg, original.error_bg);
+                assert!(p.menu_bg.a >= 220 && p.menu_bg_bottom.a >= 220);
+                let colors = (p.menu_bg, p.menu_bg_bottom, p.menu_border);
+                assert!(!popups.contains(&colors));
+                popups.push(colors);
+            }
+        }
     }
 
     #[test]
@@ -475,21 +552,42 @@ mod tests {
     }
 
     #[test]
+    fn low_tint_keeps_a_diffused_lens_with_distinct_clear_and_lite_options() {
+        let style = BackgroundStyle::LiquidGlass;
+        for theme in [ResolvedTheme::Dark, ResolvedTheme::Light] {
+            let tint = |t| theme.background_tint(style, t).a;
+            assert_eq!(tint(0.), 0);
+            assert!((10..=12).contains(&tint(0.2)));
+            assert_eq!(tint(1.), theme.background_tint_base(style).a);
+            assert!((1..=100).all(|step| {
+                let t = step as f32 / 100.;
+                (0..=2).contains(&(i16::from(tint(t)) - i16::from(tint(t - 0.01))))
+            }));
+            assert!(tint(0.2) < tint(0.8));
+            assert!(tint(0.8) < tint(1.));
+        }
+        assert!(style.blur_radius_dip() > 0.);
+        assert!(style.blur_radius_dip() < BackgroundStyle::Crystal.blur_radius_dip());
+        assert_eq!(BackgroundStyle::ClearGlass.blur_radius_dip(), 0.);
+        assert!(!BackgroundStyle::LiquidLite.uses_native_backdrop());
+    }
+
+    #[test]
     fn background_tint_scales_across_all_styles() {
         let dark = Palette::dark();
         let light = Palette::light();
 
         assert_eq!(
             dark.dock_background(BackgroundStyle::LiquidGlass, 0.78),
-            Color::rgba(13, 18, 28, 25)
+            Color::rgba(24, 22, 33, 80)
         );
         assert_eq!(
             light.dock_background(BackgroundStyle::LiquidGlass, 0.78),
-            Color::rgba(255, 255, 255, 37)
+            Color::rgba(240, 239, 246, 78)
         );
         assert_eq!(
             dark.dock_background(BackgroundStyle::LiquidGlass, 0.0),
-            Color::rgba(13, 18, 28, 0)
+            Color::rgba(24, 22, 33, 0)
         );
         assert_eq!(
             dark.dock_background(BackgroundStyle::Crystal, 0.78),

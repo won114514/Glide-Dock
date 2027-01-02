@@ -14,25 +14,13 @@ use std::process::Command;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-type State<'a, T> = &'a T;
-
-#[cfg(not(glide_uninstaller))]
-use dock_core::theme::ThemeMode;
 use dock_platform_windows::startup;
-#[cfg(not(glide_uninstaller))]
-use dock_platform_windows::startup::StartupMode;
 use elevation::{create_uninstall_copy, remove_worker_copy};
 #[cfg(not(glide_uninstaller))]
-use engine::{InstallOptions, RecommendedApp};
-use engine::{InstallRecord, InstallScope, PreflightCheck};
+use engine::InstallOptions;
+use engine::{InstallRecord, InstallScope};
 use serde::{Deserialize, Serialize};
 use windows::Win32::Foundation::HWND;
-#[cfg(not(glide_uninstaller))]
-use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
-#[cfg(not(glide_uninstaller))]
-use windows::Win32::UI::Shell::{
-    FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog, SIGDN_FILESYSPATH,
-};
 
 const WORKER_FLAG: &str = "--glide-worker";
 const UNINSTALL_ONLY: bool = cfg!(glide_uninstaller);
@@ -47,27 +35,6 @@ struct Session {
     auto_update: bool,
     existing: Option<InstallRecord>,
     operation: Mutex<Option<String>>,
-    #[cfg(not(glide_uninstaller))]
-    cached_apps: Mutex<Option<Vec<RecommendedApp>>>,
-}
-
-#[derive(Serialize)]
-struct SetupInfo {
-    version: &'static str,
-    mode: &'static str,
-    auto_update: bool,
-    payload_ready: bool,
-    #[cfg(not(glide_uninstaller))]
-    update_eligibility: Option<version::UpdateEligibility>,
-    #[cfg(glide_uninstaller)]
-    update_eligibility: Option<()>,
-    install_directory: String,
-    existing: Option<InstallRecord>,
-    checks: Vec<PreflightCheck>,
-    #[cfg(not(glide_uninstaller))]
-    apps: Vec<RecommendedApp>,
-    #[cfg(glide_uninstaller)]
-    apps: Vec<()>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -152,103 +119,9 @@ fn main() {
         auto_update: args.iter().any(|arg| arg == "--auto-update"),
         existing,
         operation: Mutex::new(None),
-        #[cfg(not(glide_uninstaller))]
-        cached_apps: Mutex::new(None),
     };
     if let Err(error) = native::run(session) {
         show_startup_error(&error);
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct WindowRect {
-    x: i32,
-    y: i32,
-    width: i32,
-    height: i32,
-}
-
-fn cubic_bezier_ease(x1: f64, y1: f64, x2: f64, y2: f64, t: f64) -> f64 {
-    let x_target = t.clamp(0.0, 1.0);
-    if x_target <= 0.0 {
-        return 0.0;
-    }
-    if x_target >= 1.0 {
-        return 1.0;
-    }
-    let sample = |p1: f64, p2: f64, u: f64| -> f64 {
-        let c = 3.0 * p1;
-        let b = 3.0 * (p2 - p1) - c;
-        let a = 1.0 - c - b;
-        ((a * u + b) * u + c) * u
-    };
-    let slope_x = |u: f64| -> f64 {
-        let c = 3.0 * x1;
-        let b = 3.0 * (x2 - x1) - c;
-        let a = 1.0 - c - b;
-        (3.0 * a * u + 2.0 * b) * u + c
-    };
-
-    let mut lo = 0.0;
-    let mut hi = 1.0;
-    let mut u = x_target;
-    for _ in 0..8 {
-        let err = sample(x1, x2, u) - x_target;
-        if err.abs() < 1e-6 {
-            break;
-        }
-        if err < 0.0 {
-            lo = u;
-        } else {
-            hi = u;
-        }
-        let d = slope_x(u);
-        if d.abs() > 1e-6 {
-            let next = u - err / d;
-            u = if next > lo && next < hi {
-                next
-            } else {
-                0.5 * (lo + hi)
-            };
-        } else {
-            u = 0.5 * (lo + hi);
-        }
-    }
-    sample(y1, y2, u).clamp(0.0, 1.0)
-}
-
-fn interpolate_window_rect(
-    start: WindowRect,
-    end_width: i32,
-    end_height: i32,
-    work_area: Option<WindowRect>,
-    progress: f64,
-) -> WindowRect {
-    let t = progress.clamp(0.0, 1.0);
-    // Smooth accelerate-decelerate curve: zero velocity at t=0 prevents first-frame
-    // resize clipping while gliding softly to rest.
-    let eased = cubic_bezier_ease(0.32, 0.0, 0.18, 1.0, t);
-    let width_f = f64::from(start.width) + f64::from(end_width - start.width) * eased;
-    let height_f = f64::from(start.height) + f64::from(end_height - start.height) * eased;
-    let width = (width_f.round() as i32).max(1);
-    let height = (height_f.round() as i32).max(1);
-    let center_x = f64::from(start.x) + f64::from(start.width) * 0.5;
-    let center_y = f64::from(start.y) + f64::from(start.height) * 0.5;
-    let mut x = (center_x - width_f * 0.5).round() as i32;
-    let mut y = (center_y - height_f * 0.5).round() as i32;
-
-    if let Some(work) = work_area {
-        let max_x = work.x + work.width - width;
-        let max_y = work.y + work.height - height;
-        x = x.clamp(work.x, max_x.max(work.x));
-        y = y.clamp(work.y, max_y.max(work.y));
-    }
-
-    WindowRect {
-        x,
-        y,
-        width,
-        height,
     }
 }
 
@@ -304,142 +177,15 @@ fn run_from_temporary_copy(args: &[String]) -> io::Result<()> {
     Ok(())
 }
 
-fn setup_info(session: State<'_, Session>) -> Result<SetupInfo, String> {
-    let existing = session.existing.clone();
-    #[cfg(not(glide_uninstaller))]
-    let scope = existing
-        .as_ref()
-        .map_or(InstallScope::CurrentUser, |record| record.scope);
-    #[cfg(not(glide_uninstaller))]
-    let path = existing
-        .as_ref()
-        .map_or_else(
-            || engine::default_install_directory(scope),
-            |record| Ok(record.install_directory.clone()),
-        )
-        .map_err(|error| format!("无法读取默认安装位置：{error}"))?;
-    #[cfg(glide_uninstaller)]
-    let path = existing
-        .as_ref()
-        .map(|record| record.install_directory.clone())
-        .unwrap_or_default();
-    Ok(SetupInfo {
-        version: env!("CARGO_PKG_VERSION"),
-        mode: session.mode,
-        auto_update: session.auto_update,
-        payload_ready: engine::installer_ready(),
-        #[cfg(not(glide_uninstaller))]
-        update_eligibility: if session.mode == "update" {
-            existing.as_ref().map(engine::update_eligibility)
-        } else {
-            None
-        },
-        #[cfg(glide_uninstaller)]
-        update_eligibility: None,
-        install_directory: path.to_string_lossy().into_owned(),
-        existing,
-        checks: engine::check_environment(),
-        #[cfg(not(glide_uninstaller))]
-        apps: if session.mode == "install" {
-            let scanned = engine::scan_installed_apps();
-            if let Ok(mut guard) = session.cached_apps.lock() {
-                *guard = Some(scanned.clone());
-            }
-            scanned
-        } else {
-            Vec::new()
-        },
-        #[cfg(glide_uninstaller)]
-        apps: Vec::new(),
-    })
+#[cfg(not(glide_uninstaller))]
+fn check_destination(options: &InstallOptions) -> Result<String, String> {
+    engine::ensure_update_allowed(options).map_err(|error| error.to_string())?;
+    let target = engine::resolve_install_target(options).map_err(|error| error.to_string())?;
+    engine::validate_capacity(&target).map_err(|error| error.to_string())
 }
 
 #[cfg(not(glide_uninstaller))]
-fn default_destination(scope: InstallScope) -> Result<String, String> {
-    engine::default_install_directory(scope)
-        .map(|path| path.to_string_lossy().into_owned())
-        .map_err(|error| format!("无法读取默认安装位置：{error}"))
-}
-
-#[cfg(not(glide_uninstaller))]
-#[derive(Serialize)]
-#[serde(rename_all = "snake_case")]
-struct DestinationCheck {
-    valid: bool,
-    space: String,
-    message: String,
-}
-
-#[cfg(not(glide_uninstaller))]
-fn check_destination(
-    install_directory: String,
-    scope: InstallScope,
-    update: bool,
-    session: State<'_, Session>,
-) -> DestinationCheck {
-    let fail = |error: String| DestinationCheck {
-        valid: false,
-        space: String::new(),
-        message: error,
-    };
-    if !matches!(session.mode, "install" | "update") {
-        return fail("卸载模式不接受新的安装位置。".into());
-    }
-    let options = InstallOptions {
-        scope,
-        install_directory: PathBuf::from(install_directory),
-        create_desktop_shortcut: false,
-        enable_startup: false,
-        startup_mode: StartupMode::Task,
-        launch_after_install: false,
-        theme: ThemeMode::System,
-        selected_apps: Vec::new(),
-        selected_fonts: Vec::new(),
-        font_route_mode: dock_core::ReleaseRouteMode::default(),
-        update: update || session.mode == "update",
-    };
-    let path = match engine::resolve_install_target(&options) {
-        Ok(path) => path,
-        Err(error) => return fail(error.to_string()),
-    };
-    match engine::validate_capacity(&path) {
-        Ok(space) => DestinationCheck {
-            valid: true,
-            space,
-            message: "此位置可以安装。".into(),
-        },
-        Err(error) => fail(error.to_string()),
-    }
-}
-
-#[cfg(not(glide_uninstaller))]
-fn choose_folder(owner: HWND) -> windows::core::Result<Option<String>> {
-    let _com = dock_platform_windows::ComGuard::sta();
-    let dialog: IFileOpenDialog =
-        unsafe { CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)? };
-    unsafe {
-        dialog.SetTitle(windows::core::w!("选择 Glide-Dock 安装文件夹"))?;
-    }
-    unsafe {
-        dialog.SetOptions(dialog.GetOptions()? | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM)?;
-    }
-    if let Err(error) = unsafe { dialog.Show(Some(owner)) } {
-        if error.code() == windows::Win32::Foundation::ERROR_CANCELLED.to_hresult() {
-            return Ok(None);
-        }
-        return Err(error);
-    }
-    let item = unsafe { dialog.GetResult()? };
-    let display = unsafe { item.GetDisplayName(SIGDN_FILESYSPATH)? };
-    let path = unsafe { display.to_string() };
-    unsafe {
-        CoTaskMemFree(Some(display.0.cast()));
-    }
-    Ok(Some(path?))
-}
-
-#[cfg(not(glide_uninstaller))]
-fn launch_installed_app(session: State<'_, Session>) -> Result<(), String> {
+fn launch_installed_app(session: &Session) -> Result<(), String> {
     if UNINSTALL_ONLY || session.mode == "uninstall" {
         return Err("卸载模式不支持启动应用。".into());
     }
@@ -453,69 +199,27 @@ fn launch_installed_app(session: State<'_, Session>) -> Result<(), String> {
 }
 
 #[cfg(not(glide_uninstaller))]
-fn start_install(
-    session: State<'_, Session>,
-    update: bool,
-    mut options: InstallOptions,
-) -> Result<String, String> {
+fn start_install(session: &Session, options: InstallOptions) -> Result<String, String> {
     if UNINSTALL_ONLY || session.mode == "uninstall" {
         return Err("当前向导只允许卸载。".into());
     }
-    let existing = session
-        .existing
-        .as_ref()
-        .ok_or_else(|| "安装记录已变更。请重新打开向导。".to_string());
-    if update || session.mode == "update" {
-        let record = existing?;
-        if options.scope != record.scope
-            || !same_path(&options.install_directory, &record.install_directory)
-        {
-            return Err("更新位置已改变。请重新打开向导。".into());
-        }
-        options.update = true;
-    } else {
-        if session.existing.is_some() {
-            return Err("此电脑已有 Glide-Dock 安装，请运行新版安装包更新。".into());
-        }
-        options.update = false;
+    if options.update != (session.mode == "update") {
+        return Err("安装方式已变更，请重新打开安装程序。".into());
     }
-    engine::ensure_update_allowed(&options).map_err(|error| error.to_string())?;
-    let target = engine::resolve_install_target(&options).map_err(|error| error.to_string())?;
-    engine::validate_capacity(&target).map_err(|error| error.to_string())?;
-    let allowed_apps = session
-        .cached_apps
-        .lock()
-        .ok()
-        .and_then(|guard| guard.clone())
-        .unwrap_or_else(engine::scan_installed_apps);
-    options.selected_apps.retain(|selected| {
-        allowed_apps.iter().any(|allowed| {
-            allowed.name == selected.name && same_path(&allowed.path, &selected.path)
-        })
-    });
-    let mut seen_fonts = std::collections::HashSet::new();
-    options.selected_fonts = options
-        .selected_fonts
-        .iter()
-        .map(|id| dock_core::normalize_font_id(id))
-        .filter(|id| {
-            !id.is_empty()
-                && id.len() <= 64
-                && id
-                    .bytes()
-                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
-                && seen_fonts.insert(id.clone())
-        })
-        .take(64)
-        .collect();
+    match &session.existing {
+        Some(record)
+            if options.update
+                && options.scope == record.scope
+                && same_path(&options.install_directory, &record.install_directory) => {}
+        None if !options.update => {}
+        _ => return Err("安装位置已变更，请重新打开安装程序。".into()),
+    }
+    check_destination(&options)?;
     start_operation(session, OperationRequest::Install(options))
 }
 
-fn start_uninstall(
-    session: State<'_, Session>,
-    delete_personal_data: bool,
-) -> Result<String, String> {
-    if session.mode == "install" {
+fn start_uninstall(session: &Session) -> Result<String, String> {
+    if session.mode != "uninstall" {
         return Err("没有找到可以卸载的 Glide-Dock。".into());
     }
     let record = session
@@ -525,7 +229,6 @@ fn start_uninstall(
     engine::verify_uninstall_target(record).map_err(|error| error.to_string())?;
     let request = UninstallRequest {
         record: record.clone(),
-        delete_personal_data,
     };
     start_operation(session, OperationRequest::Uninstall(request))
 }
@@ -633,7 +336,6 @@ fn start_operation_with(
 #[derive(Serialize, Deserialize)]
 struct UninstallRequest {
     record: InstallRecord,
-    delete_personal_data: bool,
 }
 
 enum OperationRequest {
@@ -667,7 +369,7 @@ impl OperationRequest {
 /// treated as a dead/hung worker so the wizard stops polling forever.
 const OPERATION_WATCHDOG_SECS: u64 = 120;
 
-fn operation_status(token: String, session: State<'_, Session>) -> Result<OperationStatus, String> {
+fn operation_status(token: String, session: &Session) -> Result<OperationStatus, String> {
     let active = session
         .operation
         .lock()
@@ -701,7 +403,7 @@ fn operation_status(token: String, session: State<'_, Session>) -> Result<Operat
     Ok(status)
 }
 
-fn finish_operation(token: String, session: State<'_, Session>) -> Result<(), String> {
+fn finish_operation(token: String, session: &Session) -> Result<(), String> {
     let mut active = session
         .operation
         .lock()
@@ -756,32 +458,23 @@ fn run_operation(request: OperationRequest, token: &str) -> i32 {
     let outcome = match request {
         #[cfg(not(glide_uninstaller))]
         OperationRequest::Install(options) => (|| {
-            let has_fonts = !options.selected_fonts.is_empty();
-            let extract_scale = if has_fonts { 45u16 } else { 72u16 };
             engine::install(&options, |progress| {
-                let percent = 4 + (u16::from(progress.percent) * extract_scale / 100) as u8;
+                let percent = 4 + (u16::from(progress.percent) * 90 / 100) as u8;
                 report_operation_progress(token, &mut current_percent, percent, progress.message);
             })
             .map_err(|error| error.to_string())?;
-            let mut warnings = if has_fonts {
-                engine::install_selected_fonts(
+            // The Dock owns first-run defaults. Setup never writes an elevated user's profile.
+            let mut warnings = Vec::new();
+            if options.launch_after_install {
+                report_operation_progress(token, &mut current_percent, 96, "正在启动 Glide-Dock…");
+                let executable = options.install_directory.join("glide-dock.exe");
+                if let Err(error) = dock_platform_windows::process::spawn_unelevated(
+                    &executable,
                     &options.install_directory,
-                    &options.selected_fonts,
-                    options.font_route_mode,
-                    |progress| {
-                        let percent = 50 + (u16::from(progress.percent) * 34 / 100) as u8;
-                        report_operation_progress(
-                            token,
-                            &mut current_percent,
-                            percent,
-                            progress.message,
-                        );
-                    },
-                )
-            } else {
-                Vec::new()
-            };
-            finish_install(&options, token, &mut current_percent, &mut warnings)?;
+                ) {
+                    warnings.push(format!("程序已更新，但 Dock 未能启动：{error}"));
+                }
+            }
             Ok(warnings)
         })(),
         OperationRequest::Uninstall(request) => (|| {
@@ -793,7 +486,7 @@ fn run_operation(request: OperationRequest, token: &str) -> i32 {
                 &elevation::elevate_startup_task,
             )
             .map_err(|error| format!("无法移除 Glide-Dock 的登录启动项：{error}"))?;
-            let mut warnings = engine::uninstall(&request.record, |progress| {
+            let warnings = engine::uninstall(&request.record, |progress| {
                 report_operation_progress(
                     token,
                     &mut current_percent,
@@ -802,31 +495,17 @@ fn run_operation(request: OperationRequest, token: &str) -> i32 {
                 );
             })
             .map_err(|error| error.to_string())?;
-            if request.delete_personal_data {
-                report_operation_progress(
-                    token,
-                    &mut current_percent,
-                    96,
-                    "正在删除个人设置和日志…",
-                );
-                if let Err(error) = engine::remove_user_data() {
-                    warnings.push(format!("程序已卸载，但个人数据清理未完成：{error}"));
-                }
-            }
             Ok(warnings)
         })(),
     };
     match outcome {
         Ok(warnings) => {
-            let mut message = if uninstalling {
+            let message = if uninstalling {
                 "Glide-Dock 已卸载。"
             } else {
                 "Glide-Dock 已安装。"
             }
             .to_string();
-            if !warnings.is_empty() {
-                message.push_str(&format!("\n{}", warnings.join("\n")));
-            }
             let _ = write_status(
                 token,
                 OperationStatus {
@@ -871,41 +550,6 @@ fn report_operation_progress(
             warnings: Vec::new(),
         },
     );
-}
-
-#[cfg(not(glide_uninstaller))]
-fn finish_install(
-    options: &InstallOptions,
-    token: &str,
-    current_percent: &mut u8,
-    warnings: &mut Vec<String>,
-) -> Result<(), String> {
-    if !options.update {
-        report_operation_progress(token, current_percent, 80, "正在保存首次启动设置…");
-        engine::create_first_run_config(options.theme, &options.selected_apps)
-            .map_err(|error| format!("程序已安装，但首次设置未能保存：{error}"))?;
-    }
-    let executable = options.install_directory.join("glide-dock.exe");
-    if options.enable_startup && !options.update {
-        report_operation_progress(token, current_percent, 87, "正在设置登录时自动启动…");
-        if let Some(warning) = startup::enable_with_elevation(
-            options.startup_mode,
-            &executable,
-            &dock_storage::config_dir(),
-            &elevation::elevate_startup_task,
-        )
-        .map_err(|error| format!("程序已安装，但登录启动项未能创建：{error}"))?
-        {
-            warnings.push(warning);
-        }
-    }
-    if options.launch_after_install {
-        report_operation_progress(token, current_percent, 94, "正在启动 Glide-Dock…");
-        dock_platform_windows::process::spawn_unelevated(&executable, &options.install_directory)
-            .map_err(|error| format!("程序已安装，但 Dock 未能启动：{error}"))?;
-    }
-    report_operation_progress(token, current_percent, 98, "正在完成安装检查…");
-    Ok(())
 }
 
 fn encode<T: Serialize>(value: &T) -> Result<String, serde_json::Error> {
@@ -1055,7 +699,6 @@ mod routing_tests {
                     version: Some("0.4.2".into()),
                     install_directory: directory,
                 },
-                delete_personal_data: false,
             })
         }
         #[cfg(not(glide_uninstaller))]
@@ -1064,13 +707,7 @@ mod routing_tests {
                 scope,
                 install_directory: directory,
                 create_desktop_shortcut: false,
-                enable_startup: false,
-                startup_mode: StartupMode::Run,
                 launch_after_install: false,
-                theme: ThemeMode::System,
-                selected_apps: Vec::new(),
-                selected_fonts: Vec::new(),
-                font_route_mode: dock_core::ReleaseRouteMode::default(),
                 update: false,
             })
         }
@@ -1083,8 +720,6 @@ mod routing_tests {
             auto_update: false,
             existing: None,
             operation: Mutex::new(None),
-            #[cfg(not(glide_uninstaller))]
-            cached_apps: Mutex::new(None),
         };
         let source = std::env::current_exe().unwrap();
         let before = fs::metadata(&source).unwrap().len();
@@ -1136,8 +771,6 @@ mod routing_tests {
                 auto_update: false,
                 existing: None,
                 operation: Mutex::new(None),
-                #[cfg(not(glide_uninstaller))]
-                cached_apps: Mutex::new(None),
             };
             let request = request(scope);
             let elevated = request.needs_elevation(already_elevated);
@@ -1172,8 +805,6 @@ mod routing_tests {
             auto_update: false,
             existing: None,
             operation: Mutex::new(None),
-            #[cfg(not(glide_uninstaller))]
-            cached_apps: Mutex::new(None),
         };
         let captured = std::cell::RefCell::new(String::new());
         let error = start_operation_with(
@@ -1256,52 +887,5 @@ mod routing_tests {
             fs::remove_file(status_path(&token)).unwrap();
             assert!(!directory.exists());
         }
-        assert!(!engine::installer_ready());
-    }
-
-    #[test]
-    fn compact_resize_animation_interpolates_from_center_and_clamps_to_work_area() {
-        let start = WindowRect {
-            x: 100,
-            y: 100,
-            width: 840,
-            height: 620,
-        };
-        let work = Some(WindowRect {
-            x: 0,
-            y: 0,
-            width: 1920,
-            height: 1040,
-        });
-        let early = interpolate_window_rect(start, 640, 480, work, 0.05);
-        // Gentle start without a sudden frame-1 jump.
-        assert!(start.width - early.width <= 4);
-        assert!(start.height - early.height <= 4);
-
-        let mid = interpolate_window_rect(start, 640, 480, work, 0.5);
-        assert!(mid.width < start.width && mid.width > 640);
-        assert!(mid.height < start.height && mid.height > 480);
-        assert!((mid.x + mid.width / 2 - (start.x + start.width / 2)).abs() <= 1);
-        assert!((mid.y + mid.height / 2 - (start.y + start.height / 2)).abs() <= 1);
-
-        let end = interpolate_window_rect(start, 640, 480, work, 1.0);
-        assert_eq!(
-            end,
-            WindowRect {
-                x: 200,
-                y: 170,
-                width: 640,
-                height: 480,
-            }
-        );
-
-        let near_edge = WindowRect {
-            x: -50,
-            y: -20,
-            width: 840,
-            height: 620,
-        };
-        let clamped = interpolate_window_rect(near_edge, 640, 480, work, 1.0);
-        assert!(clamped.x >= 0 && clamped.y >= 0);
     }
 }

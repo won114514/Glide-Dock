@@ -6,7 +6,7 @@
 
 - `05-Source/Glide-Dock-Mark.svg`：G 图形的唯一母版。
 - `05-Source/Glide-Dock-Wordmark.svg`：已转换为矢量路径的 Glide-Dock 字标。
-- `01-Logo/Glide-Dock-Logo-Symbol.svg`：供安装器和 Slint 设置中心直接使用的 SVG。
+- `01-Logo/Glide-Dock-Logo-Symbol.svg` 用于安装向导。GPUI 设置中心使用 `02-App-Icons/FullColor/Glide-Dock-FullColor-96x96.png`。
 - `01-Logo/Glide-Dock-Logo-Horizontal.svg`：横版组合标志，字标随系统深浅色偏好调整颜色。
 
 ## 原生图标

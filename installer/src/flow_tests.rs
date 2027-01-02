@@ -3,7 +3,6 @@
 use super::registry::{RegKey, RegValue, registry_root};
 use super::shortcuts::known_folder;
 use super::*;
-use dock_core::theme::ThemeMode;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fs;
@@ -178,13 +177,7 @@ impl Guard {
             scope: InstallScope::CurrentUser,
             install_directory: self.directory().join("Glide-Dock"),
             create_desktop_shortcut: true,
-            enable_startup: false,
-            startup_mode: dock_platform_windows::startup::StartupMode::Run,
             launch_after_install: false,
-            theme: ThemeMode::System,
-            selected_apps: Vec::new(),
-            selected_fonts: Vec::new(),
-            font_route_mode: dock_core::ReleaseRouteMode::default(),
             update,
         }
     }
@@ -233,6 +226,57 @@ impl Drop for Guard {
                 .starts_with("glide-flow-test-")
         );
         fs::remove_dir_all(sandbox.directory).unwrap();
+    }
+}
+
+#[test]
+fn one_click_install_and_remove_use_the_scoped_folder_and_leave_personal_data_alone() {
+    for custom in [false, true] {
+        let sandbox = Guard::new();
+        let scope = InstallScope::CurrentUser;
+        let default = default_install_directory(scope).unwrap();
+        assert_eq!(
+            default,
+            sandbox.directory().join("LocalAppData/Programs/Glide-Dock")
+        );
+        assert_eq!(
+            default_install_directory(InstallScope::AllUsers).unwrap(),
+            sandbox.directory().join("ProgramFiles/Glide-Dock")
+        );
+        let target = if custom {
+            sandbox.directory().join("我的工具/Glide-Dock")
+        } else {
+            default
+        };
+        let options = InstallOptions {
+            scope,
+            install_directory: target.clone(),
+            create_desktop_shortcut: false,
+            launch_after_install: false,
+            update: false,
+        };
+        let profile = sandbox.directory().join("RoamingAppData/Glide-Dock");
+        fs::create_dir(&profile).unwrap();
+        let config = profile.join("config.json");
+        fs::write(&config, b"existing settings").unwrap();
+        check_environment(false).unwrap();
+        crate::check_destination(&options).unwrap();
+        let record = install(&options, |_| {}).unwrap();
+        assert_eq!(record.install_directory, target);
+        assert!(target.join(UNINSTALL_EXE).is_file());
+        assert!(!sandbox.directory().join("Desktop/Glide-Dock.lnk").exists());
+        assert_eq!(fs::read(&config).unwrap(), b"existing settings");
+        uninstall(&record, |_| {}).unwrap();
+        assert!(!target.exists());
+        assert_eq!(fs::read(&config).unwrap(), b"existing settings");
+        assert!(
+            uninstall::user_data_directories()
+                .unwrap()
+                .iter()
+                .all(|p| p.starts_with(sandbox.directory()))
+        );
+        remove_user_data().unwrap();
+        assert!(!profile.exists());
     }
 }
 

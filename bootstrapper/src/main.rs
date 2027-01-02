@@ -29,7 +29,6 @@ fn main() {
         }
     };
 
-    let _com = dock_platform_windows::ComGuard::sta();
     if let Err(error) = ui::run(config, is_low_integrity()) {
         show_message(
             HWND::default(),

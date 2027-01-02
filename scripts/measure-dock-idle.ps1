@@ -1,10 +1,17 @@
 <#
 .SYNOPSIS
 Measures an isolated, visible Glide-Dock process on Windows x64.
+.DESCRIPTION
+The requested mode is recorded separately from the backend in the Dock log.
+For Liquid Glass choose soft, standard, or precise refraction.
+Glass visibility and adjacency are blank when no backdrop window is present.
+Use -KeepVisible to turn off smart hiding in the isolated test configuration.
 .EXAMPLE
 pwsh -File scripts/measure-dock-idle.ps1 -DurationSeconds 86400
 .EXAMPLE
 pwsh -File scripts/measure-dock-idle.ps1 -DurationSeconds 1800 -Cpu
+.EXAMPLE
+pwsh -File scripts/measure-dock-idle.ps1 -Mode auto -Material liquid_glass -Refraction precise -DurationSeconds 60 -SampleSeconds 5
 #>
 [CmdletBinding()]
 param(
@@ -12,9 +19,24 @@ param(
     [ValidateRange(1, 600)][int]$SampleSeconds = 60,
     [string]$Executable = (Join-Path $PSScriptRoot '..\target\release\glide-dock.exe'),
     [string]$OutputDirectory = (Join-Path $PSScriptRoot '..\target\idle-measurements'),
-    [switch]$Cpu
+    [switch]$Cpu,
+    [Alias('RenderMode')][ValidateSet('auto','cpu','gpu')][string]$Mode = 'gpu',
+    [Alias('BackgroundStyle')][ValidateSet('frosted','liquid_glass','liquid_lite','modern_glass',
+        'aurora','crystal','clear_glass','translucent','transparent')][string]$Material = 'crystal',
+    [ValidateSet('desktop','dynamic','topmost')][string]$Layer = 'topmost',
+    [switch]$KeepVisible,
+    [ValidateSet('soft','standard','precise')][string]$Refraction = 'standard'
 )
 $ErrorActionPreference = 'Stop'
+if ($Cpu -and $PSBoundParameters.ContainsKey('Mode') -and $Mode -ne 'cpu') {
+    throw 'The -Cpu switch cannot be combined with a different -Mode.'
+}
+$Mode = if ($Cpu) { 'cpu' } else { $Mode.ToLowerInvariant() }
+$Layer = $Layer.ToLowerInvariant()
+$Material = $Material.ToLowerInvariant()
+if ($PSBoundParameters.ContainsKey('Refraction') -and $Material -ne 'liquid_glass') {
+    throw '-Refraction requires -Material liquid_glass.'
+}
 if (-not [Environment]::Is64BitProcess -or $env:OS -ne 'Windows_NT') {
     throw 'Use 64-bit PowerShell on Windows.'
 }
@@ -86,10 +108,17 @@ $items = foreach ($id in 1..20) {
     @{ id=$id; kind='folder'; target_path=$folder; display_name="Sample $id"
        icon_location="$env:SystemRoot\System32\shell32.dll,$id" }
 }
+$appearance = @{
+    layer=$Layer
+    background_style=$Material
+    render_mode=$Mode
+    liquid_window_refraction=($Refraction -ne 'soft')
+    precise_liquid_refraction=($Refraction -eq 'precise')
+}
 $settings = @{
-    version=5
-    appearance=@{ layer='topmost'; background_style='crystal'; gpu_acceleration=(-not $Cpu) }
-    behavior=@{ auto_hide=$true; auto_hide_mode='smart'; toggle_hotkey=@{ enabled=$false } }
+    version=7
+    appearance=$appearance
+    behavior=@{ auto_hide=(-not $KeepVisible); auto_hide_mode='smart'; toggle_hotkey=@{ enabled=$false } }
     items=@($items)
 }
 [IO.File]::WriteAllText($config, ($settings | ConvertTo-Json -Depth 6), [Text.UTF8Encoding]::new($false))
@@ -138,9 +167,15 @@ try {
         $lastCpu = $totalCpu
         $lastTime = $elapsed
         $glass = [GlideIdleProbe]::Find('Glide-Dock.GlassBackdrop', $process.Id)
+        $hasGlassWindow = $glass -ne [IntPtr]::Zero
         $private = [GlideIdleProbe]::PrivateWorkingSet($process)
         [pscustomobject]@{
             utc=[DateTime]::UtcNow.ToString('o')
+            configVersion=$settings.version
+            requestedMode=$Mode
+            material=$Material
+            requestedRefraction=$(if ($Material -eq 'liquid_glass') { $Refraction })
+            layer=$Layer
             targetSeconds=$due
             elapsedSeconds=[Math]::Round($elapsed, 3)
             cpuPercent=$percent
@@ -153,8 +188,9 @@ try {
             user=[GlideIdleProbe]::GetGuiResources($process.Handle, 1)
             handles=$process.HandleCount
             dockVisible=[GlideIdleProbe]::IsWindowVisible($hwnd)
-            glassVisible=[GlideIdleProbe]::IsWindowVisible($glass)
-            glassImmediatelyBelow=[GlideIdleProbe]::Adjacent($hwnd, $glass)
+            glassWindowPresent=$hasGlassWindow
+            glassVisible=$(if ($hasGlassWindow) { [GlideIdleProbe]::IsWindowVisible($glass) })
+            glassImmediatelyBelow=$(if ($hasGlassWindow) { [GlideIdleProbe]::Adjacent($hwnd, $glass) })
         } | Export-Csv -LiteralPath $csv -Append -Encoding UTF8
     }
 } finally {

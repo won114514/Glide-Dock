@@ -1,5 +1,4 @@
-//! Cross-section and rounded-rectangle SDF shared by the wallpaper renderer,
-//! live compositor strips, and offline previews.
+//! Rounded geometry shared by the native Dock, highlights, and settings controls.
 
 use crate::Rect;
 
@@ -34,14 +33,6 @@ pub fn smootherstep(t: f32) -> f32 {
     x * x * x * (x * (x * 6.0 - 15.0) + 10.0)
 }
 
-/// Smooth optical decay weight across the bezel (`1.0` at outer edge, `0.0` at
-/// the flat center boundary).
-#[inline]
-#[must_use]
-pub fn edge_weight(depth_norm: f32) -> f32 {
-    1.0 - smootherstep(depth_norm)
-}
-
 /// Inward displacement in physical pixels at a normalized edge depth (`0.0`
 /// outer edge, `1.0` flat center).
 ///
@@ -71,32 +62,6 @@ pub fn edge_displacement_for_bezel(depth_norm: f32, bezel_px: f32, scale: f32) -
     let nominal = (BEZEL_WIDTH_DIP * scale.clamp(0.5, 4.0)).max(1e-4);
     let ratio = (bezel_px / nominal).clamp(0.0, 1.0);
     edge_displacement(depth_norm, scale) * ratio
-}
-
-/// Shared clarity profile for the wallpaper and live lens. Integrating a
-/// trapezoid gives a long, low-slope blend and flat tangents at both ends.
-#[must_use]
-pub fn lens_clarity(depth_norm: f32) -> f32 {
-    const LIP: f32 = 0.12;
-    const RAMP: f32 = 0.22;
-    let x = ((depth_norm - LIP) / (1.0 - LIP)).clamp(0.0, 1.0);
-    let tail = |u: f32| u * u / (2.0 * RAMP * (1.0 - RAMP));
-    if x < RAMP {
-        1.0 - tail(x)
-    } else if x > 1.0 - RAMP {
-        tail(1.0 - x)
-    } else {
-        (1.0 - x - RAMP * 0.5) / (1.0 - RAMP)
-    }
-}
-
-/// Live compositor strip opacity at normalized bezel depth.
-#[must_use]
-pub fn lens_strip_opacity(depth_norm: f32, dock_opacity: f32) -> u8 {
-    let gain = (dock_opacity.clamp(0.0, 1.0) * 6.0).clamp(0.0, 1.0);
-    (lens_clarity(depth_norm) * gain * 246.0)
-        .round()
-        .clamp(0.0, 255.0) as u8
 }
 
 #[inline]
@@ -192,25 +157,6 @@ mod tests {
         );
         assert!((effective_bezel_px(400.0, 30.0, 1.0) - 9.6).abs() < 1e-4);
         assert!((effective_bezel_px(10.0, 10.0, 2.0) - 3.2).abs() < 1e-4);
-    }
-
-    #[test]
-    fn edge_weight_and_strip_opacity_converge_smoothly_to_zero() {
-        assert_eq!(edge_weight(0.0), 1.0);
-        assert_eq!(edge_weight(1.0), 0.0);
-        assert_eq!(lens_strip_opacity(1.0, 0.2), 0);
-        assert_eq!(lens_strip_opacity(0.0, 0.0), 0);
-        let mut prev_op = u8::MAX;
-        for step in 0..=100 {
-            let t = step as f32 / 100.0;
-            let op = lens_strip_opacity(t, 0.2);
-            assert!(op <= prev_op, "t={t}: {op} > {prev_op}");
-            prev_op = op;
-        }
-        assert_eq!(lens_strip_opacity(0.12, 0.2), 246);
-        assert!((225..235).contains(&lens_strip_opacity(0.25, 0.2)));
-        assert!(lens_strip_opacity(0.60, 0.2) > 80 && lens_strip_opacity(0.60, 0.2) < 200);
-        assert!(lens_strip_opacity(0.95, 0.2) < 5);
     }
 
     #[test]

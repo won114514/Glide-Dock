@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     AccentColor, Appearance, Behavior, ConfigExportKind, DockConfig, FontCatalogEntry, IconOrigin,
     IconPackSource, ItemKind, MonitorConfig, MotionConfig, ThemeMode,
+    models::{BackgroundStyle, DockLayer, RenderMode},
 };
 
 /// Magic `COPYDATASTRUCT.dwData` tag identifying Glide-Dock UI JSON frames.
@@ -38,7 +39,7 @@ impl ReleaseRouteMode {
         }
     }
 
-    /// Stable lowercase identifier used in JSON payloads and Slint UI bindings.
+    /// Stable lowercase identifier used in JSON payloads and the settings UI.
     #[must_use]
     pub const fn as_id(self) -> &'static str {
         match self {
@@ -90,7 +91,7 @@ pub enum StartupChoice {
 }
 
 impl StartupChoice {
-    /// Returns the Slint combo/button identifier (`"task"` or `"run"`).
+    /// Returns the startup method identifier (`"task"` or `"run"`).
     #[must_use]
     pub const fn as_id(self) -> &'static str {
         match self {
@@ -424,7 +425,7 @@ pub struct AnnouncementViewItem {
     pub title: String,
     /// Short summary string.
     pub summary: String,
-    /// Plain-text formatted body safe for Slint `Text`.
+    /// Plain-text formatted body for the announcement window.
     pub body: String,
     /// Severity identifier (`"info"`, `"warning"`, or `"critical"`).
     pub level: String,
@@ -490,6 +491,37 @@ pub struct AnnouncementWindowUpdate {
     pub show: bool,
 }
 
+/// The tray shares only these controls with settings. Synchronizing this subset
+/// leaves edits in flight (for example an opacity drag) alone in both processes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrayAppearance {
+    theme: ThemeMode,
+    background_style: BackgroundStyle,
+    render_mode: RenderMode,
+    layer: DockLayer,
+}
+
+impl From<&Appearance> for TrayAppearance {
+    fn from(a: &Appearance) -> Self {
+        Self {
+            theme: a.theme,
+            background_style: a.background_style,
+            render_mode: a.render_mode,
+            layer: a.layer,
+        }
+    }
+}
+
+impl TrayAppearance {
+    /// Merge the authoritative tray values into an existing settings snapshot.
+    pub fn apply(self, a: &mut Appearance) {
+        a.theme = self.theme;
+        a.background_style = self.background_style;
+        a.render_mode = self.render_mode;
+        a.layer = self.layer;
+    }
+}
+
 /// Incremental update pushed from `glide-dock.exe` to the open settings window.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -507,6 +539,9 @@ pub struct SettingsUpdate {
     /// Updated configuration values.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub values: Option<SettingsValues>,
+    /// A tray change made after any full settings snapshot in this event.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tray_appearance: Option<TrayAppearance>,
     /// Startup toggle + mode.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub startup: Option<(bool, StartupChoice)>,
@@ -655,13 +690,41 @@ pub struct DockToUiEventFrame {
     pub event: DockToUiEvent,
 }
 
+/// These controls have two writers (settings and tray). Send their edits separately
+/// so a buffered slider snapshot cannot undo a more recent tray selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AppearanceEdit {
+    /// Follow system colours or use a fixed theme.
+    Theme(ThemeMode),
+    /// Select a background material.
+    Material(BackgroundStyle),
+    /// Choose the preferred drawing backend.
+    RenderMode(RenderMode),
+    /// Change the desktop stacking policy.
+    Layer(DockLayer),
+}
+
+impl AppearanceEdit {
+    /// Apply the same single-field change in the UI and the host.
+    pub fn apply(self, appearance: &mut Appearance) {
+        match self {
+            Self::Theme(value) => appearance.theme = value,
+            Self::Material(value) => appearance.background_style = value,
+            Self::RenderMode(value) => appearance.render_mode = value,
+            Self::Layer(value) => appearance.layer = value,
+        }
+    }
+}
+
 /// Messages sent from `glide-settings.exe` -> `glide-dock.exe` via `WM_COPYDATA`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum SettingsCommand {
     /// Registers the settings process's IPC HWND with `glide-dock.exe`.
     RegisterUiWindow(isize),
-    /// Applies live appearance/behavior/motion/monitor values.
+    /// Applies settings owned by the UI, excluding the fields in `SetAppearance`.
     Apply(Box<SettingsValues>),
+    /// Applies one setting shared with the tray, preserving all other values.
+    SetAppearance(AppearanceEdit),
     /// Opens the configuration directory in Explorer.
     OpenConfigDirectory,
     /// Opens the log directory in Explorer.

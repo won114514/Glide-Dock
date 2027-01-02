@@ -1,483 +1,864 @@
-//! Headless Slint software-renderer preview generator (`glide-settings --render-preview`).
-//!
-//! Renders every page of the live `SettingsWindow` component through Slint's
-//! `MinimalSoftwareWindow` so documentation and `README.md` screenshots always
-//! match the current UI layout, tokens, and version.
-
-use std::cell::RefCell;
-use std::collections::HashSet;
-use std::path::Path;
-use std::rc::Rc;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
-
-use dock_core::fonts::FontCatalogEntry;
-use dock_core::settings_ipc::{
-    DockItemIconView, IconPackView, ReleaseRouteMode, SettingsDiagnosticsView,
-    SettingsFontManageView, SettingsIconManageView, SettingsUpdateView, SettingsValues,
-    StartupChoice,
+//! Developer-only checks use the same windows and renderer as the shipped UI.
+//! All IPC and on-demand downloads are disabled for these fixtures.
+use crate::{
+    panel::{Action, IconPicker, Kind, Panel},
+    session::Session,
+    settings::{Edit, Page, Slider},
 };
-use dock_core::{IconOrigin, IconPackSource, ItemKind};
-use dock_platform_windows::fonts::load_font_catalog;
-use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
-use slint::platform::{Platform, WindowAdapter, WindowEvent};
-use slint::{ComponentHandle, Image, PhysicalSize, Rgb8Pixel, Rgba8Pixel, SharedPixelBuffer};
-
-use crate::fonts::{
-    FontCatalogLists, FontManager, apply_font_catalog_to_font_manager,
-    apply_font_manage_view_to_font_manager, apply_font_pickers_to_settings_window,
-    apply_settings_font_family,
+use dock_core::{IconOrigin, IconPackSource, ItemKind, fonts::FontCatalogEntry, settings_ipc::*};
+use gpui::{AppContext, AsyncApp, Pixels, Size, Task, WindowHandle, px};
+use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+use std::{
+    cell::RefCell,
+    path::{Path, PathBuf},
+    rc::Rc,
+    time::Duration,
 };
-use crate::icon_manager_window::{
-    DOCK_ITEM_LOGICAL_PX, IconPackLists, IconThumbCache, IconThumbLoader, PACK_PREVIEW_LOGICAL_PX,
-    PICKER_CELL_LOGICAL_PX, PackPickerState, apply_icon_manager_data,
-    apply_icon_picker_to_settings_window, refresh_filtered_dock_items, thumb_size_for_window,
-};
-use crate::settings_window::{apply_diagnostics_view, apply_update_view, populate_values};
-use crate::update_window::apply_update_window_view;
-use crate::{FontManagerWindow, IconManagerWindow, SettingsWindow, UpdateWindow};
 
-const PREVIEW_SCALE_FACTOR: f32 = 1.5;
-const PREVIEW_LOGICAL_W: f32 = 980.0;
-const PREVIEW_LOGICAL_H: f32 = 720.0;
-
-thread_local! {
-    static LAST_PREVIEW_ADAPTER: RefCell<Option<Rc<MinimalSoftwareWindow>>> = const { RefCell::new(None) };
+pub enum Dev {
+    Test,
+    Capture(PathBuf),
+    LiquidPreview(PathBuf),
+}
+pub fn parse(args: &[String]) -> Option<Dev> {
+    if args.iter().any(|arg| arg == "--selftest") {
+        return Some(Dev::Test);
+    }
+    let i = args
+        .iter()
+        .position(|arg| matches!(arg.as_str(), "--render-preview" | "--render-liquid-preview"))?;
+    let path = args
+        .get(i + 1)
+        .filter(|p| !p.starts_with('-'))
+        .map_or_else(|| PathBuf::from("preview"), PathBuf::from);
+    Some(if args[i] == "--render-liquid-preview" {
+        Dev::LiquidPreview(path)
+    } else {
+        Dev::Capture(path)
+    })
 }
 
-struct PreviewPlatform {
-    elapsed_ms: Arc<AtomicU64>,
+#[test]
+fn liquid_preview_is_opt_in() {
+    let dir = "preview path";
+    assert!(matches!(
+        parse(&["--render-liquid-preview".into(), dir.into()]),
+        Some(Dev::LiquidPreview(path)) if path == Path::new(dir)
+    ));
+    assert!(matches!(
+        parse(&["--render-preview".into()]),
+        Some(Dev::Capture(path)) if path == Path::new("preview")
+    ));
+    assert!(parse(&["--dock-hwnd".into(), "123".into()]).is_none());
 }
 
-impl Platform for PreviewPlatform {
-    fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, slint::PlatformError> {
-        let msw = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
-        LAST_PREVIEW_ADAPTER.with(|slot| *slot.borrow_mut() = Some(msw.clone()));
-        Ok(msw)
-    }
-
-    fn duration_since_start(&self) -> Duration {
-        Duration::from_millis(self.elapsed_ms.load(Ordering::Relaxed))
-    }
-}
-
-struct PreviewShotSpec<'a> {
-    filename: &'a str,
-    page: i32,
-    subpage: &'a str,
-    theme: &'a str,
-    system_dark: bool,
-    accent: &'a str,
-}
-
-/// Renders all `SettingsWindow` page screenshots and the `FontManagerWindow` popup into `directory`.
-pub(crate) fn render_settings_previews(directory: &Path) -> Result<(), Box<dyn std::error::Error>> {
-    std::fs::create_dir_all(directory)?;
-
-    let elapsed_ms = Arc::new(AtomicU64::new(0));
-    slint::platform::set_platform(Box::new(PreviewPlatform {
-        elapsed_ms: Arc::clone(&elapsed_ms),
-    }))
-    .map_err(|error| format!("failed to install Slint software platform: {error}"))?;
-
-    let font_catalog = preview_font_catalog();
-    let font_lists = FontCatalogLists::from_catalog(&font_catalog);
-    let font_manager = FontManager::new(std::sync::Arc::from(font_catalog.as_slice()));
-    let resolved_fonts = font_manager.apply_pair("system", "follow_zh");
-
-    let window = SettingsWindow::new()?;
-    let msw = LAST_PREVIEW_ADAPTER
-        .with(|slot| slot.borrow().clone())
-        .ok_or("missing SettingsWindow software adapter")?;
-    let phys_w = (PREVIEW_LOGICAL_W * PREVIEW_SCALE_FACTOR).round() as u32;
-    let phys_h = (PREVIEW_LOGICAL_H * PREVIEW_SCALE_FACTOR).round() as u32;
-    msw.window()
-        .dispatch_event(WindowEvent::ScaleFactorChanged {
-            scale_factor: PREVIEW_SCALE_FACTOR,
-        });
-    msw.set_size(PhysicalSize::new(phys_w, phys_h));
-
-    let values = SettingsValues::default();
-    window.set_available_width(1920.0);
-    window.set_available_height(1080.0);
-    window.set_app_version(env!("CARGO_PKG_VERSION").into());
-    apply_font_pickers_to_settings_window(&window, &font_catalog, &font_lists);
-    populate_values(&window, &values, &font_lists);
-    window.set_gpu_acceleration(true);
-    window.set_startup_enabled(true);
-    window.set_startup_mode(StartupChoice::Task.as_id().into());
-    apply_settings_font_family(&window, &resolved_fonts.primary_family, false);
-    window.set_error_toast("".into());
-    let sample_packs = preview_icon_packs();
-    let sample_items = preview_dock_item_icons();
-    let sample_pack_lists = IconPackLists::from_packs(&sample_packs);
-    apply_icon_picker_to_settings_window(
-        &window,
-        "minimal-rounded",
-        &sample_packs,
-        &sample_items,
-        &sample_pack_lists,
-    );
-    apply_diagnostics_view(&window, &preview_diagnostics_view());
-    apply_update_view(&window, &preview_update_view());
-
-    window.show()?;
-
-    let shots = [
-        PreviewShotSpec {
-            filename: "11-settings-light.png",
-            page: 0,
-            subpage: "",
-            theme: "light",
-            system_dark: false,
-            accent: "blue",
-        },
-        PreviewShotSpec {
-            filename: "12-settings-dark.png",
-            page: 1,
-            subpage: "",
-            theme: "dark",
-            system_dark: true,
-            accent: "blue",
-        },
-        PreviewShotSpec {
-            filename: "30-settings-behavior-light.png",
-            page: 2,
-            subpage: "",
-            theme: "light",
-            system_dark: false,
-            accent: "blue",
-        },
-        PreviewShotSpec {
-            filename: "31-settings-motion-dark.png",
-            page: 3,
-            subpage: "",
-            theme: "dark",
-            system_dark: true,
-            accent: "blue",
-        },
-        PreviewShotSpec {
-            filename: "32-settings-diagnostics-dark.png",
-            page: 4,
-            subpage: "",
-            theme: "dark",
-            system_dark: true,
-            accent: "blue",
-        },
-        PreviewShotSpec {
-            filename: "33-settings-about-light.png",
-            page: 5,
-            subpage: "",
-            theme: "light",
-            system_dark: false,
-            accent: "blue",
-        },
-        PreviewShotSpec {
-            filename: "35-settings-open-source-light.png",
-            page: 5,
-            subpage: "open-source",
-            theme: "light",
-            system_dark: false,
-            accent: "blue",
-        },
-        PreviewShotSpec {
-            filename: "41-settings-support-light.png",
-            page: 5,
-            subpage: "support",
-            theme: "light",
-            system_dark: false,
-            accent: "blue",
-        },
-        PreviewShotSpec {
-            filename: "42-settings-support-dark.png",
-            page: 5,
-            subpage: "support",
-            theme: "dark",
-            system_dark: true,
-            accent: "blue",
-        },
-    ];
-
-    let mut buffer = SharedPixelBuffer::<Rgb8Pixel>::new(phys_w, phys_h);
-    for shot in shots {
-        window.set_theme(shot.theme.into());
-        window.set_system_dark(shot.system_dark);
-        window.set_accent(shot.accent.into());
-        window.set_page(shot.page);
-        window.set_subpage(shot.subpage.into());
-
-        // Advance Slint timers & animations so page transitions, accent pill
-        // glides, and Light/Dark theme crossfades settle to 100%.
-        for _ in 0..8 {
-            elapsed_ms.fetch_add(120, Ordering::Relaxed);
-            slint::platform::update_timers_and_animations();
-        }
-        msw.window().request_redraw();
-        let redrawn = msw.draw_if_needed(|renderer| {
-            let stride = buffer.width() as usize;
-            renderer.render(buffer.make_mut_slice(), stride);
-        });
-        if !redrawn {
-            return Err(format!("Slint did not render {}", shot.filename).into());
-        }
-        let png = encode_png_rgb(phys_w, phys_h, buffer.as_bytes());
-        std::fs::write(directory.join(shot.filename), png)?;
-    }
-
-    // Render standalone FontManagerWindow preview (`34-font-manager-light.png`).
-    window.set_theme("light".into());
-    window.set_system_dark(false);
-    let fm_window = FontManagerWindow::new()?;
-    let fm_msw = LAST_PREVIEW_ADAPTER
-        .with(|slot| slot.borrow().clone())
-        .ok_or("missing FontManagerWindow software adapter")?;
-    let fm_w = (740.0 * PREVIEW_SCALE_FACTOR).round() as u32;
-    let fm_h = (600.0 * PREVIEW_SCALE_FACTOR).round() as u32;
-    fm_msw
-        .window()
-        .dispatch_event(WindowEvent::ScaleFactorChanged {
-            scale_factor: PREVIEW_SCALE_FACTOR,
-        });
-    fm_msw.set_size(PhysicalSize::new(fm_w, fm_h));
-    fm_window.set_theme("light".into());
-    fm_window.set_system_dark(false);
-    fm_window.set_font_family(resolved_fonts.primary_family.clone().into());
-    apply_font_catalog_to_font_manager(&fm_window, &font_catalog, &HashSet::new());
-    apply_font_manage_view_to_font_manager(&fm_window, &preview_font_manage_view(), false);
-    fm_window.show()?;
-    for _ in 0..4 {
-        elapsed_ms.fetch_add(120, Ordering::Relaxed);
-        slint::platform::update_timers_and_animations();
-    }
-    fm_msw.window().request_redraw();
-    let mut fm_buffer = SharedPixelBuffer::<Rgb8Pixel>::new(fm_w, fm_h);
-    let fm_redrawn = fm_msw.draw_if_needed(|renderer| {
-        let stride = fm_buffer.width() as usize;
-        renderer.render(fm_buffer.make_mut_slice(), stride);
+pub fn run(dev: Dev) -> anyhow::Result<()> {
+    let result = Rc::new(RefCell::new(None));
+    let out = result.clone();
+    crate::application()?.run(move |cx| {
+        cx.spawn(async move |cx| {
+            *out.borrow_mut() = Some(check(cx, dev).await);
+            cx.update(|app| app.quit());
+        })
+        .detach();
     });
-    if !fm_redrawn {
-        return Err("Slint did not render 34-font-manager-light.png".into());
+    result.take().unwrap_or_else(|| {
+        Err(anyhow::anyhow!(
+            "GPUI event loop stopped before selftest finished"
+        ))
+    })
+}
+async fn check(cx: &mut AsyncApp, dev: Dev) -> anyhow::Result<()> {
+    use Kind::*;
+    use Page::*;
+    if let Dev::Capture(dir) | Dev::LiquidPreview(dir) = &dev {
+        std::fs::create_dir_all(dir)?
     }
-    let fm_png = encode_png_rgb(fm_w, fm_h, fm_buffer.as_bytes());
-    std::fs::write(directory.join("34-font-manager-light.png"), fm_png)?;
-
-    // Render standalone UpdateWindow previews (`36-update-available-light.png` & `37-update-ready-dark.png`).
-    render_update_preview(
-        directory,
-        "36-update-available-light.png",
-        &elapsed_ms,
-        &resolved_fonts.primary_family,
-        "light",
-        false,
-        &preview_available_update_view(),
-    )?;
-    render_update_preview(
-        directory,
-        "37-update-ready-dark.png",
-        &elapsed_ms,
-        &resolved_fonts.primary_family,
-        "dark",
-        true,
-        &preview_ready_update_view(),
-    )?;
-
-    // Render IconManagerWindow previews (`43` packs light, `44` items dark, `45` picker light).
-    render_icon_manager_previews(
-        directory,
-        &elapsed_ms,
-        &resolved_fonts.primary_family,
-        &sample_packs,
-        &sample_items,
-    )?;
-
+    if let Dev::LiquidPreview(dir) = &dev {
+        return liquid_preview(cx, dir).await;
+    }
+    let cases = [
+        ("11-settings-light.png", Settings, General),
+        ("12-settings-dark.png", Settings, Appearance),
+        ("30-settings-behavior-light.png", Settings, Behavior),
+        ("31-settings-motion-dark.png", Settings, Motion),
+        ("32-settings-diagnostics-dark.png", Settings, Diagnostics),
+        ("33-settings-about-light.png", Settings, About),
+        ("34-font-manager-light.png", Fonts, General),
+        ("35-settings-open-source-light.png", Settings, Licenses),
+        ("36-update-available-light.png", Update, General),
+        ("37-update-ready-dark.png", Update, General),
+        ("41-settings-support-light.png", Settings, Support),
+        ("42-settings-support-dark.png", Settings, Support),
+        ("43-icon-manager-packs-light.png", Icons, General),
+        ("44-icon-manager-items-dark.png", Icons, General),
+        ("45-icon-manager-picker-light.png", Icons, General),
+        (
+            "46-settings-announcements-light.png",
+            Settings,
+            Announcements,
+        ),
+        ("47-announcement-dark.png", Announcement, General),
+        ("48-notice-light.png", Notice, General),
+        ("49-notice-approval-dark.png", Notice, General),
+    ];
+    for (file, kind, page) in cases {
+        let mut data = fixture();
+        data.system_dark = file.ends_with("dark.png");
+        if kind == Notice && data.system_dark {
+            data.mode = UiLaunchMode::Notice(NoticeKind::BuiltinAdminApproval);
+        }
+        if kind == Update {
+            data.update_view = if data.system_dark {
+                preview_ready_update_view()
+            } else {
+                preview_available_update_view()
+            }
+        }
+        let s = cx.new(|_| Session::new(data, std::sync::mpsc::channel().0, true));
+        let options = cx.update(|app| kind.options(s.read(app), app, true));
+        let target = options.window_bounds.unwrap().get_bounds().size;
+        let handle = cx
+            .open_window(options, move |w, cx| {
+                cx.new(|cx| {
+                    let mut panel = Panel::new(s, kind, w, cx);
+                    if kind == Settings && page != General {
+                        panel.act(Action::Page(page), w, cx);
+                    }
+                    if kind == Fonts {
+                        panel.selected.insert("smiley-sans".into());
+                        panel.selected.insert("open-runde".into());
+                    }
+                    if file.starts_with("44") || file.starts_with("45") {
+                        panel.tab = 1
+                    }
+                    if file.starts_with("45") {
+                        let entries = [
+                            "应用",
+                            "文件夹",
+                            "回收站",
+                            "文档",
+                            "音乐",
+                            "浏览器",
+                            "设置",
+                            "邮件",
+                        ]
+                        .into_iter()
+                        .map(|s| (format!("{s}.png"), PathBuf::from(format!("{s}.png"))))
+                        .collect();
+                        panel.picker = Some(IconPicker {
+                            id: 1,
+                            name: "文件资源管理器".into(),
+                            pack: "minimal-rounded".into(),
+                            pending: false,
+                            entries,
+                        });
+                    }
+                    panel
+                })
+            })
+            .await?;
+        resize(cx, handle, target).await?;
+        let frame = snapshot(cx, handle, file)?;
+        if kind != Settings
+            && let Some(root) = std::env::var_os("GLIDE_AUX_MATRIX").filter(|p| !p.is_empty())
+        {
+            // Resize the same live panel and send the host's theme update.
+            // Reopening would hide stale controls and cached glass textures.
+            resize(cx, handle, gpui::size(px(380.), px(530.))).await?;
+            for dark in [false, true] {
+                handle.update(cx, |p, _, cx| {
+                    p.session.update(cx, |s, cx| {
+                        s.event(
+                            DockToUiEvent::UpdateSettings(Box::new(SettingsUpdate {
+                                system_dark: Some(dark),
+                                ..Default::default()
+                            })),
+                            cx,
+                        );
+                    });
+                })?;
+                let name = file.replace("-light", "").replace("-dark", "");
+                let dir = Path::new(&root).join(if dark { "narrow-dark" } else { "narrow" });
+                std::fs::create_dir_all(&dir)?;
+                let image = snapshot(cx, handle, &name)?;
+                anyhow::ensure!(
+                    (image.get_pixel(3, 3)[0] < 128) == dark,
+                    "stale theme in {name}"
+                );
+                encode_png(cx, image, dir.join(name)).await?;
+            }
+        }
+        handle.update(cx, |_, w, _| w.remove_window())?;
+        if let Dev::Capture(dir) = &dev {
+            frame.save(dir.join(file))?;
+        }
+    }
+    println!("glide-settings selftest: OK");
     Ok(())
 }
 
-fn synthetic_icon(r: u8, g: u8, b: u8, size: u32) -> Image {
-    let mut buf = SharedPixelBuffer::<Rgba8Pixel>::new(size, size);
-    let edge = size as f32;
-    let rad = edge * 0.24;
-    let pad = edge * 0.08;
-    let ring_r = edge * 0.21;
-    let ring_w = (edge * 0.065).max(1.5);
-    let slice = buf.make_mut_slice();
-    for y in 0..size {
-        for x in 0..size {
-            let fx = x as f32 + 0.5;
-            let fy = y as f32 + 0.5;
-            let cx = fx - edge * 0.5;
-            let cy = fy - edge * 0.5;
-            let dx = cx.abs() - (edge * 0.5 - pad - rad);
-            let dy = cy.abs() - (edge * 0.5 - pad - rad);
-            let dist = dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0) - rad;
-            let cov = (0.5 - dist).clamp(0.0, 1.0);
-            let shade = 1.0 - (fy / edge) * 0.22;
-            let mut cr = r as f32 * shade;
-            let mut cg = g as f32 * shade;
-            let mut cb = b as f32 * shade;
-            // Crisp white ring emblem inside so edge sharpness is obvious at a glance.
-            let ring_dist = (cx.hypot(cy) - ring_r).abs() - ring_w * 0.5;
-            let ring_cov = (0.5 - ring_dist).clamp(0.0, 1.0) * 0.92;
-            cr = cr * (1.0 - ring_cov) + 255.0 * ring_cov;
-            cg = cg * (1.0 - ring_cov) + 255.0 * ring_cov;
-            cb = cb * (1.0 - ring_cov) + 255.0 * ring_cov;
-            let a = (cov * 255.0).round() as u8;
-            let max_rgb = f32::from(a);
-            let pr = (cr * cov).round().clamp(0.0, max_rgb) as u8;
-            let pg = (cg * cov).round().clamp(0.0, max_rgb) as u8;
-            let pb = (cb * cov).round().clamp(0.0, max_rgb) as u8;
-            slice[(y * size + x) as usize] = Rgba8Pixel::new(pr, pg, pb, a);
-        }
-    }
-    Image::from_rgba8_premultiplied(buf)
-}
-
-fn render_icon_manager_previews(
-    directory: &Path,
-    elapsed_ms: &Arc<AtomicU64>,
-    font_family: &str,
-    packs: &[IconPackView],
-    items: &[DockItemIconView],
-) -> Result<(), Box<dyn std::error::Error>> {
-    let im = IconManagerWindow::new()?;
-    let msw = LAST_PREVIEW_ADAPTER
-        .with(|slot| slot.borrow().clone())
-        .ok_or("missing IconManagerWindow software adapter")?;
-    let w = (860.0 * PREVIEW_SCALE_FACTOR).round() as u32;
-    let h = (650.0 * PREVIEW_SCALE_FACTOR).round() as u32;
-    msw.window()
-        .dispatch_event(WindowEvent::ScaleFactorChanged {
-            scale_factor: PREVIEW_SCALE_FACTOR,
-        });
-    msw.set_size(PhysicalSize::new(w, h));
-    im.set_font_family(font_family.into());
-
-    let pack_px = thumb_size_for_window(&im, PACK_PREVIEW_LOGICAL_PX);
-    let item_px = thumb_size_for_window(&im, DOCK_ITEM_LOGICAL_PX);
-    let picker_px = thumb_size_for_window(&im, PICKER_CELL_LOGICAL_PX);
-    let mut cache = IconThumbCache::default();
-    let colors: [(u8, u8, u8); 6] = [
-        (59, 130, 246),
-        (16, 185, 129),
-        (139, 92, 246),
-        (249, 115, 22),
-        (236, 72, 153),
-        (14, 165, 233),
-    ];
-    for (i, pack) in packs.iter().enumerate() {
-        for (slot, p) in pack.preview_paths.iter().enumerate() {
-            let (r, g, b) = colors[(i * 2 + slot) % colors.len()];
-            cache.insert(p.clone(), pack_px, synthetic_icon(r, g, b, pack_px));
-        }
-    }
-    for (i, item) in items.iter().enumerate() {
-        if !item.resolved_icon_path.is_empty() {
-            let (r, g, b) = colors[i % colors.len()];
-            cache.insert(
-                item.resolved_icon_path.clone(),
-                item_px,
-                synthetic_icon(r, g, b, item_px),
-            );
-        }
-    }
-    let loader = IconThumbLoader::default();
-    let manage = SettingsIconManageView {
-        busy: false,
-        status: String::new(),
-        error: String::new(),
-        active_pack_id: "minimal-rounded".into(),
-        icons_dir: String::new(),
-    };
-    apply_icon_manager_data(&im, packs, items, &manage, &cache, &loader);
-    im.show()?;
-
-    let mut buffer = SharedPixelBuffer::<Rgb8Pixel>::new(w, h);
-    let draw = |name: &str,
-                buf: &mut SharedPixelBuffer<Rgb8Pixel>|
-     -> Result<(), Box<dyn std::error::Error>> {
-        for _ in 0..6 {
-            elapsed_ms.fetch_add(120, Ordering::Relaxed);
-            slint::platform::update_timers_and_animations();
-        }
-        msw.window().request_redraw();
-        let redrawn = msw.draw_if_needed(|renderer| {
-            let stride = buf.width() as usize;
-            renderer.render(buf.make_mut_slice(), stride);
-        });
-        if !redrawn {
-            return Err(format!("Slint did not render {name}").into());
-        }
-        std::fs::write(directory.join(name), encode_png_rgb(w, h, buf.as_bytes()))?;
+// Reuse one hidden panel so only the pressed control changes in the first three
+// frames. Dev sessions already settle all motion immediately and suppress IPC.
+async fn liquid_preview(cx: &mut AsyncApp, dir: &Path) -> anyhow::Result<()> {
+    let mut data = fixture();
+    data.values.appearance.background_style = dock_core::models::BackgroundStyle::LiquidGlass;
+    data.values.appearance.opacity = 0.58;
+    data.values.appearance.accent = dock_core::theme::AccentColor::Teal;
+    data.values.appearance.liquid_window_refraction = true;
+    data.values.behavior.auto_hide = false;
+    let session = cx.new(|_| Session::new(data, std::sync::mpsc::channel().0, true));
+    let options = cx.update(|app| Kind::Settings.options(session.read(app), app, true));
+    let target = options.window_bounds.unwrap().get_bounds().size;
+    let handle = cx
+        .open_window(options, move |w, cx| {
+            cx.new(|cx| {
+                let mut panel = Panel::new(session, Kind::Settings, w, cx);
+                panel.act(Action::Page(Page::Appearance), w, cx);
+                panel
+            })
+        })
+        .await?;
+    resize(cx, handle, target).await?;
+    let mut writes = Vec::new();
+    let mut save = |cx: &mut AsyncApp, file: &str| -> anyhow::Result<()> {
+        writes.push(save_png(cx, handle, dir, file)?);
         Ok(())
     };
-
-    // 43: Tab 0 (Icon Packs) - Light
-    im.set_theme("light".into());
-    im.set_system_dark(false);
-    im.set_active_tab(0);
-    im.set_picker_open(false);
-    draw("43-icon-manager-packs-light.png", &mut buffer)?;
-
-    // 44: Tab 1 (Dock Items) - Dark
-    im.set_theme("dark".into());
-    im.set_system_dark(true);
-    im.set_active_tab(1);
-    im.set_item_filter(0);
-    im.set_item_query("".into());
-    refresh_filtered_dock_items(&im, items, 0, "", &cache, &loader);
-    draw("44-icon-manager-items-dark.png", &mut buffer)?;
-
-    // 45: Pack Picker Modal (5-column grid) - Light
-    im.set_theme("light".into());
-    im.set_system_dark(false);
-    let sample_entries: Vec<(String, std::path::PathBuf)> = [
-        "apps/vscode.png",
-        "apps/chrome.png",
-        "apps/msedge.png",
-        "apps/wechat.png",
-        "apps/telegram.png",
-        "apps/steam.png",
-        "apps/spotify.png",
-        "apps/obsidian.png",
-        "apps/figma.png",
-        "apps/notion.png",
-        "system/start_menu.png",
-        "system/recycle_bin_empty.png",
-        "system/this_pc.png",
-        "generic/folder.png",
-        "generic/file.png",
-    ]
-    .into_iter()
-    .enumerate()
-    .map(|(i, rel)| {
-        let (r, g, b) = colors[i % colors.len()];
-        let abs = std::path::PathBuf::from(format!("preview-icon://{rel}"));
-        cache.insert(
-            abs.to_string_lossy().into_owned(),
-            picker_px,
-            synthetic_icon(r, g, b, picker_px),
-        );
-        (rel.to_string(), abs)
-    })
-    .collect();
-    let picker = Arc::new(std::sync::Mutex::new(PackPickerState {
-        target_item_id: 4,
-        target_name: "OBS Studio".into(),
-        pack_id: "minimal-rounded".into(),
-        all_entries: sample_entries,
-        query: String::new(),
-        limit: 80,
-    }));
-    im.set_picker_target_name("OBS Studio".into());
-    im.set_picker_query("".into());
-    crate::icon_manager_window::refresh_picker_rows(&im, &picker, &cache, &loader);
-    im.set_picker_open(true);
-    draw("45-icon-manager-picker-light.png", &mut buffer)?;
-
+    save(cx, "51-settings-liquid-light.png")?;
+    if let Some(path) = std::env::var_os("GLIDE_HEADER_FRAMES").filter(|p| !p.is_empty()) {
+        header_frames(cx, handle, Path::new(&path))?;
+    }
+    let caption_dir = std::env::var_os("GLIDE_CAPTION_FRAMES").filter(|path| !path.is_empty());
+    if let Some(path) = std::env::var_os("GLIDE_LIQUID_FRAMES").filter(|p| !p.is_empty()) {
+        liquid_frames(cx, handle, Path::new(&path)).await?;
+    }
+    for (name, file) in [
+        ("实时折射", "52-settings-liquid-switch-light.png"),
+        ("背景透明度", "53-settings-liquid-slider-light.png"),
+    ] {
+        handle.update(cx, |p, _, cx| {
+            p.press = Some(name);
+            cx.notify();
+        })?;
+        save(cx, file)?;
+    }
+    handle.update(cx, |p, w, cx| {
+        p.end_drag();
+        p.act(Action::Search, w, cx);
+        p.input.update(cx, |q, cx| q.set_text("背景".into(), w, cx));
+    })?;
+    save(cx, "54-settings-liquid-search-light.png")?;
+    let returned = handle.update(cx, |p, w, cx| {
+        p.act(Action::NavigateBack, w, cx);
+        p.session.update(cx, |s, cx| {
+            s.d.system_dark = true;
+            cx.notify();
+        });
+        p.page == Page::Appearance && p.input.read(cx).text.is_empty() && p.can_go_back(cx)
+    })?;
+    anyhow::ensure!(returned, "search did not restore the appearance page");
+    save(cx, "55-settings-liquid-dark.png")?;
+    handle.update(cx, |p, w, cx| {
+        p.act(Action::Page(Page::Behavior), w, cx);
+        p.press = Some("自动隐藏 Dock");
+    })?;
+    save(cx, "56-settings-liquid-switch-dark.png")?;
+    resize(cx, handle, gpui::size(px(560.), target.height)).await?;
+    handle.update(cx, |p, w, cx| {
+        p.end_drag();
+        p.act(Action::Search, w, cx);
+    })?;
+    save(cx, "57-settings-liquid-search-dark.png")?;
+    handle.update(cx, |p, w, cx| -> anyhow::Result<()> {
+        for page in [Page::Behavior, Page::Appearance, Page::General] {
+            p.act(Action::NavigateBack, w, cx);
+            anyhow::ensure!(
+                p.page == page && !p.nav_search,
+                "failed to return to {page:?}"
+            );
+        }
+        Ok(())
+    })??;
+    resize(cx, handle, target).await?;
+    handle.update(cx, |p, w, cx| p.act(Action::Page(Page::Licenses), w, cx))?;
+    if let Some(path) = &caption_dir {
+        caption_frames(cx, handle, &Path::new(path).join("dark"))?;
+    }
+    if let Some(path) = std::env::var_os("GLIDE_TABS_FRAMES").filter(|p| !p.is_empty()) {
+        tab_frames(cx, handle, &Path::new(&path).join("dark"))?;
+    }
+    handle.update(cx, |p, _, cx| {
+        p.session.update(cx, |s, cx| {
+            s.d.system_dark = false;
+            cx.notify();
+        });
+        cx.notify();
+    })?;
+    if let Some(path) = &caption_dir {
+        caption_frames(cx, handle, &Path::new(path).join("light"))?;
+    }
+    if let Some(path) = std::env::var_os("GLIDE_TABS_FRAMES").filter(|p| !p.is_empty()) {
+        tab_frames(cx, handle, Path::new(&path))?;
+    }
+    handle.update(cx, |p, w, cx| p.act(Action::Tab(1), w, cx))?;
+    save(cx, "59-settings-tabs-light.png")?;
+    handle.update(cx, |p, _, cx| {
+        p.press = Some("字体授权");
+        cx.notify();
+    })?;
+    save(cx, "60-settings-tabs-held-light.png")?;
+    handle.update(cx, |p, w, cx| {
+        p.session.update(cx, |s, cx| {
+            s.d.system_dark = true;
+            cx.notify();
+        });
+        p.preview_dt = Some(Duration::from_secs(1) / 30);
+        p.act(Action::Tab(0), w, cx);
+    })?;
+    // The first draw starts the 200 ms slide. Capture the fourth at 100 ms.
+    for _ in 0..3 {
+        cx.update_window(handle.into(), |_, w, app| w.draw(app).clear(app))?;
+        handle.update(cx, |_, _, cx| cx.notify())?;
+    }
+    save(cx, "61-settings-tabs-dark.png")?;
+    handle.update(cx, |_, w, _| w.remove_window())?;
+    for write in writes {
+        write.await?;
+    }
+    if let Some(path) = std::env::var_os("GLIDE_SETTINGS_MATRIX").filter(|p| !p.is_empty()) {
+        for dark in [false, true] {
+            for narrow in [false, true] {
+                settings_matrix(cx, Path::new(&path), dark, narrow).await?;
+            }
+        }
+    }
+    println!("glide-settings liquid preview: OK");
     Ok(())
 }
 
+// Keep this optional suite separate from the release previews. Each size/theme
+// starts with a fresh session so scroll history, tab selection and focus are real.
+async fn settings_matrix(
+    cx: &mut AsyncApp,
+    root: &Path,
+    dark: bool,
+    narrow: bool,
+) -> anyhow::Result<()> {
+    let width = if narrow { "narrow" } else { "wide" };
+    let theme = if dark { "dark" } else { "light" };
+    let dir = root.join(format!("{width}-{theme}"));
+    std::fs::create_dir_all(&dir)?;
+    let mut data = fixture();
+    data.system_dark = dark;
+    data.values.appearance.background_style = dock_core::models::BackgroundStyle::LiquidGlass;
+    data.values.behavior.toggle_hotkey.enabled = true;
+    data.values.motion.enabled = true;
+    let session = cx.new(|_| Session::new(data, std::sync::mpsc::channel().0, true));
+    let options = cx.update(|app| Kind::Settings.options(session.read(app), app, true));
+    let handle = cx
+        .open_window(options, move |w, cx| {
+            cx.new(|cx| Panel::new(session, Kind::Settings, w, cx))
+        })
+        .await?;
+    let size = gpui::size(px(if narrow { 380. } else { 1000. }), px(700.));
+    resize(cx, handle, size).await?;
+    let save = async |cx: &mut AsyncApp, name: &str| -> anyhow::Result<()> {
+        // A visible sidebar still passes snapshot's whole-window check when
+        // the page is blank. Measure only the physical content viewport here.
+        let frame = snapshot(cx, handle, name)?;
+        let (view, scale) = handle.update(cx, |p, w, _| (p.scroll.bounds(), w.scale_factor()))?;
+        let device = |dip: Pixels| (f32::from(dip) * scale).round() as u32;
+        let mut darkest = 765;
+        let mut lightest = 0;
+        for y in (device(view.top())..device(view.bottom()).min(frame.height())).step_by(3) {
+            for x in (device(view.left())..device(view.right()).min(frame.width())).step_by(3) {
+                let [r, g, b, _] = frame.get_pixel(x, y).0;
+                let sum = i32::from(r) + i32::from(g) + i32::from(b);
+                darkest = darkest.min(sum);
+                lightest = lightest.max(sum);
+            }
+        }
+        anyhow::ensure!(
+            lightest - darkest >= 180,
+            "empty page in {width}-{theme}/{name}"
+        );
+        // Await each write to bound readback memory even on high-DPI displays.
+        encode_png(cx, frame, dir.join(format!("{name}.png"))).await?;
+        Ok(())
+    };
+    let act = |cx: &mut AsyncApp, action| handle.update(cx, |p, w, cx| p.act(action, w, cx));
+    for page in Page::NAV
+        .into_iter()
+        .chain([Page::Announcements, Page::Support, Page::Licenses])
+    {
+        act(cx, Action::Page(page))?;
+        save(cx, page.glyph()).await?;
+        match page {
+            Page::General => {
+                handle.update(cx, |p, _, cx| {
+                    p.scroll.scroll_to_bottom();
+                    cx.notify();
+                })?;
+                act(
+                    cx,
+                    Action::Confirm(
+                        "恢复默认设置？",
+                        "当前的自定义设置将被重置。",
+                        SettingsCommand::Reset,
+                    ),
+                )?;
+                save(cx, "confirm").await?;
+                act(cx, Action::Back)?;
+            }
+            Page::Behavior => {
+                // Show the recording UI without polling the user's keyboard.
+                act(cx, Action::Locate(page, "快捷键"))?;
+                handle.update(cx, |p, w, cx| {
+                    p.recording = Some(String::new());
+                    w.refresh();
+                    cx.notify();
+                })?;
+                cx.update_window(handle.into(), |_, w, app| w.draw(app).clear(app))?;
+                save(cx, "shortcut").await?;
+            }
+            Page::Motion => {
+                act(cx, Action::Advanced)?;
+                handle.update(cx, |p, _, cx| {
+                    p.scroll.scroll_to_bottom();
+                    cx.notify();
+                })?;
+                save(cx, "advanced").await?;
+            }
+            Page::Diagnostics => {
+                handle.update(cx, |p, _, cx| {
+                    p.session.update(cx, |s, cx| {
+                        s.toast = Some(("已复制诊断报告".into(), false));
+                        cx.notify();
+                    })
+                })?;
+                save(cx, "toast").await?;
+                handle.update(cx, |p, _, cx| {
+                    p.session.update(cx, |s, cx| {
+                        s.toast = None;
+                        cx.notify();
+                    })
+                })?;
+            }
+            Page::About => {
+                for failed in [false, true] {
+                    handle.update(cx, |p, _, cx| {
+                        p.session.update(cx, |s, cx| {
+                            let mut update = preview_available_update_view();
+                            if failed {
+                                update.error = "下载中断，请检查网络连接。".into();
+                            } else {
+                                update.downloading = true;
+                                update.progress = 63;
+                                update.status = "正在下载更新，已完成 63%".into();
+                            }
+                            s.d.update_view = update;
+                            cx.notify();
+                        })
+                    })?;
+                    save(cx, if failed { "download-error" } else { "download" }).await?;
+                }
+            }
+            Page::Announcements => {
+                act(cx, Action::Filter(2))?;
+                save(cx, "announcements-empty").await?;
+            }
+            Page::Licenses => {
+                act(cx, Action::Tab(1))?;
+                save(cx, "font-licenses").await?;
+            }
+            Page::Appearance | Page::Support => {}
+        }
+    }
+    act(cx, Action::Search)?;
+    for (query, file) in [("动画", "search-results"), ("护眼模式", "search-empty")] {
+        handle.update(cx, |p, w, cx| {
+            p.input.update(cx, |q, cx| q.set_text(query.into(), w, cx))
+        })?;
+        save(cx, file).await?;
+    }
+    act(cx, Action::Back)?;
+    anyhow::ensure!(
+        handle.update(cx, |p, _, _| p.page == Page::Licenses
+            && p.tab == 1
+            && !p.nav_search)?,
+        "search did not restore font licenses in {width}-{theme}"
+    );
+    handle.update(cx, |_, w, _| w.remove_window())?;
+    Ok(())
+}
+
+// Record one downward scroll at 30 fps, then restore the preview fixture.
+// A loop can reuse the same frames in reverse on the way back to the top.
+fn header_frames(cx: &mut AsyncApp, handle: WindowHandle<Panel>, dir: &Path) -> anyhow::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let (scale, initial) = handle.update(cx, |p, w, _| (w.scale_factor(), p.scroll.offset()))?;
+    let mut timings = Vec::with_capacity(55);
+    let mut scene_times = Vec::with_capacity(55);
+    for frame in 0..=54 {
+        let t = frame as f32 / 54.;
+        let offset = 214. * t * t * (3. - 2. * t);
+        handle.update(cx, |p, _, cx| {
+            p.scroll.set_offset(gpui::point(px(0.), px(-offset)));
+            cx.notify();
+        })?;
+        let file = format!("{frame:03}.png");
+        let start = std::time::Instant::now();
+        let (image, draw) = timed_snapshot(cx, handle, &file)?;
+        scene_times.push(draw.as_secs_f64() * 1000.);
+        // The hidden D3D11 path includes CPU readback, not PNG encoding
+        // or monitor presentation. Do not infer display FPS from it.
+        timings.push(start.elapsed().as_secs_f64() * 1000.);
+        let h = image.height().min((208. * scale).round() as u32);
+        image::imageops::crop_imm(&image, 0, 0, image.width(), h)
+            .to_image()
+            .save(dir.join(file))?;
+    }
+    handle.update(cx, |p, _, cx| {
+        scene_times.sort_by(f64::total_cmp);
+        println!(
+            "55 scroll frames GPUI scene construction, ms: median {:.3}, p95 {:.3}",
+            scene_times[27], scene_times[52]
+        );
+        timings.sort_by(f64::total_cmp);
+        println!(
+            "55 scroll frames including GPU readback, ms: median {:.3}, p95 {:.3}",
+            timings[27], timings[52]
+        );
+        p.scroll.set_offset(initial);
+        cx.notify();
+    })?;
+    Ok(())
+}
+
+// Exercise the actual hover and press handlers. Drag off Close before
+// releasing so the preview can verify cancellation without closing the panel.
+fn caption_frames(
+    cx: &mut AsyncApp,
+    handle: WindowHandle<Panel>,
+    dir: &Path,
+) -> anyhow::Result<()> {
+    use gpui::{MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput, point};
+    std::fs::create_dir_all(dir)?;
+    let scale = handle.update(cx, |_, w, _| w.scale_factor())?;
+    for frame in 0..56 {
+        handle.update(cx, |p, _, cx| {
+            p.preview_dt = Some(Duration::from_secs(1) / 30);
+            cx.notify();
+        })?;
+        cx.update_window(handle.into(), |_, w, app| {
+            let width = w.viewport_size().width;
+            let x = match frame {
+                // The 1000 DIP preview places the subpage heading after
+                // the sidebar and the content inset.
+                3 => px(crate::theme::RAIL + 30. + 20.),
+                16 => width - px(crate::theme::CAPTION_BUTTON_WIDTH * 1.5),
+                29 | 36 => width - px(crate::theme::CAPTION_BUTTON_WIDTH * 0.5),
+                44 | 45 => width * 0.5,
+                _ => return,
+            };
+            let position = point(x, px(if frame == 3 { 71. } else { 24. }));
+            let button = MouseButton::Left;
+            let event = match frame {
+                36 => PlatformInput::MouseDown(MouseDownEvent {
+                    button,
+                    position,
+                    click_count: 1,
+                    ..Default::default()
+                }),
+                45 => PlatformInput::MouseUp(MouseUpEvent {
+                    button,
+                    position,
+                    click_count: 1,
+                    ..Default::default()
+                }),
+                _ => PlatformInput::MouseMove(MouseMoveEvent {
+                    position,
+                    pressed_button: (frame == 44).then_some(button),
+                    ..Default::default()
+                }),
+            };
+            w.dispatch_event(event, app);
+        })?;
+        let name = format!("{frame:03}.png");
+        let image = snapshot(cx, handle, &name)?;
+        if frame == 10 {
+            anyhow::ensure!(
+                handle.update(cx, |p, _, _| p.caption_hover == Some("返回"))?,
+                "subpage back button was not hovered"
+            );
+        }
+        image::imageops::crop_imm(&image, 0, 0, image.width(), (96. * scale).round() as u32)
+            .to_image()
+            .save(dir.join(name))?;
+    }
+    let cleared = handle.update(cx, |p, _, _| {
+        p.preview_dt = None;
+        p.press.is_none() && p.caption_hover.is_none()
+    })?;
+    anyhow::ensure!(cleared, "title button stayed active after cancelling");
+    Ok(())
+}
+
+fn tab_frames(cx: &mut AsyncApp, handle: WindowHandle<Panel>, dir: &Path) -> anyhow::Result<()> {
+    use gpui::{MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput, point};
+    std::fs::create_dir_all(dir)?;
+    let scale = handle.update(cx, |_, w, _| w.scale_factor())?;
+    let dp = |dip: f32| (dip * scale).round() as u32;
+    for frame in 0..40 {
+        handle.update(cx, |p, _, cx| {
+            // Let the page settle before advancing the press and release.
+            p.preview_dt = (frame > 0).then_some(Duration::from_secs(1) / 30);
+            cx.notify();
+        })?;
+        // Drive the real pointer path in both directions. Release slightly
+        // short of the destination to exercise the final snap into place.
+        let step = frame % 20;
+        let forward = frame < 20;
+        cx.update_window(handle.into(), |_, w, app| {
+            let progress = ((step as f32 - 5.) / 10.).clamp(0., 0.8);
+            let cell = if forward { progress } else { 1. - progress };
+            let position = point(px(268. + 86. * cell), px(151.));
+            let button = MouseButton::Left;
+            let event = match step {
+                2 => PlatformInput::MouseDown(MouseDownEvent {
+                    button,
+                    position,
+                    click_count: 1,
+                    ..Default::default()
+                }),
+                6..=13 => PlatformInput::MouseMove(MouseMoveEvent {
+                    position,
+                    pressed_button: Some(button),
+                    ..Default::default()
+                }),
+                14 => PlatformInput::MouseUp(MouseUpEvent {
+                    button,
+                    position,
+                    click_count: 1,
+                    ..Default::default()
+                }),
+                _ => return,
+            };
+            w.dispatch_event(event, app);
+        })?;
+        let file = format!("{frame:03}.png");
+        let image = snapshot(cx, handle, &file)?;
+        if step == 10 || step == 14 {
+            let valid = handle.update(cx, |p, _, _| {
+                if step == 10 {
+                    p.tab == usize::from(!forward)
+                        && p.tab_drag
+                            .as_ref()
+                            .is_some_and(|drag| (drag.position - 0.5).abs() < 0.02)
+                } else {
+                    p.tab == usize::from(forward) && p.tab_drag.is_none() && p.press.is_none()
+                }
+            })?;
+            anyhow::ensure!(valid, "unexpected tab drag on frame {frame}");
+        }
+        // Only keep the segmented control at the default 1000 DIP window width.
+        image::imageops::crop_imm(&image, dp(199.), dp(120.), dp(224.), dp(62.))
+            .to_image()
+            .save(dir.join(file))?;
+    }
+    handle.update(cx, |p, _, _| p.preview_dt = None)?;
+    Ok(())
+}
+
+fn save_png(
+    cx: &mut AsyncApp,
+    handle: WindowHandle<Panel>,
+    dir: &Path,
+    file: &str,
+) -> anyhow::Result<Task<image::ImageResult<()>>> {
+    let frame = snapshot(cx, handle, file)?;
+    Ok(encode_png(cx, frame, dir.join(file)))
+}
+
+fn encode_png(
+    cx: &mut AsyncApp,
+    frame: image::RgbaImage,
+    path: PathBuf,
+) -> Task<image::ImageResult<()>> {
+    cx.background_executor().spawn(async move {
+        frame.write_with_encoder(PngEncoder::new_with_quality(
+            std::fs::File::create(path)?,
+            CompressionType::Default,
+            FilterType::Adaptive,
+        ))
+    })
+}
+
+// At 30 fps only the simulated input changes here. GPUI still draws every
+// frame and the panel's own timelines handle lift, switch travel and settling.
+async fn liquid_frames(
+    cx: &mut AsyncApp,
+    handle: WindowHandle<Panel>,
+    dir: &Path,
+) -> anyhow::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let mut writes = std::collections::VecDeque::new();
+    let rail = gpui::Bounds::new(
+        gpui::Point::default(),
+        gpui::size(
+            px(crate::liquid::SLIDER_LENGTH),
+            px(crate::liquid::SLIDER_RAIL_HEIGHT),
+        ),
+    );
+    let x_at = |percent: f32| rail.size.width * (percent / 100.);
+    for frame in 0..90 {
+        handle.update(cx, |p, w, cx| {
+            p.preview_dt = Some(Duration::from_secs(1) / 30);
+            match frame {
+                5 | 70 => p.press = Some("实时折射"),
+                10 | 75 => {
+                    p.end_drag();
+                    p.act(Edit::Refraction(frame == 75).into(), w, cx);
+                }
+                26 => {
+                    p.press = Some("背景透明度");
+                    p.drag = Some(crate::glass_controls::SliderDrag::new(
+                        Slider::Opacity,
+                        rail,
+                        x_at(58.),
+                        0.58,
+                        0.,
+                    ));
+                }
+                31..=62 => {
+                    // Drag left, then right, and release at the starting value
+                    // so a loop ends on the same settings as the first frame.
+                    let (start, end, from, to) = match frame {
+                        31..=41 => (31, 41, 58., 21.),
+                        42..=54 => (41, 54, 21., 82.),
+                        _ => (54, 62, 82., 58.),
+                    };
+                    let t = (frame - start) as f32 / (end - start) as f32;
+                    let value = from + (to - from) * t * t * (3. - 2. * t);
+                    p.seek(x_at(value), cx);
+                }
+                63 => p.release_controls(gpui::point(x_at(58.), rail.center().y), w, cx),
+                _ => {}
+            }
+            cx.notify();
+        })?;
+        writes.push_back(save_png(cx, handle, dir, &format!("{frame:03}.png"))?);
+        // Ignore incidental paints while a worker is writing to disk. Keep
+        // only a few full-resolution readbacks in memory at a time.
+        handle.update(cx, |p, _, _| p.preview_dt = Some(Duration::ZERO))?;
+        if writes.len() >= 4
+            && let Some(write) = writes.pop_front()
+        {
+            write.await?;
+        }
+    }
+    handle.update(cx, |p, _, _| p.preview_dt = None)?;
+    for write in writes {
+        write.await?;
+    }
+    Ok(())
+}
+
+async fn resize(
+    cx: &mut AsyncApp,
+    handle: WindowHandle<Panel>,
+    target: Size<Pixels>,
+) -> anyhow::Result<()> {
+    // Hidden Win32 windows only apply their initial placement when activated.
+    handle.update(cx, |_, w, _| w.resize(target))?;
+    for _ in 0..100 {
+        cx.background_executor()
+            .timer(Duration::from_millis(12))
+            .await;
+        if handle.update(cx, |_, w, _| {
+            let size = w.viewport_size();
+            f32::from(size.width - target.width).abs() < 2.
+                && f32::from(size.height - target.height).abs() < 2.
+        })? {
+            return Ok(());
+        }
+    }
+    anyhow::bail!("failed to apply requested DIP bounds {target:?}")
+}
+
+fn snapshot(
+    cx: &mut AsyncApp,
+    handle: WindowHandle<Panel>,
+    file: &str,
+) -> anyhow::Result<image::RgbaImage> {
+    Ok(timed_snapshot(cx, handle, file)?.0)
+}
+
+fn timed_snapshot(
+    cx: &mut AsyncApp,
+    handle: WindowHandle<Panel>,
+    file: &str,
+) -> anyhow::Result<(image::RgbaImage, Duration)> {
+    let (frame, draw) = cx.update_window(handle.into(), |_, w, app| {
+        let start = std::time::Instant::now();
+        w.draw(app).clear(app);
+        let elapsed = start.elapsed();
+        (w.render_to_image(), elapsed)
+    })?;
+    let frame = frame?;
+    anyhow::ensure!(
+        frame.width() > 0
+            && frame.height() > 0
+            && frame.pixels().any(|p| p != frame.get_pixel(0, 0)),
+        "empty frame in {file}"
+    );
+    Ok((frame, draw))
+}
+
+pub(crate) fn fixture() -> UiBootstrap {
+    let announcement = AnnouncementViewItem {
+        unread: true,
+        id: "settings".into(),
+        title: "设置中心已更新".into(),
+        body: "按 Ctrl + K 即可搜索设置项。\n\n选中结果后，会自动打开对应的页面并定位到该项。"
+            .into(),
+        level_label: "通知".into(),
+        category_label: "功能更新".into(),
+        ..Default::default()
+    };
+    UiBootstrap {
+        mode: UiLaunchMode::Settings,
+        dock_hwnd: 0,
+        app_version: env!("CARGO_PKG_VERSION").into(),
+        available_fonts: preview_font_catalog(),
+        values: SettingsValues::default(),
+        startup_enabled: true,
+        startup_mode: StartupChoice::Task,
+        store: false,
+        system_dark: false,
+        update_view: preview_update_view(),
+        announcements_view: SettingsAnnouncementsView {
+            enabled: true,
+            popup_enabled: true,
+            unread_count: 1,
+            items: vec![announcement.clone()],
+            ..Default::default()
+        },
+        popup_announcement: Some(announcement),
+        font_manage: preview_font_manage_view(),
+        icon_packs: preview_icon_packs(),
+        dock_item_icons: preview_dock_item_icons(),
+        icon_manage: SettingsIconManageView {
+            active_pack_id: "minimal-rounded".into(),
+            ..Default::default()
+        },
+        diagnostics_view: preview_diagnostics_view(),
+        toggle_hotkey_status: Default::default(),
+        session_token: String::new(),
+        config_dir: String::new(),
+    }
+}
 fn preview_icon_packs() -> Vec<IconPackView> {
     vec![
         IconPackView {
@@ -575,114 +956,58 @@ fn preview_dock_item_icons() -> Vec<DockItemIconView> {
         },
     ]
 }
-
-fn render_update_preview(
-    directory: &Path,
-    filename: &str,
-    elapsed_ms: &Arc<AtomicU64>,
-    font_family: &str,
-    theme: &str,
-    system_dark: bool,
-    view: &SettingsUpdateView,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let uw = UpdateWindow::new()?;
-    let msw = LAST_PREVIEW_ADAPTER
-        .with(|slot| slot.borrow().clone())
-        .ok_or("missing UpdateWindow software adapter")?;
-    let w = (580.0 * PREVIEW_SCALE_FACTOR).round() as u32;
-    let h = (460.0 * PREVIEW_SCALE_FACTOR).round() as u32;
-    msw.window()
-        .dispatch_event(WindowEvent::ScaleFactorChanged {
-            scale_factor: PREVIEW_SCALE_FACTOR,
-        });
-    msw.set_size(PhysicalSize::new(w, h));
-    uw.set_theme(theme.into());
-    uw.set_accent("blue".into());
-    uw.set_system_dark(system_dark);
-    uw.set_font_family(font_family.into());
-    apply_update_window_view(&uw, view);
-    uw.show()?;
-    for _ in 0..4 {
-        elapsed_ms.fetch_add(120, Ordering::Relaxed);
-        slint::platform::update_timers_and_animations();
-    }
-    msw.window().request_redraw();
-    let mut buffer = SharedPixelBuffer::<Rgb8Pixel>::new(w, h);
-    let redrawn = msw.draw_if_needed(|renderer| {
-        let stride = buffer.width() as usize;
-        renderer.render(buffer.make_mut_slice(), stride);
-    });
-    if !redrawn {
-        return Err(format!("Slint did not render {filename}").into());
-    }
-    let png = encode_png_rgb(w, h, buffer.as_bytes());
-    std::fs::write(directory.join(filename), png)?;
-    Ok(())
-}
-
 fn preview_font_catalog() -> Vec<FontCatalogEntry> {
-    let mut catalog = load_font_catalog();
-    if catalog.is_empty() {
-        catalog = vec![
-            FontCatalogEntry {
-                id: "noto-sans-sc".into(),
-                name: "思源黑体 (Noto Sans SC)".into(),
-                family: "Noto Sans SC".into(),
-                language: dock_core::FontLanguage::Zh,
-                dir: "NotoSansSC".into(),
-                files: vec!["NotoSansSC-VF.ttf".into()],
-                license: "SIL OFL 1.1".into(),
-                bundled: true,
-                archive: "Glide-Dock-font-noto-sans-sc.zip".into(),
-                archive_bytes: 8_400_000,
-                sha256: String::new(),
-                total_bytes: 16_800_000,
-                installed: true,
-                local: false,
-            },
-            FontCatalogEntry {
-                id: "smiley-sans".into(),
-                name: "得意黑 (Smiley Sans)".into(),
-                family: "Smiley Sans".into(),
-                language: dock_core::FontLanguage::Zh,
-                dir: "SmileySans".into(),
-                files: vec!["SmileySans-Oblique.ttf".into()],
-                license: "SIL OFL 1.1".into(),
-                bundled: true,
-                archive: "Glide-Dock-font-smiley-sans.zip".into(),
-                archive_bytes: 1_632_000,
-                sha256: String::new(),
-                total_bytes: 0,
-                installed: false,
-                local: false,
-            },
-            FontCatalogEntry {
-                id: "open-runde".into(),
-                name: "Open Runde".into(),
-                family: "Open Runde".into(),
-                language: dock_core::FontLanguage::En,
-                dir: "OpenRunde".into(),
-                files: vec!["OpenRunde-Regular.otf".into()],
-                license: "SIL OFL 1.1".into(),
-                bundled: true,
-                archive: "Glide-Dock-font-open-runde.zip".into(),
-                archive_bytes: 1_180_000,
-                sha256: String::new(),
-                total_bytes: 0,
-                installed: false,
-                local: false,
-            },
-        ];
-    } else {
-        for entry in &mut catalog {
-            if matches!(entry.id.as_str(), "noto-sans-sc" | "open-runde") {
-                entry.installed = true;
-            }
-        }
-    }
-    catalog
+    vec![
+        FontCatalogEntry {
+            id: "noto-sans-sc".into(),
+            name: "思源黑体 (Noto Sans SC)".into(),
+            family: "Noto Sans SC".into(),
+            language: dock_core::FontLanguage::Zh,
+            dir: "NotoSansSC".into(),
+            files: vec!["NotoSansSC-VF.ttf".into()],
+            license: "SIL OFL 1.1".into(),
+            bundled: true,
+            archive: "Glide-Dock-font-noto-sans-sc.zip".into(),
+            archive_bytes: 8_400_000,
+            sha256: String::new(),
+            total_bytes: 16_800_000,
+            installed: true,
+            local: false,
+        },
+        FontCatalogEntry {
+            id: "smiley-sans".into(),
+            name: "得意黑 (Smiley Sans)".into(),
+            family: "Smiley Sans".into(),
+            language: dock_core::FontLanguage::Zh,
+            dir: "SmileySans".into(),
+            files: vec!["SmileySans-Oblique.ttf".into()],
+            license: "SIL OFL 1.1".into(),
+            bundled: true,
+            archive: "Glide-Dock-font-smiley-sans.zip".into(),
+            archive_bytes: 1_632_000,
+            sha256: String::new(),
+            total_bytes: 0,
+            installed: false,
+            local: false,
+        },
+        FontCatalogEntry {
+            id: "open-runde".into(),
+            name: "Open Runde".into(),
+            family: "Open Runde".into(),
+            language: dock_core::FontLanguage::En,
+            dir: "OpenRunde".into(),
+            files: vec!["OpenRunde-Regular.otf".into()],
+            license: "SIL OFL 1.1".into(),
+            bundled: true,
+            archive: "Glide-Dock-font-open-runde.zip".into(),
+            archive_bytes: 1_180_000,
+            sha256: String::new(),
+            total_bytes: 0,
+            installed: false,
+            local: false,
+        },
+    ]
 }
-
 fn preview_font_manage_view() -> SettingsFontManageView {
     SettingsFontManageView {
         busy: false,
@@ -761,11 +1086,11 @@ fn preview_available_update_view() -> SettingsUpdateView {
     SettingsUpdateView {
         managed: true,
         current_version: version,
-        latest_version: "0.6.2".into(),
+        latest_version: "0.7.1".into(),
         source: "CNB（36 ms）".into(),
         installer_size: 24_800_000,
         release_notes: "【新特性】\n• 全局字体配置统一同步至所有设置与弹窗界面\n• 独立软件更新窗口，支持手动检查后按需下载与断点续传\n\n【修复与优化】\n• 精简关于页结构，减少常驻布局开销".into(),
-        status: "发现新版本 v0.6.2，可在更新窗口中下载安装。".into(),
+        status: "发现新版本 v0.7.1，可在更新窗口中下载安装。".into(),
         ..Default::default()
     }
 }
@@ -777,275 +1102,11 @@ fn preview_ready_update_view() -> SettingsUpdateView {
         ready: true,
         progress: 100,
         current_version: version,
-        latest_version: "0.6.2".into(),
+        latest_version: "0.7.1".into(),
         source: "CNB（36 ms）".into(),
         installer_size: 24_800_000,
         release_notes: "【新特性】\n• 全局字体配置统一同步至所有设置与弹窗界面\n• 独立软件更新窗口，支持后台静默下载后直接一键安装".into(),
-        status: "v0.6.2 已下载并校验完成，确认后即可安装。".into(),
+        status: "v0.7.1 已下载并校验完成，确认后即可安装。".into(),
         ..Default::default()
-    }
-}
-
-/// Encodes packed 24-bit RGB scanlines (`width * height * 3`) into a valid
-/// PNG compressed via PNG Sub filtering and RFC 1951 Fixed-Huffman DEFLATE.
-pub(crate) fn encode_png_rgb(width: u32, height: u32, rgb: &[u8]) -> Vec<u8> {
-    let row_bytes = (width as usize) * 3;
-    let mut filtered = Vec::with_capacity((row_bytes + 1) * (height as usize));
-    for y in 0..(height as usize) {
-        let row = &rgb[y * row_bytes..(y + 1) * row_bytes];
-        filtered.push(1); // PNG Sub filter
-        for x in 0..row_bytes {
-            let left = if x >= 3 { row[x - 3] } else { 0 };
-            filtered.push(row[x].wrapping_sub(left));
-        }
-    }
-
-    let compressed = zlib_deflate_fixed(&filtered);
-
-    let mut out = Vec::with_capacity(compressed.len() + 64);
-    out.extend_from_slice(&[137, 80, 78, 71, 13, 10, 26, 10]);
-
-    let mut ihdr = [0u8; 13];
-    ihdr[0..4].copy_from_slice(&width.to_be_bytes());
-    ihdr[4..8].copy_from_slice(&height.to_be_bytes());
-    ihdr[8] = 8; // bit depth
-    ihdr[9] = 2; // color type RGB
-    push_png_chunk(&mut out, b"IHDR", &ihdr);
-    push_png_chunk(&mut out, b"IDAT", &compressed);
-    push_png_chunk(&mut out, b"IEND", &[]);
-    out
-}
-
-fn push_png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], payload: &[u8]) {
-    out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
-    out.extend_from_slice(kind);
-    out.extend_from_slice(payload);
-    let crc = crc32_png(kind, payload);
-    out.extend_from_slice(&crc.to_be_bytes());
-}
-
-fn crc32_png(kind: &[u8; 4], payload: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
-    for &byte in kind.iter().chain(payload.iter()) {
-        crc ^= u32::from(byte);
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-        }
-    }
-    !crc
-}
-
-fn adler32(data: &[u8]) -> u32 {
-    const MOD_ADLER: u32 = 65_521;
-    let mut s1 = 1u32;
-    let mut s2 = 0u32;
-    for chunk in data.chunks(5_552) {
-        for &byte in chunk {
-            s1 += u32::from(byte);
-            s2 += s1;
-        }
-        s1 %= MOD_ADLER;
-        s2 %= MOD_ADLER;
-    }
-    (s2 << 16) | s1
-}
-
-fn zlib_deflate_fixed(data: &[u8]) -> Vec<u8> {
-    let mut writer = DeflateBitWriter::new(data.len() / 2 + 32);
-    // Zlib header: CM=8 (deflate), CINFO=7 (32K window), FLEVEL=1, FCHECK
-    writer.out.push(0x78);
-    writer.out.push(0x5E);
-    // BFINAL = 1, BTYPE = 01 (Fixed Huffman)
-    writer.write_bits(1, 1);
-    writer.write_bits(1, 2);
-
-    const HASH_BITS: usize = 14;
-    const HASH_SIZE: usize = 1 << HASH_BITS;
-    let mut head = vec![u32::MAX; HASH_SIZE];
-    let mut prev = vec![u32::MAX; data.len()];
-
-    let mut pos = 0usize;
-    while pos < data.len() {
-        let mut best_len = 0usize;
-        let mut best_dist = 0usize;
-
-        if pos + 3 <= data.len() {
-            let hash = hash3(&data[pos..]) & (HASH_SIZE - 1);
-            let mut candidate = head[hash];
-            head[hash] = pos as u32;
-            let min_pos = pos.saturating_sub(32_768);
-            let max_match = (data.len() - pos).min(258);
-            let mut steps = 0usize;
-            while candidate != u32::MAX && (candidate as usize) >= min_pos && steps < 16 {
-                let cand_idx = candidate as usize;
-                if data[cand_idx] == data[pos]
-                    && data[cand_idx + 1] == data[pos + 1]
-                    && data[cand_idx + 2] == data[pos + 2]
-                {
-                    let mut len = 3usize;
-                    while len < max_match && data[cand_idx + len] == data[pos + len] {
-                        len += 1;
-                    }
-                    if len > best_len {
-                        best_len = len;
-                        best_dist = pos - cand_idx;
-                        if len >= 64 {
-                            break;
-                        }
-                    }
-                }
-                prev[pos] = candidate;
-                candidate = prev[cand_idx];
-                steps += 1;
-            }
-            if best_len < 3 {
-                prev[pos] = candidate;
-            }
-        }
-
-        if best_len >= 3 {
-            writer.write_match(best_len, best_dist);
-            let end = pos + best_len;
-            pos += 1;
-            while pos < end {
-                if pos + 3 <= data.len() {
-                    let hash = hash3(&data[pos..]) & (HASH_SIZE - 1);
-                    prev[pos] = head[hash];
-                    head[hash] = pos as u32;
-                }
-                pos += 1;
-            }
-        } else {
-            writer.write_fixed_lit(u16::from(data[pos]));
-            pos += 1;
-        }
-    }
-
-    writer.write_fixed_lit(256); // End of block
-    writer.flush();
-    let checksum = adler32(data);
-    writer.out.extend_from_slice(&checksum.to_be_bytes());
-    writer.out
-}
-
-#[inline]
-fn hash3(slice: &[u8]) -> usize {
-    ((usize::from(slice[0]) << 10) ^ (usize::from(slice[1]) << 5) ^ usize::from(slice[2]))
-        .wrapping_mul(0x9E37_79B1)
-        >> 16
-}
-
-struct DeflateBitWriter {
-    out: Vec<u8>,
-    bit_buf: u64,
-    bit_count: u8,
-}
-
-impl DeflateBitWriter {
-    fn new(cap: usize) -> Self {
-        Self {
-            out: Vec::with_capacity(cap),
-            bit_buf: 0,
-            bit_count: 0,
-        }
-    }
-
-    #[inline]
-    fn write_bits(&mut self, bits: u32, count: u8) {
-        self.bit_buf |= u64::from(bits) << self.bit_count;
-        self.bit_count += count;
-        while self.bit_count >= 8 {
-            self.out.push((self.bit_buf & 0xFF) as u8);
-            self.bit_buf >>= 8;
-            self.bit_count -= 8;
-        }
-    }
-
-    #[inline]
-    fn write_huffman(&mut self, code_msb: u16, bits: u8) {
-        let rev = (u32::from(code_msb.reverse_bits())) >> (16 - bits);
-        self.write_bits(rev, bits);
-    }
-
-    #[inline]
-    fn write_fixed_lit(&mut self, sym: u16) {
-        match sym {
-            0..=143 => self.write_huffman(0x0030 + sym, 8),
-            144..=255 => self.write_huffman(0x0190 + (sym - 144), 9),
-            256..=279 => self.write_huffman(sym - 256, 7),
-            _ => self.write_huffman(0x00C0 + (sym - 280), 8),
-        }
-    }
-
-    fn write_match(&mut self, len: usize, dist: usize) {
-        const LEN_BASE: [u16; 29] = [
-            3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99,
-            115, 131, 163, 195, 227, 258,
-        ];
-        const LEN_EXTRA: [u8; 29] = [
-            0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
-        ];
-        const DIST_BASE: [u16; 30] = [
-            1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025,
-            1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
-        ];
-        const DIST_EXTRA: [u8; 30] = [
-            0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12,
-            12, 13, 13,
-        ];
-
-        let l = len as u16;
-        let len_idx = match LEN_BASE.binary_search(&l) {
-            Ok(i) => i,
-            Err(i) => i - 1,
-        };
-        self.write_fixed_lit(257 + len_idx as u16);
-        let le = LEN_EXTRA[len_idx];
-        if le > 0 {
-            self.write_bits(u32::from(l - LEN_BASE[len_idx]), le);
-        }
-
-        let d = dist as u16;
-        let dist_idx = match DIST_BASE.binary_search(&d) {
-            Ok(i) => i,
-            Err(i) => i - 1,
-        };
-        self.write_huffman(dist_idx as u16, 5);
-        let de = DIST_EXTRA[dist_idx];
-        if de > 0 {
-            self.write_bits(u32::from(d - DIST_BASE[dist_idx]), de);
-        }
-    }
-
-    fn flush(&mut self) {
-        if self.bit_count > 0 {
-            self.out.push((self.bit_buf & 0xFF) as u8);
-            self.bit_buf = 0;
-            self.bit_count = 0;
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn encodes_valid_png_chunks_and_signature() {
-        let mut rgb = Vec::with_capacity(64 * 32 * 3);
-        for y in 0..32u8 {
-            for x in 0..64u8 {
-                rgb.push(x.wrapping_mul(4));
-                rgb.push(y.wrapping_mul(8));
-                rgb.push(180);
-            }
-        }
-        let png = encode_png_rgb(64, 32, &rgb);
-        assert_eq!(&png[..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
-        assert_eq!(&png[12..16], b"IHDR");
-        assert!(png.windows(4).any(|w| w == b"IDAT"));
-        assert_eq!(&png[png.len() - 8..png.len() - 4], b"IEND");
-        assert!(png.len() < rgb.len());
     }
 }

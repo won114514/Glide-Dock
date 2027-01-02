@@ -1,7 +1,7 @@
 //! Notification-area icon retry logic and multi-level tray popup menu.
 
 use dock_core::geometry::Point;
-use dock_core::models::{BackgroundStyle, DockLayer};
+use dock_core::models::{BackgroundStyle, DockLayer, RenderMode};
 use dock_core::state::{MenuAction, MenuEntry, MenuIcon};
 use dock_core::theme::ThemeMode;
 use dock_platform_windows::{
@@ -13,15 +13,17 @@ use tiny_skia::{FilterQuality, Pixmap, PixmapPaint, Transform};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, PAINTSTRUCT};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    ReleaseCapture, SetCapture, VK_ESCAPE, VK_LBUTTON, VK_RBUTTON,
+    GetCapture, ReleaseCapture, SetCapture, VK_ESCAPE, VK_LBUTTON, VK_RBUTTON,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetWindowLongPtrW, HWND_TOPMOST, KillTimer,
     MA_NOACTIVATE, SW_HIDE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetTimer, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, WM_CLOSE, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_PAINT,
-    WM_RBUTTONUP, WM_TIMER,
+    SetWindowPos, ShowWindow, WM_CLOSE, WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP, WM_TIMER,
 };
 
+use super::input::{MenuKey, PopupFocus};
+use super::menu::fit_menu_layout;
 use super::{DockApp, TIMER_TRAY_RETRY, key_down, mouse_point};
 use crate::wndproc::dock_wndproc;
 
@@ -44,6 +46,8 @@ pub(super) struct TraySubmenuView {
 
 pub(super) struct TrayMenuView {
     pub(super) hwnd: HWND,
+    focus: PopupFocus,
+    keyboard_cursor: Option<POINT>,
     surface: LayeredSurface,
     origin: Point,
     width: u32,
@@ -80,6 +84,8 @@ impl TrayMenuView {
         };
         Ok(Self {
             hwnd,
+            focus: PopupFocus::default(),
+            keyboard_cursor: None,
             surface,
             origin: Point::new(0.0, 0.0),
             width: 1,
@@ -245,6 +251,7 @@ impl DockApp {
             MenuEntry::submenu("外观", MenuIcon::Appearance),
             MenuEntry::submenu("背景效果", MenuIcon::Backdrop),
             MenuEntry::submenu("Dock 层级", MenuIcon::Layers),
+            MenuEntry::submenu("渲染模式", MenuIcon::Settings),
             MenuEntry::Separator,
             MenuEntry::action("打开设置", MenuAction::OpenSettings, MenuIcon::Settings),
             MenuEntry::Separator,
@@ -300,27 +307,47 @@ impl DockApp {
                     self.config.appearance.layer == DockLayer::Topmost,
                 ),
             ]),
+            3 => Some(
+                RenderMode::ALL
+                    .into_iter()
+                    .map(|mode| {
+                        MenuEntry::option(
+                            mode.label(),
+                            MenuAction::Render(mode),
+                            self.config.appearance.render_mode == mode,
+                        )
+                    })
+                    .collect(),
+            ),
             _ => None,
         }
     }
 
     fn open_tray_menu(&mut self) {
-        if self.tray_menu.is_none() {
-            match TrayMenuView::create(self.hwnd) {
-                Ok(menu) => self.tray_menu = Some(menu),
-                Err(error) => {
-                    tracing::warn!(%error, "could not create tray menu");
-                    return;
-                }
-            }
+        if self.menu.is_some() {
+            self.close_menu_immediately();
+            self.sync_auto_hide_state();
         }
+        self.close_tray_menu();
         let Some(cursor) = cursor_position() else {
             return;
         };
+        match TrayMenuView::create(self.hwnd) {
+            Ok(menu) => self.tray_menu = Some(menu),
+            Err(error) => {
+                tracing::warn!(%error, "could not create tray menu");
+                return;
+            }
+        }
         let monitor = metrics_for_point(cursor);
-        let scale = monitor.dpi_scale;
         let entries = self.tray_root_entries();
-        let layout = self.renderer.menu_layout_cached(&entries, scale);
+        let layout = fit_menu_layout(
+            &mut self.renderer,
+            &entries,
+            monitor.dpi_scale,
+            monitor.work,
+        );
+        let scale = layout.scale;
         let placement = place_menu_bubble(
             cursor.x,
             cursor.y - (4.0 * scale).round() as i32,
@@ -347,9 +374,10 @@ impl DockApp {
         menu.visible = true;
         let menu_hwnd = menu.hwnd;
         self.render_tray_menu();
-        if self.tray_menu.is_none() {
+        let Some(menu) = self.tray_menu.as_mut() else {
             return;
-        }
+        };
+        menu.focus = PopupFocus::acquire(menu_hwnd, self.persist);
         unsafe {
             let _ = SetTimer(Some(menu_hwnd), TIMER_TRAY_MENU, TRAY_MENU_POLL_MS, None);
             let _ = SetCapture(menu_hwnd);
@@ -360,11 +388,6 @@ impl DockApp {
         let Some(entries) = self.tray_child_entries(parent) else {
             return;
         };
-        let scale = self
-            .tray_menu
-            .as_ref()
-            .map_or(self.monitor.dpi_scale, |menu| menu.layout.scale);
-        let layout = self.renderer.menu_layout_cached(&entries, scale);
         let Some(menu) = self.tray_menu.as_mut() else {
             return;
         };
@@ -372,12 +395,14 @@ impl DockApp {
             return;
         };
         let root_bubble = menu.layout.bubble;
-        let child_bubble = layout.bubble;
         let monitor = metrics_for_point(POINT {
             x: (menu.screen_position.x + root_bubble.center().x).round() as i32,
             y: (menu.screen_position.y + root_bubble.center().y).round() as i32,
         });
         let work = monitor.work;
+        let layout = fit_menu_layout(&mut self.renderer, &entries, menu.layout.scale, work);
+        let child_bubble = layout.bubble;
+        let scale = layout.scale;
         let gap = 4.0 * scale;
         let pad = 8.0 * scale;
         let safe_left = work.left as f32 + pad;
@@ -563,20 +588,29 @@ impl DockApp {
     }
 
     pub(super) fn close_tray_menu(&mut self) {
-        if self.tray_menu.is_none() {
+        let Some(menu) = self.tray_menu.as_mut() else {
             return;
-        }
+        };
         unsafe {
-            let _ = ReleaseCapture();
+            if GetCapture() == menu.hwnd {
+                let _ = ReleaseCapture();
+            }
         }
+        menu.focus.restore(menu.hwnd);
         self.tray_menu = None;
         self.renderer.trim_auxiliary_caches();
     }
 
     fn on_tray_menu_move(&mut self, point: Point) {
-        let Some(menu) = self.tray_menu.as_ref() else {
+        let Some(menu) = self.tray_menu.as_mut() else {
             return;
         };
+        // Resizing the popup to include its child causes synthetic mouse
+        // messages. Don't erase a keyboard highlight on those.
+        if menu.keyboard_cursor.is_some() && cursor_position() == menu.keyboard_cursor {
+            return;
+        }
+        menu.keyboard_cursor = None;
         let child_hit = menu.child_hit(point);
         let root_hit = menu.root_hit(point);
         if let Some(index) = child_hit {
@@ -623,11 +657,10 @@ impl DockApp {
             }
             return;
         }
-        if menu.hovered.is_some() || menu.child_hovered.is_some() {
-            if let Some(menu) = self.tray_menu.as_mut() {
-                menu.child_hovered = None;
-                menu.hovered = None;
-            }
+        let parent = menu.child.as_ref().map(|child| child.parent);
+        if menu.hovered != parent || menu.child_hovered.is_some() {
+            menu.child_hovered = None;
+            menu.hovered = parent;
             self.render_tray_menu();
         }
     }
@@ -636,40 +669,90 @@ impl DockApp {
         let Some(menu) = self.tray_menu.as_ref() else {
             return;
         };
-        let child_hit = menu.child_hit(point);
-        let root_hit = menu.root_hit(point);
-        if let Some(index) = child_hit {
-            let action = menu
-                .child
+        if let Some(index) = menu.child_hit(point) {
+            self.activate_tray_row(index, true);
+        } else if let Some(index) = menu.root_hit(point) {
+            self.activate_tray_row(index, false);
+        } else if !menu.contains(point) {
+            self.close_tray_menu();
+        }
+    }
+
+    fn activate_tray_row(&mut self, index: usize, in_child: bool) {
+        let Some(menu) = self.tray_menu.as_ref() else {
+            return;
+        };
+        let entry = if in_child {
+            menu.child
                 .as_ref()
                 .and_then(|child| child.entries.get(index))
-                .and_then(|entry| match entry {
-                    MenuEntry::Action { action, .. } => Some(*action),
-                    MenuEntry::Separator => None,
-                });
-            if let Some(action) = action {
-                self.close_tray_menu();
-                self.perform_action(action);
-            }
+        } else {
+            menu.entries.get(index)
+        };
+        let Some(action) = entry.and_then(MenuEntry::command) else {
             return;
+        };
+        if matches!(entry, Some(MenuEntry::Action { chevron: true, .. })) {
+            self.open_tray_child(index);
+        } else {
+            self.close_tray_menu();
+            self.perform_action(action);
         }
-        if let Some(index) = root_hit {
-            let entry = menu.entries.get(index);
-            let chevron =
-                entry.is_some_and(|entry| matches!(entry, MenuEntry::Action { chevron: true, .. }));
-            let action = entry.and_then(|entry| match entry {
-                MenuEntry::Action { action, .. } => Some(*action),
-                MenuEntry::Separator => None,
-            });
-            if chevron {
-                self.open_tray_child(index);
-            } else if let Some(action) = action {
-                self.close_tray_menu();
-                self.perform_action(action);
-            }
+    }
+
+    pub(super) fn on_tray_menu_key(&mut self, vk: u16) {
+        if let Some(key) = MenuKey::parse(vk) {
+            self.navigate_tray_menu(key);
+        }
+    }
+
+    fn navigate_tray_menu(&mut self, key: MenuKey) {
+        let Some(menu) = self.tray_menu.as_mut() else {
             return;
+        };
+        menu.keyboard_cursor = cursor_position();
+        match key {
+            MenuKey::Close => self.close_tray_menu(),
+            MenuKey::Back => {
+                if let Some(child) = menu.child.take() {
+                    menu.hovered = Some(child.parent);
+                    menu.child_hovered = None;
+                    self.render_tray_menu();
+                } else {
+                    self.close_tray_menu();
+                }
+            }
+            MenuKey::Open | MenuKey::Activate => {
+                if let Some(child) = &menu.child {
+                    if key == MenuKey::Activate
+                        && let Some(index) = menu.child_hovered
+                    {
+                        self.activate_tray_row(index, true);
+                    } else {
+                        menu.child_hovered = MenuEntry::next_row(&child.entries, None, true);
+                        self.render_tray_menu();
+                    }
+                } else if let Some(index) = menu.hovered {
+                    if matches!(
+                        menu.entries.get(index),
+                        Some(MenuEntry::Action { chevron: true, .. })
+                    ) {
+                        self.open_tray_child(index);
+                        self.navigate_tray_menu(MenuKey::Edge(true));
+                    } else if key == MenuKey::Activate {
+                        self.activate_tray_row(index, false);
+                    }
+                }
+            }
+            MenuKey::Step(_) | MenuKey::Edge(_) | MenuKey::Page(_) => {
+                if let Some(child) = &menu.child {
+                    menu.child_hovered = key.navigate(&child.entries, menu.child_hovered);
+                } else {
+                    menu.hovered = key.navigate(&menu.entries, menu.hovered);
+                }
+                self.render_tray_menu();
+            }
         }
-        self.close_tray_menu();
     }
 
     pub(super) fn handle_tray_menu_message(
@@ -680,6 +763,19 @@ impl DockApp {
         lparam: LPARAM,
     ) -> LRESULT {
         match msg {
+            WM_KEYDOWN => {
+                if MenuKey::accept_keydown(wparam, lparam) {
+                    self.on_tray_menu_key(wparam.0 as u16);
+                }
+                LRESULT(0)
+            }
+            WM_MOUSEWHEEL => {
+                let delta = (wparam.0 >> 16) as i16;
+                if delta != 0 {
+                    self.navigate_tray_menu(MenuKey::Step(delta < 0));
+                }
+                LRESULT(0)
+            }
             WM_MOUSEMOVE => {
                 self.on_tray_menu_move(mouse_point(lparam));
                 LRESULT(0)
@@ -694,7 +790,12 @@ impl DockApp {
             }
             WM_TIMER => {
                 if wparam.0 == TIMER_TRAY_MENU {
-                    if key_down(VK_ESCAPE) {
+                    if key_down(VK_ESCAPE)
+                        || self
+                            .tray_menu
+                            .as_ref()
+                            .is_some_and(|menu| menu.focus.lost())
+                    {
                         self.close_tray_menu();
                     } else if (key_down(VK_LBUTTON) || key_down(VK_RBUTTON))
                         && let (Some(cursor), Some(menu)) =
@@ -724,5 +825,78 @@ impl DockApp {
             }
             _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tray_submenu_fits_short_high_dpi_work_areas() {
+        crate::app::with_test_dock(3, |app| {
+            let work = dock_platform_windows::WorkArea {
+                left: 0,
+                top: 0,
+                right: 800,
+                bottom: 600,
+            };
+            let entries = app.tray_child_entries(1).unwrap();
+            let layout = fit_menu_layout(&mut app.renderer, &entries, 3.0, work);
+            assert!(layout.bubble.height + 16.0 * layout.scale <= 600.01);
+            assert_eq!(layout.rows.len(), BackgroundStyle::ALL.len());
+            assert!(
+                layout
+                    .rows
+                    .iter()
+                    .all(|row| layout.hit(row.rect.center()) == Some(row.entry))
+            );
+        });
+    }
+
+    #[test]
+    fn tray_all_materials_and_render_modes_remain_selectable() {
+        crate::app::with_test_dock(3, |app| {
+            let root = app.tray_root_entries();
+            assert!(
+                root.iter()
+                    .any(|e| e.command() == Some(MenuAction::OpenSettings))
+            );
+            assert!(root.iter().any(|e| e.command() == Some(MenuAction::Quit)));
+            for (index, choices) in [
+                (
+                    1,
+                    BackgroundStyle::ALL
+                        .into_iter()
+                        .map(MenuAction::Background)
+                        .collect::<Vec<_>>(),
+                ),
+                (
+                    3,
+                    RenderMode::ALL
+                        .into_iter()
+                        .map(MenuAction::Render)
+                        .collect::<Vec<_>>(),
+                ),
+            ] {
+                assert!(matches!(
+                    root[index],
+                    MenuEntry::Action { chevron: true, .. }
+                ));
+                let rows = app.tray_child_entries(index).unwrap();
+                assert_eq!(
+                    rows.iter()
+                        .filter_map(MenuEntry::command)
+                        .collect::<Vec<_>>(),
+                    choices
+                );
+                assert_eq!(
+                    rows.iter()
+                        .filter(|e| matches!(e, MenuEntry::Action { checked: true, .. }))
+                        .count(),
+                    1
+                );
+            }
+        });
     }
 }

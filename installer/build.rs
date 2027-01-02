@@ -39,5 +39,4 @@ fn main() {
         .set_icon("../assets/brand/03-Windows-ICO/Glide-Dock-FullColor.ico")
         .compile()
         .expect("embed installer icon");
-    slint_build::compile("../installer/wizard.slint").expect("compile native installer");
 }

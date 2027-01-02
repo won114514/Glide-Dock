@@ -3,7 +3,7 @@
 use std::cell::{Cell, RefCell};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-use dock_platform_windows::{WM_APP_GLASS_Z_DRIFT, WM_APP_WALLPAPER_READY, WM_ICON_READY, wide};
+use dock_platform_windows::{WM_APP_GLASS_Z_DRIFT, WM_ICON_READY, wide};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, GWLP_USERDATA, GetWindowLongPtrW, PostMessageW, RegisterWindowMessageW,
@@ -30,7 +30,6 @@ pub(crate) struct DockWindowState {
     paint_recovery_pending: Cell<bool>,
     icons_pending: Cell<bool>,
     running_pending: Cell<bool>,
-    wallpaper_pending: Cell<bool>,
     diagnostics_pending: Cell<bool>,
     icon_manage_pending: Cell<bool>,
     icon_picked_pending: Cell<bool>,
@@ -54,7 +53,6 @@ impl DockWindowState {
             paint_recovery_pending: Cell::new(false),
             icons_pending: Cell::new(false),
             running_pending: Cell::new(false),
-            wallpaper_pending: Cell::new(false),
             diagnostics_pending: Cell::new(false),
             icon_manage_pending: Cell::new(false),
             icon_picked_pending: Cell::new(false),
@@ -85,7 +83,6 @@ impl DockWindowState {
         let resumed = self.power_resumed.take();
         let icons = self.icons_pending.take();
         let running = self.running_pending.take();
-        let wallpaper = self.wallpaper_pending.take();
         let diagnostics = self.diagnostics_pending.take();
         let icon_manage = self.icon_manage_pending.take();
         let icon_picked = self.icon_picked_pending.take();
@@ -98,7 +95,6 @@ impl DockWindowState {
             || resumed
             || icons
             || running
-            || wallpaper
             || diagnostics
             || icon_manage
             || icon_picked)
@@ -120,9 +116,6 @@ impl DockWindowState {
         }
         if diagnostics {
             app.on_diagnostics_ready();
-        }
-        if wallpaper {
-            app.on_wallpaper_ready();
         }
         if taskbar {
             app.on_taskbar_created();
@@ -201,7 +194,6 @@ pub unsafe extern "system" fn dock_wndproc(
                 crate::app::WM_APP_DIAGNOSTICS => window.queue_flag(&window.diagnostics_pending),
                 crate::app::WM_APP_ICON_MANAGE => window.queue_flag(&window.icon_manage_pending),
                 crate::app::WM_APP_ICON_PICKED => window.queue_flag(&window.icon_picked_pending),
-                WM_APP_WALLPAPER_READY => window.queue_flag(&window.wallpaper_pending),
                 WM_WINDOWPOSCHANGED | WM_APP_GLASS_Z_DRIFT => {
                     window.queue_flag(&window.z_drift_pending);
                 }

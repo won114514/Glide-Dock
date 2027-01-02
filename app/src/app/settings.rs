@@ -19,7 +19,7 @@ use dock_core::settings_ipc::{
     DockToUiEvent, DockToUiEventFrame, HotkeyStatusView, IconPackView, NoticeKind, NoticeUpdate,
     SettingsAnnouncementsView, SettingsCommand, SettingsCommandFrame, SettingsDiagnosticsView,
     SettingsFontManageView, SettingsIconManageView, SettingsUpdate, SettingsUpdateView,
-    SettingsValues, StartupChoice, UiBootstrap, UiLaunchMode, UpdateWindowUpdate,
+    SettingsValues, StartupChoice, TrayAppearance, UiBootstrap, UiLaunchMode, UpdateWindowUpdate,
 };
 use dock_platform_windows::{
     find_catalog_entry, fonts_dir_writable, fonts_root, is_builtin_admin_without_approval,
@@ -80,6 +80,10 @@ fn merge_settings_update(target: &mut SettingsUpdate, next: SettingsUpdate) {
     }
     if next.values.is_some() {
         target.values = next.values;
+        target.tray_appearance = None;
+    }
+    if next.tray_appearance.is_some() {
+        target.tray_appearance = next.tray_appearance;
     }
     if next.startup.is_some() {
         target.startup = next.startup;
@@ -416,6 +420,8 @@ struct SettingsEffect {
     refresh_glass: bool,
     /// Live window refraction policy for Liquid Glass changed.
     liquid_window_refraction_changed: bool,
+    /// Change the live compositor filter in place without replacing its source.
+    precision_changed: bool,
     /// Backdrop tint, opacity, radius, or theme changed for the live glass window.
     update_glass: bool,
     radius_changed: bool,
@@ -468,7 +474,9 @@ fn apply_values(
     let dpi_changed = (previous_metrics.scale - previous_layout_metrics.scale).abs() > f32::EPSILON;
     let previous_offset = config.monitor.offset;
     let previous_style = config.appearance.background_style;
+    let previous_render_mode = config.appearance.render_mode;
     let previous_window_refraction = config.appearance.liquid_window_refraction;
+    let previous_precise_refraction = config.appearance.precise_liquid_refraction;
     let previous_opacity = config.appearance.opacity;
     let previous_radius = config.appearance.corner_radius;
     let previous_theme = config.appearance.theme;
@@ -499,9 +507,12 @@ fn apply_values(
     let hotkey_changed = config.behavior.toggle_hotkey != previous_hotkey;
     let theme_changed =
         config.appearance.theme != previous_theme || config.appearance.accent != previous_accent;
-    let refresh_glass = config.appearance.background_style != previous_style;
+    let refresh_glass = config.appearance.background_style != previous_style
+        || config.appearance.render_mode != previous_render_mode;
     let liquid_window_refraction_changed =
         config.appearance.liquid_window_refraction != previous_window_refraction;
+    let precision_changed =
+        config.appearance.precise_liquid_refraction != previous_precise_refraction;
     let radius_changed = config.appearance.corner_radius != previous_radius;
     let update_glass = refresh_glass
         || theme_changed
@@ -530,6 +541,7 @@ fn apply_values(
                 || !config.behavior.auto_hide),
         refresh_glass,
         liquid_window_refraction_changed,
+        precision_changed,
         update_glass,
         radius_changed,
         motion_changed,
@@ -552,7 +564,7 @@ fn apply_values(
 /// Pure command dispatch: the only place a settings command may mutate `DockConfig`.
 ///
 /// Commands that persist nothing (`SetStartup`, update checks, font jobs, …) return the
-/// default effect and their platform work stays in the shell; `Apply`/`Reset` report every
+/// default effect and their platform work stays in the shell; live edits and resets report every
 /// consequence so the shell never has to re-derive them from the configuration.
 fn apply_settings_command(
     config: &mut DockConfig,
@@ -562,7 +574,17 @@ fn apply_settings_command(
 ) -> SettingsEffect {
     match command {
         SettingsCommand::Apply(values) => {
-            apply_values(config, (**values).clone(), previous_metrics, dpi_scale)
+            // A slider update may have been queued before a tray selection. Only
+            // SetAppearance writes those shared fields. Import/reset still use
+            // apply_values directly to replace every section intentionally.
+            let mut values = (**values).clone();
+            TrayAppearance::from(&config.appearance).apply(&mut values.appearance);
+            apply_values(config, values, previous_metrics, dpi_scale)
+        }
+        SettingsCommand::SetAppearance(edit) => {
+            let mut values = SettingsValues::from_config(config);
+            edit.apply(&mut values.appearance);
+            apply_values(config, values, previous_metrics, dpi_scale)
         }
         SettingsCommand::Reset => {
             // Items, update and font settings live outside `SettingsValues`, so the
@@ -625,6 +647,7 @@ fn blocked_in_read_only(command: &SettingsCommand) -> bool {
     matches!(
         command,
         SettingsCommand::Apply(_)
+            | SettingsCommand::SetAppearance(_)
             | SettingsCommand::Reset
             | SettingsCommand::ImportConfig { .. }
             | SettingsCommand::ImportIconPackFolder(_)
@@ -1220,12 +1243,10 @@ impl DockApp {
         }
     }
 
-    /// Pushes the current editable settings to an open settings window, for
-    /// changes made outside it (for example from the tray menu).
+    /// Send just the tray choices, leaving in-flight slider edits untouched.
     pub(super) fn sync_settings_values(&mut self) {
         self.settings.update(SettingsUpdate {
-            values: Some(SettingsValues::from_config(&self.config)),
-            toggle_hotkey_status: Some(self.toggle_hotkey_status.clone()),
+            tray_appearance: Some(TrayAppearance::from(&self.config.appearance)),
             ..Default::default()
         });
     }
@@ -1596,6 +1617,7 @@ impl DockApp {
             self.settings.update(SettingsUpdate {
                 error: Some(msg),
                 tone: Some("error".to_string()),
+                values: Some(SettingsValues::from_config(&self.config)),
                 icon_manage: is_icon_command(&command).then(|| self.icon_manage_snapshot()),
                 ..Default::default()
             });
@@ -1613,8 +1635,11 @@ impl DockApp {
         );
         match command {
             SettingsCommand::RegisterUiWindow(_) => {}
-            SettingsCommand::Apply(_) => {
+            SettingsCommand::Apply(_) | SettingsCommand::SetAppearance(_) => {
                 self.apply_config_effect(&effect);
+                if matches!(command, SettingsCommand::SetAppearance(_)) {
+                    self.sync_settings_values();
+                }
                 // Diagnostics query the registry, Task Scheduler and the token;
                 // only rebuild them when something they display changed.
                 let fonts_after = (
@@ -2078,7 +2103,7 @@ impl DockApp {
         // Validate the import file before flushing or rotating backup slots so
         // rejected files leave the existing backups and config untouched.
         let imported = match dock_storage::read_import(Path::new(path)) {
-            Ok(imported) => imported,
+            Ok(imported) => imported.with_local_preferences(&self.config),
             Err(error) => {
                 let msg = format!("导入失败：{error}");
                 self.set_error(msg.clone());
@@ -2167,6 +2192,8 @@ impl DockApp {
             }
             if effect.theme_changed {
                 self.theme = resolve_theme(self.config.appearance.theme);
+            }
+            if effect.theme_changed || effect.refresh_glass {
                 self.palette = palette_for(&self.config, self.theme);
             }
             if effect.radius_changed && !effect.relayout {
@@ -2179,8 +2206,6 @@ impl DockApp {
                     != dock_core::models::BackgroundStyle::LiquidGlass
                 {
                     self.reset_glint();
-                } else {
-                    self.sync_liquid_wallpaper(false);
                 }
                 self.refresh_glass_state();
             }
@@ -2190,8 +2215,9 @@ impl DockApp {
             if effect.update_glass
                 || effect.refresh_glass
                 || effect.liquid_window_refraction_changed
+                || effect.precision_changed
             {
-                self.sync_live_lens();
+                self.sync_live_refraction();
             }
             if effect.refresh_fullscreen {
                 self.refresh_fullscreen_state();
@@ -2348,9 +2374,11 @@ mod tests {
 
         let mut imported = SettingsValues::default();
         imported.appearance.icon_size = 72.0;
+        imported.appearance.background_style = BackgroundStyle::LiquidLite;
+        imported.appearance.render_mode = dock_core::models::RenderMode::Cpu;
         imported.behavior.auto_hide = true;
-        let command = SettingsCommand::Apply(Box::new(imported));
-        let effect = apply_settings_command(&mut config, &command, previous_metrics, 1.0);
+        // Settings-only import deliberately replaces shared preferences as well.
+        let effect = apply_values(&mut config, imported, previous_metrics, 1.0);
 
         assert_eq!(
             config.items, items,
@@ -2358,8 +2386,88 @@ mod tests {
         );
         assert_eq!(config.next_item_id, next_id);
         assert_eq!(config.appearance.icon_size, 72.0);
+        assert_eq!(
+            config.appearance.background_style,
+            BackgroundStyle::LiquidLite
+        );
+        assert_eq!(
+            config.appearance.render_mode,
+            dock_core::models::RenderMode::Cpu
+        );
         assert!(config.behavior.auto_hide);
         assert!(effect.save);
+    }
+
+    #[test]
+    fn full_snapshot_replaces_older_tray_updates_but_not_newer_ones() {
+        let mut update = SettingsUpdate::default();
+        let tray = SettingsUpdate {
+            tray_appearance: Some(TrayAppearance::from(&Appearance {
+                background_style: BackgroundStyle::Aurora,
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        merge_settings_update(&mut update, tray.clone());
+        merge_settings_update(
+            &mut update,
+            SettingsUpdate {
+                values: Some(SettingsValues::default()),
+                ..Default::default()
+            },
+        );
+        assert!(update.tray_appearance.is_none());
+        merge_settings_update(&mut update, tray.clone());
+        assert_eq!(update.tray_appearance, tray.tray_appearance);
+        assert!(update.values.is_some());
+    }
+
+    #[test]
+    fn queued_slider_does_not_revert_tray_selections() {
+        use dock_core::models::{DockLayer, RenderMode};
+        use dock_core::settings_ipc::AppearanceEdit;
+        use dock_core::theme::ThemeMode;
+        let mut config = DockConfig::default();
+        let metrics = metrics_of(&config, 1.0);
+        let mut queued = SettingsValues::from_config(&config);
+        queued.appearance.spacing = 25.0;
+        config.appearance.theme = ThemeMode::Dark;
+        config.appearance.background_style = BackgroundStyle::ModernGlass;
+        config.appearance.render_mode = RenderMode::Gpu;
+        config.appearance.layer = DockLayer::Topmost;
+        let effect = apply_settings_command(
+            &mut config,
+            &SettingsCommand::Apply(Box::new(queued)),
+            metrics,
+            1.0,
+        );
+        assert!(effect.relayout && effect.save);
+        assert!(!effect.refresh_glass);
+        assert_eq!(config.appearance.spacing, 25.0);
+        assert_eq!(config.appearance.theme, ThemeMode::Dark);
+        assert_eq!(
+            config.appearance.background_style,
+            BackgroundStyle::ModernGlass
+        );
+        assert_eq!(config.appearance.render_mode, RenderMode::Gpu);
+        assert_eq!(config.appearance.layer, DockLayer::Topmost);
+        for edit in [
+            AppearanceEdit::RenderMode(RenderMode::Auto),
+            AppearanceEdit::Material(BackgroundStyle::Aurora),
+        ] {
+            let cmd = SettingsCommand::SetAppearance(edit);
+            assert!(blocked_in_read_only(&cmd));
+            let wire = serde_json::to_vec(&cmd).unwrap();
+            let decoded = serde_json::from_slice(&wire).unwrap();
+            let metrics = metrics_of(&config, 1.0);
+            let effect = apply_settings_command(&mut config, &decoded, metrics, 1.0);
+            assert!(effect.save && effect.changed && effect.refresh_glass && effect.update_glass);
+            assert!(!effect.relayout);
+        }
+        assert_eq!(config.appearance.render_mode, RenderMode::Auto);
+        assert_eq!(config.appearance.background_style, BackgroundStyle::Aurora);
+        assert_eq!(config.appearance.spacing, 25.0);
+        assert_eq!(config.appearance.layer, DockLayer::Topmost);
     }
 
     #[test]
@@ -2831,5 +2939,13 @@ mod tests {
         assert!(effect.liquid_window_refraction_changed);
         assert!(!effect.relayout);
         assert!(config.appearance.liquid_window_refraction);
+
+        let mut values = SettingsValues::from_config(&config);
+        values.appearance.precise_liquid_refraction = true;
+        let effect = apply_values(&mut config, values, previous_metrics, 1.0);
+        assert!(effect.changed && effect.save && effect.precision_changed);
+        assert!(!effect.liquid_window_refraction_changed);
+        assert!(!effect.relayout && !effect.refresh_glass);
+        assert!(config.appearance.precise_liquid_refraction);
     }
 }

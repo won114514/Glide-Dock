@@ -20,6 +20,7 @@ store = [
 
 [dependencies]
 dock-core.workspace = true
+dock-engine.workspace = true
 dock-render.workspace = true
 dock-storage.workspace = true
 dock-platform-windows.workspace = true

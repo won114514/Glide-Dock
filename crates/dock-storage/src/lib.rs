@@ -525,6 +525,19 @@ pub struct ImportedConfig {
     pub values: Option<SettingsValues>,
 }
 
+impl ImportedConfig {
+    /// Keep the local compositor preference for either kind of import.
+    #[must_use]
+    pub fn with_local_preferences(mut self, current: &DockConfig) -> Self {
+        let opted_in = current.appearance.precise_liquid_refraction;
+        self.config.appearance.precise_liquid_refraction = opted_in;
+        if let Some(values) = &mut self.values {
+            values.appearance.precise_liquid_refraction = opted_in;
+        }
+        self
+    }
+}
+
 /// Writes a full or settings-only export file to `path`.
 ///
 /// The envelope carries an explicit `kind` so a settings file can never be
@@ -559,6 +572,8 @@ pub fn export_config(
 /// replaced by defaults: a failed import must never cost the user their current
 /// configuration. A bare `config.json` (or its `.bak`) is accepted as a full
 /// backup, but only when it actually carries an `items` array.
+/// Ignore the exporting machine's compositor preference. Call [`ImportedConfig::with_local_preferences`]
+/// with the current configuration before applying the import.
 pub fn read_import(path: &Path) -> Result<ImportedConfig, StorageError> {
     let bytes = read_bounded(path, MAX_CONFIG_FILE_BYTES).map_err(|error| {
         if error.kind() == std::io::ErrorKind::InvalidData {
@@ -683,6 +698,7 @@ pub fn read_import(path: &Path) -> Result<ImportedConfig, StorageError> {
     };
     let mut config: DockConfig = serde_json::from_value(payload)
         .map_err(|error| StorageError::InvalidExport(format!("配置结构无效：{error}")))?;
+    config.appearance.precise_liquid_refraction = false;
     config.normalize();
     let values = (kind == ConfigExportKind::Settings).then(|| SettingsValues::from_config(&config));
     Ok(ImportedConfig {
@@ -832,6 +848,7 @@ fn migrate_value(mut value: Value, from: u32) -> Result<Value, StorageError> {
             3 => migrate_v3_to_v4(object),
             4 => migrate_v4_to_v5(object),
             5 => migrate_v5_to_v6(object),
+            6 => migrate_v6_to_v7(object),
             other => return Err(StorageError::UnsupportedVersion(other)),
         }
         version += 1;
@@ -989,6 +1006,20 @@ fn migrate_v4_to_v5(object: &mut serde_json::Map<String, Value>) {
 /// v5 → v6 introduces `appearance.icon_pack` and `items[].custom_icon`.
 /// Both fields default cleanly on deserialize while preserving unknown fields.
 fn migrate_v5_to_v6(_object: &mut serde_json::Map<String, Value>) {}
+
+/// v6 → v7 stores the requested backend separately from runtime fallback.
+/// Appearance also accepts the old flag directly for unversioned IPC payloads.
+fn migrate_v6_to_v7(object: &mut serde_json::Map<String, Value>) {
+    let Some(appearance) = object.get_mut("appearance").and_then(Value::as_object_mut) else {
+        return;
+    };
+    if let Some(gpu) = appearance.get("gpu_acceleration").and_then(Value::as_bool) {
+        appearance.remove("gpu_acceleration");
+        appearance
+            .entry("render_mode")
+            .or_insert_with(|| Value::from(if gpu { "gpu" } else { "cpu" }));
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -1864,6 +1895,111 @@ mod tests {
     }
 
     #[test]
+    fn v6_renderer_choice_survives_migration_and_both_export_formats() {
+        use dock_core::models::RenderMode;
+        let (store, dir) = temp_store("v6-render-mode");
+        fs::create_dir_all(&dir).unwrap();
+        for (legacy, mode) in [(false, RenderMode::Cpu), (true, RenderMode::Gpu)] {
+            let appearance = serde_json::json!({
+                "gpu_acceleration": legacy, "background_style": "liquid_glass",
+                "liquid_window_refraction": false, "icon_pack": "test-pack"
+            });
+            let v6 = serde_json::json!({"version":6,"appearance":appearance,"items":[]});
+            fs::write(store.path(), v6.to_string()).unwrap();
+            let loaded = store.load().unwrap();
+            assert!(loaded.migrated);
+            assert_eq!(loaded.config.appearance.render_mode, mode);
+            assert_eq!(
+                loaded.config.appearance.background_style,
+                BackgroundStyle::LiquidGlass
+            );
+            assert!(!loaded.config.appearance.liquid_window_refraction);
+            assert_eq!(loaded.config.appearance.icon_pack, "test-pack");
+            store.save(&loaded.config).unwrap();
+            assert!(!store.load().unwrap().migrated);
+            assert!(
+                !fs::read_to_string(store.path())
+                    .unwrap()
+                    .contains("gpu_acceleration")
+            );
+            let path = dir.join("legacy.json");
+            let backup = serde_json::json!({
+                "format": EXPORT_FORMAT, "kind":"settings", "schema_version":6,
+                "settings":{"appearance":appearance}
+            });
+            fs::write(&path, backup.to_string()).unwrap();
+            assert_eq!(
+                read_import(&path)
+                    .unwrap()
+                    .values
+                    .unwrap()
+                    .appearance
+                    .render_mode,
+                mode
+            );
+        }
+        let mut config = DockConfig::default();
+        for (mode, style) in [
+            (RenderMode::Auto, BackgroundStyle::Aurora),
+            (RenderMode::Cpu, BackgroundStyle::LiquidLite),
+            (RenderMode::Gpu, BackgroundStyle::ModernGlass),
+        ] {
+            config.appearance.render_mode = mode;
+            config.appearance.background_style = style;
+            for kind in [ConfigExportKind::Full, ConfigExportKind::Settings] {
+                let path = dir.join("backup.json");
+                export_config(&config, kind, "test", &path).unwrap();
+                let imported = read_import(&path).unwrap();
+                assert_eq!(imported.config.appearance, config.appearance);
+                if kind == ConfigExportKind::Settings {
+                    assert_eq!(imported.values.unwrap().appearance, config.appearance);
+                }
+            }
+        }
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn precise_liquid_refraction_preference_is_local_to_this_installation() {
+        let (store, dir) = temp_store("precise-refraction");
+        fs::create_dir_all(&dir).unwrap();
+        let mut local = DockConfig::default();
+        let mut external = DockConfig::default();
+        for opted_in in [false, true] {
+            local.appearance.precise_liquid_refraction = opted_in;
+            external.appearance.precise_liquid_refraction = !opted_in;
+            store.save(&external).unwrap();
+            assert_eq!(
+                store
+                    .load()
+                    .unwrap()
+                    .config
+                    .appearance
+                    .precise_liquid_refraction,
+                !opted_in
+            );
+            let full = dir.join("full.json");
+            let settings = dir.join("settings.json");
+            export_config(&external, ConfigExportKind::Full, "test", &full).unwrap();
+            export_config(&external, ConfigExportKind::Settings, "test", &settings).unwrap();
+            for path in [store.path(), full.as_path(), settings.as_path()] {
+                let parsed = read_import(path).unwrap();
+                assert!(!parsed.config.appearance.precise_liquid_refraction);
+                let imported = parsed.with_local_preferences(&local);
+                assert_eq!(
+                    imported.config.appearance.precise_liquid_refraction,
+                    opted_in
+                );
+                if imported.kind == ConfigExportKind::Settings {
+                    let values = imported.values.unwrap();
+                    assert_eq!(values.appearance.precise_liquid_refraction, opted_in);
+                }
+            }
+        }
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn liquid_window_refraction_defaults_on_and_survives_export_import() {
         let (store, dir) = temp_store("liquid-window-refraction");
         fs::create_dir_all(&dir).expect("mkdir");
@@ -1877,7 +2013,7 @@ mod tests {
         )
         .expect("write");
         let outcome = store.load().expect("load");
-        assert!(!outcome.migrated);
+        assert!(outcome.migrated);
         assert!(outcome.config.appearance.liquid_window_refraction);
 
         let mut enabled = outcome.config;

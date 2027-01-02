@@ -4,17 +4,15 @@
 //! re-scans visible windows only when such an event arrives. Animation never
 //! polls process state to decide whether a launch succeeded.
 
-use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 
-use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EVENT_OBJECT_CREATE, EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE,
-    EVENT_SYSTEM_ARRANGMENTPREVIEW, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
-    EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZESTART, GA_ROOT,
-    GetAncestor, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId, IsWindowVisible,
-    PostMessageW, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
+    EVENT_OBJECT_CREATE, EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE, EVENT_SYSTEM_FOREGROUND,
+    EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND,
+    EVENT_SYSTEM_MOVESIZESTART, GA_ROOT, GetAncestor, GetForegroundWindow,
+    GetWindowThreadProcessId, PostMessageW, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
 };
 
 /// Message posted by the tracker; wparam is the window's process id.
@@ -23,13 +21,8 @@ pub const WM_APP_WINDOW_EVENT: u32 = 0x8000 + 2;
 pub const WM_APP_LAUNCH_RESULT: u32 = 0x8000 + 3;
 /// Message posted when the foreground window or minimize state changes.
 pub const WM_APP_FOREGROUND_CHANGED: u32 = 0x8000 + 11;
-/// Message posted when the foreground window changes bounds.
+/// Coalesced bounds or move completion event for display and auto-hide state.
 pub const WM_APP_DISPLAY_STATE: u32 = 0x8000 + 12;
-/// Uncoalesced move/size transitions. WPARAM is 1 on entry, 0 on exit.
-/// LPARAM identifies the window being moved.
-pub const WM_APP_MOVE_SIZE: u32 = 0x8000 + 19;
-/// Shell arrangement hint. LPARAM may be null or identify the dragged window.
-pub const WM_APP_SNAP_PREVIEW: u32 = 0x8000 + 22;
 
 static NOTIFY_HWND: AtomicIsize = AtomicIsize::new(0);
 static WINDOW_EVENT_PENDING: AtomicBool = AtomicBool::new(false);
@@ -37,71 +30,6 @@ static DISPLAY_EVENT_PENDING: AtomicBool = AtomicBool::new(false);
 static FOREGROUND_EVENT_PENDING: AtomicBool = AtomicBool::new(false);
 static LAST_FOREGROUND_HWND: AtomicIsize = AtomicIsize::new(0);
 static MOVING_HWND: AtomicIsize = AtomicIsize::new(0);
-
-// Out-of-context hooks run on the installing UI thread. A background window
-// can move without taking focus. Remember the old sources as well as the
-// current capsule so a window leaving the glass invalidates its last frame.
-#[derive(Default)]
-struct LensWatch {
-    owner: HWND,
-    bounds: RECT,
-    sources: Vec<HWND>,
-}
-thread_local! {
-    static LENS_WATCH: RefCell<LensWatch> = RefCell::new(LensWatch::default());
-}
-
-pub(crate) fn watch_lens(owner: HWND, bounds: RECT, sources: impl Iterator<Item = HWND>) {
-    LENS_WATCH.with_borrow_mut(|watch| {
-        watch.owner = owner;
-        watch.bounds = bounds;
-        watch.sources.clear();
-        watch.sources.extend(sources);
-    });
-}
-
-pub(crate) fn clear_lens_watch(owner: HWND) {
-    LENS_WATCH.with_borrow_mut(|watch| {
-        if watch.owner == owner {
-            *watch = LensWatch::default();
-        }
-    });
-}
-
-fn affects_lens(hwnd: HWND) -> bool {
-    let (active, bounds, known) = LENS_WATCH.with_borrow(|watch| {
-        (
-            !watch.owner.is_invalid(),
-            watch.bounds,
-            watch.sources.contains(&hwnd),
-        )
-    });
-    let mut r = RECT::default();
-    active
-        && (known
-            || (unsafe { IsWindowVisible(hwnd) }.as_bool()
-                && unsafe { GetWindowRect(hwnd, &mut r) }.is_ok()
-                && r.left < bounds.right
-                && r.right > bounds.left
-                && r.top < bounds.bottom
-                && r.bottom > bounds.top))
-}
-
-#[test]
-fn lens_source_is_tracked_until_it_leaves_or_the_owner_retires() {
-    let old = HWND(0x123 as _);
-    let next = HWND(0x456 as _);
-    let source = HWND(0x789 as _);
-    watch_lens(old, RECT::default(), [source].into_iter());
-    assert!(affects_lens(source));
-    watch_lens(next, RECT::default(), [source].into_iter());
-    clear_lens_watch(old);
-    assert!(affects_lens(source));
-    watch_lens(next, RECT::default(), std::iter::empty());
-    assert!(!affects_lens(source));
-    clear_lens_watch(next);
-    assert!(!affects_lens(source));
-}
 
 /// Clears the coalescing latch for [`WM_APP_WINDOW_EVENT`] when the message is handled.
 pub fn clear_window_event_pending() {
@@ -132,7 +60,6 @@ pub struct WindowTracker {
     foreground_hook: HWINEVENTHOOK,
     minimize_hook: HWINEVENTHOOK,
     movesize_hook: HWINEVENTHOOK,
-    preview_hook: HWINEVENTHOOK,
     location_hook: HWINEVENTHOOK,
 }
 
@@ -191,17 +118,6 @@ impl WindowTracker {
                 WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
             )
         };
-        let preview_hook = unsafe {
-            SetWinEventHook(
-                EVENT_SYSTEM_ARRANGMENTPREVIEW,
-                EVENT_SYSTEM_ARRANGMENTPREVIEW,
-                None,
-                Some(preview_event),
-                0,
-                0,
-                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
-            )
-        };
         let location_hook = unsafe {
             SetWinEventHook(
                 EVENT_OBJECT_LOCATIONCHANGE,
@@ -228,7 +144,6 @@ impl WindowTracker {
             foreground_hook,
             minimize_hook,
             movesize_hook,
-            preview_hook,
             location_hook,
         })
     }
@@ -254,7 +169,6 @@ impl Drop for WindowTracker {
                 self.foreground_hook,
                 self.minimize_hook,
                 self.movesize_hook,
-                self.preview_hook,
                 self.location_hook,
             ] {
                 if !hook.0.is_null() {
@@ -357,47 +271,18 @@ unsafe extern "system" fn movesize_event(
     _thread: u32,
     _time: u32,
 ) {
-    let notify = NOTIFY_HWND.load(Ordering::SeqCst);
-    if notify == 0 || hwnd.is_invalid() {
+    if NOTIFY_HWND.load(Ordering::SeqCst) == 0 || hwnd.is_invalid() {
         return;
     }
-    let starting = event == EVENT_SYSTEM_MOVESIZESTART;
-    if starting {
+    // A moving window can temporarily lose foreground status. Keep tracking
+    // its bounds for auto-hide and recheck after the last location event.
+    if event == EVENT_SYSTEM_MOVESIZESTART {
         MOVING_HWND.store(hwnd.0 as isize, Ordering::Release);
-    } else {
-        let _ =
-            MOVING_HWND.compare_exchange(hwnd.0 as isize, 0, Ordering::AcqRel, Ordering::Acquire);
-    }
-    // A pending location change must never swallow either end of a drag.
-    unsafe {
-        let _ = PostMessageW(
-            Some(HWND(notify as *mut _)),
-            WM_APP_MOVE_SIZE,
-            WPARAM(usize::from(starting)),
-            LPARAM(hwnd.0 as isize),
-        );
-    }
-}
-
-unsafe extern "system" fn preview_event(
-    _hook: HWINEVENTHOOK,
-    _event: u32,
-    hwnd: HWND,
-    _object: i32,
-    _child: i32,
-    _thread: u32,
-    _time: u32,
-) {
-    let notify = NOTIFY_HWND.load(Ordering::Acquire);
-    if notify != 0 {
-        unsafe {
-            let _ = PostMessageW(
-                Some(HWND(notify as *mut _)),
-                WM_APP_SNAP_PREVIEW,
-                WPARAM(0),
-                LPARAM(hwnd.0 as isize),
-            );
-        }
+    } else if MOVING_HWND
+        .compare_exchange(hwnd.0 as isize, 0, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok()
+    {
+        post_display_state();
     }
 }
 
@@ -420,9 +305,13 @@ unsafe extern "system" fn location_event(
     if !root.0.is_null() && root != hwnd {
         return;
     }
-    if hwnd != foreground && !is_moving && !affects_lens(hwnd) {
+    if hwnd != foreground && !is_moving {
         return;
     }
+    post_display_state();
+}
+
+fn post_display_state() {
     let notify = NOTIFY_HWND.load(Ordering::SeqCst);
     if notify == 0 {
         return;

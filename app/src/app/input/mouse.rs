@@ -84,7 +84,7 @@ impl DockApp {
         }
     }
 
-    fn apply_mouse_move(&mut self, point: Point) {
+    pub(in crate::app) fn apply_mouse_move(&mut self, point: Point) {
         if self.menu.is_some() {
             return;
         }

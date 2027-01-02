@@ -1,4 +1,4 @@
-//! Microsoft Store / MSIX app discovery and a native picker menu.
+//! Microsoft Store / MSIX app discovery for the Dock picker.
 //!
 //! Discovery walks the shell's virtual `AppsFolder`. Every Start-menu app is
 //! exposed there; packaged apps carry an AppUserModelID (`Family!AppId`) that
@@ -7,10 +7,14 @@
 use std::collections::BTreeSet;
 use std::ffi::c_void;
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
 use std::thread;
 
 use dock_core::models::is_packaged_target;
-use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::System::Com::{CoTaskMemFree, IBindCtx};
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
@@ -18,15 +22,9 @@ use windows::Win32::UI::Shell::{
     SHCONTF_FOLDERS, SHCONTF_NONFOLDERS, SHCreateItemWithParent, SHGetKnownFolderItem, SIGDN,
     SIGDN_DESKTOPABSOLUTEPARSING, SIGDN_NORMALDISPLAY,
 };
-use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, DestroyMenu, MF_DISABLED, MF_GRAYED, MF_SEPARATOR, MF_STRING,
-    PostMessageW, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN, TPM_WORKAREA, TrackPopupMenuEx,
-    WM_APP,
-};
-use windows::core::PCWSTR;
+use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 
 use crate::com::ComGuard;
-use crate::window::wide;
 
 /// Posted to the dock window with a completed store scan.
 pub const WM_APP_STORE_APPS: u32 = WM_APP + 5;
@@ -41,60 +39,126 @@ pub struct StoreApp {
 }
 
 /// Background Store-app scanner.
-pub struct StoreAppService {
-    sender: Sender<()>,
-    receiver: Receiver<Vec<StoreApp>>,
-}
+pub type StoreAppService = PickerScanner<StoreApp>;
 
 impl StoreAppService {
     /// Spawns the scanner worker. `hwnd` is only used to wake the UI thread.
     #[must_use]
     pub fn spawn(hwnd: HWND) -> Self {
-        let (request_sender, request_receiver) = mpsc::channel::<()>();
-        let (result_sender, result_receiver) = mpsc::channel::<Vec<StoreApp>>();
+        Self::new(hwnd, WM_APP_STORE_APPS, "glide-dock-store-apps", || {
+            scan_store_apps().unwrap_or_else(|error| {
+                tracing::warn!(%error, "store app scan failed");
+                Vec::new()
+            })
+        })
+    }
+}
+
+/// A menu may disappear or be replaced while shell enumeration is still
+/// blocked in COM. Only the latest subscription can post a usable result.
+pub struct PickerScanner<T> {
+    sender: Sender<u64>,
+    receiver: Receiver<(u64, Vec<T>)>,
+    generation: Arc<AtomicU64>,
+}
+
+impl<T: Send + 'static> PickerScanner<T> {
+    pub(crate) fn new(hwnd: HWND, message: u32, name: &str, scan: fn() -> Vec<T>) -> Self {
+        let (sender, requests) = mpsc::channel();
+        let (results, receiver) = mpsc::channel();
+        let generation = Arc::new(AtomicU64::new(0));
+        let current = Arc::clone(&generation);
         let hwnd_value = hwnd.0 as isize;
-        let spawn_result = thread::Builder::new()
-            .name("glide-dock-store-apps".to_string())
-            .spawn(move || {
-                let mut com: Option<ComGuard> = None;
-                while request_receiver.recv().is_ok() {
-                    let _ = com.get_or_insert_with(ComGuard::sta);
-                    let apps = match scan_store_apps() {
-                        Ok(apps) => apps,
-                        Err(error) => {
-                            tracing::warn!(%error, "store app scan failed");
-                            Vec::new()
-                        }
-                    };
-                    let _ = result_sender.send(apps);
-                    unsafe {
-                        let _ = PostMessageW(
-                            Some(HWND(hwnd_value as *mut _)),
-                            WM_APP_STORE_APPS,
-                            WPARAM(0),
-                            LPARAM(0),
-                        );
-                    }
+        let spawn = thread::Builder::new().name(name.to_owned()).spawn(move || {
+            let _com = ComGuard::sta();
+            while let Ok(ticket) = requests.recv() {
+                if ticket != current.load(Ordering::Acquire) {
+                    continue;
                 }
-            });
-        if let Err(error) = spawn_result {
-            tracing::error!(%error, "failed to spawn store app scanner");
+                let entries = scan();
+                if ticket != current.load(Ordering::Acquire) {
+                    continue;
+                }
+                if results.send((ticket, entries)).is_err() {
+                    break;
+                }
+                unsafe {
+                    let _ = PostMessageW(
+                        Some(HWND(hwnd_value as *mut _)),
+                        message,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
+            }
+        });
+        if let Err(error) = spawn {
+            tracing::error!(%error, %name, "failed to spawn picker scanner");
         }
         Self {
-            sender: request_sender,
-            receiver: result_receiver,
+            sender,
+            receiver,
+            generation,
         }
     }
 
-    /// Queues a scan. Results arrive through `WM_APP_STORE_APPS`.
-    pub fn request(&self) {
-        let _ = self.sender.send(());
+    /// Queues a new scan, reporting whether the worker accepted the request.
+    #[must_use]
+    pub fn request(&self) -> bool {
+        let ticket = self
+            .generation
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1);
+        self.sender.send(ticket).is_ok()
     }
 
-    /// Drains completed scans.
+    /// Forget an in-flight result without blocking the UI on a shell call.
+    pub fn cancel(&self) {
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        for _ in self.receiver.try_iter() {}
+    }
+
+    /// Reject a late result even if its wakeup was already in the UI queue.
     #[must_use]
-    pub fn drain(&self) -> Vec<Vec<StoreApp>> {
-        self.receiver.try_iter().collect()
+    pub fn drain(&self) -> Vec<Vec<T>> {
+        let current = self.generation.load(Ordering::Acquire);
+        self.receiver
+            .try_iter()
+            .filter_map(|(ticket, entries)| (ticket == current).then_some(entries))
+            .collect()
+    }
+}
+
+impl<T> Drop for PickerScanner<T> {
+    fn drop(&mut self) {
+        self.generation.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+#[cfg(test)]
+mod scanner_tests {
+    use super::*;
+
+    #[test]
+    fn a_cancelled_picker_cannot_deliver_to_a_reopened_menu() {
+        let (sender, requests) = mpsc::channel();
+        let (results, receiver) = mpsc::channel();
+        let worker = PickerScanner {
+            sender,
+            receiver,
+            generation: Arc::new(AtomicU64::new(0)),
+        };
+        assert!(worker.request());
+        let first = requests.recv().unwrap();
+        worker.cancel();
+        assert!(worker.request());
+        let second = requests.recv().unwrap();
+        results.send((first, vec![1])).unwrap();
+        assert!(worker.drain().is_empty());
+        results.send((second, vec![2])).unwrap();
+        assert_eq!(worker.drain(), vec![vec![2]]);
+        drop(requests);
+        assert!(!worker.request());
     }
 }
 
@@ -151,50 +215,6 @@ pub fn scan_store_apps() -> std::result::Result<Vec<StoreApp>, String> {
             .then_with(|| a.aumid.cmp(&b.aumid))
     });
     Ok(apps)
-}
-
-/// Shows a native popup menu listing the scanned apps. Returns the selected
-/// index, or `None` when the menu was dismissed.
-#[must_use]
-pub fn pick_store_app(hwnd: HWND, apps: &[StoreApp], at: POINT) -> Option<usize> {
-    if apps.is_empty() {
-        return None;
-    }
-    let menu = unsafe { CreatePopupMenu() }.ok()?;
-    let header = wide(&format!("选择要添加的商店应用（{}）", apps.len()));
-    unsafe {
-        let _ = AppendMenuW(
-            menu,
-            MF_STRING | MF_GRAYED | MF_DISABLED,
-            0,
-            PCWSTR::from_raw(header.as_ptr()),
-        );
-        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        for (index, app) in apps.iter().enumerate() {
-            let label = app.display_name.replace('&', "&&");
-            let label = wide(&label);
-            let _ = AppendMenuW(menu, MF_STRING, index + 1, PCWSTR::from_raw(label.as_ptr()));
-        }
-    }
-    let selected = unsafe {
-        TrackPopupMenuEx(
-            menu,
-            (TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN | TPM_WORKAREA).0,
-            at.x,
-            at.y,
-            hwnd,
-            None,
-        )
-    };
-    unsafe {
-        let _ = DestroyMenu(menu);
-    }
-    let command = selected.0 as usize;
-    if command == 0 {
-        None
-    } else {
-        command.checked_sub(1).filter(|index| *index < apps.len())
-    }
 }
 
 fn collect_item(item: &IShellItem, apps: &mut Vec<StoreApp>, seen: &mut BTreeSet<String>) {

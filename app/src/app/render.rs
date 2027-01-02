@@ -1,6 +1,5 @@
 //! Display layout, glass backdrop sync, frame loop, timers, and icon loading.
 
-use std::sync::Arc;
 use std::time::Instant;
 
 use dock_core::MotionSnapshot;
@@ -9,8 +8,8 @@ use dock_core::models::{BackgroundStyle, DockConfig, DockItem, ItemKind, LaunchT
 use dock_core::theme::ResolvedTheme;
 use dock_platform_windows::{
     DockZPlacement, GlassBackdrop, GlassSpec, MonitorMetrics, StackPlacementResult,
-    WallpaperRequest, WallpaperResult, cursor_position, foreground_window, hide_dock_and_glass,
-    inspect_dock_stack, memory_load_percent, metrics_for_window, move_dock_and_glass, place_dock,
+    cursor_position, foreground_window, hide_dock_and_glass, inspect_dock_stack,
+    memory_load_percent, metrics_for_window, move_dock_and_glass, place_dock,
     restore_foreground_window, set_bounds, set_window_input_region, trim_working_set,
 };
 use dock_render::icons::IconMap;
@@ -19,12 +18,12 @@ use windows::Win32::Foundation::{HANDLE, RECT};
 use windows::Win32::UI::WindowsAndMessaging::{KillTimer, SetTimer};
 
 use super::{
-    CACHE_TRIM_DELAY_MS, CachedLiquidWallpaper, DockApp, EDGE_POLL_MS, EDGE_WAKE_GRACE_SECS,
-    ERROR_LIFETIME_MS, IDLE_TRIM_DELAY_MS, LONG_HIDDEN_TRIM_DELAY_MS, TIMER_AUTO_HIDE,
-    TIMER_CACHE_TRIM, TIMER_DISPLAY_SYNC, TIMER_EDGE_POLL, TIMER_ERROR, TIMER_GLASS_RETRY,
-    TIMER_GPU_RETRY, TIMER_IDLE_TRIM, TIMER_LAUNCH_WAIT, TIMER_LENS_SYNC, TIMER_LONG_HIDDEN_TRIM,
-    TIMER_MENU, TIMER_RECYCLE_POLL, TIMER_RUNNING, TIMER_SAVE, TIMER_SNAP_WATCH, TIMER_STARTUP,
-    TIMER_TOOLTIP, TIMER_TRAY_RETRY, TOOLTIP_DELAY_MS, icon_to_pixmap, palette_for, resolve_theme,
+    CACHE_TRIM_DELAY_MS, DockApp, EDGE_POLL_MS, EDGE_WAKE_GRACE_SECS, ERROR_LIFETIME_MS,
+    IDLE_TRIM_DELAY_MS, LONG_HIDDEN_TRIM_DELAY_MS, TIMER_AUTO_HIDE, TIMER_CACHE_TRIM,
+    TIMER_DISPLAY_SYNC, TIMER_EDGE_POLL, TIMER_ERROR, TIMER_GLASS_RETRY, TIMER_GPU_RETRY,
+    TIMER_IDLE_TRIM, TIMER_LAUNCH_WAIT, TIMER_LONG_HIDDEN_TRIM, TIMER_MENU, TIMER_RECYCLE_POLL,
+    TIMER_RUNNING, TIMER_SAVE, TIMER_STARTUP, TIMER_TOOLTIP, TIMER_TRAY_RETRY, TOOLTIP_DELAY_MS,
+    icon_to_pixmap, palette_for, resolve_theme,
 };
 
 pub(super) const GLASS_RETRY_DELAYS_MS: [u32; 5] = [1_000, 2_000, 4_000, 8_000, 15_000];
@@ -176,6 +175,7 @@ impl DockApp {
             }
             return;
         }
+        self.finish_menu_if_closed();
         let (snapshot, layout) = self.update_motion_layout(now, delta);
         self.dock_motion_active = snapshot.active;
         self.sync_launch_wait_timer(snapshot.next_deadline_s, snapshot.active);
@@ -206,7 +206,6 @@ impl DockApp {
         if self.error_spring.value() <= 0.01 && self.error_spring.spring.target <= 0.0 {
             self.error_message = None;
         }
-        self.finish_menu_if_closed();
 
         let layout_changed = layout.dock != self.layout.dock || layout.icons != self.layout.icons;
         let dock_changed = std::mem::take(&mut self.dock_dirty)
@@ -298,6 +297,7 @@ impl DockApp {
             self.menu.as_ref().is_some_and(|menu| menu.closing) && self.menu_spring.value() <= 0.01;
         if menu_finished {
             self.park_menu_window();
+            self.resume_after_menu_close();
             if self.summoned
                 && !self.state.keyboard_focused
                 && self.state.cursor.is_none()
@@ -358,6 +358,7 @@ impl DockApp {
     }
 
     pub(super) fn stop_frames(&mut self) {
+        self.scheduler.finish_gesture();
         self.frames.stop();
         self.arm_idle_trim_timers();
         if let Some(stats) = &mut self.frame_stats {
@@ -414,8 +415,6 @@ impl DockApp {
             TIMER_AUTO_HIDE,
             TIMER_EDGE_POLL,
             TIMER_DISPLAY_SYNC,
-            TIMER_LENS_SYNC,
-            TIMER_SNAP_WATCH,
             TIMER_GLASS_RETRY,
             TIMER_STARTUP,
             TIMER_RECYCLE_POLL,
@@ -436,9 +435,6 @@ impl DockApp {
         self.auto_hide_timer = false;
         self.edge_poll_timer = false;
         self.display_sync_timer = false;
-        self.lens_sync_timer = false;
-        self.last_lens_sync = None;
-        self.snap = Default::default();
         self.glass_retry_timer = false;
         self.recycle_poll_timer = false;
         self.launch_wait_timer = false;
@@ -489,11 +485,6 @@ impl DockApp {
                 self.flush_display_events();
             }
             TIMER_DISPLAY_SYNC => self.flush_display_events(),
-            TIMER_SNAP_WATCH => self.on_snap_watch(),
-            TIMER_LENS_SYNC => {
-                self.clear_lens_sync_timer();
-                self.sync_live_lens();
-            }
             TIMER_RECYCLE_POLL => {
                 self.poll_recycle_bin();
             }
@@ -565,8 +556,6 @@ impl DockApp {
                     self.icons_suspended = true;
                     self.advance_icon_generation();
                     self.icons.clear();
-                    self.liquid_wallpaper = None;
-                    self.wallpaper_request = None;
                     if !self.settings.has_live_child() && !self.uses_custom_dock_fonts() {
                         self.font_catalog = Vec::new();
                         self.font_catalog_loaded = false;
@@ -677,13 +666,11 @@ impl DockApp {
             && !self.auto_hide_timer
             && !self.edge_poll_timer
             && !self.display_sync_timer
-            && !self.lens_sync_timer
-            && self.snap.moving.is_none()
             && !self.launch_wait_timer
             && !self.gpu_retry_timer
             && !self.long_hidden_trim_timer
             && !self.state.menu_open;
-        let gpu_requested = self.config.appearance.gpu_acceleration;
+        let gpu_requested = self.prefers_gpu();
         let submitted = self.presenter.present_before_show(
             &mut self.renderer,
             &frame,
@@ -826,7 +813,7 @@ mod tests {
     #[test]
     fn final_frame_retries_after_mask_failure_without_input_waking_the_timer() {
         crate::app::with_test_dock(4, |app| {
-            app.config.appearance.gpu_acceleration = false;
+            app.config.appearance.render_mode = dock_core::models::RenderMode::Cpu;
             app.config.motion.enabled = false;
             app.apply_motion_config();
             assert!(app.stage_frame());
@@ -850,7 +837,7 @@ mod tests {
     #[test]
     fn disabled_motion_settles_auxiliary_channels_without_continuous_wakes() {
         crate::app::with_test_dock(4, |app| {
-            app.config.appearance.gpu_acceleration = false;
+            app.config.appearance.render_mode = dock_core::models::RenderMode::Cpu;
             app.config.motion.enabled = false;
             app.apply_motion_config();
             app.window_visible = true;
@@ -944,7 +931,7 @@ mod tests {
             LPARAM((lx | (ly << 16)) as isize)
         };
         crate::app::with_test_dock(5, |app| {
-            app.config.appearance.gpu_acceleration = false;
+            app.config.appearance.render_mode = dock_core::models::RenderMode::Cpu;
             app.config.motion.enabled = true;
             app.config.motion.hover_preset = dock_core::HoverPreset::GlideZoom;
             app.apply_motion_config();

@@ -17,16 +17,18 @@ pub mod tuning;
 mod compose;
 mod hover;
 mod launch;
+mod pose;
 mod press;
 mod status;
 
 use std::collections::{BTreeSet, HashMap};
 
-use crate::animation::{MAX_FRAME_DT, Spring};
+use crate::animation::{MAX_FRAME_DT, Spring, StepOutcome};
 use crate::geometry::Point;
 use crate::layout::{DockGeometry, LayoutMode, Metrics, drag_preview_slot_centers};
 use crate::magnification::{MagnificationController, MagnificationSettings};
 use crate::models::{DockItem, HoverPreset, ItemKind, LaunchPreset};
+use pose::{HoverPose, HoverTrack};
 
 pub use status::waiting_opacity;
 pub use tuning::MotionTuning;
@@ -94,6 +96,8 @@ impl Default for IconMotion {
 /// Everything the app needs for one frame.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct MotionSnapshot {
+    // Pre-composition values; commit these only after presentation succeeds.
+    hover: Vec<HoverPose>,
     /// Hover scales aligned with the item list, fed to `FrameLayout`.
     pub layout_scales: Vec<f32>,
     /// Layout mode matching the active hover preset.
@@ -136,6 +140,45 @@ impl Default for ItemMotion {
     }
 }
 
+impl ItemMotion {
+    fn clear_hover(&mut self) {
+        self.hover_scale = Spring::new(1.0);
+        self.hover_lift = Spring::new(0.0);
+        self.tilt_x = Spring::new(0.0);
+        self.tilt_y = Spring::new(0.0);
+        self.glow = Spring::new(0.0);
+    }
+
+    fn advance_hover(&mut self, dt: f32, tuning: &MotionTuning, separator: bool) -> StepOutcome {
+        if separator {
+            let changed = self.hover_scale.value != 1.0
+                || self.hover_lift.value != 0.0
+                || self.tilt_x.value != 0.0
+                || self.tilt_y.value != 0.0
+                || self.glow.value != 0.0;
+            self.clear_hover();
+            return StepOutcome {
+                changed,
+                active: false,
+            };
+        }
+        let mut result = self
+            .glow
+            .step_outcome(dt, tuning.stiffness, tuning.damping.max(0.85));
+        for (spring, stiffness) in [
+            (&mut self.hover_scale, tuning.stiffness),
+            (&mut self.hover_lift, tuning.bounce_stiffness),
+            (&mut self.tilt_x, tuning.perspective_stiffness),
+            (&mut self.tilt_y, tuning.perspective_stiffness),
+        ] {
+            let out = spring.step_outcome(dt, stiffness, tuning.damping);
+            result.active |= out.active;
+            result.changed |= out.changed;
+        }
+        result
+    }
+}
+
 /// The animation engine owned by the dock.
 #[derive(Debug, Clone)]
 pub struct MotionEngine {
@@ -146,6 +189,7 @@ pub struct MotionEngine {
     cursor: Option<Point>,
     hovered: Option<usize>,
     glow_started: f64,
+    hover_track: HoverTrack,
     wave: WaveState,
     was_wave_active: bool,
     had_active_channel: bool,
@@ -168,6 +212,7 @@ impl MotionEngine {
             cursor: None,
             hovered: None,
             glow_started: 0.0,
+            hover_track: HoverTrack::default(),
             wave: WaveState::default(),
             was_wave_active: false,
             had_active_channel: false,
@@ -182,6 +227,9 @@ impl MotionEngine {
     /// Applies new configuration/preset selection.
     pub fn apply_config(&mut self, tuning: MotionTuning, now: f64) {
         let preset_changed = tuning.hover_preset != self.tuning.hover_preset;
+        if preset_changed || !tuning.hover_enabled || !tuning.enabled {
+            self.hover_track.clear();
+        }
         self.tuning = tuning;
         if preset_changed {
             self.wave.reset();
@@ -211,14 +259,137 @@ impl MotionEngine {
         self.cursor = None;
         self.hovered = None;
         self.drag_active = false;
-        self.was_wave_active = false;
-        self.prev_wave_scales.clear();
-        self.magnification.reset();
         self.settle_all();
+    }
+
+    /// Commits only a frame accepted by the presenter. A busy GPU may drop later samples.
+    pub fn mark_presented(&mut self, snapshot: &MotionSnapshot) {
+        if self.tuning.enabled && self.tuning.hover_enabled {
+            self.hover_track.present(&snapshot.hover);
+        }
+    }
+
+    /// Pins all hover transforms, including the neighbouring icons and capsule reflow.
+    pub fn hold_hover(&mut self, target: u32) {
+        if !self.tuning.enabled
+            || !self.tuning.hover_enabled
+            || !self.hover_track.hold(target, &self.item_ids)
+        {
+            return;
+        }
+        self.cursor = None;
+        self.hovered = None;
+        self.reset_hover_channels();
+    }
+
+    /// Transfer an open menu to another item without replaying pointer enter
+    /// from zero. Use the normal preset targets, centred on the new slot so
+    /// even an edge icon can reach the top of the magnification field.
+    pub fn retarget_hover(
+        &mut self,
+        now: f64,
+        target: u32,
+        cursor: Point,
+        items: &[DockItem],
+        geometry: &DockGeometry,
+        metrics: &Metrics,
+    ) {
+        if !self.tuning.enabled
+            || !self.tuning.hover_enabled
+            || !self
+                .item_ids
+                .iter()
+                .copied()
+                .eq(items.iter().map(|item| item.id))
+            || geometry.slot_centers_slice().len() != items.len()
+            || !self.hover_track.hold(target, &self.item_ids)
+        {
+            return;
+        }
+        let Some(&slot) = self.item_index.get(&target) else {
+            return;
+        };
+        self.cursor = Some(cursor);
+        self.update_hover_targets(items, Some(slot), geometry, metrics);
+        self.cursor = None;
+        self.hovered = None;
+        let centers = geometry.slot_centers_slice();
+        let radius = metrics.range_slots * (metrics.icon + metrics.gap);
+        if self.tuning.hover_preset == HoverPreset::Wave {
+            hover::fill_wave_weights(
+                &mut self.wave_scales_scratch,
+                slot,
+                items.len(),
+                self.tuning.range_slots,
+            );
+        }
+        let targets = self.item_states.iter().enumerate().map(|(index, state)| {
+            let scale = if items[index].kind == ItemKind::Separator {
+                1.0
+            } else {
+                match self.tuning.hover_preset {
+                    HoverPreset::GlideZoom => crate::magnification::target_scale(
+                        centers[slot],
+                        centers[index],
+                        self.tuning.max_scale,
+                        radius,
+                    ),
+                    HoverPreset::Wave => {
+                        1.0 + (self.tuning.max_scale - 1.0) * self.wave_scales_scratch[index]
+                    }
+                    _ => state.hover_scale.target,
+                }
+            };
+            HoverPose {
+                id: items[index].id,
+                scale,
+                lift: state.hover_lift.target,
+                tilt_x: state.tilt_x.target,
+                tilt_y: state.tilt_y.target,
+                glow: state.glow.target,
+            }
+        });
+        self.hover_track.retarget(now, targets);
+        self.reset_hover_channels();
+    }
+
+    /// The popup must clear the fully expanded destination, including edge
+    /// reflow, before the first frame of a menu-to-menu transition.
+    #[must_use]
+    pub fn menu_target_bounds(
+        &self,
+        target: u32,
+        geometry: &DockGeometry,
+        metrics: &Metrics,
+    ) -> Option<crate::geometry::Rect> {
+        if !self.hover_track.held() {
+            return None;
+        }
+        let slot = *self.item_index.get(&target)?;
+        let mode = if self.tuning.hover_preset == HoverPreset::GlideZoom {
+            LayoutMode::Stretch
+        } else {
+            LayoutMode::FixedCapsule
+        };
+        self.hover_track
+            .target_bounds(slot, geometry, metrics, mode)
+    }
+
+    /// Starts following the current pointer, blending from the menu's stationary pose.
+    pub fn release_hover(&mut self, now: f64) {
+        self.hover_track.release(now);
+    }
+
+    /// Forced menu dismissal invalidates coordinates and must not start an exit animation.
+    pub fn cancel_hover_hold(&mut self) {
+        self.hover_track.clear();
     }
 
     /// Updates pointer state. `hovered` is an index into the current item list.
     pub fn set_pointer(&mut self, now: f64, cursor: Option<Point>, hovered: Option<usize>) {
+        if self.hover_track.held() {
+            return;
+        }
         self.cursor = cursor;
         if self.hovered == hovered {
             return;
@@ -241,6 +412,7 @@ impl MotionEngine {
         let index = if let Some(&existing) = self.item_index.get(&id) {
             existing
         } else {
+            self.hover_track.clear();
             let next = self.item_states.len();
             self.item_ids.push(id);
             self.item_states.push(ItemMotion::default());
@@ -516,6 +688,7 @@ impl MotionEngine {
         running: &BTreeSet<u32>,
         mut snapshot: MotionSnapshot,
     ) -> MotionSnapshot {
+        snapshot.hover.clear();
         snapshot.layout_scales.clear();
         snapshot.layout_scales.resize(items.len(), 1.0);
         snapshot.icons.clear();
@@ -538,8 +711,11 @@ impl MotionEngine {
         } else {
             self.hovered.filter(|index| *index < count)
         };
-        let wave_preset = self.tuning.hover_preset == HoverPreset::Wave;
-        self.update_hover_targets(items, hovered, geometry, metrics);
+        let held = self.hover_track.held();
+        let wave_preset = !held && self.tuning.hover_preset == HoverPreset::Wave;
+        if !held {
+            self.update_hover_targets(items, hovered, geometry, metrics);
+        }
         if wave_preset {
             self.wave
                 .sync_weights(hovered, count, self.tuning.range_slots);
@@ -556,7 +732,7 @@ impl MotionEngine {
         } else {
             LayoutMode::FixedCapsule
         };
-        if classic {
+        if classic && !held {
             let settings = MagnificationSettings::classic_scaled(
                 self.tuning.max_scale,
                 metrics.range_slots * (metrics.icon + metrics.gap),
@@ -591,61 +767,11 @@ impl MotionEngine {
         let mut any_launching = false;
         let mut next_deadline_s: Option<f32> = None;
         for (item, state) in items.iter().zip(&mut self.item_states) {
-            if item.kind == ItemKind::Separator {
-                if state.hover_scale.value != 1.0
-                    || state.hover_lift.value != 0.0
-                    || state.tilt_x.value != 0.0
-                    || state.tilt_y.value != 0.0
-                    || state.glow.value != 0.0
-                {
-                    changed = true;
-                }
-                state.hover_scale.set_target(1.0);
-                state.hover_scale.settle();
-                state.hover_lift.set_target(0.0);
-                state.hover_lift.settle();
-                state.tilt_x.set_target(0.0);
-                state.tilt_x.settle();
-                state.tilt_y.set_target(0.0);
-                state.tilt_y.settle();
-                state.glow.set_target(0.0);
-                state.glow.settle();
-            }
-            if !classic {
-                let out =
-                    state
-                        .hover_scale
-                        .step_outcome(dt, self.tuning.stiffness, self.tuning.damping);
+            if !held {
+                let out = state.advance_hover(dt, &self.tuning, item.kind == ItemKind::Separator);
                 active |= out.active;
                 changed |= out.changed;
             }
-            let out = state.hover_lift.step_outcome(
-                dt,
-                self.tuning.bounce_stiffness,
-                self.tuning.damping,
-            );
-            active |= out.active;
-            changed |= out.changed;
-            let out = state.tilt_x.step_outcome(
-                dt,
-                self.tuning.perspective_stiffness,
-                self.tuning.damping,
-            );
-            active |= out.active;
-            changed |= out.changed;
-            let out = state.tilt_y.step_outcome(
-                dt,
-                self.tuning.perspective_stiffness,
-                self.tuning.damping,
-            );
-            active |= out.active;
-            changed |= out.changed;
-            let out =
-                state
-                    .glow
-                    .step_outcome(dt, self.tuning.stiffness, self.tuning.damping.max(0.85));
-            active |= out.active;
-            changed |= out.changed;
             let out = state.drag_offset_x.step_outcome(dt, 560.0, 0.86);
             active |= out.active;
             changed |= out.changed;
@@ -750,6 +876,11 @@ impl MotionEngine {
             }
         }
 
+        let blend = self
+            .hover_track
+            .advance(now, self.tuning.hover_s, self.tuning.exit_s);
+        active |= blend.is_some_and(|t| t < 1.0);
+        changed |= blend.is_some();
         if self.had_active_channel && !active {
             changed = true;
         }
@@ -783,7 +914,6 @@ impl MotionEngine {
                     | HoverPreset::Perspective => 1.0,
                 }
             };
-            snapshot.layout_scales[index] = layout_scale;
             let press_frame = state.press.frame(now, metrics);
             let launch_frame = state.launch.frame(now, metrics);
             let press_active = state.press.holds_status(now);
@@ -796,11 +926,25 @@ impl MotionEngine {
             } else {
                 1.0
             };
+            let pose = self.hover_track.sample(
+                index,
+                HoverPose {
+                    id: item.id,
+                    scale: layout_scale,
+                    lift: state.hover_lift.value,
+                    tilt_x: state.tilt_x.value,
+                    tilt_y: state.tilt_y.value,
+                    glow: (state.glow.value * breathing).clamp(0.0, 1.0),
+                },
+                blend,
+            );
+            snapshot.hover.push(pose);
+            snapshot.layout_scales[index] = pose.scale;
             snapshot.icons[index] = compose(ComposeInput {
-                hover_lift: state.hover_lift.value,
-                tilt_x: state.tilt_x.value,
-                tilt_y: state.tilt_y.value,
-                hover_glow: (state.glow.value * breathing).clamp(0.0, 1.0),
+                hover_lift: pose.lift,
+                tilt_x: pose.tilt_x,
+                tilt_y: pose.tilt_y,
+                hover_glow: pose.glow,
                 neighbour_nudge: if !any_nudge || item.kind == ItemKind::Separator {
                     0.0
                 } else {
@@ -816,25 +960,24 @@ impl MotionEngine {
         snapshot
     }
 
-    /// Snaps every channel to rest. Used when animation is disabled.
-    fn settle_all(&mut self) {
-        for item in &mut self.item_states {
-            item.hover_scale.set_target(1.0);
-            item.hover_scale.settle();
-            item.hover_lift.set_target(0.0);
-            item.hover_lift.settle();
-            item.tilt_x.set_target(0.0);
-            item.tilt_x.settle();
-            item.tilt_y.set_target(0.0);
-            item.tilt_y.settle();
-            item.glow.set_target(0.0);
-            item.glow.settle();
-            item.drag_offset_x.set_target(0.0);
-            item.drag_offset_x.settle();
-            item.press.reset();
-        }
+    fn reset_hover_channels(&mut self) {
         self.wave.reset();
         self.was_wave_active = false;
+        self.prev_wave_scales.clear();
+        self.magnification.reset();
+        for item in &mut self.item_states {
+            item.clear_hover();
+        }
+    }
+
+    /// Snaps input channels to rest without discarding an in-flight launch.
+    fn settle_all(&mut self) {
+        self.hover_track.clear();
+        self.reset_hover_channels();
+        for item in &mut self.item_states {
+            item.drag_offset_x = Spring::new(0.0);
+            item.press.reset();
+        }
     }
 
     fn neutral_snapshot(
@@ -896,6 +1039,7 @@ impl MotionEngine {
         {
             return;
         }
+        self.hover_track.clear();
         let mut old_states: Vec<Option<ItemMotion>> =
             self.item_states.drain(..).map(Some).collect();
         let mut new_ids = Vec::with_capacity(items.len());
@@ -1055,6 +1199,139 @@ mod tests {
     fn engine(hover: HoverPreset, launch: LaunchPreset, count: usize) -> MotionEngine {
         let _ = count;
         MotionEngine::new(tuning(hover, launch))
+    }
+
+    #[test]
+    fn menu_pins_only_presented_hover_and_blends_back_for_every_preset() {
+        let items = items(5);
+        let metrics = metrics();
+        let geometry = DockGeometry::new(items.len(), &metrics);
+        let cursor = Point::new(
+            geometry.slot_centers()[2] + 3.0,
+            geometry.content_base.center().y - 4.0,
+        );
+        let running = BTreeSet::new();
+        for preset in HoverPreset::ALL {
+            let mut engine = engine(preset, LaunchPreset::GlideLaunch, items.len());
+            let tick = |engine: &mut MotionEngine, now| {
+                engine.update(now, 1.0 / 60.0, &items, &geometry, &metrics, &running)
+            };
+            engine.set_pointer(0.0, Some(cursor), Some(2));
+            let shown = tick(&mut engine, 0.070);
+            engine.mark_presented(&shown);
+            assert!(
+                shown.layout_scales.iter().any(|s| *s != 1.0)
+                    || shown
+                        .icons
+                        .iter()
+                        .any(|icon| *icon != IconMotion::default()),
+                "{preset:?}"
+            );
+            // The following computed frame did not make it to the screen.
+            let _ = tick(&mut engine, 0.095);
+            engine.hold_hover(items[2].id);
+            engine.set_pointer(0.100, None, None);
+            for time in [0.11, 0.7, 4.0] {
+                let held = tick(&mut engine, time);
+                assert_eq!(held.layout_scales, shown.layout_scales, "{preset:?}");
+                assert_eq!(held.icons, shown.icons, "{preset:?}");
+                assert!(!held.active, "{preset:?}");
+                engine.mark_presented(&held);
+            }
+            engine.release_hover(4.0);
+            let first = tick(&mut engine, 4.0);
+            assert_eq!(first.layout_scales, shown.layout_scales);
+            assert_eq!(first.icons, shown.icons);
+            assert!(first.active);
+            let settled = tick(&mut engine, 5.0);
+            assert!(settled.changed && !settled.active);
+            assert!(settled.layout_scales.iter().all(|s| *s == 1.0));
+            assert!(
+                settled
+                    .icons
+                    .iter()
+                    .all(|icon| *icon == IconMotion::default())
+            );
+            assert!(!tick(&mut engine, 5.1).changed);
+        }
+    }
+
+    #[test]
+    fn menu_switch_blends_from_the_last_visible_pose_without_restarting() {
+        let items = items(7);
+        let metrics = metrics();
+        let geometry = DockGeometry::new(items.len(), &metrics);
+        let points = |slot: usize| {
+            Point::new(
+                geometry.slot_centers_slice()[slot] + 2.0,
+                geometry.content_base.center().y - 4.0,
+            )
+        };
+        let running = BTreeSet::new();
+        let tick = |engine: &mut MotionEngine, now| {
+            engine.update(now, 0.016, &items, &geometry, &metrics, &running)
+        };
+        for preset in HoverPreset::ALL {
+            let mut engine = engine(preset, LaunchPreset::GlideLaunch, items.len());
+            engine.set_pointer(0.0, Some(points(0)), Some(0));
+            let initial = tick(&mut engine, 0.080);
+            engine.mark_presented(&initial);
+            engine.hold_hover(items[0].id);
+            engine.retarget_hover(0.2, items[6].id, points(6), &items, &geometry, &metrics);
+            let start = tick(&mut engine, 0.2);
+            assert_eq!(start.hover, initial.hover);
+            let middle = tick(&mut engine, 0.29);
+            assert!(middle.active);
+            assert_ne!(middle.hover, initial.hover, "{preset:?}");
+            if preset == HoverPreset::GlideZoom {
+                assert!(middle.layout_scales[0] > 1.0 && middle.layout_scales[6] > 1.0);
+            }
+            engine.mark_presented(&middle);
+            let _dropped = tick(&mut engine, 0.32);
+            engine.retarget_hover(0.33, items[3].id, points(3), &items, &geometry, &metrics);
+            engine.set_pointer(0.33, None, None);
+            assert_eq!(tick(&mut engine, 0.33).hover, middle.hover);
+            let settled = tick(&mut engine, 0.8);
+            assert!(!settled.active && settled.changed);
+            assert!(
+                settled.layout_scales[3] > 1.0 || settled.icons[3] != IconMotion::default(),
+                "{preset:?}"
+            );
+            engine.mark_presented(&settled);
+            let idle = tick(&mut engine, 1.0);
+            assert_eq!(idle.hover, settled.hover);
+            assert!(!idle.active && !idle.changed);
+        }
+    }
+
+    #[test]
+    fn menu_preserves_launch_and_drops_stale_hover_on_remove_hide_or_reduced_motion() {
+        let items = items(4);
+        let metrics = metrics();
+        let geometry = DockGeometry::new(items.len(), &metrics);
+        let cursor = Point::new(geometry.slot_centers()[1], geometry.content_base.center().y);
+        let running = BTreeSet::new();
+        let mut engine = engine(HoverPreset::GlideZoom, LaunchPreset::GlideLaunch, 4);
+        engine.set_pointer(0.0, Some(cursor), Some(1));
+        let shown = engine.update(0.1, 0.03, &items, &geometry, &metrics, &running);
+        engine.mark_presented(&shown);
+        engine.hold_hover(items[1].id);
+        engine.begin_launch(0.2, items[0].id, true);
+        let launch = engine.update(0.27, 0.03, &items, &geometry, &metrics, &running);
+        assert!(launch.active);
+        assert_ne!(launch.icons[0], shown.icons[0]);
+        assert_eq!(launch.layout_scales, shown.layout_scales);
+        let mut hidden = engine.clone();
+        hidden.clear_interactions();
+        assert!(!hidden.hover_track.held());
+        let mut reduced = engine.clone();
+        reduced.apply_config(MotionTuning::disabled(), 0.3);
+        assert!(!reduced.hover_track.held());
+        let removed = &items[2..];
+        let new_geo = DockGeometry::new(removed.len(), &metrics);
+        let next = engine.update(0.3, 0.03, removed, &new_geo, &metrics, &running);
+        assert_eq!(next.layout_scales, vec![1.0; removed.len()]);
+        assert!(!engine.hover_track.held());
     }
 
     #[test]

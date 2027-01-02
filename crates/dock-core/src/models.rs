@@ -9,7 +9,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use crate::theme::{AccentColor, ThemeMode};
 
 /// Current configuration schema version.
-pub const CONFIG_VERSION: u32 = 6;
+pub const CONFIG_VERSION: u32 = 7;
 
 /// Largest supported hover magnification.
 pub const MAX_HOVER_SCALE: f32 = 3.5;
@@ -442,18 +442,49 @@ impl<'de> Deserialize<'de> for DockFont {
     }
 }
 
+/// Requested rendering policy. A runtime fallback never changes this preference.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RenderMode {
+    /// Render with the software backend.
+    Cpu,
+    /// Prefer the hardware backend when available.
+    Gpu,
+    /// Select a backend automatically.
+    #[default]
+    #[serde(other)]
+    Auto,
+}
+
+impl RenderMode {
+    /// Choices in display order, shared between settings and tray menus.
+    pub const ALL: [Self; 3] = [Self::Auto, Self::Cpu, Self::Gpu];
+
+    /// Localized backend preference, independent of the active backend.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "智能选择",
+            Self::Cpu => "CPU 软件渲染",
+            Self::Gpu => "GPU 硬件加速",
+        }
+    }
+}
+
 /// Visual material style of the dock background capsule.
-///
-/// Every preset except [`Self::LiquidGlass`] preserves a flat borderless,
-/// shadowless silhouette. [`Self::LiquidGlass`] adds a curved lens, a contact
-/// shadow and a cursor-reactive reflection.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum BackgroundStyle {
     /// Live DWM `HostBackdropBrush` acrylic blur (`r = 18 * scale`) with theme tint.
     #[default]
     Frosted,
-    /// Clear lens with refracted desktop wallpaper or a live DWM backdrop.
+    /// Live system backdrop with optional curved refraction.
     LiquidGlass,
+    /// Lightweight lens drawn without sampling desktop content.
+    LiquidLite,
+    /// Minimal glass painted directly onto the Dock surface.
+    ModernGlass,
+    /// Multicolour gradient drawn without native backdrop effects.
+    Aurora,
     /// Live DWM `HostBackdropBrush` light crystal blur (`r = 6 * scale`) with sheer tint.
     Crystal,
     /// Borderless, shadowless sheer transparent glass without backdrop blur.
@@ -466,9 +497,12 @@ pub enum BackgroundStyle {
 
 impl BackgroundStyle {
     /// All presets in settings and tray menu order.
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 9] = [
         Self::Frosted,
         Self::LiquidGlass,
+        Self::LiquidLite,
+        Self::ModernGlass,
+        Self::Aurora,
         Self::Crystal,
         Self::ClearGlass,
         Self::Translucent,
@@ -481,6 +515,9 @@ impl BackgroundStyle {
         match self {
             Self::Frosted => "frosted",
             Self::LiquidGlass => "liquid_glass",
+            Self::LiquidLite => "liquid_lite",
+            Self::ModernGlass => "modern_glass",
+            Self::Aurora => "aurora",
             Self::Crystal => "crystal",
             Self::ClearGlass => "clear_glass",
             Self::Translucent => "translucent",
@@ -494,6 +531,9 @@ impl BackgroundStyle {
         match self {
             Self::Frosted => "毛玻璃",
             Self::LiquidGlass => "液态玻璃",
+            Self::LiquidLite => "轻量液态玻璃",
+            Self::ModernGlass => "极简现代玻璃",
+            Self::Aurora => "极光",
             Self::Crystal => "晶透玻璃",
             Self::ClearGlass => "清透玻璃",
             Self::Translucent => "极简半透",
@@ -508,7 +548,7 @@ impl BackgroundStyle {
     }
 
     /// Returns `true` when this style uses a live `Windows.UI.Composition`
-    /// `HostBackdropBrush` window behind the dock.
+    /// `HostBackdropBrush` below the foreground.
     #[must_use]
     pub const fn uses_native_backdrop(self) -> bool {
         matches!(self, Self::Frosted | Self::LiquidGlass | Self::Crystal)
@@ -519,9 +559,14 @@ impl BackgroundStyle {
     pub const fn blur_radius_dip(self) -> f32 {
         match self {
             Self::Frosted => 18.0,
-            Self::LiquidGlass => 1.0,
+            Self::LiquidGlass => 5.0,
             Self::Crystal => 6.0,
-            Self::ClearGlass | Self::Translucent | Self::Transparent => 0.0,
+            Self::LiquidLite
+            | Self::ModernGlass
+            | Self::Aurora
+            | Self::ClearGlass
+            | Self::Translucent
+            | Self::Transparent => 0.0,
         }
     }
 
@@ -530,9 +575,14 @@ impl BackgroundStyle {
     pub const fn saturation(self) -> f32 {
         match self {
             Self::Frosted => 1.06,
-            Self::LiquidGlass => 1.03,
+            Self::LiquidGlass => 1.15,
             Self::Crystal => 1.12,
-            Self::ClearGlass | Self::Translucent | Self::Transparent => 1.0,
+            Self::LiquidLite
+            | Self::ModernGlass
+            | Self::Aurora
+            | Self::ClearGlass
+            | Self::Translucent
+            | Self::Transparent => 1.0,
         }
     }
 
@@ -541,7 +591,8 @@ impl BackgroundStyle {
     pub const fn fallback_without_native_backdrop(self) -> Self {
         match self {
             Self::Frosted => Self::Translucent,
-            Self::LiquidGlass | Self::Crystal => Self::ClearGlass,
+            Self::Crystal => Self::ClearGlass,
+            Self::LiquidGlass => Self::LiquidLite,
             other => other,
         }
     }
@@ -583,13 +634,15 @@ pub struct Appearance {
     pub layer: DockLayer,
     /// Distance from the work-area edge in DIP.
     pub edge_margin: f32,
-    /// Background material style (`frosted`, `liquid_glass`, `crystal`, `clear_glass`, `translucent`, `transparent`).
+    /// Background material used for the Dock surface.
     pub background_style: BackgroundStyle,
-    /// Allow Liquid Glass live DWM refraction to sample ordinary windows behind the Dock.
+    /// Apply curved refraction to the compositor backdrop. Off keeps uniform diffusion.
     #[serde(default)]
     pub liquid_window_refraction: bool,
-    /// Prefer hardware rendering for the main Dock window.
-    pub gpu_acceleration: bool,
+    /// Strengthen edge refraction in the compositor when live refraction is enabled.
+    pub precise_liquid_refraction: bool,
+    /// Rendering policy for the main Dock window.
+    pub render_mode: RenderMode,
     /// Chinese/CJK font used globally across the Dock, settings, update, and notice windows.
     pub dock_font: DockFont,
     /// Independent Latin/English font used globally (`"system"`, `"follow-zh"`, or catalog ID).
@@ -617,7 +670,9 @@ impl<'de> Deserialize<'de> for Appearance {
             background_style: Option<BackgroundStyle>,
             frosted_glass: Option<bool>,
             liquid_window_refraction: bool,
-            gpu_acceleration: bool,
+            precise_liquid_refraction: bool,
+            render_mode: Option<RenderMode>,
+            gpu_acceleration: Option<bool>,
             dock_font: DockFont,
             dock_font_en: DockFont,
             icon_pack: String,
@@ -640,7 +695,9 @@ impl<'de> Deserialize<'de> for Appearance {
                     background_style: None,
                     frosted_glass: None,
                     liquid_window_refraction: defaults.liquid_window_refraction,
-                    gpu_acceleration: defaults.gpu_acceleration,
+                    precise_liquid_refraction: defaults.precise_liquid_refraction,
+                    render_mode: None,
+                    gpu_acceleration: None,
                     dock_font: defaults.dock_font,
                     dock_font_en: defaults.dock_font_en,
                     icon_pack: defaults.icon_pack,
@@ -669,7 +726,12 @@ impl<'de> Deserialize<'de> for Appearance {
             edge_margin: wire.edge_margin,
             background_style,
             liquid_window_refraction: wire.liquid_window_refraction,
-            gpu_acceleration: wire.gpu_acceleration,
+            precise_liquid_refraction: wire.precise_liquid_refraction,
+            render_mode: wire.render_mode.unwrap_or(match wire.gpu_acceleration {
+                Some(true) => RenderMode::Gpu,
+                Some(false) => RenderMode::Cpu,
+                None => RenderMode::Auto,
+            }),
             dock_font: wire.dock_font,
             dock_font_en: wire.dock_font_en,
             icon_pack: wire.icon_pack,
@@ -692,7 +754,8 @@ impl Default for Appearance {
             edge_margin: 10.0,
             background_style: BackgroundStyle::Frosted,
             liquid_window_refraction: true,
-            gpu_acceleration: false,
+            precise_liquid_refraction: false,
+            render_mode: RenderMode::Auto,
             dock_font: DockFont::system(),
             dock_font_en: DockFont::system(),
             icon_pack: String::new(),
@@ -1681,7 +1744,7 @@ mod tests {
             legacy_off.appearance.background_style,
             BackgroundStyle::Translucent
         );
-        assert!(!legacy_off.appearance.gpu_acceleration);
+        assert_eq!(legacy_off.appearance.render_mode, RenderMode::Auto);
 
         let legacy_on: DockConfig =
             serde_json::from_str(r#"{"appearance":{"frosted_glass":true}}"#)
@@ -1692,15 +1755,53 @@ mod tests {
         );
 
         let mut config = legacy_off;
-        config.appearance.gpu_acceleration = true;
+        config.appearance.render_mode = RenderMode::Gpu;
         config.appearance.background_style = BackgroundStyle::Crystal;
         let saved = serde_json::to_string(&config).expect("save the updated preference");
         let reloaded: DockConfig = serde_json::from_str(&saved).expect("reload the preference");
-        assert!(reloaded.appearance.gpu_acceleration);
+        assert_eq!(reloaded.appearance.render_mode, RenderMode::Gpu);
         assert_eq!(
             reloaded.appearance.background_style,
             BackgroundStyle::Crystal
         );
+    }
+
+    #[test]
+    fn render_mode_migrates_boolean_and_only_writes_explicit_policy() {
+        assert_eq!(Appearance::default().render_mode, RenderMode::Auto);
+        for (json, expected) in [
+            (r#"{}"#, RenderMode::Auto),
+            (r#"{"gpu_acceleration":false}"#, RenderMode::Cpu),
+            (r#"{"gpu_acceleration":true}"#, RenderMode::Gpu),
+            (
+                r#"{"render_mode":"auto","gpu_acceleration":false}"#,
+                RenderMode::Auto,
+            ),
+            (r#"{"render_mode":"future"}"#, RenderMode::Auto),
+        ] {
+            let value: Appearance = serde_json::from_str(json).unwrap();
+            assert_eq!(value.render_mode, expected);
+            let saved = serde_json::to_value(value).unwrap();
+            assert!(saved.get("gpu_acceleration").is_none());
+            assert_eq!(
+                saved["render_mode"],
+                serde_json::to_value(expected).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn local_materials_require_no_backdrop() {
+        assert_eq!(BackgroundStyle::ALL.len(), 9);
+        for style in [
+            BackgroundStyle::LiquidLite,
+            BackgroundStyle::ModernGlass,
+            BackgroundStyle::Aurora,
+        ] {
+            assert!(!style.uses_native_backdrop());
+            assert_eq!(style.fallback_without_native_backdrop(), style);
+            assert_eq!(style.blur_radius_dip(), 0.0);
+        }
     }
 
     #[test]
@@ -1745,6 +1846,30 @@ mod tests {
         let off_json = serde_json::to_string(&off).expect("serialize off");
         let off_back: DockConfig = serde_json::from_str(&off_json).expect("deserialize off");
         assert!(!off_back.appearance.liquid_window_refraction);
+    }
+
+    #[test]
+    fn precise_liquid_refraction_defaults_off_and_keeps_the_choice_while_disabled() {
+        assert!(!Appearance::default().precise_liquid_refraction);
+        let mut config: DockConfig = serde_json::from_str(
+            r#"{"appearance":{"background_style":"liquid_glass","liquid_window_refraction":true}}"#,
+        )
+        .unwrap();
+        assert!(!config.appearance.precise_liquid_refraction);
+        config.appearance.precise_liquid_refraction = true;
+        config.appearance.liquid_window_refraction = false;
+        config.normalize();
+        let saved = serde_json::to_string(&config).unwrap();
+        let reloaded: DockConfig = serde_json::from_str(&saved).unwrap();
+        assert!(reloaded.appearance.precise_liquid_refraction);
+        assert!(!reloaded.appearance.liquid_window_refraction);
+
+        use crate::settings_ipc::SettingsValues;
+        let values = SettingsValues::from_config(&reloaded);
+        let wire = serde_json::to_string(&values).unwrap();
+        let decoded: SettingsValues = serde_json::from_str(&wire).unwrap();
+        assert!(decoded.appearance.precise_liquid_refraction);
+        assert!(!decoded.appearance.liquid_window_refraction);
     }
 
     #[test]

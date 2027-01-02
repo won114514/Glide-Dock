@@ -1,5 +1,5 @@
 param([string]$OutputDirectory, [switch]$IncludeBootstrapper)
-# Builds the standalone native Slint Glide-Dock installer.
+# Builds the standalone native GPUI Glide-Dock installer.
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
 Set-Location $root
@@ -109,7 +109,8 @@ try {
         $batchedPackages = @('-p', 'glide-settings', '-p', 'glide-uninstall')
         if ($IncludeBootstrapper) { $batchedPackages += @('-p', 'glide-bootstrap') }
         Write-Host "Building Glide-Dock installer tools $version..."
-        cargo build --locked @installerProfileArgs @batchedPackages | Out-Host
+        # Omit the settings process's developer-only GPUI capture backend.
+        cargo build --locked --no-default-features @installerProfileArgs @batchedPackages | Out-Host
         if ($LASTEXITCODE -ne 0) { throw "Installer tools build failed with exit code $LASTEXITCODE" }
         & (Join-Path $PSScriptRoot 'package.ps1') -SkipBuild -SettingsExe (Join-Path $installerTargetDir 'glide-settings.exe')
         if ($LASTEXITCODE -ne 0) { throw "Package build failed with exit code $LASTEXITCODE" }

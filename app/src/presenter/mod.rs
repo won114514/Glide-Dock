@@ -110,7 +110,10 @@ impl DockPresenter {
                 }
             }
         }
-        if gpu_requested && let Some(gpu) = &mut self.gpu {
+        if gpu_requested
+            && !self.gpu_blocked
+            && let Some(gpu) = &mut self.gpu
+        {
             let submitted = match gpu.present(frame) {
                 Ok(false) => return Submission::Busy,
                 Ok(true) => {
@@ -180,13 +183,11 @@ impl DockPresenter {
     /// DirectComposition requests a paint after device loss, even when no
     /// animation is running. Return true if the window needs a CPU repaint.
     pub(crate) fn recover_on_paint(&mut self) -> bool {
-        if let Some(gpu) = &self.gpu
+        if !self.gpu_blocked
+            && let Some(gpu) = &self.gpu
             && let Err(error) = gpu.check_device()
         {
-            self.gpu_blocked = true;
-            self.gpu_fallback_occurred = true;
-            self.detach();
-            tracing::warn!(%error, "GPU device lost; repainting this HWND with tiny-skia");
+            self.force_cpu_fallback(&format!("GPU device lost: {error}"));
             return true;
         }
         false
@@ -203,9 +204,14 @@ impl DockPresenter {
     }
 
     pub(crate) fn force_cpu_fallback(&mut self, reason: &str) {
+        // Stop new GPU submissions immediately, but leave the previous visual
+        // attached until present_dirty succeeds. Otherwise the hit mask would
+        // be the only foreground during a retry or a busy-frame backoff.
+        if self.gpu_blocked {
+            return;
+        }
         self.gpu_blocked = true;
         self.gpu_fallback_occurred = true;
-        self.detach();
         tracing::warn!(reason, "switching this HWND to tiny-skia");
     }
 
@@ -257,6 +263,10 @@ impl DockPresenter {
             .map(GpuSurface::take_texture_stats)
             .unwrap_or_default()
     }
+    pub(crate) fn hardware_available(&self) -> bool {
+        !self.gpu_blocked
+    }
+
     pub(crate) fn gpu_active(&self) -> bool {
         self.gpu.is_some()
     }

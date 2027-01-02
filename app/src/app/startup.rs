@@ -189,10 +189,15 @@ impl DockApp {
                     && glass_before
                     && self.glass.as_ref().is_some_and(|g| {
                         g.is_valid()
-                            && dock_platform_windows::is_glass_immediately_below(
-                                self.hwnd,
-                                g.hwnd(),
+                            && g.style() == self.config.appearance.background_style
+                            && g.supports(
+                                self.config.appearance.background_style,
+                                self.presenter.gpu_active(),
                             )
+                            && self.input_region.is_some()
+                            && g.popup_hwnd().is_none_or(|popup| {
+                                dock_platform_windows::is_glass_immediately_below(self.hwnd, popup)
+                            })
                     }));
             if self.startup.observe_health(glass_healthy) {
                 self.startup.started = None;
@@ -241,7 +246,7 @@ impl DockApp {
         self.window_visible = false;
         dock_platform_windows::hide_dock_and_glass(
             self.hwnd,
-            self.glass.as_ref().map(|g| g.hwnd()),
+            self.glass.as_ref().and_then(|g| g.popup_hwnd()),
         );
         self.native_glass = false;
         self.reset_glass_retry();
@@ -271,7 +276,6 @@ impl DockApp {
         self.startup.waiting_smart_hide = false;
         self.startup.waiting_reveal_retry = false;
         self.dock_hidden = false;
-        self.sync_liquid_wallpaper(false);
         if std::mem::take(&mut self.startup.defer_initial_glass) {
             // The desktop didn't settle. Stage a painted frame and let the
             // existing bounded glass retry take over after the first reveal.
@@ -300,7 +304,7 @@ impl DockApp {
         self.startup.displayed = true;
         self.startup.retries = 0;
         self.window_visible = true;
-        self.sync_live_lens();
+        self.sync_live_refraction();
         self.dock_dirty = false;
         if stack == StackPlacementResult::GlassOrderFailed {
             self.degrade_glass_to_fallback("reveal_z_order_failed");

@@ -415,125 +415,6 @@ impl RasterCache {
     }
 }
 
-/// Cache key for the width-independent Liquid Glass 3-slice optical overlay.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct LiquidOverlayKey {
-    pub height: u32,
-    pub radius_bits: u32,
-    pub scale_bits: u32,
-    pub dark: bool,
-    pub opacity_u8: u8,
-}
-
-/// Single-entry cache for the width-independent Liquid Glass 3-slice overlay.
-#[derive(Default)]
-pub(crate) struct LiquidOverlayCache {
-    pub(crate) entry: Option<(LiquidOverlayKey, crate::liquid_glass::LiquidOverlaySlices)>,
-}
-
-impl LiquidOverlayCache {
-    pub(crate) fn get_or_render(
-        &mut self,
-        key: LiquidOverlayKey,
-        render: impl FnOnce() -> Option<crate::liquid_glass::LiquidOverlaySlices>,
-    ) -> Option<crate::liquid_glass::LiquidOverlaySlices> {
-        if let Some((cached_key, slices)) = &self.entry
-            && *cached_key == key
-        {
-            return Some(slices.clone());
-        }
-        let slices = render()?;
-        self.entry = Some((key, slices.clone()));
-        Some(slices)
-    }
-
-    pub(crate) fn clear(&mut self) {
-        self.entry = None;
-    }
-}
-
-/// Cache key for the pre-blurred, pre-refracted Liquid Glass wallpaper band.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct LiquidRefractedKey {
-    pub generation: u64,
-    pub band_x_bits: u32,
-    pub band_y_bits: u32,
-    pub band_w: u32,
-    pub band_h: u32,
-    pub radius_bits: u32,
-    pub scale_bits: u32,
-    pub dark: bool,
-    pub opacity_u8: u8,
-}
-
-/// Single-entry cache for the pre-refracted Liquid Glass wallpaper band.
-#[derive(Default)]
-pub(crate) struct LiquidRefractedCache {
-    pub(crate) entry: Option<(
-        LiquidRefractedKey,
-        Arc<crate::liquid_glass::LiquidRefractedBand>,
-    )>,
-}
-
-impl LiquidRefractedCache {
-    pub(crate) fn get_or_render(
-        &mut self,
-        key: LiquidRefractedKey,
-        render: impl FnOnce() -> Option<Arc<crate::liquid_glass::LiquidRefractedBand>>,
-    ) -> Option<Arc<crate::liquid_glass::LiquidRefractedBand>> {
-        if let Some((cached_key, band)) = &self.entry
-            && *cached_key == key
-        {
-            return Some(Arc::clone(band));
-        }
-        let band = render()?;
-        self.entry = Some((key, Arc::clone(&band)));
-        Some(band)
-    }
-
-    pub(crate) fn clear(&mut self) {
-        self.entry = None;
-    }
-}
-
-/// Cache key for the left/right rounded caps sliced out of a refracted band.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct LiquidCapsKey {
-    pub generation: u64,
-    pub band_key: LiquidRefractedKey,
-    pub rel_x: u32,
-    pub dock_w: u32,
-}
-
-/// Single-entry cache for the refracted rounded caps at the current `(rel_x, dock_w)`.
-#[derive(Default)]
-pub(crate) struct LiquidCapsCache {
-    pub(crate) entry: Option<(LiquidCapsKey, Arc<Pixmap>, Arc<Pixmap>)>,
-}
-
-impl LiquidCapsCache {
-    pub(crate) fn get_or_render(
-        &mut self,
-        key: LiquidCapsKey,
-        render: impl FnOnce() -> Option<(Pixmap, Pixmap)>,
-    ) -> Option<(Arc<Pixmap>, Arc<Pixmap>)> {
-        if let Some((cached_key, left, right)) = &self.entry
-            && *cached_key == key
-        {
-            return Some((Arc::clone(left), Arc::clone(right)));
-        }
-        let (left, right) = render()?;
-        let left = Arc::new(left);
-        let right = Arc::new(right);
-        self.entry = Some((key, Arc::clone(&left), Arc::clone(&right)));
-        Some((left, right))
-    }
-
-    pub(crate) fn clear(&mut self) {
-        self.entry = None;
-    }
-}
-
 const MAX_ICON_RASTER_ENTRIES: usize = 128;
 const MAX_ICON_RASTER_BYTES: usize = 6 * 1024 * 1024;
 
@@ -636,11 +517,7 @@ pub(crate) struct RenderCaches {
     pub raster: RasterCache,
     pub layout: TextLayoutCache,
     pub shadows: ShadowCache,
-    pub worker: crate::material::MaterialWorker,
-    pub glint: Option<crate::liquid_glass::GlintCache>,
-    pub liquid_overlay: LiquidOverlayCache,
-    pub liquid_refracted: LiquidRefractedCache,
-    pub liquid_caps: LiquidCapsCache,
+    pub glint: Option<crate::glint::GlintCache>,
     pub icon_rasters: IconRasterCache,
 }
 
@@ -696,37 +573,6 @@ mod tests {
         assert_ne!(a, b);
         assert_ne!(a, c);
         assert_ne!(a, d);
-    }
-
-    #[test]
-    fn liquid_overlay_cache_hits_and_clears() {
-        let mut cache = LiquidOverlayCache::default();
-        let key = LiquidOverlayKey {
-            height: 40,
-            radius_bits: 16.0_f32.to_bits(),
-            scale_bits: 1.0_f32.to_bits(),
-            dark: true,
-            opacity_u8: 200,
-        };
-        let make = || {
-            crate::liquid_glass::render_static_overlay_slices(
-                40,
-                16.0,
-                1.0,
-                dock_core::theme::ResolvedTheme::Dark,
-                200.0 / 255.0,
-            )
-        };
-        let first = cache.get_or_render(key, make).expect("first");
-        let second = cache
-            .get_or_render(key, || panic!("expected liquid overlay cache hit"))
-            .expect("second");
-        assert!(Arc::ptr_eq(&first.left, &second.left));
-        assert!(Arc::ptr_eq(&first.middle, &second.middle));
-        assert!(Arc::ptr_eq(&first.right, &second.right));
-        cache.clear();
-        let third = cache.get_or_render(key, make).expect("rebuilt after clear");
-        assert!(!Arc::ptr_eq(&first.left, &third.left));
     }
 
     #[test]

@@ -34,8 +34,6 @@ use windows::core::{BOOL, PCWSTR, PWSTR};
 use zip::ZipArchive;
 
 #[cfg(not(glide_uninstaller))]
-mod apps;
-#[cfg(not(glide_uninstaller))]
 mod install;
 mod registry;
 mod shortcuts;
@@ -47,9 +45,7 @@ mod validation;
 mod flow_tests;
 
 #[cfg(not(glide_uninstaller))]
-pub use apps::{create_first_run_config, scan_installed_apps};
-#[cfg(not(glide_uninstaller))]
-pub use install::{install, install_selected_fonts};
+pub use install::install;
 pub use registry::find_install;
 pub use uninstall::{remove_user_data, uninstall};
 pub use validation::verify_uninstall_target;
@@ -62,10 +58,11 @@ use self::embedded_payload::{EMBEDDED_PAYLOAD, EMBEDDED_UNINSTALLER};
 use crate::unique_nanos;
 #[cfg(not(glide_uninstaller))]
 use shortcuts::known_folder;
+pub(crate) use validation::local_path;
 #[cfg(not(glide_uninstaller))]
 use validation::payload_path;
 use validation::{
-    equal_path, existing_ancestor, invalid_directory, is_at_or_below, local_path, safe_component,
+    equal_path, existing_ancestor, invalid_directory, is_at_or_below, safe_component,
 };
 
 pub(super) const PRODUCT: &str = "Glide-Dock";
@@ -127,26 +124,9 @@ pub struct InstallOptions {
     pub scope: InstallScope,
     pub install_directory: PathBuf,
     pub create_desktop_shortcut: bool,
-    pub enable_startup: bool,
-    pub startup_mode: dock_platform_windows::startup::StartupMode,
     #[serde(default)]
     pub launch_after_install: bool,
-    pub theme: dock_core::theme::ThemeMode,
-    pub selected_apps: Vec<RecommendedApp>,
-    #[serde(default)]
-    pub selected_fonts: Vec<String>,
-    #[serde(default)]
-    pub font_route_mode: dock_core::ReleaseRouteMode,
     pub update: bool,
-}
-
-/// An optional, already installed application that can be added to the Dock.
-#[cfg(not(glide_uninstaller))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RecommendedApp {
-    pub name: String,
-    pub path: PathBuf,
-    pub source: String,
 }
 
 /// Registry and file-system metadata for a discovered installation.
@@ -165,14 +145,6 @@ pub struct InstallProgress {
     pub message: String,
 }
 
-/// Environment preflight result.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct PreflightCheck {
-    pub name: &'static str,
-    pub message: String,
-    pub passed: bool,
-}
-
 /// The embedded archive's size and contents summary.
 #[cfg(not(glide_uninstaller))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -189,18 +161,6 @@ pub fn default_install_directory(scope: InstallScope) -> io::Result<PathBuf> {
         InstallScope::AllUsers => known_folder(&FOLDERID_ProgramFiles)?,
     };
     Ok(base.join(PRODUCT))
-}
-
-/// Reads the embedded payload index without extracting any files.
-pub fn installer_ready() -> bool {
-    #[cfg(glide_uninstaller)]
-    {
-        false
-    }
-    #[cfg(not(glide_uninstaller))]
-    {
-        !uninstaller_bytes().is_empty() && inspect_payload().is_ok()
-    }
 }
 
 #[cfg(not(glide_uninstaller))]
@@ -283,60 +243,27 @@ fn platform_supported() -> bool {
     std::env::consts::ARCH == "x86_64" && dock_platform_windows::windows_build() >= 17_763
 }
 
-/// Checks basic platform and payload requirements for Setup.
-pub fn check_environment() -> Vec<PreflightCheck> {
-    let os_ok = platform_supported();
-    #[cfg(not(glide_uninstaller))]
-    let mut checks = vec![PreflightCheck {
-        name: "系统兼容性",
-        message: if os_ok {
-            "Windows 10 1809 或更高版本，64 位系统。".into()
-        } else {
-            "需要 Windows 10 1809 或更高版本的 64 位系统。".into()
-        },
-        passed: os_ok,
-    }];
+/// Uninstall can also run from Setup without needing the installation archive.
+pub fn check_environment(uninstall: bool) -> Result<(), String> {
+    if !platform_supported() {
+        return Err("需要 Windows 10 1809 或更高版本的 64 位系统。".into());
+    }
+    if uninstall {
+        return Ok(());
+    }
     #[cfg(glide_uninstaller)]
-    let checks = vec![PreflightCheck {
-        name: "系统兼容性",
-        message: if os_ok {
-            "Windows 10 1809 或更高版本，64 位系统。".into()
-        } else {
-            "需要 Windows 10 1809 或更高版本的 64 位系统。".into()
-        },
-        passed: os_ok,
-    }];
+    return Err("此程序只支持卸载。".into());
     #[cfg(not(glide_uninstaller))]
     {
-        match inspect_payload() {
-            Ok(payload) => checks.push(PreflightCheck {
-                name: "安装文件",
-                message: format!(
-                    "程序文件可读取，共 {} 个文件（{:.1} MiB）。",
-                    payload.files,
-                    payload.uncompressed_bytes as f64 / 1_048_576.0
-                ),
-                passed: true,
-            }),
-            Err(error) => checks.push(PreflightCheck {
-                name: "安装文件",
-                message: if payload_bytes().is_empty() {
-                    "此开发版本未包含程序文件。请使用打包脚本生成完整安装包。".into()
-                } else {
-                    format!("安装包无法读取：{error}")
-                },
-                passed: false,
-            }),
+        if payload_bytes().is_empty() || uninstaller_bytes().is_empty() {
+            return Err("此构建未包含完整安装文件，请使用正式安装包。".into());
         }
-        if uninstaller_bytes().is_empty() {
-            checks.push(PreflightCheck {
-                name: "卸载程序",
-                message: "此构建未包含卸载程序，请使用正式打包脚本生成安装包。".into(),
-                passed: false,
-            });
+        let payload = inspect_payload().map_err(|e| format!("安装包无法读取：{e}"))?;
+        if payload.files == 0 {
+            return Err("安装包中没有程序文件。".into());
         }
+        Ok(())
     }
-    checks
 }
 
 fn operation_lock() -> io::Result<dock_platform_windows::SingleInstance> {

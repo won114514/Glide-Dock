@@ -110,7 +110,7 @@ impl DockApp {
         self.sync_keyboard_hover_feedback();
     }
 
-    pub(super) fn sync_keyboard_hover_feedback(&mut self) {
+    pub(in crate::app) fn sync_keyboard_hover_feedback(&mut self) {
         let Some(index) = self.state.keyboard_selected else {
             return;
         };

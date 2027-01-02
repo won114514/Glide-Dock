@@ -1,8 +1,11 @@
 //! Low level painting primitives: rounded rectangles, gradients, glow, polygons,
 //! and scaled/tilted pixmaps, alongside re-exported shadow and glyph helpers.
 
+mod scanlines;
+
 use dock_core::Color as ThemeColor;
 use dock_core::geometry::Rect;
+use dock_engine::surfaces::{Direction, Ramp};
 #[cfg(test)]
 use tiny_skia::{BlendMode, FilterQuality, PixmapPaint, PixmapRef};
 use tiny_skia::{
@@ -102,6 +105,103 @@ pub fn fill_rounded(pixmap: &mut Pixmap, value: Rect, radius: f32, fill: Color) 
         Transform::identity(),
         None,
     );
+}
+
+/// Draw a continuous material contour using the same stops as Direct2D.
+pub fn gradient(pixmap: &mut Pixmap, rect: Rect, radius: f32, width: f32, ramp: Ramp) {
+    gradient_path::<true>(pixmap, rect, radius, width, ramp);
+}
+
+fn gradient_path<const FAST: bool>(
+    pixmap: &mut Pixmap,
+    rect: Rect,
+    radius: f32,
+    width: f32,
+    ramp: Ramp,
+) {
+    // The alpha-only scanline shader pays off on broad Dock surfaces.
+    // Keep multicolour gradients and small controls on the general path.
+    let c = ramp.colors[0];
+    let use_scanlines = FAST
+        && rect.width >= 128.
+        && rect.height >= 24.
+        && ramp
+            .colors
+            .iter()
+            .all(|s| (s.r, s.g, s.b) == (c.r, c.g, c.b));
+    if use_scanlines
+        && width == 0.
+        && ramp.direction == Direction::Vertical
+        && scanlines::vertical(pixmap, rect, radius, ramp)
+    {
+        return;
+    }
+    // An even-odd ring avoids tessellating a stroked path on every frame.
+    let half = width * 0.5;
+    let path = if width > 0. && radius > half {
+        let Some(outer) = rounded_rect_path(rect.inset(-half), radius + half) else {
+            return;
+        };
+        if let Some(inner) = rounded_rect_path(rect.inset(half), radius - half) {
+            let mut path = PathBuilder::new();
+            path.push_path(&outer);
+            path.push_path(&inner);
+            path.finish()
+        } else {
+            Some(outer)
+        }
+    } else {
+        rounded_rect_path(rect, radius)
+    };
+    let Some(path) = path else { return };
+    if use_scanlines
+        && width > 0.
+        && radius > half
+        && ramp.direction == Direction::Oblique
+        && scanlines::reflection(pixmap, rect, radius, half, ramp, &path)
+    {
+        return;
+    }
+    let [start, end] = ramp.axis(rect);
+    let stops = ramp
+        .colors
+        .iter()
+        .enumerate()
+        .map(|(i, c)| GradientStop::new(i as f32 * 0.25, color(*c)))
+        .collect();
+    let shader = LinearGradient::new(
+        Point::from_xy(start.0, start.1),
+        Point::from_xy(end.0, end.1),
+        stops,
+        SpreadMode::Pad,
+        Transform::identity(),
+    )
+    .unwrap_or(Shader::SolidColor(color(ramp.colors[0])));
+    let paint = Paint {
+        shader,
+        anti_alias: true,
+        ..Paint::default()
+    };
+    if width > 0. && radius <= half {
+        pixmap.stroke_path(
+            &path,
+            &paint,
+            &Stroke {
+                width,
+                ..Default::default()
+            },
+            Transform::identity(),
+            None,
+        );
+    } else {
+        pixmap.fill_path(
+            &path,
+            &paint,
+            FillRule::EvenOdd,
+            Transform::identity(),
+            None,
+        );
+    }
 }
 
 /// Fills a rounded rectangle with a vertical two stop gradient.

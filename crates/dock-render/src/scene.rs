@@ -4,17 +4,14 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 use dock_core::layout::tooltip_rect;
-use dock_core::models::{BackgroundStyle, DockConfig};
+use dock_core::models::DockConfig;
 use dock_core::theme::{Color as ThemeColor, Palette};
 use dock_core::{DockGeometry, DockItem, DockState, FrameLayout, IconMotion, Metrics, Point, Rect};
 use tiny_skia::{Pixmap, Transform};
 
-use crate::cache::{
-    LiquidCapsKey, LiquidOverlayKey, LiquidRefractedKey, PlaceholderKey, RenderCaches,
-};
+use crate::cache::{PlaceholderKey, RenderCaches};
 use crate::frame::DockFrame;
 use crate::icons::{self, IconSource};
-use crate::liquid_glass;
 use crate::painter;
 use crate::text_backend::{TextBackend, Weight};
 
@@ -33,21 +30,6 @@ pub struct DragVisual {
     pub active: bool,
     /// `true` when dragged above the dock into the removal zone.
     pub removing: bool,
-}
-
-/// Pre-cropped background wallpaper pixels paired with the capsule's live
-/// rectangle and the full stretched band inside `pixels`, used for SDF refraction.
-#[derive(Debug, Clone)]
-pub struct LiquidBackdropSource {
-    /// Opaque premultiplied RGBA wallpaper patch covering the full stretch band
-    /// plus refraction/blur padding.
-    pub pixels: Arc<Pixmap>,
-    /// Live animated capsule rectangle in `pixels` local coordinates.
-    pub dock_rect: Rect,
-    /// Full pre-blurred stretch band rectangle in `pixels` local coordinates.
-    pub band_rect: Rect,
-    /// Monotonic generation tag invalidating the cached refracted band.
-    pub generation: u64,
 }
 
 /// Everything the renderer needs for one dock frame.
@@ -79,13 +61,10 @@ pub struct DockScene<'a> {
     pub error_progress: f32,
     /// Drag visual state.
     pub drag: Option<DragVisual>,
-    /// When true, a Windows.UI.Composition host-backdrop window paints the
-    /// live glass behind the dock.
+    /// The Windows compositor provides the live backdrop behind this frame.
     pub native_glass: bool,
     /// Optional interactive Liquid Glass glint `(window_local_x, strength)`.
     pub liquid_glint: Option<(f32, f32)>,
-    /// Optional pre-cropped static wallpaper patch for true SDF Snell refraction.
-    pub liquid_backdrop: Option<&'a LiquidBackdropSource>,
 }
 
 /// Start-menu artwork style selected from the host Windows version.
@@ -117,193 +96,7 @@ pub(crate) fn prepare_dock_frame(
     let radius = scene.geometry.radius;
     let margin = 6.0 * scene.metrics.scale;
     frame.hit_shape(dock.inset(-margin), radius + margin);
-    let configured_style = scene.config.appearance.background_style;
-    let opacity = scene.config.appearance.opacity.clamp(0.0, 1.0);
-    let (dock_x_i, dock_y_i, dock_w, dock_h) = dock_core::snapped_dock_bounds(dock);
-    let dock_x = dock_x_i as f32;
-    let dock_y = dock_y_i as f32;
-    let scale = scene.metrics.scale;
-    let theme = scene.palette.theme;
-    let opacity_u8 = (opacity * 255.0).round().clamp(0.0, 255.0) as u8;
-    let mut drew_liquid_refraction = false;
-    let key = LiquidOverlayKey {
-        height: dock_h,
-        radius_bits: radius.to_bits(),
-        scale_bits: scale.to_bits(),
-        dark: theme == dock_core::theme::ResolvedTheme::Dark,
-        opacity_u8,
-    };
-    let mut overlay = None;
-    if configured_style == BackgroundStyle::LiquidGlass {
-        let source = scene.liquid_backdrop;
-        let refracted_key = source.map(|b| LiquidRefractedKey {
-            generation: b.generation,
-            band_x_bits: b.band_rect.x.to_bits(),
-            band_y_bits: b.band_rect.y.to_bits(),
-            band_w: b.band_rect.width.round().max(1.0) as u32,
-            band_h: b.band_rect.height.round().max(1.0) as u32,
-            radius_bits: key.radius_bits,
-            scale_bits: key.scale_bits,
-            dark: key.dark,
-            opacity_u8,
-        });
-        let asynchronous = caches.worker.notify.is_some();
-        let (ready_overlay, ready_refracted) = if asynchronous {
-            caches.worker.prepare(
-                (key, refracted_key),
-                source,
-                caches
-                    .liquid_overlay
-                    .entry
-                    .as_ref()
-                    .is_none_or(|(k, _)| *k != key),
-                refracted_key.is_some_and(|r| {
-                    caches
-                        .liquid_refracted
-                        .entry
-                        .as_ref()
-                        .is_none_or(|(k, _)| *k != r)
-                }),
-            )
-        } else {
-            (None, None)
-        };
-        overlay = caches.liquid_overlay.get_or_render(key, || {
-            if asynchronous {
-                ready_overlay
-            } else {
-                liquid_glass::render_static_overlay_slices(dock_h, radius, scale, theme, opacity)
-            }
-        });
-        if let (Some(backdrop), Some(k)) = (source, refracted_key)
-            && let Some(band) = caches.liquid_refracted.get_or_render(k, || {
-                if asynchronous {
-                    ready_refracted
-                } else {
-                    liquid_glass::build_refracted_band(
-                        &backdrop.pixels,
-                        backdrop.band_rect,
-                        radius,
-                        scale,
-                        theme,
-                        opacity,
-                    )
-                    .map(Arc::new)
-                }
-            })
-        {
-            let rel_x = (backdrop.dock_rect.x - backdrop.band_rect.x)
-                .round()
-                .clamp(0.0, band.band_w.saturating_sub(dock_w) as f32)
-                as u32;
-            let cap_w = band.cap_w;
-            if dock_w > cap_w.saturating_mul(2) && band.band_h == dock_h {
-                let mid_w = dock_w - cap_w * 2;
-                let src_mid = Rect::new((rel_x + cap_w) as f32, 0.0, mid_w as f32, dock_h as f32);
-                frame.bitmap_region(
-                    Arc::clone(&band.straight),
-                    src_mid,
-                    Transform::from_translate(dock_x + cap_w as f32, dock_y),
-                    1.0,
-                );
-                let caps_key = LiquidCapsKey {
-                    generation: backdrop.generation,
-                    band_key: k,
-                    rel_x,
-                    dock_w,
-                };
-                if let Some((left_cap, right_cap)) = caches
-                    .liquid_caps
-                    .get_or_render(caps_key, || band.render_caps(rel_x, dock_w))
-                {
-                    frame.bitmap(left_cap, Transform::from_translate(dock_x, dock_y), 1.0);
-                    frame.bitmap(
-                        right_cap,
-                        Transform::from_translate(dock_x + (dock_w - cap_w) as f32, dock_y),
-                        1.0,
-                    );
-                }
-                drew_liquid_refraction = true;
-            } else if let Some(full) = band.render_full(rel_x, dock_w) {
-                frame.bitmap(
-                    Arc::new(full),
-                    Transform::from_translate(dock_x, dock_y),
-                    1.0,
-                );
-                drew_liquid_refraction = true;
-            }
-        }
-    }
-    if !drew_liquid_refraction {
-        let keep_native =
-            scene.native_glass && (scene.liquid_backdrop.is_none() || caches.worker.pending());
-        if keep_native {
-            frame.interactive_dock_backdrop = Some((dock, radius));
-        } else {
-            let effective_style = configured_style.fallback_without_native_backdrop();
-            let tint = scene.palette.dock_background(effective_style, opacity);
-            if tint.a > 0 {
-                frame.fill_rounded(dock, radius, tint);
-            } else {
-                frame.interactive_dock_backdrop = Some((dock, radius));
-            }
-        }
-    }
-
-    if configured_style == BackgroundStyle::LiquidGlass {
-        if let Some(slices) = overlay {
-            let pad = slices.pad as f32;
-            let cap_w = slices.cap_w;
-            if dock_w > cap_w.saturating_mul(2) {
-                let mid_w = (dock_w - cap_w * 2) as f32;
-                let mid_src_w = slices.middle.width() as f32;
-                frame.bitmap(
-                    slices.left,
-                    Transform::from_translate(dock_x - pad, dock_y - pad),
-                    1.0,
-                );
-                frame.bitmap(
-                    slices.middle,
-                    Transform::from_scale(mid_w / mid_src_w.max(1.0), 1.0)
-                        .post_translate(dock_x + cap_w as f32, dock_y - pad),
-                    1.0,
-                );
-                frame.bitmap(
-                    slices.right,
-                    Transform::from_translate(dock_x + (dock_w - cap_w) as f32, dock_y - pad),
-                    1.0,
-                );
-            } else if let Some(exact) =
-                liquid_glass::render_static_overlay(dock_w, dock_h, radius, scale, theme, opacity)
-            {
-                frame.bitmap(
-                    Arc::new(exact),
-                    Transform::from_translate(dock_x - pad, dock_y - pad),
-                    1.0,
-                );
-            }
-        }
-        if let Some((glint_x, strength)) = scene.liquid_glint
-            && strength > 0.005
-        {
-            let local_x = ((glint_x - dock_x) / 2.0).round() * 2.0;
-            if caches.glint.as_ref().is_none_or(|g| g.key != key) {
-                caches.glint = Some(liquid_glass::GlintCache::new(key));
-            }
-            if let Some((offset_x, glint)) = caches
-                .glint
-                .as_mut()
-                .and_then(|cache| cache.strip(local_x as i32, dock_w))
-            {
-                frame.bitmap(
-                    glint,
-                    Transform::from_translate(dock_x + offset_x, dock_y),
-                    strength.clamp(0.0, 1.0),
-                );
-            }
-        }
-    }
-
+    crate::surface::draw(&mut frame, scene, &mut caches.glint);
     if scene.geometry.is_empty() {
         draw_empty_state(text, caches, &mut frame, scene, dock);
     } else {
@@ -1131,7 +924,6 @@ mod tests {
                 drag: None,
                 native_glass: true,
                 liquid_glint: None,
-                liquid_backdrop: None,
             },
             None,
         );
@@ -1165,7 +957,6 @@ mod tests {
                 drag: None,
                 native_glass: true,
                 liquid_glint: None,
-                liquid_backdrop: None,
             },
             None,
         );

@@ -28,8 +28,9 @@ jobs:
         uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: "24"
-      - name: Test CNB publisher and announcements
-        run: node scripts/announcements.mjs validate && node --test scripts/tests/publish-cnb.test.mjs scripts/tests/mirror-github-release.test.mjs scripts/tests/announcements.test.mjs
+      - name: Check announcements and run Node tests
+        shell: pwsh
+        run: ./scripts/test.ps1 -Stage Scripts
 
   rust-checks:
     runs-on: windows-latest
@@ -40,32 +41,13 @@ jobs:
         with:
           toolchain: stable
           components: rustfmt, clippy
-      - name: Exclude workspace and Cargo home from Defender
-        shell: pwsh
-        run: |
-          try {
-            $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
-            $paths = @($env:GITHUB_WORKSPACE, $cargoHome) | Where-Object { $_ }
-            if ($paths.Count -gt 0) {
-              Add-MpPreference -ExclusionPath $paths -ErrorAction Stop
-            }
-          } catch {
-            Write-Host "::notice::Skipping Defender exclusion: $_"
-          }
       - name: Cache cargo
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           prefix-key: v1-rust-check
-      - name: Format
-        run: cargo fmt --all -- --check
-      - name: Clippy
-        run: cargo clippy --locked --workspace --all-targets --profile ci -- -D warnings
-      - name: Clippy (store feature)
-        run: cargo clippy --locked -p glide-dock -p glide-settings -p dock-platform-windows --features glide-dock/store --all-targets --profile ci -- -D warnings
-      - name: Test
-        env:
-          RUST_TEST_THREADS: 1
-        run: cargo test --locked --workspace --profile ci
+      - name: Check formatting, lint desktop and Store builds, and run workspace tests
+        shell: pwsh
+        run: ./scripts/test.ps1 -Stage Rust
 
   msrv:
     name: MSRV (1.95)
@@ -110,18 +92,6 @@ jobs:
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: stable
-      - name: Exclude workspace and Cargo home from Defender
-        shell: pwsh
-        run: |
-          try {
-            $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
-            $paths = @($env:GITHUB_WORKSPACE, $cargoHome) | Where-Object { $_ }
-            if ($paths.Count -gt 0) {
-              Add-MpPreference -ExclusionPath $paths -ErrorAction Stop
-            }
-          } catch {
-            Write-Host "::notice::Skipping Defender exclusion: $_"
-          }
       - name: Cache cargo
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:

@@ -1,6 +1,6 @@
 [package]
 name = "glide-bootstrap"
-description = "Lightweight online bootstrapper for Glide-Dock"
+description = "GPUI online bootstrapper for Glide-Dock"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -12,11 +12,13 @@ name = "glide-bootstrap"
 path = "src/main.rs"
 
 [dependencies]
+dock-ui.workspace = true
+gpui.workspace = true
+async-channel = "2.5"
 dock-core.workspace = true
 dock-platform-windows.workspace = true
 semver.workspace = true
 windows.workspace = true
-windows-numerics.workspace = true
 
 [build-dependencies]
 winres = "0.1"

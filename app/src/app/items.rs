@@ -5,10 +5,11 @@ use std::sync::Arc;
 use dock_core::DockState;
 use dock_core::events::DockCommand;
 use dock_core::models::{DockItem, ItemKind, LaunchType, is_recycle_bin_target};
+use dock_core::state::MenuIcon;
 use dock_platform_windows::{
     RecycleAction, RecycleBinState, RecycleJob, ResolvedEntry, RunningWindowAction,
-    cursor_position, focus_or_toggle_running_app, is_remote_path, load_font_catalog, open_path,
-    open_start_menu, pick_store_app, pick_system_item, release_mouse, reveal,
+    focus_or_toggle_running_app, is_remote_path, load_font_catalog, open_path, open_start_menu,
+    release_mouse, reveal,
 };
 use dock_render::icons::IconMap;
 use dock_storage::LoadOutcome;
@@ -162,21 +163,37 @@ impl DockApp {
             .request_replace(jobs);
     }
 
-    pub(super) fn begin_store_scan(&mut self, at: Option<usize>) {
-        if self.store_scan_pending {
-            return;
+    pub(super) fn cancel_picker_scans(&mut self) {
+        if std::mem::take(&mut self.store_scan_pending)
+            && let Some(worker) = self.store_apps.get()
+        {
+            worker.cancel();
         }
-        self.store_scan_pending = true;
-        self.pending_store_insert_at = at;
-        self.store_apps
+        if std::mem::take(&mut self.system_scan_pending)
+            && let Some(worker) = self.system_items.get()
+        {
+            worker.cancel();
+        }
+        self.pending_store_insert_at = None;
+        self.pending_system_insert_at = None;
+    }
+
+    pub(super) fn begin_store_scan(&mut self, at: Option<usize>) {
+        self.cancel_picker_scans();
+        self.store_scan_pending = self
+            .store_apps
             .get_or_init(|| super::StoreAppService::spawn(self.hwnd))
             .request();
-        tracing::info!("store app scan requested");
+        if self.store_scan_pending {
+            self.pending_store_insert_at = at;
+        } else {
+            self.store_apps.take();
+            self.close_menu();
+            self.set_error("无法扫描商店应用，请重试".to_string());
+        }
     }
 
     pub(super) fn on_store_apps(&mut self) {
-        self.store_scan_pending = false;
-        let insert_at = self.pending_store_insert_at.take();
         let Some(apps) = self
             .store_apps
             .get()
@@ -187,44 +204,36 @@ impl DockApp {
         else {
             return;
         };
-        if apps.is_empty() {
-            self.set_error("未找到可添加的商店应用".to_string());
+        // Wakeups may outlive their originating request. A stale wake must
+        // not consume a newer menu's insertion point or pending flag.
+        self.store_scan_pending = false;
+        let insert_at = self.pending_store_insert_at.take();
+        if !self.accept_picker_result(MenuIcon::StoreApp) {
             return;
         }
-        let Some(at) = cursor_position() else {
-            return;
-        };
-        let Some(index) = pick_store_app(self.hwnd, &apps, at) else {
-            return;
-        };
-        let app = &apps[index];
-        if self
-            .config
-            .items
-            .iter()
-            .any(|item| item.target_path.eq_ignore_ascii_case(&app.aumid))
-        {
-            self.set_error("该商店应用已在 Dock 中".to_string());
-            return;
-        }
-        let entry = ResolvedEntry::packaged_app(app.display_name.clone(), app.aumid.clone());
-        self.add_resolved(insert_at, vec![entry]);
+        let entries = apps
+            .into_iter()
+            .map(|entry| ResolvedEntry::packaged_app(entry.display_name, entry.aumid))
+            .collect();
+        self.open_item_picker(entries, insert_at, MenuIcon::StoreApp);
     }
 
     pub(super) fn begin_system_scan(&mut self, at: Option<usize>) {
-        if self.system_scan_pending {
-            return;
-        }
-        self.system_scan_pending = true;
-        self.pending_system_insert_at = at;
-        self.system_items
+        self.cancel_picker_scans();
+        self.system_scan_pending = self
+            .system_items
             .get_or_init(|| super::SystemItemService::spawn(self.hwnd))
             .request();
+        if self.system_scan_pending {
+            self.pending_system_insert_at = at;
+        } else {
+            self.system_items.take();
+            self.close_menu();
+            self.set_error("无法扫描系统项，请重试".to_string());
+        }
     }
 
     pub(super) fn on_system_items(&mut self) {
-        self.system_scan_pending = false;
-        let insert_at = self.pending_system_insert_at.take();
         let Some(items) = self
             .system_items
             .get()
@@ -235,28 +244,18 @@ impl DockApp {
         else {
             return;
         };
-        if items.is_empty() {
-            self.set_error("未找到可添加的系统项".to_string());
+        // Wakeups may outlive their originating request. A stale wake must
+        // not consume a newer menu's insertion point or pending flag.
+        self.system_scan_pending = false;
+        let insert_at = self.pending_system_insert_at.take();
+        if !self.accept_picker_result(MenuIcon::Folder) {
             return;
         }
-        let Some(at) = cursor_position() else {
-            return;
-        };
-        let Some(index) = pick_system_item(self.hwnd, &items, at) else {
-            return;
-        };
-        let item = &items[index];
-        if self.config.items.iter().any(|existing| {
-            existing
-                .target_path
-                .eq_ignore_ascii_case(&item.parsing_name)
-        }) {
-            self.set_error(format!("「{}」已经在 Dock 中", item.display_name));
-            return;
-        }
-        let entry =
-            ResolvedEntry::system_item(item.display_name.clone(), item.parsing_name.clone());
-        self.add_resolved(insert_at, vec![entry]);
+        let entries = items
+            .into_iter()
+            .map(|entry| ResolvedEntry::system_item(entry.display_name, entry.parsing_name))
+            .collect();
+        self.open_item_picker(entries, insert_at, MenuIcon::Folder);
     }
 
     /// Sends dropped paths to the Recycle Bin instead of pinning them.
@@ -386,6 +385,18 @@ impl DockApp {
         self.apply_dock_layer();
         self.animate();
         tracing::info!(%id, index, "built-in dock item added");
+    }
+
+    pub(super) fn add_picker_entry(&mut self, at: Option<usize>, entry: ResolvedEntry) {
+        if self.config.items.iter().any(|existing| {
+            existing
+                .target_path
+                .eq_ignore_ascii_case(&entry.target_path)
+        }) {
+            self.set_error(format!("「{}」已经在 Dock 中", entry.display_name));
+            return;
+        }
+        self.add_resolved(at, vec![entry]);
     }
 
     fn add_resolved(&mut self, at: Option<usize>, entries: Vec<ResolvedEntry>) {

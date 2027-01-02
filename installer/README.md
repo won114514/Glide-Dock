@@ -1,13 +1,28 @@
 # Glide-Dock installer
 
-## Native Slint interface
+## GPUI windows
 
-The standalone installer and uninstaller are built exclusively with Slint 1.19.
-Both share `wizard.slint`, `interactions.slint`, `operation-stage.slint`, the
-Rust worker protocol, and the bundled lightweight UI font subset
-`Glide Setup Sans` (400/500, SIL OFL 1.1 in `installer/assets/fonts/`). No
-WebView2 Runtime, .NET, or Node.js is required to build or run them. Windows 11
-DWM rounded corners are applied in `src/native.rs`.
+Setup, the standalone uninstaller and WebSetup share `crates/dock-ui` with the
+settings center. Setup uses `installer/src/native.rs` for its window,
+`native/install.rs` for installation choices and `native/monitor.rs` for worker
+progress. The installer and uninstaller use `native/geometry.rs` to resize the
+window around its current center during page transitions. The window stays
+inside the monitor work area. Windows reduced motion skips the transition.
+GPUI provides the Windows manifest. The build scripts embed the icon.
+
+Choose a Windows scope to open the one-click install page. The current-user
+default is `%LOCALAPPDATA%\Programs\Glide-Dock`. All users defaults to
+`%ProgramFiles%\Glide-Dock` and requests elevation at installation time.
+Expand the location control to type or paste the exact installation path.
+The folder picker selects a parent directory and appends `Glide-Dock` unless
+the selected folder already has that name. Restore default returns to the
+selected scope's original path. Setup checks the destination and free space
+again before writing files. Updates use the registered
+scope and location. Theme, fonts and startup preferences belong to the Dock.
+
+The standalone uninstaller excludes the installation paths at compile time.
+The confirmation screen keeps personal data by default. When requested,
+cleanup runs under the initiating account after successful removal.
 
 To keep the offline package compact, builds use `[profile.installer]`
 (`opt-level = "z"`, `lto = "thin"`, `codegen-units = 4`, `panic = "abort"`,
@@ -29,35 +44,21 @@ with `-OutputDirectory` (for example `dist\installer` in CI). The intermediate
 payload copy is removed after writing the installer and checksum. An existing
 payload can be supplied through `GLIDE_DOCK_PAYLOAD_ZIP`.
 
-For a read-only layout preview, set `$env:GLIDE_SETUP_PREVIEW = '0'` before
-running `cargo run -p glide-setup`. Use `0`, `1`, `apps`, `fonts` or `2` to
-preview each installation page. Use `initial`, `checking`, `catalog-pending` and
-`pending` for the activity indicators. Other views include `legal`, `update`,
-`uninstall`, `confirm`, `progress`, `done` and `failed`. Use `transition`,
-`update-transition`, `remove-transition` or `warning` to exercise the progress
-and completion animation in a single window. Set `GLIDE_PREVIEW_DARK=1` to
-inspect dark mode. The `scan` view reads real local applications and icons. The
-`cloud` view requests the remote font catalog. All other previews use sample
-data. No preview dispatches install, update or uninstall operations. Clear the
-variable with `Remove-Item Env:GLIDE_SETUP_PREVIEW` afterwards. Release builds
-ignore it.
+The optional Windows desktop test drives each flow in a single hidden window
+using synthetic operation results. It checks intermediate frames, final
+client sizes, and center alignment through expansion, confirmation, retry,
+and completion. Run `cargo test -p glide-setup hidden_setup_windows -- --ignored`.
+Set `GLIDE_SETUP_TEST_OUTPUT` to a local directory to save the test frames.
 
-## Online bootstrapper (`bootstrapper/`)
+## Online bootstrapper
 
-The companion online bootstrapper (`glide-bootstrap` → `Glide-Dock-WebSetup.exe`,
-~`0.54 MiB` with ThinLTO) is distributed as a static file on the official
-homepage (`Glide-dock-homepage/public/Glide-Dock-WebSetup.exe`), not in
-GitHub/CNB Releases. It is a pure Win32 + Direct2D/DirectWrite executable that
-mirrors the compact `OperationStage` (`640×480`) layout. It queries release
-metadata and `.sha256` from CNB/GitHub, waits for explicit user confirmation
-(`确认下载` / `继续下载`) or launches a verified cached installer immediately
-(`启动安装`), downloads with HTTP Range resume into
-`%LOCALAPPDATA%\Glide-Dock\Updates\`, verifies SHA-256, and auto-launches the
-downloaded `Setup.exe`.
+The website distributes `Glide-Dock-WebSetup.exe` separately. It retrieves
+release metadata and checksums from CNB or GitHub, supports HTTP Range
+resume in `%LOCALAPPDATA%\Glide-Dock\Updates\` and verifies the cached
+installer again before opening it.
 
 ```powershell
 .\scripts\build-bootstrap.ps1 -OutputDirectory .\dist\bootstrap
-# Copy Glide-Dock-WebSetup.exe and .sha256 to Glide-dock-homepage/public/ when updating.
 ```
 
 ## Startup, integrity, and runtime
@@ -69,10 +70,7 @@ fails, the build stops before publishing a checksum. The wizard opens by
 double-clicking without elevation. Installing or maintaining an all-user
 installation can still request UAC when the operation begins.
 
-The installer, uninstaller, online bootstrapper, installed Dock, and Slint
-settings UI require neither WebView2 nor .NET. Optional font packages are hosted
-in the standalone `won114514/fonts` repository and fetched on demand from cloud
-Releases (only the `Glide Setup Sans` 400/500 UI subset is bundled in
-`installer/assets/fonts/`; no `catalog.json` is embedded in the Dock or installer
-payload). The executables are not code signed, so Windows SmartScreen may warn
+The installer, uninstaller, online bootstrapper, installed Dock, and GPUI
+settings UI require neither WebView2 nor .NET. The settings center can fetch
+optional fonts from `won114514/fonts`. The executables are not code signed, so Windows SmartScreen may warn
 about locally built releases.

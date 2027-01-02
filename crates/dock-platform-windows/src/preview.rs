@@ -1,4 +1,4 @@
-//! Live DWM preview capture, system wallpaper decoding, and shortcut discovery.
+//! Live DWM previews over synthetic backgrounds and shortcut discovery.
 //!
 //! Used by `glide-dock --render-preview` to drive real Win32 / DirectComposition /
 //! `HostBackdropBrush` windows and fall back gracefully when no interactive
@@ -11,29 +11,22 @@ use std::ptr;
 use std::sync::OnceLock;
 use std::time::Duration;
 
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, SIZE, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DWMWA_TRANSITIONS_FORCEDISABLED, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DwmFlush,
     DwmIsCompositionEnabled, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, BitBlt, CreateCompatibleDC,
-    CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, EndPaint, GetDC, GetDIBits,
-    GetObjectW, HBITMAP, HDC, HGDIOBJ, InvalidateRect, PAINTSTRUCT, ReleaseDC, SRCCOPY,
-    SelectObject, UpdateWindow,
-};
-use windows::Win32::System::Com::IBindCtx;
-use windows::Win32::UI::Shell::{
-    IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF, SIIGBF_BIGGERSIZEOK,
-    SIIGBF_RESIZETOFIT,
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, BitBlt, CreateCompatibleDC, CreateDIBSection,
+    DIB_RGB_COLORS, DeleteDC, DeleteObject, EndPaint, GetDC, HBITMAP, HDC, HGDIOBJ, InvalidateRect,
+    PAINTSTRUCT, ReleaseDC, SRCCOPY, SelectObject, UpdateWindow,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA,
-    GetWindowLongPtrW, HWND_TOPMOST, MA_NOACTIVATE, MSG, PM_REMOVE, PeekMessageW,
-    SPI_GETDESKWALLPAPER, SW_HIDE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
-    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    SystemParametersInfoW, TranslateMessage, WM_ERASEBKGND, WM_MOUSEACTIVATE, WM_PAINT,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+    GetWindowLongPtrW, HWND_TOPMOST, MA_NOACTIVATE, MSG, PM_REMOVE, PeekMessageW, SW_HIDE,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, TranslateMessage, WM_ERASEBKGND, WM_MOUSEACTIVATE, WM_PAINT, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_POPUP,
 };
 use windows::core::{BOOL, PCWSTR};
 
@@ -76,6 +69,10 @@ pub struct ShortcutCandidate {
 /// Configuration for a glass backdrop rectangle inside [`LivePreviewStage`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct StageGlassSpec {
+    /// Match the production liquid material preferences.
+    pub live: bool,
+    /// Apply the compositor's two-mask lens.
+    pub precise: bool,
     /// Backdrop X offset relative to the stage top-left corner.
     pub x: i32,
     /// Backdrop Y offset relative to the stage top-left corner.
@@ -86,7 +83,7 @@ pub struct StageGlassSpec {
     pub height: u32,
     /// Rounded capsule radius in physical pixels.
     pub radius: f32,
-    /// Active native backdrop material style (`Frosted` or `Crystal`).
+    /// Active native backdrop material style (`Frosted`, `Crystal`, or `LiquidGlass`).
     pub style: BackgroundStyle,
     /// Active dark/light theme flag.
     pub dark: bool,
@@ -114,12 +111,12 @@ pub struct StageMenuOverlay<'a> {
 /// Layout parameters for arranging a single live-DWM preview frame.
 #[derive(Debug, Clone, Copy)]
 pub struct StageArrangeSpec<'a> {
-    /// Wallpaper canvas width in physical pixels.
+    /// Preview canvas width in physical pixels.
     pub canvas_width: u32,
-    /// Wallpaper canvas height in physical pixels.
+    /// Preview canvas height in physical pixels.
     pub canvas_height: u32,
-    /// Opaque RGBA wallpaper bytes (`canvas_width * canvas_height * 4`).
-    pub wallpaper_rgba: &'a [u8],
+    /// Opaque RGBA test background bytes (`canvas_width * canvas_height * 4`).
+    pub background_rgba: &'a [u8],
     /// Dock window X offset relative to the stage top-left corner.
     pub dock_x: i32,
     /// Dock window Y offset relative to the stage top-left corner.
@@ -132,110 +129,6 @@ pub struct StageArrangeSpec<'a> {
     pub glass: Option<StageGlassSpec>,
     /// Optional floating context menu layered window.
     pub menu: Option<StageMenuOverlay<'a>>,
-}
-
-/// Queries the active Windows desktop wallpaper path via `SPI_GETDESKWALLPAPER`.
-#[must_use]
-pub fn system_wallpaper_path() -> Option<PathBuf> {
-    let mut buffer = [0u16; 1024];
-    let ok = unsafe {
-        SystemParametersInfoW(
-            SPI_GETDESKWALLPAPER,
-            buffer.len() as u32,
-            Some(buffer.as_mut_ptr().cast()),
-            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
-        )
-    };
-    if ok.is_err() {
-        return None;
-    }
-    let len = buffer.iter().position(|&c| c == 0).unwrap_or(buffer.len());
-    let text = String::from_utf16_lossy(&buffer[..len]);
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let path = PathBuf::from(trimmed);
-    path.is_file().then_some(path)
-}
-
-/// Returns ordered wallpaper file candidates appropriate for `dark` mode.
-#[must_use]
-pub fn theme_wallpaper_candidates(dark: bool) -> Vec<PathBuf> {
-    let mut paths = Vec::new();
-    let candidates: &[&str] = if dark {
-        &[
-            "C:\\Windows\\Web\\Wallpaper\\Windows\\img19.jpg",
-            "C:\\Windows\\Web\\Wallpaper\\Spotlight\\img14.jpg",
-            "C:\\Windows\\Web\\Wallpaper\\ThemeC\\img28.jpg",
-            "C:\\Windows\\Web\\Wallpaper\\ThemeD\\img32.jpg",
-            "C:\\Windows\\Web\\Wallpaper\\Windows\\img0.jpg",
-        ]
-    } else {
-        &[
-            "C:\\Windows\\Web\\Wallpaper\\Windows\\img0.jpg",
-            "C:\\Windows\\Web\\Wallpaper\\ThemeA\\img20.jpg",
-            "C:\\Windows\\Web\\Wallpaper\\Spotlight\\img50.jpg",
-        ]
-    };
-    for candidate in candidates {
-        let path = PathBuf::from(candidate);
-        if path.is_file() {
-            paths.push(path);
-        }
-    }
-    paths
-}
-
-/// Decodes a Windows image file (`.jpg`, `.png`, `.bmp`) and cover-crops it to
-/// `target_width x target_height` with `vertical_focus` in `0.0..=1.0`.
-#[must_use]
-pub fn load_image_cover(
-    path: &Path,
-    target_width: u32,
-    target_height: u32,
-    vertical_focus: f32,
-) -> Option<DecodedImage> {
-    if !path.is_file() || target_width == 0 || target_height == 0 {
-        return None;
-    }
-    let _com = ComGuard::sta();
-    let decoded = decode_shell_image(path, target_width.max(target_height).max(512))?;
-    Some(cover_crop_bilinear(
-        &decoded,
-        target_width,
-        target_height,
-        vertical_focus,
-    ))
-}
-
-/// Loads the best available real Windows wallpaper for `dark` theme at
-/// `target_width x target_height`.
-#[must_use]
-pub fn load_theme_wallpaper(
-    target_width: u32,
-    target_height: u32,
-    dark: bool,
-) -> Option<DecodedImage> {
-    // Frame Windows 11 Bloom curves slightly below vertical center so luminous
-    // ribbons glide behind the Dock while preserving calm contrast up top.
-    let vertical_focus = if dark { 0.72 } else { 0.68 };
-    for candidate in theme_wallpaper_candidates(dark) {
-        if let Some(image) =
-            load_image_cover(&candidate, target_width, target_height, vertical_focus)
-        {
-            return Some(image);
-        }
-    }
-    if dark
-        && let Some(system_path) = system_wallpaper_path()
-        && let Some(image) =
-            load_image_cover(&system_path, target_width, target_height, vertical_focus)
-        && mean_luma(&image) < 0.52
-    {
-        return Some(image);
-    }
-    None
 }
 
 /// Enumerates `.lnk` shortcuts from Taskbar Pinned, Start Menu, and Desktop folders.
@@ -313,6 +206,8 @@ pub struct LivePreviewStage {
     menu_hwnd: HWND,
     menu_surface: LayeredSurface,
     glass: Option<GlassBackdrop>,
+    glass_spec: Option<GlassSpec>,
+    refraction: (bool, bool),
     work_area: WorkArea,
     stage_origin: (i32, i32),
     stage_size: (u32, u32),
@@ -344,7 +239,9 @@ impl LivePreviewStage {
         let backdrop_state = Box::into_raw(Box::new(BackdropPaintState::new()?));
         let backdrop_hwnd = match unsafe {
             CreateWindowExW(
-                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                WS_EX_TOOLWINDOW
+                    | WS_EX_NOACTIVATE
+                    | windows::Win32::UI::WindowsAndMessaging::WS_EX_TOPMOST,
                 PCWSTR::from_raw(wide(BACKDROP_WINDOW_CLASS).as_ptr()),
                 PCWSTR::from_raw(wide("Glide-Dock Preview Backdrop").as_ptr()),
                 WS_POPUP,
@@ -430,6 +327,8 @@ impl LivePreviewStage {
             menu_hwnd,
             menu_surface,
             glass: None,
+            glass_spec: None,
+            refraction: (false, false),
             work_area,
             stage_origin: (work_area.left, work_area.top),
             stage_size: (0, 0),
@@ -459,8 +358,8 @@ impl LivePreviewStage {
         self.dock_hwnd
     }
 
-    /// Positions and shows the backdrop wallpaper, dock window, native
-    /// `GlassBackdrop`, and optional menu window before presenting the dock frame.
+    /// Positions the test background, Dock and optional menu. The background
+    /// target follows the backend that actually presents the Dock frame.
     pub fn prepare_stage(&mut self, spec: StageArrangeSpec<'_>) -> Result<()> {
         if !self.fits_canvas(spec.canvas_width, spec.canvas_height) {
             return Err(PlatformError::Window(format!(
@@ -480,7 +379,7 @@ impl LivePreviewStage {
         unsafe { &mut *self.backdrop_state }.set_rgba(
             spec.canvas_width,
             spec.canvas_height,
-            spec.wallpaper_rgba,
+            spec.background_rgba,
         )?;
 
         let dock_abs_x = cap_x + spec.dock_x;
@@ -502,54 +401,21 @@ impl LivePreviewStage {
             .map_err(|error| PlatformError::Window(error.to_string()))?;
         }
 
-        if let Some(glass_spec) = spec.glass {
-            let gx = cap_x + glass_spec.x;
-            let gy = cap_y + glass_spec.y;
-            let live_spec = GlassSpec {
-                x: gx,
-                y: gy,
-                width: glass_spec.width,
-                height: glass_spec.height,
-                radius: glass_spec.radius,
-                style: glass_spec.style,
-                dark: glass_spec.dark,
-                opacity: glass_spec.opacity,
-                dpi_scale: glass_spec.scale,
-                clip_bottom_px: None,
-            };
-            if let Some(glass) = &mut self.glass {
-                if !glass.update(live_spec) {
-                    return Err(PlatformError::Window(
-                        "preview glass composition failed".into(),
-                    ));
-                }
-                glass.set_visible(true);
-            } else {
-                let created = GlassBackdrop::create(live_spec).ok_or_else(|| {
-                    PlatformError::Window(
-                        "GlassBackdrop::create failed for live preview".to_string(),
-                    )
-                })?;
-                configure_preview_window(created.hwnd());
-                self.glass = Some(created);
-            }
-            if let Some(glass) = &self.glass {
-                unsafe {
-                    SetWindowPos(
-                        glass.hwnd(),
-                        Some(HWND_TOPMOST),
-                        0,
-                        0,
-                        0,
-                        0,
-                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
-                    )
-                    .map_err(|error| PlatformError::Window(error.to_string()))?;
-                }
-            }
-        } else if let Some(glass) = &self.glass {
-            glass.set_visible(false);
-        }
+        // The presenter may fall back to the CPU during submission. Resolve
+        // the host after that decision and after positioning the main window.
+        self.refraction = spec.glass.map_or((false, false), |g| (g.live, g.precise));
+        self.glass_spec = spec.glass.map(|glass| GlassSpec {
+            x: cap_x + glass.x,
+            y: cap_y + glass.y,
+            width: glass.width,
+            height: glass.height,
+            radius: glass.radius,
+            style: glass.style,
+            dark: glass.dark,
+            opacity: glass.opacity,
+            dpi_scale: glass.scale,
+            clip_bottom_px: None,
+        });
 
         unsafe {
             SetWindowPos(
@@ -595,9 +461,38 @@ impl LivePreviewStage {
         Ok(())
     }
 
+    fn update_glass(&mut self, gpu: bool) -> Result<()> {
+        let Some(spec) = self.glass_spec else {
+            self.glass = None;
+            return Ok(());
+        };
+        if let Some(glass) = &mut self.glass
+            && glass.supports(spec.style, gpu)
+            && glass.update(spec)
+            && glass.set_refraction(self.refraction.0, self.refraction.1)
+        {
+            return Ok(());
+        }
+        self.glass = None;
+        let glass = GlassBackdrop::for_frame_with_refraction(
+            self.dock_hwnd,
+            spec,
+            gpu,
+            self.refraction.0,
+            self.refraction.1,
+        )
+        .ok_or_else(|| PlatformError::Window("preview glass composition failed".into()))?;
+        if let Some(popup) = glass.popup_hwnd() {
+            configure_preview_window(popup);
+        }
+        glass.set_visible(true);
+        self.glass = Some(glass);
+        Ok(())
+    }
+
     /// Re-asserts Z-order after presenting the Dock surface, waits for DWM
     /// composition to settle, and captures the live screen region.
-    pub fn flush_and_capture(&mut self) -> Result<DecodedImage> {
+    pub fn flush_and_capture(&mut self, gpu: bool) -> Result<DecodedImage> {
         let (cap_x, cap_y) = self.stage_origin;
         let (width, height) = self.stage_size;
         if width == 0 || height == 0 {
@@ -606,6 +501,7 @@ impl LivePreviewStage {
             ));
         }
 
+        self.update_glass(gpu)?;
         unsafe {
             SetWindowPos(
                 self.backdrop_hwnd,
@@ -617,11 +513,9 @@ impl LivePreviewStage {
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
             )
             .map_err(|error| PlatformError::Window(error.to_string()))?;
-            if let Some(glass) = &self.glass
-                && windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(glass.hwnd()).as_bool()
-            {
+            if let Some(popup) = self.glass.as_ref().and_then(GlassBackdrop::popup_hwnd) {
                 SetWindowPos(
-                    glass.hwnd(),
+                    popup,
                     Some(HWND_TOPMOST),
                     0,
                     0,
@@ -673,7 +567,7 @@ impl LivePreviewStage {
     }
 
     // A topmost external window can appear during the compositor wait. Reject
-    // the capture and let the existing offscreen renderer reproduce the scene.
+    // the capture rather than including any unrelated content in the output.
     fn check_capture_area(&self) -> Result<()> {
         use windows::Win32::UI::WindowsAndMessaging::{
             GW_HWNDPREV, GetWindow, GetWindowRect, IsIconic, IsWindowVisible,
@@ -688,7 +582,7 @@ impl LivePreviewStage {
             current = hwnd;
             if hwnd == self.dock_hwnd
                 || hwnd == self.menu_hwnd
-                || self.glass.as_ref().is_some_and(|g| g.hwnd() == hwnd)
+                || self.glass.as_ref().and_then(GlassBackdrop::popup_hwnd) == Some(hwnd)
             {
                 continue;
             }
@@ -1049,185 +943,9 @@ fn capture_from_dc(
     })
 }
 
-fn decode_shell_image(path: &Path, max_dim: u32) -> Option<DecodedImage> {
-    let wide_path = wide(&path.to_string_lossy());
-    let item: IShellItemImageFactory = unsafe {
-        SHCreateItemFromParsingName(PCWSTR::from_raw(wide_path.as_ptr()), None::<&IBindCtx>)
-    }
-    .ok()?;
-    let size = max_dim.min(3840) as i32;
-    let flags = SIIGBF(SIIGBF_RESIZETOFIT.0 | SIIGBF_BIGGERSIZEOK.0);
-    let hbitmap = unsafe { item.GetImage(SIZE { cx: size, cy: size }, flags) }.ok()?;
-    let decoded = hbitmap_to_opaque_rgba(hbitmap);
-    unsafe {
-        let _ = DeleteObject(HGDIOBJ(hbitmap.0));
-    }
-    decoded
-}
-
-fn hbitmap_to_opaque_rgba(hbitmap: HBITMAP) -> Option<DecodedImage> {
-    let mut bmp = BITMAP::default();
-    let got = unsafe {
-        GetObjectW(
-            HGDIOBJ(hbitmap.0),
-            std::mem::size_of::<BITMAP>() as i32,
-            Some((&mut bmp as *mut BITMAP).cast()),
-        )
-    };
-    if got == 0 || bmp.bmWidth <= 0 || bmp.bmHeight <= 0 {
-        return None;
-    }
-    let width = bmp.bmWidth as u32;
-    let height = bmp.bmHeight as u32;
-    let mut info = BITMAPINFO {
-        bmiHeader: BITMAPINFOHEADER {
-            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: bmp.bmWidth,
-            biHeight: -bmp.bmHeight,
-            biPlanes: 1,
-            biBitCount: 32,
-            biCompression: BI_RGB.0,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    let screen_dc = unsafe { GetDC(None) };
-    if screen_dc.is_invalid() {
-        return None;
-    }
-    let mut bgra = vec![0u8; (width as usize) * (height as usize) * 4];
-    let lines = unsafe {
-        GetDIBits(
-            screen_dc,
-            hbitmap,
-            0,
-            height,
-            Some(bgra.as_mut_ptr().cast()),
-            &mut info,
-            DIB_RGB_COLORS,
-        )
-    };
-    unsafe {
-        let _ = ReleaseDC(None, screen_dc);
-    }
-    if lines == 0 {
-        return None;
-    }
-    let (chunks, _) = bgra.as_chunks_mut::<4>();
-    for px in chunks {
-        px.swap(0, 2);
-        px[3] = 255;
-    }
-    Some(DecodedImage {
-        width,
-        height,
-        rgba: bgra,
-    })
-}
-
-fn cover_crop_bilinear(
-    src: &DecodedImage,
-    target_w: u32,
-    target_h: u32,
-    vertical_focus: f32,
-) -> DecodedImage {
-    let sw = src.width as f32;
-    let sh = src.height as f32;
-    let tw = target_w as f32;
-    let th = target_h as f32;
-    let scale = (tw / sw).max(th / sh);
-    let sample_w = tw / scale;
-    let sample_h = th / scale;
-    let x0 = ((sw - sample_w) * 0.5).max(0.0);
-    let y0 = ((sh - sample_h) * vertical_focus.clamp(0.0, 1.0)).max(0.0);
-
-    let mut out = vec![0u8; (target_w as usize) * (target_h as usize) * 4];
-    let sw_i = src.width as i32 - 1;
-    let sh_i = src.height as i32 - 1;
-    let src_w = src.width as usize;
-
-    for dy in 0..target_h {
-        let sy = y0 + (dy as f32 + 0.5) / scale - 0.5;
-        let y_lo = (sy.floor() as i32).clamp(0, sh_i);
-        let y_hi = (y_lo + 1).min(sh_i);
-        let fy = (sy - y_lo as f32).clamp(0.0, 1.0);
-        let inv_fy = 1.0 - fy;
-        let dst_row = (dy as usize) * (target_w as usize) * 4;
-        let row0 = (y_lo as usize) * src_w * 4;
-        let row1 = (y_hi as usize) * src_w * 4;
-
-        for dx in 0..target_w {
-            let sx = x0 + (dx as f32 + 0.5) / scale - 0.5;
-            let x_lo = (sx.floor() as i32).clamp(0, sw_i);
-            let x_hi = (x_lo + 1).min(sw_i);
-            let fx = (sx - x_lo as f32).clamp(0.0, 1.0);
-            let inv_fx = 1.0 - fx;
-
-            let i00 = row0 + (x_lo as usize) * 4;
-            let i10 = row0 + (x_hi as usize) * 4;
-            let i01 = row1 + (x_lo as usize) * 4;
-            let i11 = row1 + (x_hi as usize) * 4;
-
-            let dst = dst_row + (dx as usize) * 4;
-            for c in 0..3 {
-                let top = f32::from(src.rgba[i00 + c]) * inv_fx + f32::from(src.rgba[i10 + c]) * fx;
-                let bot = f32::from(src.rgba[i01 + c]) * inv_fx + f32::from(src.rgba[i11 + c]) * fx;
-                out[dst + c] = (top * inv_fy + bot * fy).round().clamp(0.0, 255.0) as u8;
-            }
-            out[dst + 3] = 255;
-        }
-    }
-
-    DecodedImage {
-        width: target_w,
-        height: target_h,
-        rgba: out,
-    }
-}
-
-fn mean_luma(image: &DecodedImage) -> f32 {
-    if image.rgba.is_empty() {
-        return 0.0;
-    }
-    let mut total = 0.0_f64;
-    let mut count = 0_u64;
-    let (chunks, _) = image.rgba.as_chunks::<4>();
-    for px in chunks.iter().step_by(16) {
-        let luma =
-            0.2126 * f64::from(px[0]) + 0.7152 * f64::from(px[1]) + 0.0722 * f64::from(px[2]);
-        total += luma / 255.0;
-        count += 1;
-    }
-    if count == 0 {
-        0.0
-    } else {
-        (total / count as f64) as f32
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn loads_windows_bloom_wallpaper_if_present() {
-        let bloom_dark = Path::new("C:\\Windows\\Web\\Wallpaper\\Windows\\img19.jpg");
-        if bloom_dark.is_file() {
-            let decoded = load_image_cover(bloom_dark, 800, 360, 0.72).expect("decode bloom");
-            assert_eq!(decoded.width, 800);
-            assert_eq!(decoded.height, 360);
-            assert_eq!(decoded.rgba.len(), 800 * 360 * 4);
-            assert!(
-                decoded
-                    .rgba
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .all(|px| px[3] == 255)
-            );
-            assert!(mean_luma(&decoded) < 0.55);
-        }
-    }
 
     #[test]
     fn shortcut_scan_returns_valid_lnk_entries() {

@@ -141,12 +141,17 @@ impl DockApp {
 
     pub(super) fn on_right_down(&mut self, point: Point) {
         tracing::debug!(x = point.x, y = point.y, target = ?self.right_target(point), "right down");
-        if self.menu.is_some() {
+        let target = self.right_target(point);
+        if self
+            .menu
+            .as_ref()
+            .is_some_and(|menu| target.is_none() || target == Some(menu.target))
+        {
             self.close_menu();
             self.menu_right_down = true;
             return;
         }
-        if let Some(target) = self.right_target(point) {
+        if let Some(target) = target {
             self.summoned_interacted = true;
             self.prev_foreground = None;
             if self.config.appearance.layer == DockLayer::Dynamic {

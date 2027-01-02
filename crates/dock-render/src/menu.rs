@@ -5,7 +5,8 @@ use std::sync::Arc;
 use dock_core::state::{MenuEntry, MenuIcon};
 use dock_core::theme::Palette;
 use dock_core::{Point, Rect, Size};
-use tiny_skia::{Color, Pixmap};
+use dock_engine::surfaces::{Direction, Ramp};
+use tiny_skia::Pixmap;
 
 use crate::cache::{MenuBackdropCache, MenuBackdropKey, RenderCaches};
 use crate::glyphs::MenuGlyph;
@@ -79,6 +80,13 @@ pub struct MenuFrame {
     pub layout: MenuLayout,
 }
 
+// Shared by measurement and the retained rows. All dimensions are DIP.
+const LABEL: f32 = 13.;
+const GLYPH: f32 = 16.;
+const GLYPH_PAD: f32 = 10.;
+const GLYPH_GAP: f32 = 10.;
+const CHEVRON: f32 = 18.;
+
 /// Measures a context menu.
 #[must_use]
 pub fn menu_layout(fonts: &dyn TextBackend, entries: &[MenuEntry], scale: f32) -> MenuLayout {
@@ -103,15 +111,15 @@ where
     F: FnMut(&str, f32, Weight) -> f32,
 {
     let scale = scale.clamp(0.5, 4.0);
-    let font_size = 13.0 * scale;
+    let font_size = LABEL * scale;
     let margin = 22.0 * scale;
-    let bubble_pad_x = 5.0 * scale;
-    let bubble_pad_y = 5.0 * scale;
-    let row_pad_left = 11.0 * scale;
+    let bubble_pad_x = 6.0 * scale;
+    let bubble_pad_y = 6.0 * scale;
+    let row_pad_left = GLYPH_PAD * scale;
     let row_pad_right = 14.0 * scale;
-    let icon_size = 15.0 * scale;
-    let icon_gap = 9.0 * scale;
-    let row_height = 30.0 * scale;
+    let icon_size = GLYPH * scale;
+    let icon_gap = GLYPH_GAP * scale;
+    let row_height = 32.0 * scale;
     let separator_height = 9.0 * scale;
 
     let mut text_width: f32 = 0.0;
@@ -119,7 +127,7 @@ where
     for entry in entries {
         match entry {
             MenuEntry::Action { label, chevron, .. } => {
-                let reserve = if *chevron { 16.0 * scale } else { 0.0 };
+                let reserve = if *chevron { CHEVRON * scale } else { 0.0 };
                 text_width = text_width.max(measure(label, font_size, Weight::Regular) + reserve);
                 content_height += row_height;
             }
@@ -131,7 +139,7 @@ where
     let text_width = text_width.min(360.0 * scale);
     let bubble_width =
         (bubble_pad_x * 2.0 + row_pad_left + icon_size + icon_gap + text_width + row_pad_right)
-            .max(168.0 * scale);
+            .max(182.0 * scale);
     let bubble_height = content_height + bubble_pad_y * 2.0;
 
     let bubble = Rect::new(margin, margin, bubble_width, bubble_height);
@@ -160,7 +168,7 @@ where
         window: Size::new(bubble_width + margin * 2.0, bubble_height + margin * 2.0),
         bubble,
         rows,
-        radius: 11.0 * scale,
+        radius: 15.0 * scale,
         margin,
         scale,
     }
@@ -324,37 +332,37 @@ fn menu_backdrop(caches: &mut RenderCaches, scene: &MenuScene<'_>) -> Option<Arc
             1.5 * scale,
             palette.shadow.scale_alpha(0.45),
         );
-        // Frosted vertical gradient body.
-        painter::fill_rounded_vertical(
+        // A single continuous field across the popup, with an optical edge.
+        let top = palette.menu_bg;
+        let bottom = palette.menu_bg_bottom;
+        let ramp = Ramp {
+            direction: Direction::Oblique,
+            colors: [
+                top.mix(palette.menu_highlight.with_alpha(top.a), 0.055),
+                top,
+                top.mix(bottom, 0.48),
+                bottom,
+                bottom.mix(palette.accent.with_alpha(bottom.a), 0.036),
+            ],
+        };
+        painter::gradient(&mut base, bubble, layout.radius, 0., ramp);
+        let line = (0.8 * scale).max(1.);
+        let rim = Ramp {
+            direction: Direction::Oblique,
+            colors: [
+                palette.menu_highlight,
+                palette.menu_border,
+                palette.menu_border.scale_alpha(0.47),
+                palette.menu_border,
+                palette.menu_highlight.scale_alpha(0.70),
+            ],
+        };
+        painter::gradient(
             &mut base,
-            bubble,
-            layout.radius,
-            painter::color(palette.menu_bg),
-            painter::color(palette.menu_bg_bottom),
-        );
-        // Subtle glass sheen across the upper portion of the card.
-        let sheen_rect = Rect::new(bubble.x, bubble.y, bubble.width, bubble.height * 0.45);
-        painter::fill_rounded_vertical(
-            &mut base,
-            sheen_rect,
-            layout.radius,
-            Color::from_rgba8(255, 255, 255, 14),
-            Color::from_rgba8(255, 255, 255, 0),
-        );
-        // Crisp inner top highlight + outer 1px hairline border.
-        painter::stroke_rounded(
-            &mut base,
-            bubble.inset(1.25),
-            (layout.radius - 1.25).max(0.0),
-            1.0,
-            painter::color(palette.menu_highlight),
-        );
-        painter::stroke_rounded(
-            &mut base,
-            bubble.inset(0.5),
-            (layout.radius - 0.5).max(0.0),
-            1.0,
-            painter::color(palette.menu_border),
+            bubble.inset(line * 0.5),
+            layout.radius - line * 0.5,
+            line,
+            rim,
         );
         for row in &layout.rows {
             if is_separator(row) {
@@ -391,8 +399,8 @@ fn paint_rows(
     let palette = scene.palette;
     let scale = layout.scale.clamp(0.5, 4.0);
     let pixmap = &mut canvas.pixmap;
-    let font_size = 13.0 * scale;
-    let row_radius = 6.5 * scale;
+    let font_size = LABEL * scale;
+    let row_radius = 9.0 * scale;
     for row in &layout.rows {
         if let Some(indices) = dirty {
             if !indices.contains(&Some(row.entry)) {
@@ -421,59 +429,45 @@ fn paint_rows(
         };
         let hovered = !*disabled && scene.hovered == Some(row.entry);
         let pressed = !*disabled && scene.pressed == Some(row.entry);
-        let pill_rect = row.rect.inset(0.5 * scale);
-        if pressed {
-            let fill = if *danger {
-                palette.danger_hover_bg.scale_alpha(1.0)
-            } else {
-                palette.menu_pressed
+        if hovered || pressed {
+            let rect = row
+                .rect
+                .inset(if pressed { 1.45 * scale } else { 0.7 * scale });
+            let fill = match (*danger, pressed) {
+                (true, true) => palette
+                    .danger_hover_bg
+                    .with_alpha(palette.danger_hover_bg.a.saturating_add(22)),
+                (true, false) => palette.danger_hover_bg,
+                (_, true) => palette.menu_pressed,
+                _ => palette.menu_hover,
             };
-            painter::fill_rounded(pixmap, pill_rect, row_radius, painter::color(fill));
-            painter::stroke_rounded(
+            painter::gradient(
                 pixmap,
-                pill_rect.inset(0.5),
-                (row_radius - 0.5).max(0.0),
-                1.0,
-                painter::color(palette.menu_hover_border),
+                rect,
+                row_radius,
+                0.,
+                Ramp {
+                    direction: Direction::Across,
+                    colors: [
+                        fill,
+                        fill.scale_alpha(0.94),
+                        fill.scale_alpha(0.82),
+                        fill.scale_alpha(0.72),
+                        fill.scale_alpha(0.66),
+                    ],
+                },
             );
-        } else if hovered {
-            let fill = if *danger {
-                palette.danger_hover_bg
-            } else {
-                palette.menu_hover
-            };
-            let border = if *danger {
-                palette.danger.with_alpha(48)
+            let stroke = if *danger {
+                palette.danger.with_alpha(34)
             } else {
                 palette.menu_hover_border
             };
-            painter::fill_rounded(pixmap, pill_rect, row_radius, painter::color(fill));
             painter::stroke_rounded(
                 pixmap,
-                pill_rect.inset(0.5),
-                (row_radius - 0.5).max(0.0),
-                1.0,
-                painter::color(border),
-            );
-            // Fluent-style slim accent indicator along the left edge of the active row.
-            let indicator_color = if *danger {
-                palette.danger
-            } else {
-                palette.accent
-            };
-            let indicator_h = (pill_rect.height * 0.46).max(8.0 * scale);
-            let indicator_w = (2.5 * scale).max(2.0);
-            let indicator = Rect::new(
-                pill_rect.left() + 2.0 * scale,
-                pill_rect.center().y - indicator_h / 2.0,
-                indicator_w,
-                indicator_h,
-            );
-            painter::fill_rounded(
-                pixmap,
-                indicator,
-                indicator_w / 2.0,
-                painter::color(indicator_color),
+                rect.inset(0.5),
+                (row_radius - 0.5).max(0.),
+                1.,
+                painter::color(stroke),
             );
         }
 
@@ -492,17 +486,15 @@ fn paint_rows(
             } else {
                 palette.danger.scale_alpha(0.84)
             }
-        } else if *checked {
+        } else if *checked || hovered || pressed {
             palette.accent
-        } else if hovered || pressed {
-            palette.menu_text
         } else {
             palette.menu_icon
         };
 
-        let icon_size = 15.0 * scale;
+        let icon_size = GLYPH * scale;
         let icon_box = Rect::new(
-            row.rect.left() + 11.0 * scale,
+            row.rect.left() + GLYPH_PAD * scale,
             row.rect.center().y - icon_size / 2.0,
             icon_size,
             icon_size,
@@ -517,8 +509,8 @@ fn paint_rows(
             icon_box,
             painter::color(glyph_color),
         );
-        let text_x = icon_box.right() + 9.0 * scale;
-        let chevron_space = if *chevron { 16.0 * scale } else { 0.0 };
+        let text_x = icon_box.right() + GLYPH_GAP * scale;
+        let chevron_space = if *chevron { CHEVRON * scale } else { 0.0 };
         let max_text = (row.rect.right() - 10.0 * scale - chevron_space - text_x).max(10.0);
         let (label, _) =
             caches

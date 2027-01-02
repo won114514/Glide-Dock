@@ -1208,6 +1208,14 @@ mod tests {
             .expect("background auto popup should surface");
         assert!(auto.ready);
         assert_eq!(service.snapshot().notified_version, "9.0.0");
+        let path = state_path().expect("isolated update cache");
+        let target = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .join("target")
+            .join("test-data");
+        assert!(path.starts_with(target));
+        assert_eq!(load_snapshot().notified_version, "9.0.0");
     }
 
     #[test]

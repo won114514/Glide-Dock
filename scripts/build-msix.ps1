@@ -26,7 +26,7 @@ if ($identity.IdentityName -like 'REPLACE_*' -or $identity.Publisher -like 'CN=0
 }
 if (-not $SkipBuild) {
     Write-Host "Building Glide-Dock $version (store feature)..."
-    cargo build --locked --release -p glide-dock -p glide-settings --features glide-dock/store | Out-Host
+    cargo build --locked --release --no-default-features -p glide-dock -p glide-settings --features glide-dock/store | Out-Host
     if ($LASTEXITCODE -ne 0) { throw "cargo build failed with exit code $LASTEXITCODE" }
 }
 # A dedicated stage keeps the MSIX build from touching the default portable

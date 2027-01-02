@@ -7,20 +7,25 @@ members = [
     "installer",
     "uninstaller",
     "crates/dock-core",
+    "crates/dock-ui",
+    "crates/dock-engine",
     "crates/dock-render",
     "crates/dock-storage",
     "crates/dock-platform-windows",
 ]
 
 [workspace.package]
-version = "0.7.0"
+version = "0.8.0"
 edition = "2024"
 rust-version = "1.95"
 authors = ["Glide-Dock contributors"]
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
+dock-ui = { path = "crates/dock-ui" }
+gpui = "=0.3.0"
 dock-core = { path = "crates/dock-core" }
+dock-engine = { path = "crates/dock-engine" }
 dock-render = { path = "crates/dock-render" }
 dock-storage = { path = "crates/dock-storage" }
 dock-platform-windows = { path = "crates/dock-platform-windows" }
@@ -46,7 +51,6 @@ windows = { version = "0.62.2", features = [    "Win32_Foundation",
     "Win32_Graphics_Imaging",
     "Win32_UI_WindowsAndMessaging",
     "Win32_UI_Accessibility",
-    "Win32_UI_Magnification",
     "Win32_UI_Shell",
     "Win32_UI_Shell_Common",
     "Win32_UI_HiDpi",
@@ -80,8 +84,6 @@ thiserror = "2.0.21"
 zip = { version = "=9.0.5", default-features = false, features = ["deflate"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
-slint = { version = "=1.19.0", default-features = false, features = ["std", "backend-winit", "renderer-software", "accessibility", "compat-1-2", "unstable-winit-030", "unstable-fontique-012"] }
-slint-build = "=1.19.0"
 
 [profile.release]
 lto = "thin"
@@ -111,3 +113,9 @@ opt-level = 2
 
 [profile.dev]
 opt-level = 1
+
+# Rust 1.95 compatibility for GPUI 0.3.0. See vendor/README.md.
+[patch.crates-io]
+gpui-macros = { path = "vendor/gpui-macros" }
+gpui = { path = "vendor/gpui" }
+gpui_renderer_d3d11 = { path = "vendor/gpui_renderer_d3d11" }

@@ -298,6 +298,20 @@ pub(super) fn state_path() -> Option<PathBuf> {
     Some(updates_directory()?.join("state.json"))
 }
 
+// Even a synthetic UpdateService can persist notification state and clean up
+// downloaded installers. Keep every unit-test path outside the user's cache.
+#[cfg(test)]
+pub(super) fn updates_directory() -> Option<PathBuf> {
+    Some(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()?
+            .join("target")
+            .join("test-data")
+            .join(format!("update-service-{}", std::process::id())),
+    )
+}
+
+#[cfg(not(test))]
 pub(super) fn updates_directory() -> Option<PathBuf> {
     let local = std::env::var_os("LOCALAPPDATA")?;
     if local.is_empty() {

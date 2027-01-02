@@ -1,12 +1,5 @@
-//! Live DWM + real-renderer preview generation (`glide-dock --render-preview`).
-//!
-//! Drives the actual runtime `DockGeometry::with_items`, `MotionEngine`,
-//! `DockScene`, `MenuScene`, `Renderer`, DirectWrite text backend,
-//! `DockPresenter` (D2D/DirectComposition or `LayeredSurface`), and
-//! `GlassBackdrop` (`Windows.UI.Composition` `HostBackdropBrush`) over real
-//! Windows desktop wallpapers, capturing the composited DWM desktop region.
-//! Desktop Liquid Glass uses the decoded wallpaper for refraction. Other
-//! materials also support offline composition without an interactive session.
+//! Render the real Dock against generated test backgrounds. No wallpaper
+//! files or captured frames are passed to the runtime renderer.
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -23,13 +16,13 @@ use dock_core::{
 use dock_platform_windows::{
     IconImage, LivePreviewStage, ShortcutCandidate, StageArrangeSpec, StageGlassSpec,
     StageMenuOverlay, StoreApp, enumerate_shortcut_candidates, expand_environment, extract_icon,
-    load_theme_wallpaper, resolve, scan_store_apps,
+    resolve, scan_store_apps,
 };
 use dock_render::icons::IconMap;
 use dock_render::preview::{
     FrostedDockPlacement, ShowcaseIcon, build_showcase_icons, compose_fallback_dock_over,
     compose_frosted_dock_over, crop_pixmap, draw_stage_badge, placement_for_dock_base,
-    render_showcase_icon, wallpaper as fallback_wallpaper,
+    render_showcase_icon, wallpaper as test_background,
 };
 use dock_render::{
     DockFrame, DockScene, DragVisual, MenuFrame, MenuScene, Renderer, StartMenuStyle,
@@ -196,6 +189,15 @@ pub fn render_previews_with_mode(
     let drag_index = hover_index;
     let drag_target = logical_drag_target(&config, drag_index);
 
+    for (precise, file) in [
+        (false, "49-dock-liquid-diffusion.png"),
+        (true, "50-dock-liquid-live.png"),
+    ] {
+        let frame = live_sample(&mut host, &mut renderer, &config, &icons, precise, false)
+            .ok_or("live preview requires an unobstructed Windows composition session")?;
+        frame.save_png(directory.join(file))?;
+    }
+
     // 1. Dark frosted-glass dock with hover magnification and running dots.
     let (dark_desktop, _) = host.render_desktop_scene(
         &mut renderer,
@@ -219,7 +221,7 @@ pub fn render_previews_with_mode(
     )?;
     dark_desktop.save_png(directory.join("01-dock-dark.png"))?;
 
-    // 2. Light theme over Windows 11 Light Bloom wallpaper.
+    // 2. Light theme over the generated light background.
     let (light_desktop, _) = host.render_desktop_scene(
         &mut renderer,
         &config,
@@ -375,39 +377,87 @@ pub fn render_previews_with_mode(
     )?;
     bg_menu_desktop.save_png(directory.join("28-dock-bg-menu.png"))?;
 
-    // 29 + 38..=42: Background material variations (`Translucent`, `Crystal`, `ClearGlass`, `Transparent`, `LiquidGlass`).
-    for (style, style_theme, filename) in [
+    // Background material variations.
+    for (style, style_theme, filename, with_menu) in [
+        (
+            BackgroundStyle::LiquidLite,
+            dark,
+            "43-dock-liquid-lite-dark.png",
+            false,
+        ),
+        (
+            BackgroundStyle::ModernGlass,
+            light,
+            "44-dock-modern-light.png",
+            false,
+        ),
+        (
+            BackgroundStyle::Aurora,
+            dark,
+            "45-dock-aurora-dark.png",
+            false,
+        ),
+        (
+            BackgroundStyle::Aurora,
+            light,
+            "46-dock-aurora-light.png",
+            false,
+        ),
         (
             BackgroundStyle::Translucent,
             dark,
             "29-dock-fallback-dark.png",
+            false,
         ),
-        (BackgroundStyle::Crystal, dark, "38-dock-crystal-dark.png"),
+        (
+            BackgroundStyle::Crystal,
+            dark,
+            "38-dock-crystal-dark.png",
+            false,
+        ),
         (
             BackgroundStyle::ClearGlass,
             dark,
             "39-dock-clear-glass-dark.png",
+            false,
         ),
         (
             BackgroundStyle::Transparent,
             dark,
             "40-dock-transparent-dark.png",
+            false,
         ),
         (
             BackgroundStyle::LiquidGlass,
             dark,
             "41-dock-liquid-glass-dark.png",
+            false,
         ),
         (
             BackgroundStyle::LiquidGlass,
             light,
             "42-dock-liquid-glass-light.png",
+            false,
+        ),
+        (
+            BackgroundStyle::Aurora,
+            dark,
+            "47-aurora-menu-dark.png",
+            true,
+        ),
+        (
+            BackgroundStyle::ModernGlass,
+            light,
+            "48-modern-menu-light.png",
+            true,
         ),
     ] {
         let mut style_config = config.clone();
         style_config.appearance.background_style = style;
         if style == BackgroundStyle::LiquidGlass {
             style_config.appearance.corner_radius = 36.0;
+            style_config.appearance.liquid_window_refraction = true;
+            style_config.appearance.precise_liquid_refraction = true;
         }
         let (style_desktop, _) = host.render_desktop_scene(
             &mut renderer,
@@ -418,7 +468,7 @@ pub fn render_previews_with_mode(
             DESKTOP_HEIGHT,
             DESKTOP_BOTTOM_MARGIN,
             DockSample {
-                hover_index: Some(hover_index),
+                hover_index: Some(if with_menu { menu_index } else { hover_index }),
                 cursor_offset: Point::default(),
                 tooltip: false,
                 drag: None,
@@ -427,7 +477,7 @@ pub fn render_previews_with_mode(
                 error: None,
                 motion: MotionSample::SettledHover,
             },
-            None,
+            with_menu.then_some(MenuKind::Item(menu_index)),
         )?;
         style_desktop.save_png(directory.join(filename))?;
     }
@@ -614,7 +664,7 @@ fn render_motion_gallery(
     Ok(())
 }
 
-/// Manages optional live DWM window presentation + cached theme wallpapers.
+/// Manages optional live DWM window presentation + generated test backgrounds.
 ///
 /// Field order matters: `presenter` drops BEFORE `stage` so DirectComposition
 /// detaches from `dock_hwnd` prior to `DestroyWindow`.
@@ -632,13 +682,11 @@ struct PreviewStageHost {
 
 impl PreviewStageHost {
     fn new() -> Result<Self, Box<dyn std::error::Error>> {
-        let dark_desktop =
-            resolve_theme_wallpaper(DESKTOP_WIDTH, DESKTOP_HEIGHT, ResolvedTheme::Dark)
-                .ok_or("failed to build dark preview wallpaper")?;
-        let light_desktop =
-            resolve_theme_wallpaper(DESKTOP_WIDTH, DESKTOP_HEIGHT, ResolvedTheme::Light)
-                .ok_or("failed to build light preview wallpaper")?;
-        let dark_motion = resolve_theme_wallpaper(MOTION_WIDTH, MOTION_HEIGHT, ResolvedTheme::Dark)
+        let dark_desktop = test_background(DESKTOP_WIDTH, DESKTOP_HEIGHT, ResolvedTheme::Dark)
+            .ok_or("failed to build dark preview wallpaper")?;
+        let light_desktop = test_background(DESKTOP_WIDTH, DESKTOP_HEIGHT, ResolvedTheme::Light)
+            .ok_or("failed to build light preview wallpaper")?;
+        let dark_motion = test_background(MOTION_WIDTH, MOTION_HEIGHT, ResolvedTheme::Dark)
             .ok_or("failed to build motion preview wallpaper")?;
 
         let live = match LivePreviewStage::new() {
@@ -689,8 +737,105 @@ impl PreviewStageHost {
         if width == MOTION_WIDTH && height == MOTION_HEIGHT && theme == ResolvedTheme::Dark {
             return self.dark_motion.clone();
         }
-        resolve_theme_wallpaper(width, height, theme)
+        test_background(width, height, theme)
             .unwrap_or_else(|| Pixmap::new(width.max(1), height.max(1)).expect("pixmap"))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_live_frame(
+        &mut self,
+        renderer: &mut Renderer,
+        config: &DockConfig,
+        prepared: &PreparedDock,
+        placement: &FrostedDockPlacement,
+        backdrop: &Pixmap,
+        theme: ResolvedTheme,
+        scale: f32,
+        menu: Option<&PreparedMenu>,
+    ) -> Option<Pixmap> {
+        let live = self.live.as_mut()?;
+        let (width, height) = (backdrop.width(), backdrop.height());
+        let style = config.appearance.background_style;
+        let glass = style.uses_native_backdrop().then(|| StageGlassSpec {
+            live: config.appearance.liquid_window_refraction,
+            precise: config.appearance.precise_liquid_refraction,
+            x: placement.dock_rect.x.round() as i32,
+            y: placement.dock_rect.y.round() as i32,
+            width: placement.dock_rect.width.round().max(1.0) as u32,
+            height: placement.dock_rect.height.round().max(1.0) as u32,
+            radius: prepared.geometry.radius,
+            style,
+            dark: theme == ResolvedTheme::Dark,
+            opacity: config.appearance.opacity,
+            scale,
+        });
+        let menu_overlay = menu.map(|menu| StageMenuOverlay {
+            x: menu.origin_x,
+            y: menu.origin_y,
+            width: menu.frame.pixmap.width(),
+            height: menu.frame.pixmap.height(),
+            rgba: menu.frame.pixmap.data(),
+        });
+
+        let arranged = live.stage.prepare_stage(StageArrangeSpec {
+            canvas_width: width,
+            canvas_height: height,
+            background_rgba: backdrop.data(),
+            dock_x: placement.origin_x,
+            dock_y: placement.origin_y,
+            dock_width: prepared.frame.width,
+            dock_height: prepared.frame.height,
+            glass,
+            menu: menu_overlay,
+        });
+
+        if let Err(error) = arranged {
+            tracing::warn!(%error, "live stage arrangement failed; switching to offscreen fallback");
+            live.presenter.detach();
+            self.live = None;
+        } else {
+            let mut presented = false;
+            for _ in 0..8 {
+                match live.presenter.present(
+                    renderer,
+                    &prepared.frame,
+                    &[],
+                    config.appearance.render_mode != dock_core::models::RenderMode::Cpu,
+                ) {
+                    Submission::Presented => {
+                        presented = true;
+                        break;
+                    }
+                    Submission::Busy => {
+                        std::thread::sleep(Duration::from_millis(6));
+                    }
+                    Submission::Failed => break,
+                }
+            }
+            if presented {
+                match live.stage.flush_and_capture(live.presenter.gpu_active()) {
+                    Ok(captured) => {
+                        if let Some(size) = IntSize::from_wh(captured.width, captured.height)
+                            && let Some(pixmap) = Pixmap::from_vec(captured.rgba, size)
+                        {
+                            return Some(pixmap);
+                        }
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "live DWM capture failed; switching to offscreen fallback");
+                        live.presenter.detach();
+                        self.live = None;
+                    }
+                }
+            } else {
+                tracing::warn!(
+                    "DockPresenter failed to present live preview; using offscreen fallback"
+                );
+                live.presenter.detach();
+                self.live = None;
+            }
+        }
+        None
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -719,91 +864,23 @@ impl PreviewStageHost {
         let backdrop = self.wallpaper_for(width, height, theme);
 
         let style = config.appearance.background_style;
-        // The desktop lens refracts the wallpaper directly. A HostBackdropBrush
-        // here would show the live-window fallback instead of that material.
-        if style != BackgroundStyle::LiquidGlass
-            && let Some(live) = &mut self.live
-        {
-            let glass = style.uses_native_backdrop().then(|| StageGlassSpec {
-                x: placement.dock_rect.x.round() as i32,
-                y: placement.dock_rect.y.round() as i32,
-                width: placement.dock_rect.width.round().max(1.0) as u32,
-                height: placement.dock_rect.height.round().max(1.0) as u32,
-                radius: prepared.geometry.radius,
-                style,
-                dark: theme == ResolvedTheme::Dark,
-                opacity: config.appearance.opacity,
-                scale: PREVIEW_SCALE,
-            });
-            let menu_overlay = prepared_menu.as_ref().map(|menu| StageMenuOverlay {
-                x: menu.origin_x,
-                y: menu.origin_y,
-                width: menu.frame.pixmap.width(),
-                height: menu.frame.pixmap.height(),
-                rgba: menu.frame.pixmap.data(),
-            });
-
-            let arranged = live.stage.prepare_stage(StageArrangeSpec {
-                canvas_width: width,
-                canvas_height: height,
-                wallpaper_rgba: backdrop.data(),
-                dock_x: placement.origin_x,
-                dock_y: placement.origin_y,
-                dock_width: prepared.frame.width,
-                dock_height: prepared.frame.height,
-                glass,
-                menu: menu_overlay,
-            });
-
-            if let Err(error) = arranged {
-                tracing::warn!(%error, "live stage arrangement failed; switching to offscreen fallback");
-                live.presenter.detach();
-                self.live = None;
-            } else {
-                let mut presented = false;
-                for _ in 0..8 {
-                    match live.presenter.present(
-                        renderer,
-                        &prepared.frame,
-                        &[],
-                        config.appearance.gpu_acceleration,
-                    ) {
-                        Submission::Presented => {
-                            presented = true;
-                            break;
-                        }
-                        Submission::Busy => {
-                            std::thread::sleep(Duration::from_millis(6));
-                        }
-                        Submission::Failed => break,
-                    }
-                }
-                if presented {
-                    match live.stage.flush_and_capture() {
-                        Ok(captured) => {
-                            if let Some(size) = IntSize::from_wh(captured.width, captured.height)
-                                && let Some(pixmap) = Pixmap::from_vec(captured.rgba, size)
-                            {
-                                return Ok((pixmap, placement));
-                            }
-                        }
-                        Err(error) => {
-                            tracing::warn!(%error, "live DWM capture failed; switching to offscreen fallback");
-                            live.presenter.detach();
-                            self.live = None;
-                        }
-                    }
-                } else {
-                    tracing::warn!(
-                        "DockPresenter failed to present live preview; using offscreen fallback"
-                    );
-                    live.presenter.detach();
-                    self.live = None;
-                }
-            }
+        if let Some(pixmap) = self.try_live_frame(
+            renderer,
+            config,
+            &prepared,
+            &placement,
+            &backdrop,
+            theme,
+            PREVIEW_SCALE,
+            prepared_menu.as_ref(),
+        ) {
+            return Ok((pixmap, placement));
         }
 
-        // Compose the same geometry against the wallpaper pixels.
+        if style == BackgroundStyle::LiquidGlass {
+            return Err("Liquid Glass requires an interactive Windows composition session".into());
+        }
+        // Offline layout preview for other themes.
         let dock_pixmap = renderer
             .render_frame_reusing(&prepared.frame)
             .ok_or("failed to render offscreen dock frame")?
@@ -833,16 +910,6 @@ impl PreviewStageHost {
         }
         Ok((desktop, placement))
     }
-}
-
-fn resolve_theme_wallpaper(width: u32, height: u32, theme: ResolvedTheme) -> Option<Pixmap> {
-    if let Some(decoded) = load_theme_wallpaper(width, height, theme == ResolvedTheme::Dark)
-        && let Some(size) = IntSize::from_wh(decoded.width, decoded.height)
-        && let Some(pixmap) = Pixmap::from_vec(decoded.rgba, size)
-    {
-        return Some(pixmap);
-    }
-    fallback_wallpaper(width, height, theme)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -879,6 +946,11 @@ fn build_menu_overlay(
                     MenuAction::OpenLocation(item.id),
                     MenuIcon::Folder,
                 ),
+                MenuEntry::action(
+                    "自定义图标...",
+                    MenuAction::CustomizeIcon(item.id),
+                    MenuIcon::Image,
+                ),
                 MenuEntry::Separator,
                 MenuEntry::danger("从 Dock 移除", MenuAction::Remove(item.id), MenuIcon::Trash),
             ];
@@ -898,6 +970,7 @@ fn build_menu_overlay(
                     MenuAction::AddStoreApp,
                     MenuIcon::StoreApp,
                 ),
+                MenuEntry::action("添加系统项...", MenuAction::AddSystemItem, MenuIcon::Folder),
                 MenuEntry::Separator,
                 MenuEntry::danger("退出 Glide-Dock", MenuAction::Quit, MenuIcon::Power),
             ];
@@ -986,6 +1059,101 @@ struct PreparedDock {
     layout: FrameLayout,
 }
 
+/// Use the same foreground frame and an independent background window for
+/// both filters. Compositor output only ever leaves this function as a result.
+fn live_sample(
+    host: &mut PreviewStageHost,
+    renderer: &mut Renderer,
+    config: &DockConfig,
+    icons: &IconMap,
+    precise: bool,
+    covered: bool,
+) -> Option<Pixmap> {
+    const SCALE: f32 = 1.25;
+    let theme = ResolvedTheme::Light;
+    let mut scene = config.clone();
+    let appearance = &mut scene.appearance;
+    appearance.background_style = BackgroundStyle::LiquidGlass;
+    appearance.opacity = 0.20;
+    appearance.corner_radius = 32.0;
+    appearance.liquid_window_refraction = true;
+    appearance.precise_liquid_refraction = precise;
+    let running = running_ids(&scene);
+    let prepared = prepare_dock_sample_at_scale(
+        renderer,
+        &scene,
+        icons,
+        theme,
+        DockSample::resting(&running),
+        SCALE,
+    )?;
+    let width = prepared.layout.dock.width.ceil() as u32 + 128;
+    let height = prepared.layout.dock.height.ceil() as u32 + 160;
+    let mut background = diffusion_background(width, height)?;
+    if covered {
+        for row in background.pixels_mut().chunks_exact_mut(width as usize) {
+            row[width as usize / 2..]
+                .fill(tiny_skia::ColorU8::from_rgba(218, 220, 225, 255).premultiply());
+        }
+    }
+    let placement = placement_for_dock_base(width, height, 80, prepared.layout.dock);
+    host.try_live_frame(
+        renderer,
+        &scene,
+        &prepared,
+        &placement,
+        &background,
+        theme,
+        SCALE,
+        None,
+    )
+}
+
+fn diffusion_background(width: u32, height: u32) -> Option<Pixmap> {
+    let mut backdrop = test_background(width, height, ResolvedTheme::Dark)?;
+    let bright = test_background(width, height, ResolvedTheme::Light)?;
+    // A warm ribbon against a cool field reveals desaturation and sharp
+    // lines leaking through the material, even on a single-color desktop.
+    let shader = tiny_skia::LinearGradient::new(
+        tiny_skia::Point::from_xy(width as f32 * 0.3, 0.),
+        tiny_skia::Point::from_xy(width as f32 * 0.4, height as f32),
+        [
+            (0., [255, 47, 102, 222]),
+            (0.37, [255, 87, 110, 208]),
+            (0.50, [255, 175, 112, 214]),
+            (0.51, [206, 87, 118, 74]),
+            (0.67, [112, 64, 192, 62]),
+            (1., [47, 188, 255, 0]),
+        ]
+        .map(|(t, [r, g, b, a])| {
+            tiny_skia::GradientStop::new(t, tiny_skia::Color::from_rgba8(r, g, b, a))
+        })
+        .to_vec(),
+        tiny_skia::SpreadMode::Pad,
+        tiny_skia::Transform::identity(),
+    )?;
+    backdrop.fill_rect(
+        tiny_skia::Rect::from_xywh(0., 0., width as f32, height as f32)?,
+        &tiny_skia::Paint {
+            shader,
+            ..Default::default()
+        },
+        tiny_skia::Transform::identity(),
+        None,
+    );
+    // A hard edge outside the lens makes it easy to see how much detail
+    // survives behind the icons. The wallpaper is deterministic on every PC.
+    for (row, light) in backdrop
+        .pixels_mut()
+        .chunks_exact_mut(width as usize)
+        .zip(bright.pixels().chunks_exact(width as usize))
+    {
+        let split = width as usize * 63 / 100;
+        row[split..].copy_from_slice(&light[split..]);
+    }
+    Some(backdrop)
+}
+
 fn prepare_dock_sample(
     renderer: &mut Renderer,
     config: &DockConfig,
@@ -993,12 +1161,18 @@ fn prepare_dock_sample(
     theme: ResolvedTheme,
     sample: DockSample<'_>,
 ) -> Option<PreparedDock> {
-    let metrics = Metrics::new(
-        &config.appearance,
-        &config.behavior,
-        &config.motion,
-        PREVIEW_SCALE,
-    );
+    prepare_dock_sample_at_scale(renderer, config, icons, theme, sample, PREVIEW_SCALE)
+}
+
+fn prepare_dock_sample_at_scale(
+    renderer: &mut Renderer,
+    config: &DockConfig,
+    icons: &IconMap,
+    theme: ResolvedTheme,
+    sample: DockSample<'_>,
+    scale: f32,
+) -> Option<PreparedDock> {
+    let metrics = Metrics::new(&config.appearance, &config.behavior, &config.motion, scale);
     let geometry = DockGeometry::with_items(&config.items, &metrics);
     let mut engine = MotionEngine::new(MotionTuning::new(&config.behavior, &config.motion, true));
     let mut running_set = BTreeSet::new();
@@ -1061,10 +1235,10 @@ fn prepare_dock_sample(
         Some(DragVisual {
             index,
             cursor: Point::new(
-                icon.center().x + 22.0 * PREVIEW_SCALE,
-                layout.dock.top() - 18.0 * PREVIEW_SCALE,
+                icon.center().x + 22.0 * scale,
+                layout.dock.top() - 18.0 * scale,
             ),
-            grab_dx: 16.0 * PREVIEW_SCALE,
+            grab_dx: 16.0 * scale,
             insertion_x,
             active: true,
             removing: false,
@@ -1082,7 +1256,6 @@ fn prepare_dock_sample(
         icons,
         native_glass,
         liquid_glint: cursor.map(|p| (p.x, 1.0)),
-        liquid_backdrop: None,
         tooltip_progress: if sample.tooltip { 1.0 } else { 0.0 },
         item_offset: 0,
         error: sample.error,
@@ -1648,12 +1821,83 @@ fn icon_to_pixmap(image: IconImage) -> Option<Pixmap> {
 }
 
 fn palette_for(config: &DockConfig, theme: ResolvedTheme) -> Palette {
-    Palette::for_theme(theme).with_accent(config.appearance.accent)
+    Palette::for_theme(theme)
+        .with_accent(config.appearance.accent)
+        .with_material(config.appearance.background_style)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires an unobstructed Windows desktop with composition"]
+    fn verify_live_material() {
+        use windows::Win32::UI::HiDpi::{
+            DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
+        };
+        unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+        let _com = dock_platform_windows::ComGuard::sta();
+        let out = std::env::var_os("GLIDE_GLASS_OUTPUT").expect("set GLIDE_GLASS_OUTPUT");
+        let out = Path::new(&out);
+        std::fs::create_dir_all(out).unwrap();
+        let (config, pairs) = preview_config();
+        let icons = build_showcase_icons(&pairs, 256);
+        let mut renderer = Renderer::with_text_backend(Arc::new(NativeText::system()));
+        renderer.set_start_style(StartMenuStyle::Windows11);
+        let mut host = PreviewStageHost::new().unwrap();
+        let mut render = |precise, covered, name| {
+            let image = live_sample(&mut host, &mut renderer, &config, &icons, precise, covered)
+                .expect("the native compositor stage must be available");
+            image.save_png(out.join(name)).unwrap();
+            image
+        };
+        let standard = render(false, false, "standard.png");
+        let precise = render(true, false, "precise.png");
+        let covered = render(true, true, "covered.png");
+        let restored = render(true, false, "restored.png");
+        let width = precise.width();
+        let height = precise.height();
+        let delta = |x, y, other: &Pixmap| {
+            let a = precise.pixel(x, y).unwrap();
+            let b = other.pixel(x, y).unwrap();
+            a.red()
+                .abs_diff(b.red())
+                .max(a.green().abs_diff(b.green()))
+                .max(a.blue().abs_diff(b.blue()))
+        };
+        let mut effect = 0;
+        let mut response = [0_u8; 2];
+        let mut drift = 0;
+        let mut changed = 0;
+        // Exclude the frame around the Dock, the corners and the halo
+        // around the split. Count changed pixels to reject a single outlier.
+        for y in 84..height - 84 {
+            for x in 112..width - 112 {
+                effect = effect.max(delta(x, y, &standard));
+                drift = drift.max(delta(x, y, &restored));
+                if x.abs_diff(width / 2) < 96 {
+                    continue;
+                }
+                let side = usize::from(x >= width / 2);
+                let change = delta(x, y, &covered);
+                response[side] = response[side].max(change);
+                if side == 1 && change > 40 {
+                    changed += 1;
+                }
+            }
+        }
+        eprintln!(
+            "filter delta={effect}, uncovered/covered={response:?}, changed pixels={changed}, residual={drift}"
+        );
+        assert!(effect > 5, "both filters produced the same image");
+        assert!(response[0] <= 8, "overlay changed the opposite side");
+        assert!(
+            response[1] > 90 && changed > 500,
+            "background failed to update"
+        );
+        assert!(drift <= 8, "overlay left a color cast after removal");
+    }
 
     #[test]
     fn preview_config_is_valid_and_includes_widget_and_separators() {
@@ -1828,32 +2072,21 @@ mod tests {
         )
         .expect("liquid hovered");
         assert!(liquid.frame.interactive_dock_backdrop.is_some());
-        let (dock_x, dock_y, dock_w, dock_h) = dock_core::snapped_dock_bounds(liquid.layout.dock);
-        let pad = (6.0 * PREVIEW_SCALE).ceil();
-        let mut union: Option<(f32, f32, f32, f32)> = None;
-        let mut overlay_count = 0usize;
-        for cmd in &liquid.frame.commands {
-            if let dock_render::DrawCommand::Bitmap {
-                pixels, transform, ..
-            } = cmd
-                && pixels.height() as f32 > dock_h as f32
-            {
-                let x0 = transform.tx;
-                let y0 = transform.ty;
-                let x1 = x0 + pixels.width() as f32 * transform.sx;
-                let y1 = y0 + pixels.height() as f32 * transform.sy;
-                union = Some(match union {
-                    Some((a, b, c, d)) => (a.min(x0), b.min(y0), c.max(x1), d.max(y1)),
-                    None => (x0, y0, x1, y1),
-                });
-                overlay_count += 1;
-            }
+        let (_, _, w, _) = dock_core::snapped_dock_bounds(liquid.layout.dock);
+        let strokes: Vec<_> = liquid
+            .frame
+            .commands
+            .iter()
+            .filter_map(|cmd| match cmd {
+                dock_render::DrawCommand::Gradient { rect, width, .. } if *width > 0. => {
+                    Some(rect.width + width)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(strokes.len(), 3);
+        for outer_width in strokes {
+            assert!((outer_width - w as f32).abs() <= 0.55 * PREVIEW_SCALE);
         }
-        assert_eq!(overlay_count, 3, "expected 3-slice Liquid Glass overlay");
-        let (x0, y0, x1, y1) = union.expect("overlay bounds");
-        assert!((x0 - (dock_x as f32 - pad)).abs() < 0.5);
-        assert!((y0 - (dock_y as f32 - pad)).abs() < 0.5);
-        assert!((x1 - (dock_x as f32 + dock_w as f32 + pad)).abs() < 0.5);
-        assert!((y1 - (dock_y as f32 + dock_h as f32 + pad)).abs() < 0.5);
     }
 }

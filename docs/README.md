@@ -1,66 +1,53 @@
-# Glide-Dock 文档中心
+# Glide-Dock 使用手册
 
-本目录维护 Glide-Dock（当前工作区版本 `v0.6.9`，Rust Edition `2024` / `rust-version = "1.95"`）的架构设计、代码开发规范、核心子系统说明、发版流程及历史发布说明。所有技术细节与常量均直接对照仓库源码核实。
+## 把常用项目放在手边
 
-## 文档导航
+从资源管理器拖入应用、快捷方式或文件夹，拖动已有项目可调整位置。需要固定顺序时，在设置中搜索“锁定图标位置”。右键点击项目可以管理该项目，右键点击空白处可以调整整个 Dock。打开项目菜单后，目标图标维持放大，方便辨认操作对象。
 
-| 文档 | 适用读者 | 核心内容 |
-| --- | --- | --- |
-| [系统架构总览](ARCHITECTURE.md) | 架构评审、新贡献者、重构维护者 | 工作区分层依赖图、多进程与 IPC 拓扑、主消息循环与后台线程、CPU/GPU 混合渲染与两阶段空闲回收、`.gdi` 图标磁盘缓存、配置 Schema 迁移、双源更新/字体交付与事务化安装引擎 |
-| [代码开发规范](CODING_STANDARDS.md) | 所有贡献者 | 工作区依赖隔离、模块拆分与 rustdoc 要求、`unsafe` 边界与 RAII 生命周期、事件循环与内存治理、状态规范化与持久化、IPC/WinHTTP/路径/提权安全红线、Slint 原生设置/安装器与 Win32/Direct2D 引导器规范、提测检查清单 |
-| [动效、帧调度与渲染管线](ANIMATION.md) | 动效与图形渲染开发者 | `MotionEngine` 五层架构、`Glide Zoom` 连续放大场、6 套悬停与 4 套启动预设、高精度帧调度、`DockFrame` / `DrawCommand` 双后端呈现、GPU 单向回退与性能验收基准 |
-| [应用启动、图标缓存与商店应用](LAUNCHER.md) | Shell/启动器与性能开发者 | `LaunchType` 分派矩阵、`LauncherService` 异步启动队列、`ResolveService` 快捷方式解析、`StoreAppService` `AppsFolder` 扫描、`.gdi` 图标磁盘缓存与延迟 COM 卸载、`WindowTracker` 运行态追踪 |
-| [图标包制作规范](ICON_PACKS.md) | 图标包作者、设计师、贡献者 | 目录结构、`pack.json` 清单与预留云端 Schema、三级匹配优先级、系统键与内置应用别名表、WIC 格式与 ZIP 安全限制及视觉一致性设计建议 |
-| [GitHub 与 CNB 双平台发布](RELEASING.md) | 维护者与发版负责人 | CI/CD 7 任务流水线、离线包完整性与体积门禁、官网直链 `Glide-Dock-WebSetup.exe` 分发、GitHub Release 与 CNB Release 双源发布及故障恢复 |
-| [版本发布说明](releases/) | 用户与维护者 | `v0.4.2` 至 `v0.6.9` 各版本变更记录（供 GitHub / CNB Release 自动引用） |
-| [隐私政策](PRIVACY_POLICY.md) | 所有用户与合规审查者 | 零后台遥测承诺、桌面端按需授权与反馈数据范围、磁盘与注册表存储路径、HTTPS 白名单请求与清理机制 |
-| [用户协议](USER_AGREEMENT.md) | 所有用户与分发者 | 最终用户许可、MIT OR Apache-2.0 与 SIL OFL 1.1 许可边界、系统操作授权、用户义务及免责与责任限制条款 |
+设置中心的搜索结果会跳转到对应页面。子页面左上角的返回按钮用于回到上一层。关闭设置窗口后，Dock 继续运行。需要更换程序版本时，请从托盘退出 Dock。
 
-仓库内其他专题说明：
+## 窗口与键盘
 
-- [项目总览（README）](../README.md) — 产品定位、功能范围、快速构建与命令行参数
-- [安装器开发说明](../installer/README.md) — 原生 Slint 安装向导与在线引导安装器（`Glide-Dock-WebSetup.exe`）构建说明
-- [预览图生成与视觉验收](../preview/README.md) — 离线与实机预览图清单及生成方式
+| 场景 | 操作 |
+| --- | --- |
+| 工作时只在桌面上看到 Dock | 选择桌面层级 |
+| 希望它像普通窗口一样参与前后切换 | 选择动态层级 |
+| 需要随时点击 | 选择置顶，按需要调整自动隐藏与全屏让位 |
+| 唤出后不想移动鼠标 | 左右键选择，Home 和 End 跳到两端，Enter 或空格启动，Shift+F10 打开菜单，Esc 取消 |
 
-## 系统鸟瞰
+隐藏状态和窗口层级独立。若热键唤出后暂时位于其他窗口上方，先按 Esc 结束键盘操作，再观察平时的显示位置。
 
-```mermaid
-flowchart LR
-    subgraph User["用户交互层"]
-        DockWin["glide-dock.exe\n(主消息循环 + 分层窗口/托盘)"]
-        SettingsWin["glide-settings.exe\n(按需启动 Slint 设置/通知窗)"]
-        GuardProc["glide-dock.exe --guard\n(隐藏崩溃守护进程)"]
-        WebSetup["Glide-Dock-WebSetup.exe\n(Win32 + Direct2D/DirectWrite)"]
-        SetupExe["Setup.exe / Glide-Dock 卸载程序.exe\n(原生 Slint 1.19)"]
-    end
+## 外观与资源
 
-    subgraph Libs["工作区核心库"]
-        Core["dock-core\n模型 / 布局 / 动效 / IPC\n(forbid unsafe)"]
-        Storage["dock-storage\n原子落盘 / Schema v0→v5"]
-        Render["dock-render\nDockFrame / tiny-skia / 有界缓存"]
-        Win["dock-platform-windows\nWin32 / COM / DWrite / WUC / WinHTTP"]
-    end
+毛玻璃、液态玻璃和晶透玻璃可以显示实时柔化的背景。轻量液态玻璃、极简现代玻璃与极光使用前景绘制。清透玻璃、极简半透和纯透明适合希望减少底板装饰的布局。
 
-    DockWin --> Core
-    DockWin --> Storage
-    DockWin --> Render
-    DockWin --> Win
-    SettingsWin --> Core
-    SettingsWin --> Win
-    WebSetup --> Core
-    WebSetup --> Win
-    SetupExe --> Core
-    SetupExe --> Storage
-    SetupExe --> Win
+- **精确折射无法点击**时，确认材质为液态玻璃，并先开启实时折射。关闭实时折射时会记住你的精确折射偏好。
+- **图标大小不统一**时，先看图标源文件的透明留白，再尝试[更换图标包或单独覆盖图标](ICON_PACKS.md)。
+- **字体显示与预期不同**时，检查已安装的字体。所选字体不可用时程序会回退到系统字体。
+- **拖放没有反应**时，检查资源管理器与 Dock 的运行权限。通常退出以管理员身份运行的 Dock，按普通权限重新打开即可。
 
-    WebSetup -.->|"确认下载 + SHA-256 校验\n自动拉起 Setup.exe"| SetupExe
-    DockWin <-->|"stdin 启动 + WM_COPYDATA\n(GDUI / 1 MiB / PID 校验)"| SettingsWin
-    GuardProc -.->|"监控退出 + 指数退避重启"| DockWin
-```
+## 配置与排错
 
-## 快速阅读建议
+配置默认保存在 `%APPDATA%\Glide-Dock\config.json`，日志在 `%LOCALAPPDATA%\Glide-Dock\logs`。优先使用设置中心的导出与导入。完整配置中的程序路径需要在目标电脑上存在，字体及图标包也需在目标电脑上可用。
 
-1. **首次参与开发**：先读 [系统架构总览](ARCHITECTURE.md) 了解 crate 边界与运行时线程/进程模型，再阅读 [代码开发规范](CODING_STANDARDS.md) 确认 `unsafe`、RAII、缓存与提测门槛。
-2. **修改动效、布局或 GPU/CPU 渲染**：重点阅读 [动效、帧调度与渲染管线](ANIMATION.md) 及架构文档中的渲染与空闲回收章节。
-3. **修改拖放、图标、快捷方式或 UWP 启动**：重点阅读 [应用启动、图标缓存与商店应用](LAUNCHER.md)。
-4. **准备发版或排查 CI / CNB 镜像**：阅读 [GitHub 与 CNB 双平台发布](RELEASING.md)。
+报告显示问题时，请附上系统版本、显示缩放、刷新率、材质、渲染模式和操作步骤。比如“125% 缩放，置顶，精确折射，拖动浅色窗口经过左侧后移开，左侧仍残留浅色”。粘贴日志前请检查其中的本地路径。
+
+## 开发者索引
+
+- [项目结构和修改入口](ARCHITECTURE.md)
+- [窗口与实时材质](RENDERING.md)
+- [动画、输入与调度](ANIMATION.md)
+- [启动服务和窗口匹配](LAUNCHER.md)
+- [提交前检查](CODING_STANDARDS.md)
+- [自动化测试和预览生成](TESTING.md)
+- [编写公告](ANNOUNCEMENTS.md)
+- [打包和分发](RELEASING.md)
+- [隐私政策](PRIVACY_POLICY.md) 与 [用户协议](USER_AGREEMENT.md)
+
+## 历史版本说明
+
+- **0.8**　[v0.8.0](releases/v0.8.0.md)
+- **0.7**　[v0.7.0](releases/v0.7.0.md)
+- **0.6**　[v0.6.9](releases/v0.6.9.md) · [v0.6.8](releases/v0.6.8.md) · [v0.6.7](releases/v0.6.7.md) · [v0.6.6](releases/v0.6.6.md) · [v0.6.5](releases/v0.6.5.md) · [v0.6.4](releases/v0.6.4.md) · [v0.6.3](releases/v0.6.3.md) · [v0.6.2](releases/v0.6.2.md) · [v0.6.1](releases/v0.6.1.md) · [v0.6.0](releases/v0.6.0.md)
+- **0.5**　[v0.5.3](releases/v0.5.3.md) · [v0.5.2](releases/v0.5.2.md) · [v0.5.1](releases/v0.5.1.md) · [v0.5.0](releases/v0.5.0.md)
+- **0.4**　[v0.4.8](releases/v0.4.8.md) · [v0.4.7](releases/v0.4.7.md) · [v0.4.6](releases/v0.4.6.md) · [v0.4.5](releases/v0.4.5.md) · [v0.4.4](releases/v0.4.4.md) · [v0.4.3](releases/v0.4.3.md) · [v0.4.2](releases/v0.4.2.md)

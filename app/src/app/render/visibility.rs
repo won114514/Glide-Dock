@@ -88,14 +88,13 @@ impl DockApp {
         self.state.keyboard_focused = false;
         self.state.keyboard_selected = None;
         self.reset_glass_retry();
-        self.clear_lens_sync_timer();
-        if let Some(glass) = &mut self.glass {
-            glass.clear_live_lens();
-        }
         self.clear_gpu_busy_backoff();
         self.dock_motion_active = false;
         self.native_glass = false;
-        hide_dock_and_glass(self.hwnd, self.glass.as_ref().map(GlassBackdrop::hwnd));
+        hide_dock_and_glass(
+            self.hwnd,
+            self.glass.as_ref().and_then(GlassBackdrop::popup_hwnd),
+        );
         self.dock_dirty = false;
         self.layer_placement = DockZPlacement::Desktop;
         self.click_prev_foreground = None;

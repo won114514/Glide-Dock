@@ -204,7 +204,7 @@ fn percentile(bins: &[u32], intervals: u32, percent: u64) -> usize {
         .unwrap_or_default()
 }
 
-fn process_cpu_time() -> Option<u64> {
+pub(super) fn process_cpu_time() -> Option<u64> {
     let mut creation = FILETIME::default();
     let mut exit = FILETIME::default();
     let mut kernel = FILETIME::default();

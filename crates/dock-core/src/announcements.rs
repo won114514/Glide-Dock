@@ -55,7 +55,7 @@ impl AnnouncementLevel {
         }
     }
 
-    /// Stable lowercase identifier used in IPC payloads and Slint UI bindings.
+    /// Stable lowercase identifier used in IPC payloads and the settings UI.
     #[must_use]
     pub const fn as_id(self) -> &'static str {
         match self {
@@ -651,7 +651,7 @@ pub fn select_popup_announcement<'a>(
     })
 }
 
-/// Converts a restricted Markdown body into clean plain text suitable for Slint `Text`.
+/// Converts a restricted Markdown body into clean plain text for the announcement window.
 ///
 /// Strips `**bold**` markers, backtick code delimiters, and `[label](url)` syntax
 /// (keeping `label`), and converts `- ` list prefixes to `• `.

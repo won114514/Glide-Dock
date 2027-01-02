@@ -13,13 +13,13 @@ use dock_core::settings_ipc::{COPYDATA_UI_MAGIC, MAX_COPYDATA_BYTES};
 use dock_core::state::{DragSession, MenuTarget};
 use dock_platform_windows::{
     DockZPlacement, DropPayload, GlassBackdrop, StackPlacementResult, WM_APP_DISPLAY_STATE,
-    WM_APP_FOREGROUND_CHANGED, WM_APP_GLASS_Z_DRIFT, WM_APP_LAUNCH_RESULT, WM_APP_MOVE_SIZE,
-    WM_APP_RECYCLE_RESULT, WM_APP_SNAP_PREVIEW, WM_APP_STORE_APPS, WM_APP_SYSTEM_ITEMS,
-    WM_APP_WALLPAPER_READY, WM_APP_WINDOW_EVENT, WM_ICON_READY, WM_PATHS_RESOLVED, WorkArea,
-    animations_enabled, capture_mouse, clear_display_event_pending, clear_glass_z_drift_pending,
-    clear_window_event_pending, copydata_payload, cursor_position, focus_dock_window,
-    foreground_window, has_window_overlapping_rect, is_desktop_or_taskbar_window, is_dock_occluded,
-    is_glass_above_dock, is_glass_immediately_below, parse_drop, place_dock_stack, release_mouse,
+    WM_APP_FOREGROUND_CHANGED, WM_APP_GLASS_Z_DRIFT, WM_APP_LAUNCH_RESULT, WM_APP_RECYCLE_RESULT,
+    WM_APP_STORE_APPS, WM_APP_SYSTEM_ITEMS, WM_APP_WINDOW_EVENT, WM_ICON_READY, WM_PATHS_RESOLVED,
+    WorkArea, animations_enabled, capture_mouse, clear_display_event_pending,
+    clear_glass_z_drift_pending, clear_window_event_pending, copydata_payload, cursor_position,
+    focus_dock_window, foreground_window, has_window_overlapping_rect,
+    is_desktop_or_taskbar_window, is_dock_occluded, is_glass_above_dock,
+    is_glass_immediately_below, parse_drop, place_dock_stack, release_mouse,
     restore_foreground_window, screen_to_client, take_pending_foreground_hwnd,
 };
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
@@ -46,7 +46,7 @@ use super::menu::MenuView;
 use super::{
     DISPLAY_SYNC_DEBOUNCE_MS, DRAG_REMOVE_GAP_DIP, DRAG_THRESHOLD_DIP, DockApp, EDGE_DWELL_SECS,
     EDGE_REWAKE_COOLDOWN_SECS, EDGE_WAKE_GRACE_SECS, HOTKEY_TOGGLE_ID, TIMER_DISPLAY_SYNC,
-    TIMER_LENS_SYNC, TIMER_TOOLTIP, WM_APP_ANNOUNCEMENTS, WM_APP_DIAGNOSTICS, WM_APP_ENSURE_TRAY,
+    TIMER_TOOLTIP, WM_APP_ANNOUNCEMENTS, WM_APP_DIAGNOSTICS, WM_APP_ENSURE_TRAY,
     WM_APP_FONT_MANAGE, WM_APP_ICON_MANAGE, WM_APP_ICON_PICKED, WM_APP_OPEN_SETTINGS,
     WM_APP_SETTINGS_COMMAND, WM_MOUSELEAVE, key_down, mouse_point, screen_point,
 };
@@ -55,8 +55,9 @@ mod buttons;
 mod drag;
 mod keyboard;
 mod layer;
+mod menu_navigation;
 mod mouse;
-pub(super) mod snap;
+pub(super) use menu_navigation::{MenuKey, MenuPicker, PopupFocus};
 impl DockApp {
     /// Handles one window message. Unknown messages go to `DefWindowProc` by
     /// the window procedure wrapper.
@@ -100,7 +101,11 @@ impl DockApp {
             WM_MOUSEWHEEL => {
                 self.flush_pending_mouse_move();
                 let delta = ((wparam.0 >> 16) as u16) as i16;
-                self.on_mouse_wheel(delta);
+                if self.menu.is_some() {
+                    self.on_menu_wheel(delta);
+                } else {
+                    self.on_mouse_wheel(delta);
+                }
                 LRESULT(0)
             }
             WM_MOUSELEAVE => {
@@ -154,8 +159,23 @@ impl DockApp {
                 self.on_hotkey(wparam.0 as i32);
                 LRESULT(0)
             }
+            windows::Win32::UI::WindowsAndMessaging::WM_CHAR if self.menu.is_some() => {
+                self.on_menu_char(wparam);
+                LRESULT(0)
+            }
             WM_KEYDOWN => {
-                self.on_key_down(wparam.0 as u32);
+                if (self.menu.is_some() || self.tray_menu.is_some())
+                    && !MenuKey::accept_keydown(wparam, lparam)
+                {
+                    return LRESULT(0);
+                }
+                if self.menu.is_some() {
+                    self.on_menu_key(wparam.0 as u16);
+                } else if self.tray_menu.is_some() {
+                    self.on_tray_menu_key(wparam.0 as u16);
+                } else {
+                    self.on_key_down(wparam.0 as u32);
+                }
                 LRESULT(0)
             }
             WM_ACTIVATE => {
@@ -164,7 +184,10 @@ impl DockApp {
                     self.click_prev_foreground = None;
                     let activated = HWND(lparam.0 as *mut c_void);
                     let external = activated.0.is_null() || !self.own_hwnds().contains(&activated);
-                    if self.state.keyboard_focused && !self.state.menu_open {
+                    if external && self.state.keyboard_focused {
+                        if self.state.menu_open {
+                            self.close_menu();
+                        }
                         self.dismiss_keyboard_summon(false);
                     } else if external && self.state.drag.is_none() {
                         if self.state.menu_open {
@@ -185,10 +208,6 @@ impl DockApp {
             }
             WM_ICON_READY => {
                 self.on_icons_ready();
-                LRESULT(0)
-            }
-            WM_APP_WALLPAPER_READY => {
-                self.on_wallpaper_ready();
                 LRESULT(0)
             }
             WM_PATHS_RESOLVED => {
@@ -297,18 +316,8 @@ impl DockApp {
                 self.on_foreground_changed(foreground);
                 LRESULT(0)
             }
-            WM_APP_MOVE_SIZE => {
-                self.on_external_move_size(HWND(lparam.0 as *mut c_void), wparam.0 != 0);
-                LRESULT(0)
-            }
-            WM_APP_SNAP_PREVIEW => {
-                self.on_snap_preview(HWND(lparam.0 as *mut c_void));
-                LRESULT(0)
-            }
             WM_APP_DISPLAY_STATE => {
                 clear_display_event_pending();
-                self.update_snap_coverage();
-                self.schedule_or_sync_live_lens(false);
                 self.on_display_state_event();
                 LRESULT(0)
             }
@@ -325,7 +334,8 @@ impl DockApp {
                             && self
                                 .glass
                                 .as_ref()
-                                .is_some_and(|g| !is_glass_immediately_below(self.hwnd, g.hwnd()))
+                                .and_then(GlassBackdrop::popup_hwnd)
+                                .is_some_and(|popup| !is_glass_immediately_below(self.hwnd, popup))
                         {
                             self.queue_glass_z_sync();
                         }
@@ -511,7 +521,6 @@ impl DockApp {
         if !self.persist || self.startup.waiting() {
             return;
         }
-        self.sync_live_lens();
         if self.should_auto_hide() {
             if self.manual_hidden {
                 self.begin_hide_animation();
@@ -642,47 +651,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn dragging_and_display_events_never_pause_refraction() {
+    fn display_events_use_the_existing_debounce_without_waking_the_renderer() {
         crate::app::with_test_dock(1, |app| {
-            let target = app.hwnd;
-            let send = |app: &mut DockApp, message, param| {
-                app.handle_message(target, message, WPARAM(param), LPARAM(target.0 as isize));
-            };
             app.persist = true;
             app.config.appearance.background_style = BackgroundStyle::LiquidGlass;
-
-            // Inactive / hidden window never schedules a sync timer.
-            send(app, WM_APP_MOVE_SIZE, 1);
-            send(app, WM_APP_DISPLAY_STATE, 0);
-            send(app, WM_APP_MOVE_SIZE, 0);
-            app.on_foreground_changed(HWND(0x5678 as *mut c_void));
-            assert!(!app.lens_sync_timer);
-
-            // Simulate active native Liquid Glass: dragging keeps refraction running
-            // without arming a 280 ms pause timer.
-            app.window_visible = true;
-            app.native_glass = true;
-            send(app, WM_APP_MOVE_SIZE, 1);
-            assert!(!app.lens_sync_timer);
-            assert!(app.last_lens_sync.is_none());
-
-            // First display update syncs immediately; a rapid burst coalesces to a single
-            // short timer that disarms cleanly once fired.
-            send(app, WM_APP_DISPLAY_STATE, 0);
-            assert!(app.last_lens_sync.is_some());
-            assert!(!app.lens_sync_timer);
-
-            send(app, WM_APP_DISPLAY_STATE, 0);
-            assert!(app.lens_sync_timer);
-            app.on_timer(TIMER_LENS_SYNC);
-            assert!(!app.lens_sync_timer);
-
-            // Switching away from LiquidGlass clears any pending sync timer.
-            send(app, WM_APP_DISPLAY_STATE, 0);
-            assert!(app.lens_sync_timer);
-            app.config.appearance.background_style = BackgroundStyle::Frosted;
-            app.refresh_glass_state();
-            assert!(!app.lens_sync_timer);
+            for visible in [false, true] {
+                app.window_visible = visible;
+                app.native_glass = visible;
+                for _ in 0..8 {
+                    app.handle_message(app.hwnd, WM_APP_DISPLAY_STATE, WPARAM(0), LPARAM(0));
+                }
+                assert!(app.display_sync_timer);
+                assert!(!app.frames.active());
+                assert_eq!(app.native_glass, visible);
+            }
         });
     }
 
@@ -965,7 +947,7 @@ mod tests {
     #[test]
     fn pending_scroll_and_reorder_cannot_redirect_input() {
         crate::app::with_test_dock(200, |app| {
-            app.config.appearance.gpu_acceleration = false;
+            app.config.appearance.render_mode = dock_core::models::RenderMode::Cpu;
             assert!(app.stage_frame());
             let point = app.layout.icons[0].center();
             assert_eq!(app.hit_icon(point), Some(0));
@@ -984,9 +966,32 @@ mod tests {
     }
 
     #[test]
+    fn right_click_switches_to_another_item_and_toggles_the_same_one() {
+        crate::app::with_test_dock(5, |app| {
+            app.config.appearance.render_mode = dock_core::models::RenderMode::Cpu;
+            assert!(app.stage_frame());
+            let first = app.layout.icons[0].center();
+            let last = app.layout.icons[4].center();
+            app.on_right_down(first);
+            app.on_right_up(first);
+            let popup = app.menu.as_ref().unwrap().hwnd();
+            app.on_right_down(last);
+            app.on_right_up(last);
+            let menu = app.menu.as_ref().unwrap();
+            assert_eq!(menu.hwnd(), popup);
+            assert_eq!(menu.target, MenuTarget::Item(app.config.items[4].id));
+            assert!(!menu.closing);
+            app.on_right_down(last);
+            app.on_right_up(last);
+            assert!(app.menu.as_ref().unwrap().closing);
+            app.close_menu_immediately();
+        });
+    }
+
+    #[test]
     fn keyboard_selection_scrolls_with_the_viewport_and_wraps() {
         crate::app::with_test_dock(1200, |app| {
-            app.config.appearance.gpu_acceleration = false;
+            app.config.appearance.render_mode = dock_core::models::RenderMode::Cpu;
             app.state.keyboard_focused = true;
             assert!(app.items_overflow());
             for (key, index) in [(VK_END, 1199), (VK_RIGHT, 0), (VK_LEFT, 1199), (VK_HOME, 0)] {
